@@ -111,21 +111,38 @@ pub fn enter(ctx: anytype, b: ir.Body) !void {
     const a = ctx.a;
     // rdi=frame, rsi=args, rcx=argc, r8=environment, r9=logical base,
     // r10=depth. The caller supplies the located overflow continuation.
-    const ready = try a.label();
-    if (b.params <= 2 and !b.variadic) {
-        try a.jmp(ready);
-        a.bind(ctx.direct[b.graph.body]);
-        if (b.params >= 1) {
-            try a.movMemReg(.rdi, -16, .rax);
-            try a.movMemReg(.rdi, -8, .rdx);
+    // Generic spans normalize into the same two-register entry used by
+    // fixed direct and indirect calls. Never read beyond the actual count.
+    const small = b.params <= 2 and !b.variadic;
+    if (small and b.params != 0) {
+        const bind_args = ctx.direct[b.graph.body];
+        try a.xorRegReg(.rax, .rax);
+        try a.xorRegReg(.rdx, .rdx);
+        if (b.params == 2) {
+            try a.xorRegReg(.r11, .r11);
+            try a.xorRegReg(.r12, .r12);
         }
-        if (b.params >= 2) {
-            try a.movMemReg(.rdi, -32, .rsi);
-            try a.movMemReg(.rdi, -24, .rcx);
+        try a.cmpRegImm32(.rcx, 0);
+        try a.jcc(.e, bind_args);
+        try a.movRegMem(.rax, .rsi, -16);
+        try a.movRegMem(.rdx, .rsi, -8);
+        if (b.params == 2) {
+            try a.cmpRegImm32(.rcx, 1);
+            try a.jcc(.e, bind_args);
+            try a.movRegMem(.r11, .rsi, -32);
+            try a.movRegMem(.r12, .rsi, -24);
         }
-        try a.movRegImm32Sx(.rcx, -1);
-    } else a.bind(ctx.direct[b.graph.body]);
-    a.bind(ready);
+    }
+    try ctx.mark(.normalize);
+    a.bind(ctx.direct[b.graph.body]);
+    if (small and b.params >= 1) {
+        try a.movMemReg(.rdi, -16, .rax);
+        try a.movMemReg(.rdi, -8, .rdx);
+    }
+    if (small and b.params == 2) {
+        try a.movMemReg(.rdi, -32, .r11);
+        try a.movMemReg(.rdi, -24, .r12);
+    }
     try a.subRegImm32(.rsp, 328);
     try a.movMemReg(.rdi, parent, .rbp);
     try a.movRegReg(.rbp, .rdi);
@@ -137,11 +154,7 @@ pub fn enter(ctx: anytype, b: ir.Body) !void {
         try ctx.v.tag(id, 7);
     }
     try ctx.mark(.prologue);
-    const bound = try a.label();
-    if (b.params <= 2 and !b.variadic) {
-        try a.cmpRegImm32(.rcx, -1);
-        try a.jcc(.e, bound);
-    }
+    if (small) return;
     try a.movRegReg(.r9, .rcx);
     try a.movRegImm32(.r8, b.params);
     try a.cmpRegReg(.rcx, .r8);
@@ -162,7 +175,6 @@ pub fn enter(ctx: anytype, b: ir.Body) !void {
         try a.code.appendSlice(a.gpa, &.{ 0xf3, 0x48, 0xab });
     }
     try ctx.mark(.normalize);
-    a.bind(bound);
 }
 fn publish(a: *A, g: *const ir.Graph) !void {
     try address(a, .rdi, g.count);
@@ -198,7 +210,10 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     try a.movMemReg(.rbp, site, .rax);
     try a.movMemImm32(.rbp, site_len, @intCast(line.len));
     try ctx.mark(.location);
-    try span(a, g, c.args);
+    const fixed = c.args.count != ir.open;
+    const params = if (c.target) |id| g.bodies[id].params else g.max_params;
+    const generic = if (c.target) |id| g.bodies[id].variadic or params > 2 else g.needs_span;
+    if (!fixed or generic) try span(a, g, c.args);
     try ctx.v.read(c.dst, .r8);
     try ctx.mark(.args);
     try a.movRegMem(.r10, .rbp, depth);
@@ -229,21 +244,20 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     }
     try ctx.mark(.checks);
     try a.subRegImm32(.rdi, header);
+    if (fixed and (c.target == null or !generic)) {
+        if (params >= 1) try ctx.v.load(if (c.args.fixed > 0) .{ .reg = c.args.first } else .nil, .rax, .rdx);
+        if (params >= 2) try ctx.v.load(if (c.args.fixed > 1) .{ .reg = c.args.first + 1 } else .nil, .r11, .r12);
+    }
     if (c.target) |id| {
-        const b = g.bodies[id];
-        if (b.params <= 2 and !b.variadic and c.args.count != ir.open) {
-            if (b.params >= 1) try ctx.v.load(if (c.args.fixed > 0) .{ .reg = c.args.first } else .nil, .rax, .rdx);
-            if (b.params >= 2) try ctx.v.load(if (c.args.fixed > 1) .{ .reg = c.args.first + 1 } else .nil, .rsi, .rcx);
-            try @import("stream.zig").call(a, ctx.direct[id]);
-        } else try @import("stream.zig").call(a, ctx.entries[id]);
-    } else try a.callMem(.r8, 0);
+        try @import("stream.zig").call(a, if (fixed) ctx.direct[id] else ctx.entries[id]);
+    } else try a.callMem(.r8, if (fixed) @import("environment.zig").fixed_entry else 0);
     try ctx.mark(.call);
     if (c.want == ir.open) {
         try publish(a, g);
     } else {
-        try a.movMemImm32(.rbp, tail_count, 0);
+        if (!fixed) try a.movMemImm32(.rbp, tail_count, 0);
         if (c.want == 0) return;
-        if (c.want == 1 and c.target != null and g.bodies[c.target.?].summary.arity == 1) {
+        if (c.want == 1) {
             try ctx.v.save(c.dst, .rax, .rdx);
             return;
         }
@@ -288,11 +302,26 @@ pub fn emit(ctx: anytype, ins: ir.Inst) !void {
         .give => |r| {
             try ctx.mark(.body);
             try span(a, g, r);
-            if (r.count == 1) try v.load(.{ .reg = r.first }, .rax, .rdx);
+            // The first adjusted result is always available in registers,
+            // regardless of whether this particular caller wants the span.
+            if (r.fixed != 0) {
+                try v.load(.{ .reg = r.first }, .rax, .rdx);
+            } else {
+                try a.xorRegReg(.rax, .rax);
+                try a.xorRegReg(.rdx, .rdx);
+                if (r.count == ir.open) {
+                    const empty = try a.label();
+                    try a.cmpRegImm32(.rcx, 0);
+                    try a.jcc(.e, empty);
+                    try a.movRegMem(.rax, .rsi, -16);
+                    try a.movRegMem(.rdx, .rsi, -8);
+                    a.bind(empty);
+                }
+            }
             try a.movRegMem(.rbp, .rbp, parent);
             try a.addRegImm32(.rsp, 328);
-            try ctx.mark(.give);
             try a.ret();
+            try ctx.mark(.give);
         },
         .spread => |first| {
             try a.movRegMem(.rcx, .rbp, var_count);

@@ -23,7 +23,8 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   Recursive and indirect calls use the same linked frames, live maps and
   open result spans. Fixed consumers pad with nil or truncate; varargs,
   returns, calls, list constructors and print can consume a dynamic tail.
-  Proved fixed calls can pass up to two arguments and one result in registers.
+  Fixed calls (including indirect ones) pass up to two tagged arguments in
+  registers. A one-result consumer reads the adjusted first result directly.
   Inlining is optional (entry calls only, 128 bytecodes per leaf, 1,536 total).
   Reverse call edges propagate effects through cycles; indirect sites share
   a single union of all callable bodies. `--report-passes` includes body,

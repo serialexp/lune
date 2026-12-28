@@ -10,6 +10,7 @@ pub const Closure = struct { proto: *const bc.Proto, captures: []const Capture }
 // Leave the table backing size at offset 88 zero so the slab sweeper can
 // reclaim heterogeneous slots without consulting a second kind table.
 const first = @import("table_probe.zig").inline_start;
+pub const fixed_entry = 64;
 pub const function = 7;
 const cell = 8;
 pub fn emit(ctx: anytype, op: ir.Inst) !void {
@@ -27,6 +28,9 @@ pub fn emit(ctx: anytype, op: ir.Inst) !void {
                 try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x0d });
                 try a.recordFixup(ctx.entries[target]);
                 try a.movMemReg(.rax, 0, .rcx);
+                try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x0d });
+                try a.recordFixup(ctx.direct[target]);
+                try a.movMemReg(.rax, fixed_entry, .rcx);
                 try a.movMemImm32(.rax, 8, @intCast(ctx.graph.bodies[target].registers));
             }
             try v.tag(e.dst, if (e.target != null) function else cell);

@@ -31,10 +31,14 @@ pub fn solve(bodies: []ir.Body) !void {
     const all: Id = @intCast(bodies.len);
     const nodes = try arena.alloc(Node, bodies.len + 1);
     @memset(nodes, .{});
+    var max_params: u16 = 0;
+    var needs_span = false;
     var edges: std.ArrayList(Edge) = .empty;
     for (bodies, 0..) |body, i| {
         const n = &nodes[i];
         if (i != 0) {
+            max_params = @max(max_params, body.params);
+            needs_span = needs_span or body.variadic or body.params > 2;
             try edges.append(arena, .{ .caller = all, .next = n.first });
             n.first = @intCast(edges.items.len - 1);
         }
@@ -84,6 +88,8 @@ pub fn solve(bodies: []ir.Body) !void {
     }
     for (bodies, 0..) |*body, i| {
         body.summary = nodes[i].facts;
+        body.graph.max_params = max_params;
+        body.graph.needs_span = needs_span;
         for (body.graph.ops.items) |*op| if (op.* == .invoke) {
             const c = &op.invoke;
             const s = nodes[c.target orelse all].facts;

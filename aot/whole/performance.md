@@ -314,3 +314,33 @@ recursive-fib (31, 4356617 calls, 3553 samples) show no cost from executed
 faults; the aim there is smaller images and less compile work. The return
 category includes the actual `ret`, not just result moves. Attribute by
 recorded PC, not source line or a count of instructions in the disassembly.
+
+### Shared faults and tagged register entry
+
+Matched paths, CPU 3, `call-abi/fixed/{run.mah,timings,pair-map}` and
+`call-abi/pair-map.mah`. One warmup plus five rotated samples, ms task-clock.
+Compiler A is the saved pre-sharing map compiler; B includes `3f2c2110` and
+the fixed-entry ABI. ReleaseFast tier zero/JIT controls use the same saved
+CLI as the preceding comparison. Overlapping ranges are not counted as wins.
+
+Case | compile A/B | run A/B | tier zero/JIT
+---|---:|---:|---:
+call_small_fn | .922/.902 | 5.952/5.891 | 57.650/3.850
+call_two_shapes | 1.141/1.178 | 10.869/10.859 | 56.154/1.924
+recursive-fib | .995/.968 | 14.760/4.483 | 21.448/12.763
+mutual | 1.082/1.024 | 21.615/9.268 | 37.485/72.166
+dispatch | .940/.915 | 14.635/5.414 | 20.905/10.604
+
+The two inlined controls are flat. Paired cycle sampling at larger inputs:
+dispatch 121.52 → 38.28 cycles per call, recursive-fib 105.41 → 22.28.
+These include the outer loop and all user work; generic normalization receives
+zero samples in both B images. The removed count/copy loop also ran `rep
+stosq` for zero padding, so a PC histogram alone understates the change.
+
+At 1000 functions, chain 3,189,072 → 1,864,144 B (diagnostic stubs, messages
+and traces 1,900,381 → 764,342; everything else 1,288,691 → 1,099,802).
+Table 3,383,056 → 1,609,936 B (diagnostics 2,023,181 → 333,213; remainder
+1,359,875 → 1,276,723). Largest remaining individual category is body code
+including inline allocation, 655,902 / 1,016,740 B. A separate seven-pair
+publication check (`compare2/timings`, same path within each pair) puts chain
+at 28.394 → 24.513 ms and table at 20.252 → 19.332 ms, ranges overlap.

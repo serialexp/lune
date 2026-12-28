@@ -41,6 +41,12 @@ return function(root, compiler, invoke)
     check("display", [=[local t={} local f=function(...) return ... end
     local a={t,f} print(f(f,t,a,t)) for i=1,15 do print({}) end print(a[1],a[2])]=], "")
     check("display-capture", [[local x=0 local function f() x={} end f() x[1]=x print(x,x[1])]], "")
+    check("fixed", [=[local t={function() return end,function(x,y) return y,x end,
+    function(a,b,c) return a+b+c end,function(x,...) return ... end}
+    local a=t[1](2) local b=t[2](3) local c=t[2](1,2,3) local d=t[3](2,3,4)
+    local e=t[4](1,2,3) local f=t[4](1) print(a,b,c,d,e,f,t[2](7,8))]=], "")
+    check("open-fixed", [=[local t={function(...) return ... end,function(x,y) return x,y end}
+    print(t[2](t[1]()),t[2](t[1](9)),t[2](t[1](8,7,6)))]=], "")
     check("mutual", [[local even,odd
     even=function(n) if n==0 then return true end return odd(n-1) end
     odd=function(n) if n==0 then return false end return even(n-1) end
