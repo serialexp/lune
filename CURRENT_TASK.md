@@ -1,3 +1,5 @@
+INSTALL.SH FROM GOTHAB (2026-12-28, @kind-weasel), UNCOMMITTED on main: install.sh, tools/install-smoke.sh, README.md. Written, not tested: the agents' script tool refuses `just cli-smoke` (Python). Commit once Bart has run it green; it reaches users when master is pushed.
+
 PACKAGES (doc 92), IN PROGRESS (2026-12-28, steered by @kind-weasel): built by one Antigravity Neon session in ~/Projects/lune-packages, own git, base e88ce867. Order: Phases 0, 1, 2, 3, then the Q1 TLS check, then Phase 4 against a local test registry. Phase 5 needs gothab's registry live; Phase 6 waits for AOT to support `require`. Phase 1 changes schema/trace.json and keyframeser.zig, which @plucky-toucan's uncommitted pairs-order experiment on main also changes: settle that before landing it. The JIT work below stays on hold (Bart, 2026-12-28: "Hold phase 10 for a bit").
 
 PAUSED (2026-12-25, Bart: "pause after current in progress work is done"; written by @kind-weasel, the steering session). main is e53210e2, clean, nothing pushed since v0.2.0. No agent or job of this family runs. Start here.
