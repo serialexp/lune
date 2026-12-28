@@ -416,7 +416,15 @@ aot-direct-bench output cpu="3": aot-direct-build
 aot-parity-build:
     zig build aot-parity --prefix .zig-cache
 
-aot-source-test: build aot-parity-build
+# Check the checker before executing any of it. The initial ledger is read
+# from the same commit, never from an editable allowlist or count.
+aot-trial-gate:
+    git --no-replace-objects diff --quiet --no-ext-diff b762b396f080dd0c7196cbc214aa27e3c2c4810c -- ':(glob)aot/trials/*.mah' aot/trials/inventory.zig aot/trials/images.tsv || { echo 'TRIAL CHECKER EDITED or seal unavailable; stop for review' >&2; exit 1; }
+    ./zig-out/bin/mahina aot/trials/gate.mah b762b396f080dd0c7196cbc214aa27e3c2c4810c
+    zig test aot/trials/inventory.zig
+    ./zig-out/bin/mahina aot/trials/test.mah
+
+aot-source-test: build aot-parity-build aot-trial-gate
     ./zig-out/bin/mahina aot/cost/test_source.mah
 
 aot-source source rounds output model="both": aot-direct-build
