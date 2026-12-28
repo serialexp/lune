@@ -16,9 +16,22 @@ check and share Phase 4's download code (one `std.http` home, Rule Z-2).
   Windows can rename a running .exe but not overwrite it. Refuse for a
   development build and where the folder isn't writable.
 - `mahina update` is doc 92's command for packages, hence `self-update`.
-- Notice: at most one check a day, a line on stderr, only on a terminal, never
-  in CI, never delays or fails a command, can be turned off. OPEN (Bart):
-  whether running a script may trigger the check.
+- Notice (Bart, 2026-12-28): the result of the check is stored. Any
+  invocation, running a script included, prints from the stored result and
+  never waits for the network. If there was no check today, it starts a
+  separate background process that asks gothab and stores the answer for the
+  next invocation.
+  - The background process is the same binary with a hidden subcommand. It is
+    fully detached with its own null stdio: an inherited stdout would make
+    `x=$(mahina a.mah)` wait for it.
+  - Today's attempt is claimed in the stored file before the process starts,
+    so a loop of a thousand runs starts one check and a failed one waits a day.
+  - Compare the stored version with the running one when printing, so the line
+    is gone right after an update.
+  - One line on stderr. No line and no check without a terminal, in CI, for
+    development builds, or when turned off. An unwritable cache folder means no
+    check, never an error.
+  - Test that a script's output, exit code and recordings are unchanged.
 - `install.sh` still installs from GitHub, which has no v0.2.0; it should use
   the same Gothab source (also open with Bart).
 
