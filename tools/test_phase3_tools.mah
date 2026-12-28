@@ -1,0 +1,94 @@
+-- Unit tests for tools/junit-merge.mah and tools/gen_unicode_case.mah.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
+end
+
+local fs = require("tools.lib.fs")
+local T = require("tools.lib.test")
+local junit = require("tools.junit-merge")
+local gen_ucd = require("tools.gen_unicode_case")
+
+local ROOT = fs.repo_root(arg and arg[0], 1)
+
+T.test(
+    "junit-merge merges fragments in sorted order and counts failures, skipped, requirements",
+    function()
+        local tmp = fs.mkdtemp("mahina-junit-test-")
+        local ok, err = pcall(function()
+            fs.write_text(
+                fs.join(tmp, "b.frag"),
+                table.concat(
+                    {
+                        '<testcase name="b_pass"><properties><property name="requirements" value="REQ-1"/></properties></testcase>',
+                        '<testcase name="b_skip"><skipped/></testcase>',
+                        "ignored non-testcase line",
+                    },
+                    "\n"
+                )
+                    .. "\n"
+            )
+            fs.write_text(
+                fs.join(tmp, "a.frag"),
+                '<testcase name="a_fail"><failure message="boom"/></testcase>\n'
+            )
+            fs.write_text(fs.join(tmp, "other.txt"), '<testcase name="should_not_load"/>\n')
+            -- Nested directory .frag should not be picked up (matches Path.glob("*.frag"))
+            fs.mkdir_p(fs.join(tmp, "sub"))
+            fs.write_text(fs.join(tmp, "sub", "c.frag"), '<testcase name="nested"/>\n')
+
+            local xml, stats = junit.merge_dir(tmp)
+            T.eq(stats, { tests = 3, failures = 1, skipped = 1, traced = 1 })
+            T.ok(xml:find('<testsuites tests="3" failures="1" skipped="1">', 1, true) ~= nil)
+            T.ok(
+                xml:find('<testsuite name="mahina" tests="3" failures="1" skipped="1">', 1, true) ~= nil
+            )
+            local pa = xml:find('name="a_fail"', 1, true)
+            local pb = xml:find('name="b_pass"', 1, true)
+            T.ok(pa and pb and pa < pb, "fragments must be sorted by filename")
+            T.ok(xml:find("should_not_load", 1, true) == nil)
+            T.ok(xml:find("nested", 1, true) == nil)
+        end)
+        fs.remove_tree(tmp)
+        if not ok then
+            error(err, 0)
+        end
+    end
+)
+
+T.test(
+    "gen_unicode_case skips ASCII and reproduces committed src/gen/unicode_case.zig byte-for-byte",
+    function()
+        local u, l = gen_ucd.parse_simple_mappings_text(
+            table.concat(
+                {
+                    "0041;LATIN CAPITAL LETTER A;Lu;0;L;;;;;N;;;;0061;",
+                    "00C0;LATIN CAPITAL LETTER A WITH GRAVE;Lu;0;L;0041 0300;;;;N;LATIN CAPITAL LETTER A GRAVE;;;00E0;",
+                    "00E0;LATIN SMALL LETTER A WITH GRAVE;Ll;0;L;0061 0300;;;;N;LATIN SMALL LETTER A GRAVE;;00C0;;00C0",
+                },
+                "\n"
+            )
+        )
+        T.eq(u[0x0041], nil)
+        T.eq(l[0x0041], nil)
+        T.eq(l[0x00C0], 0x00E0)
+        T.eq(u[0x00E0], 0x00C0)
+
+        -- Byte-identity against the committed table
+        local ucd_path = fs.join(ROOT, "vendor", "ucd", "16.0.0", "UnicodeData.txt")
+        local committed_path = fs.join(ROOT, "src", "gen", "unicode_case.zig")
+        local upper, lower = gen_ucd.parse_simple_mappings(ucd_path)
+        local generated = gen_ucd.render("16.0.0", upper, lower)
+        local committed = fs.read_text(committed_path)
+        T.eq(
+            generated,
+            committed,
+            "generated unicode_case.zig must be byte-identical to committed file"
+        )
+    end
+)
+
+T.run("tools/test_phase3_tools.mah")

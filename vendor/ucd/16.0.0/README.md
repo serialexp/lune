@@ -9,7 +9,7 @@ fully offline and reproducible (Rule Z-4 spirit: no network in the build).
 
 ## What uses it
 
-`tools/gen_unicode_case.py` reads fields 12 (Simple_Uppercase_Mapping) and 13
+`tools/gen_unicode_case.mah` reads fields 12 (Simple_Uppercase_Mapping) and 13
 (Simple_Lowercase_Mapping) to generate `src/gen/unicode_case.zig`, the SIMPLE
 (1:1) case-mapping table behind `string.upper`/`string.lower` (design doc 06,
 S-C). Regenerate with `just gen-unicode`.

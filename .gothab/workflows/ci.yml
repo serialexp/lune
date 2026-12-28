@@ -48,6 +48,7 @@ jobs:
               ./zig-out/bin/mahina tools/check-jit-boundaries.mah
               ./zig-out/bin/mahina tools/test_hashgate.mah
               ./zig-out/bin/mahina tools/test_bench_tools.mah
+              ./zig-out/bin/mahina tools/test_phase3_tools.mah
               time zig build test -Dtest-shards="$(nproc)" -Dtest-junit="$PWD/test-results" --summary all
           - name: formatted sources
             run: |
@@ -167,7 +168,9 @@ jobs:
         if: always() && matrix.name == 'unit tests'
         run: |
           mkdir -p test-results
-          python3 tools/junit-merge.py test-results > test-results/junit.xml
+          if [ -x ./zig-out/bin/mahina ]; then
+            ./zig-out/bin/mahina tools/junit-merge.mah test-results > test-results/junit.xml
+          fi
 
       # The unit-test leg's merged report, or the Vitest leg's two reports.
       - name: Upload test results

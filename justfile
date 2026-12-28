@@ -44,6 +44,7 @@ fmt: build
 test-tools: build
     ./zig-out/bin/mahina tools/test_hashgate.mah
     ./zig-out/bin/mahina tools/test_bench_tools.mah
+    ./zig-out/bin/mahina tools/test_phase3_tools.mah
 
 # Enforce the implemented JIT dependency boundaries, including scanner tests.
 check-jit-boundaries: build
@@ -174,5 +175,5 @@ embed-bench-rust:
 
 # Regenerate src/gen/unicode_case.zig from the vendored UCD (design doc 06, S-C).
 # Pure + offline; only needed when re-vendoring a new pinned Unicode version.
-gen-unicode:
-    python3 tools/gen_unicode_case.py --version 16.0.0 --ucd vendor/ucd/16.0.0/UnicodeData.txt --out src/gen/unicode_case.zig
+gen-unicode: build
+    ./zig-out/bin/mahina tools/gen_unicode_case.mah --version 16.0.0 --ucd vendor/ucd/16.0.0/UnicodeData.txt --out src/gen/unicode_case.zig

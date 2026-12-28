@@ -1,0 +1,136 @@
+-- Join the JUnit fragments tests/test_runner.zig writes (one `<testcase>` line
+-- per test, one file per test process) into one JUnit report.
+--
+--     MAHINA_TEST_JUNIT_DIR=/tmp/junit zig build test
+--     mahina tools/junit-merge.mah /tmp/junit > junit.xml
+--
+-- Doc 79. Every fragment line is already well-formed XML; this only counts and
+-- wraps them.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
+end
+
+local bytes = require("tools.lib.bytes")
+local fs = require("tools.lib.fs")
+
+local M = {}
+
+local USAGE = [[Join the JUnit fragments tests/test_runner.zig writes (one `<testcase>` line
+per test, one file per test process) into one JUnit report.
+
+    MAHINA_TEST_JUNIT_DIR=/tmp/junit zig build test
+    mahina tools/junit-merge.mah /tmp/junit > junit.xml
+
+Doc 79. Every fragment line is already well-formed XML; this only counts and
+wraps them.]]
+
+local function list_frag_files(dir)
+    if not fs.is_dir(dir) then
+        return {}
+    end
+    local r = proc.run({
+        "find",
+        dir,
+        "-maxdepth",
+        "1",
+        "-type",
+        "f",
+        "-name",
+        "*.frag",
+        stdout = "capture",
+        stderr = "capture",
+        max_bytes = 4 * 1024 * 1024,
+        check = false,
+    })
+    local out = {}
+    if r.ok then
+        local text = bytes.decode_lossy(r.stdout)
+        for line in text:gmatch("[^\r\n]+") do
+            out[#out + 1] = line
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+function M.merge_cases(cases)
+    local failures = 0
+    local skipped = 0
+    local traced = 0
+    for _, c in ipairs(cases) do
+        if c:find("<failure", 1, true) then
+            failures = failures + 1
+        end
+        if c:find("<skipped", 1, true) then
+            skipped = skipped + 1
+        end
+        if c:find('name="requirements"', 1, true) then
+            traced = traced + 1
+        end
+    end
+    local lines = {
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        string.format(
+            '<testsuites tests="%d" failures="%d" skipped="%d">',
+            #cases,
+            failures,
+            skipped
+        ),
+        string.format(
+            '<testsuite name="mahina" tests="%d" failures="%d" skipped="%d">',
+            #cases,
+            failures,
+            skipped
+        ),
+    }
+    for _, c in ipairs(cases) do
+        lines[#lines + 1] = c
+    end
+    lines[#lines + 1] = "</testsuite>"
+    lines[#lines + 1] = "</testsuites>"
+    return table.concat(lines, "\n") .. "\n",
+        { tests = #cases, failures = failures, skipped = skipped, traced = traced }
+end
+
+function M.merge_dir(dir)
+    local cases = {}
+    for _, frag in ipairs(list_frag_files(dir)) do
+        local text = fs.read_text(frag)
+        for line in text:gmatch("[^\r\n]+") do
+            if line:sub(1, 9) == "<testcase" then
+                cases[#cases + 1] = line
+            end
+        end
+    end
+    return M.merge_cases(cases)
+end
+
+function M.main(argv)
+    local av = argv
+    if av == nil then
+        av = {}
+        if arg then
+            for i = 1, #arg do
+                av[i] = arg[i]
+            end
+        end
+    end
+    if #av ~= 1 then
+        io.stderr:write(USAGE .. "\n")
+        return 2
+    end
+    local xml, stats = M.merge_dir(av[1])
+    io.write(xml)
+    io.stderr:write(string.format("%d of %d cases cite a requirement\n", stats.traced, stats.tests))
+    return 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "junit-merge.mah" then
+    os.exit(M.main())
+end
+
+return M
