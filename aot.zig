@@ -6,6 +6,7 @@ pub const compiler = @import("aot/compiler.zig");
 
 test {
     _ = @import("aot/whole/power.zig");
+    _ = @import("aot/whole/roots.zig");
     _ = @import("aot/packed_native.zig");
     _ = @import("aot/packed_lower.zig");
     _ = @import("aot/selection.zig");
