@@ -1,7 +1,7 @@
-# CLI print v1 — local Gate 1 only
+# CLI print v1 — native trial
 
-Not frozen. Invitations disabled. Only TASK.md and print.h are public packet
-material. No provider requests or changes to compiler support. This measures
+Gate 1 audited at `2fcf9aad`, route fixes `09a3f9a0`. Only TASK.md and print.h
+are public packet material. No changes to compiler support. This measures
 output after argument evaluation, not object identity assignment, expression
 evaluation, parsing CLI numbers, or printing arbitrary unevaluated scripts.
 The unchanged public `capability/language/varargs_print_tail.lua` at open corpus
@@ -65,3 +65,11 @@ Private records and raw samples stay outside git. Before opening any lane,
 obtain steering audit, pin the record, verify replay against that pin and
 retain the masked Antigravity profile. No improvement or admission follows
 from local controls alone.
+For a manually reviewed and scored entrant, append `<entry.c-or-S> <score-1.json>`
+after the seed file instead of a diagnostic index. The native-only path checks
+source, object, judge, toolchain, flags and disassembly against that score, uses
+only trusted control descriptor exports, and checks every process against tier
+zero. Pass `native` as the final report argument to compare against frozen JIT
+medians. One first and one fresh revision per Claude default, Codex default,
+masked embedded Neon high; only one separate Claude synthesis after both seals.
+Failures consume attempts. Never retry or promote a failed row.

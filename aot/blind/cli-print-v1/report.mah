@@ -41,6 +41,17 @@ local report = {
     "region\tengine\twarm_ns\tcold_ns\tpeak_bytes\timage_bytes\tsyscall_count\twarm_n\twarm_spread_ns\tcold_n\tcold_spread_ns\tcallable_ns_per_stream\tcallable_min\tcallable_max\n",
 }
 local failed = 0
+local frozen = {}
+if entrant then
+    local path = "aot/trials/records/cli-print-v1/regions.tsv"
+    for line in F.read(path):gmatch("[^\n]+") do
+        local name, w, c = line:match("^([^\t]+)\tjit\t(%d+)\t(%d+)\t")
+        if name then
+            assert(not frozen[name])
+            frozen[name] = { warm = tonumber(w), cold = tonumber(c) }
+        end
+    end
+end
 for _, name in ipairs(spec.modes) do
     local data = rows[name]
     for _, e in ipairs(engines) do
@@ -80,12 +91,14 @@ for _, name in ipairs(spec.modes) do
         end
     end
     for _, phase in ipairs({ "warm", "cold" }) do
-        if not entrant and data.assembly[phase][2] > data.jit[phase][2] then
+        local own = entrant and data.native or data.assembly
+        local jit = entrant and assert(frozen[name])[phase] or data.jit[phase][2]
+        if own[phase][2] > jit then
             print("JIT PROCESS FAILURE", name, phase)
             failed = failed + 1
         end
     end
 end
 F.publish(arg[2], table.concat(report))
-print(#spec.modes, "regions", entrant and "native only" or failed .. " losses")
+print(#spec.modes, "regions", failed .. " losses")
 assert(failed == 0)

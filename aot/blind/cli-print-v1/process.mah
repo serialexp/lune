@@ -7,6 +7,18 @@ local h = dofile(corpus .. "capability/host.lua")
 local root = F.cmd({ "mktemp", "-d", F.cmd({ "realpath", "-e", arg[1] }) .. "/local.XXXXXXXX" })
 local check = arg[4] == "check"
 local cpu = assert(tonumber(arg[3]))
+local entry = arg[6] and arg[5]
+local selected = not entry and arg[5]
+local prior
+if entry then
+    assert(#arg == 6 and not check and arg[4])
+    prior = R.read(arg[6])
+    assert(
+        prior.workload == spec.id and prior.logical_cpu == cpu and prior.seed == tonumber(F.read(arg[4]))
+    )
+    assert(prior.entry_sha256 == F.digest(F.read(entry)), "unmatched source")
+    require("aot.blind.scores").reduce(spec, prior.scores)
+end
 local seed = check and 1 or arg[4] and tonumber(F.read(arg[4])) or tonumber(F.cmd({
             "od", "-An", "-N4", "-tu4", "/dev/urandom",
         }))
@@ -39,12 +51,23 @@ end
 local function run(engine, phase, dir, want)
     local script = dir .. "/program.lua"
     local isVM = engine == "tier0" or engine == "jit"
-    local exe = isVM and vm or engine == "assembly" and dir .. "/native" or dir .. "/program"
+    local exe = isVM and vm
+        or (engine == "assembly" or engine == "native") and dir .. "/native"
+        or dir .. "/program"
     local bind = { "--ro-bind", exe, "/work/program" }
     if isVM then
         append(bind, { "--ro-bind", script, "/work/program.lua" })
     end
     local cmd = { "/usr/bin/taskset", "-c", tostring(cpu) }
+    if engine == "native" then
+        append(cmd, {
+            "/usr/bin/prlimit",
+            "--as=536870912:536870912",
+            "--nofile=64:64",
+            "--fsize=4194304:4194304",
+            "--",
+        })
+    end
     if phase == "trace" then
         append(cmd, { "/usr/bin/strace", "-c", "--" })
     else
@@ -113,20 +136,43 @@ local function run(engine, phase, dir, want)
 end
 
 local log = assert(io.open(root .. "/samples.tsv", "w"))
-sandbox.compiled(spec, spec.packet .. "/reference/entry.S", function(exe, meta, link)
-    meta.seed = seed
-    meta.model = "operator"
-    meta.logical_cpu = cpu
-    meta.provenance = "control"
-    meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
-    R.publish(root .. "/callable.json", meta)
-    local batches = require("aot.blind.cli-print-v1.streams")(
-        sandbox.denseCases(exe, cpu, seed),
-        spec
-    )
+
+-- Only trusted control output may supply assembler source to the linker.
+local function streams(exe)
+    return require("aot.blind.cli-print-v1.streams")(sandbox.denseCases(exe, cpu, seed), spec)
+end
+
+local reference = spec.packet .. "/reference/entry.S"
+local trusted = entry and sandbox.compiled(spec, reference, streams)
+sandbox.compiled(spec, entry or reference, function(exe, meta, link)
+    if prior then
+        for _, field in ipairs({
+            "entry_sha256",
+            "object_sha256",
+            "judge_sha256",
+            "gcc",
+            "disassembly",
+            "sections",
+        }) do
+            assert(prior[field] == meta[field], "unmatched score: " .. field)
+        end
+        assert(
+            R.encode(prior.packet_sha256) == R.encode(spec.hashes)
+                and R.encode(prior.flags) == R.encode(meta.flags)
+        )
+        R.publish(root .. "/callable.json", prior)
+    else
+        meta.seed = seed
+        meta.model = "operator"
+        meta.logical_cpu = cpu
+        meta.provenance = "control"
+        meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+        R.publish(root .. "/callable.json", meta)
+    end
+    local batches = trusted or streams(exe)
     for i, row in ipairs(batches) do
-        if arg[5] and i == tonumber(arg[5])
-            or not arg[5]
+        if selected and i == tonumber(selected)
+            or not selected
                 and (not check
                     or i == 1
                     or i == 30
@@ -141,23 +187,26 @@ sandbox.compiled(spec, spec.packet .. "/reference/entry.S", function(exe, meta, 
             F.publish(dir .. "/program.lua", row.lua)
             F.publish(dir .. "/events.S", row.asm)
             link(dir .. "/native", dir .. "/events.S")
-            local c = proc.run({
-                previous,
-                "program.lua",
-                cwd = dir,
-                check = false,
-                timeout = 90,
-            })
             local label = spec.modes[i]
-            local engines = { "assembly", "tier0", "jit" }
-            if c.ok then
-                engines[4] = "previous"
-            else
-                assert(
-                    h.text(c.stderr):find("UnsupportedOperation", 1, true),
-                    h.text(c.stderr):sub(1, 160)
-                )
-                log:write(label, "\tprevious\trefused\t0\t0\t0\n")
+            local engines = { "native" }
+            if not entry then
+                local c = proc.run({
+                    previous,
+                    "program.lua",
+                    cwd = dir,
+                    check = false,
+                    timeout = 90,
+                })
+                engines = { "assembly", "tier0", "jit" }
+                if c.ok then
+                    engines[4] = "previous"
+                else
+                    assert(
+                        h.text(c.stderr):find("UnsupportedOperation", 1, true),
+                        h.text(c.stderr):sub(1, 160)
+                    )
+                    log:write(label, "\tprevious\trefused\t0\t0\t0\n")
+                end
             end
             local want = run("tier0", "check", dir)
             assert(want.code == (i == 41 and 1 or 0), label .. " " .. want.err:sub(1, 200))

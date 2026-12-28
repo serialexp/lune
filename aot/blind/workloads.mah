@@ -56,7 +56,6 @@ local specs = {
     ["cli-print-v1"] = {
         packet = root .. "cli-print-v1",
         header = "print.h",
-        local_only = true,
         mask_agy = true,
         dense_routes = true,
         rejection_feedback = true,
