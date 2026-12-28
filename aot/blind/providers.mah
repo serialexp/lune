@@ -37,10 +37,10 @@ function p.isolateAgy(spec, work, argv)
         "/",
         "/",
         "--ro-bind",
-        "/dev/null",
+        work .. "/.empty-rule",
         home .. "/.gemini/GEMINI.md",
         "--ro-bind",
-        "/dev/null",
+        work .. "/.empty-rule",
         home .. "/.claude/CLAUDE.md",
         "--tmpfs",
         home .. "/Projects",
@@ -48,10 +48,14 @@ function p.isolateAgy(spec, work, argv)
         home .. "/.gemini/config/skills",
         "--tmpfs",
         home .. "/.gemini/config/projects",
+        "--tmpfs",
+        home .. "/.gemini/config/plugins",
         "--chdir",
         work,
         "--",
-        table.unpack(argv),
+        "agy",
+        "--no-server",
+        table.unpack(argv, 2),
     }
 end
 
@@ -294,7 +298,9 @@ local eventNames = {
     system = "system",
 }
 
-function p.response(provider, stream, lab, diagnostics)
+function p.response(provider, stream, lab, diagnostics, denseRoutes)
+    local strict = denseRoutes or diagnostics and diagnostics.workload == "dense-loop-v1"
+    assert(not strict or diagnostics, "missing model diagnostics")
     assert(p.valid(provider), "unknown provider")
     assert(type(stream) == "string", "expected JSONL text")
     local answer, model, session
@@ -311,7 +317,7 @@ function p.response(provider, stream, lab, diagnostics)
         assert(rawlen(line) + #lf <= maxEventBytes, "oversized CLI event")
         malformed(line:match("^[ \t\r]*{"))
         local event = json.decode(line, "strict")
-        if diagnostics and diagnostics.workload == "dense-loop-v1" then
+        if strict then
             local function observe(name)
                 if name == nil or name == json.null then
                     return
@@ -538,7 +544,7 @@ function p.response(provider, stream, lab, diagnostics)
             ),
         "no completed answer"
     )
-    if diagnostics and diagnostics.workload == "dense-loop-v1" then
+    if strict then
         assert(provider ~= "claude" or diagnostics.reported, "missing Claude model")
         model = diagnostics.reported or "unreported"
     end

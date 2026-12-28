@@ -66,10 +66,10 @@ sameArray(wrapped, {
     "/",
     "/",
     "--ro-bind",
-    "/dev/null",
+    work .. "/.empty-rule",
     home .. "/.gemini/GEMINI.md",
     "--ro-bind",
-    "/dev/null",
+    work .. "/.empty-rule",
     home .. "/.claude/CLAUDE.md",
     "--tmpfs",
     home .. "/Projects",
@@ -77,12 +77,58 @@ sameArray(wrapped, {
     home .. "/.gemini/config/skills",
     "--tmpfs",
     home .. "/.gemini/config/projects",
+    "--tmpfs",
+    home .. "/.gemini/config/plugins",
     "--chdir",
     work,
     "--",
-    table.unpack(neon),
+    "agy",
+    "--no-server",
+    table.unpack(neon, 2),
 })
 assert(not pcall(p.isolateAgy, { mask_agy = true }, "relative", neon))
+local cli = require("aot.blind.workloads").get("cli-print-v1")
+
+local function strict(provider, stream)
+    return p.response(provider, stream, false, { workload = cli.id }, cli.dense_routes)
+end
+
+local answer, model = strict("claude", '{"type":"result","model":"claude-test","result":"ok"}')
+assert(answer == "ok" and model == "claude-test")
+assert(not pcall(strict, "claude", '{"type":"result","result":"missing"}'))
+for _, banned in ipairs({ "grok", "helium", "hydrogen" }) do
+    assert(
+        not pcall(
+            strict,
+            "claude",
+            '{"type":"result","model":"claude-' .. banned .. '","result":"x"}'
+        )
+    )
+end
+-- Verify the launch path as well: wrapped agy is text-only, not lab ACP.
+local F = require("aot.blind.files")
+local mockSpec = {}
+for k, v in pairs(cli) do
+    mockSpec[k] = v
+end
+mockSpec.local_only = false
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/cli-routes.XXXXXXXX" })
+
+local function mock(cmd)
+    assert(cmd[1] == "bwrap" and F.cmd({ "stat", "-c", "%s", cmd.cwd .. "/.empty-rule" }) == "0")
+    return {
+        ok = true,
+        stdout = string.encode(
+            '{"event":"result","result":{"response":"answer","model":"gemini-4-neon-high"}}'
+        ),
+    }
+end
+
+local dir = require("aot.blind.invitations").invite(mockSpec, "agy", root, 1, mock, function()
+    return "offline"
+end)
+local run = require("aot.blind.records").read(dir .. "/run.json")
+assert(run.model == "gemini-4-neon-high" and #run.transcript_sha256 == 64 and not run.acp)
 request("grok", prefix .. body, {
     "grok",
     "--no-memory",

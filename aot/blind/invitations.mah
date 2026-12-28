@@ -40,7 +40,7 @@ function M.agyAcp(spec, root, runProcess, getVersion)
     return M.invite(spec, "agy", root .. "/acp", 1, runProcess, getVersion)
 end
 
-local function launch(provider, work, argv, env, prompt, run, meta)
+local function launch(provider, work, argv, env, prompt, run, meta, denseRoutes)
     local cmd = {}
     -- An explicit proc.run env replaces the environment. Apply just the
     -- profile's overrides, without copying inherited variables into records.
@@ -67,7 +67,7 @@ local function launch(provider, work, argv, env, prompt, run, meta)
         meta.signal = result.signal
         meta.output_bytes = rawlen(result.stdout or "")
     end
-    if meta and meta.workload == "dense-loop-v1" then
+    if denseRoutes then
         meta.transcript_sha256 = F.digest(
             prompt .. "\n" .. string.decode(result.stdout or string.encode("")) .. "\n" .. R.encode({
                     result.code or -1,
@@ -77,7 +77,7 @@ local function launch(provider, work, argv, env, prompt, run, meta)
                 })
         )
     end
-    local acp = meta and meta.workload ~= "dense-loop-v1" and provider == "agy"
+    local acp = meta and not denseRoutes and provider == "agy"
     if acp then
         local ok, status = pcall(R.read, work .. "/lab/acp-status.json")
         if ok then
@@ -198,6 +198,9 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
             end
         end
         if provider == "agy" and not spec.lab then
+            if spec.mask_agy then
+                F.publish(work .. "/.empty-rule", "")
+            end
             argv = P.isolateAgy(spec, work, argv)
         end
         local meta = {
@@ -234,7 +237,8 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
             env,
             prompt,
             runProcess or proc.run,
-            (spec.lab or spec.dense_routes) and meta or nil
+            (spec.lab or spec.dense_routes) and meta or nil,
+            spec.dense_routes
         )
         if spec.dense_routes and not meta.transcript_sha256 then
             meta.transcript_sha256 = F.digest(prompt .. "\nlaunch failure")
@@ -249,7 +253,8 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
                 provider,
                 stream,
                 spec.lab,
-                (spec.lab or spec.text_leaf or spec.dense_routes) and meta or nil
+                (spec.lab or spec.text_leaf or spec.dense_routes) and meta or nil,
+                spec.dense_routes
             )
         end
         if not accepted then
