@@ -237,3 +237,55 @@ test "doc 63: a bool written into a slot before any read compiles natively and f
     try testing.expectEqual(@as(i64, -4504501), try control.evalInt("return loop_last(3001)"));
     try testing.expectEqual(control.id.calls + 3000, last.id.calls);
 }
+
+/// `hstop(x)`: returns `x`, and on its 3000th call first calls the guest's
+/// `stop`, whose error nothing may catch.
+fn hostStop(vm: ?*capi.VmBox, userdata: ?*anyopaque, args: ?[*]const mh_value, _: usize, results: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    const c: *Counter = @ptrCast(@alignCast(userdata.?));
+    c.calls += 1;
+    if (c.calls == 3000) {
+        var f: mh_value = .{};
+        if (capi.mh_global_get(vm, s("stop"), &f) != .ok) return .err_api;
+        var n: usize = 0;
+        _ = capi.mh_call(vm, f, null, 0, null, 0, &n);
+    }
+    results.?[0] = args.?[0];
+    nresults.* = 1;
+    return .ok;
+}
+
+/// `interrupt()`: ask for the VM to be interrupted.
+fn hostInterrupt(vm: ?*capi.VmBox, _: ?*anyopaque, _: ?[*]const mh_value, _: usize, _: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    vm.?.vm.heap.requestInterrupt();
+    nresults.* = 0;
+    return .ok;
+}
+
+test "doc 63: an error nothing may catch, from an entry nested in a traced call, ends the caller" {
+    const cases = [_]struct { stop: []const u8, want: Status, message: []const u8 }{
+        .{ .stop = "function stop() os.exit(6) end", .want = .exit, .message = "the program called os.exit(6)" },
+        .{ .stop = "function stop() interrupt() while true do end end", .want = .err_runtime, .message = "interrupted" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |traced| {
+        errdefer std.debug.print("(traced {}) {s}\n", .{ traced, case.stop });
+        const groups: c_uint = @as(u8, @bitCast(@import("mahina").system.Groups{ .env = true }));
+        const box = try capi.createVm(testing.allocator, .{ .system = groups });
+        defer testing.expectEqual(Status.ok, capi.mh_vm_free(box)) catch unreachable;
+        box.vm.trace.config.trace_host_calls = traced;
+        var stop: Counter = .{};
+        try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("hstop"), 0, &hostStop, &stop, null));
+        try testing.expectEqual(Status.ok, capi.mh_register_fn(box, s("interrupt"), 0, &hostInterrupt, null, null));
+        var n: usize = 0;
+        try testing.expectEqual(Status.ok, capi.mh_eval(box, s(case.stop), s("stop"), null, 0, &n));
+        const before = box.vm.trace.precise_errors;
+        const src = "local function loop() local t = 0 for i = 1, 5000 do t = t + hstop(i) end return t end\n" ++
+            "local c <close> = setmetatable({}, { __close = function() print('closed') end })\npcall(loop) print('on')";
+        try testing.expectEqual(case.want, capi.mh_eval(box, s(src), s("t"), null, 0, &n));
+        const e = capi.mh_last_error(box);
+        try testing.expectEqualStrings(case.message, e.ptr.?[0..e.len]);
+        try testing.expectEqual(@as(u64, 3000), stop.calls);
+        try testing.expectEqualStrings("", box.out_sink.written());
+        // The traced leg raised it from inside the trace.
+        try testing.expectEqual(@intFromBool(traced), box.vm.trace.precise_errors - before);
+    };
+}

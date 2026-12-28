@@ -112,10 +112,8 @@ pub const BuildError = std.mem.Allocator.Error || error{
 /// when no exit restores natively (every exit is an ordinary deopt).
 pub fn build(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, alloc: *const Alloc) BuildError!?*ExitRestoreDesc {
     std.debug.assert(t.restoresRecords());
-    // `commitVerdict` refuses glue traces (rule 1), so no boxed
-    // pass-through ever reaches here. A peeled trace's steady-φ slots flush
-    // from their steady homes, as the deopt flush does (§6.14).
-    std.debug.assert(!t.isGlue());
+    // Glue is a one-pass link: even a boxed entry load can be copied
+    // from its invariant slab cell until the successful terminal flush.
     var b: Builder = .{ .gpa = gpa, .t = t, .kinds = kinds, .alloc = alloc };
     defer b.deinitScratch();
     const ok = b.run() catch |e| {
@@ -142,13 +140,14 @@ pub fn restoreExit(
     regs: *const ExitRegs,
     spill: [*]const u64,
 ) callconv(.c) void {
-    const ei = desc.indexOf(result.exit_instr) orelse
-        @panic("committed exit without a restore entry");
+    const ei = result.snapshot_id; // RestoreTail.stamp, not yet the public id
     const e = desc.exits[ei];
+    if (std.debug.runtime_safety) std.debug.assert(e.exit_instr == result.exit_instr);
     desc.fired[ei] +%= 1;
     result.snapshot_id = e.snap;
     const env: Env = .{ .tags = tags, .payloads = payloads, .desc = desc, .regs = regs, .spill = spill };
     // Before every slab write (module doc, step 0).
+    if (e.closures_len != 0) result.closures_set = 1;
     for (desc.closures[e.closures_begin..][0..e.closures_len], result.exit_closures[0..e.closures_len]) |s, *c| {
         c.* = @intFromPtr(env.rowVal(s).asHeap());
     }
@@ -338,7 +337,7 @@ const Builder = struct {
     carried_src: std.ArrayListUnmanaged(u32) = .empty,
     /// The flush-store instructions, and per instruction the `stores` index
     /// its descriptor got (`NO_STORE` until first used).
-    flush_stores: []u32 = &.{},
+    flush_stores: exit_attach.OrdIndex = .{},
     store_of: []u32 = &.{},
     /// One exit's rows before ordering.
     pending: std.ArrayListUnmanaged(RestoreRow) = .empty,
@@ -352,7 +351,7 @@ const Builder = struct {
     fn deinitScratch(self: *Builder) void {
         self.carried.deinit(self.gpa);
         self.carried_src.deinit(self.gpa);
-        if (self.flush_stores.len != 0) self.gpa.free(self.flush_stores);
+        self.flush_stores.deinit(self.gpa);
         if (self.store_of.len != 0) self.gpa.free(self.store_of);
         self.pending.deinit(self.gpa);
         self.named.deinit(self.gpa);
@@ -392,7 +391,8 @@ const Builder = struct {
         const t = self.t;
         const n = t.instrs.len;
         if (!try self.collectCarried()) return false;
-        self.flush_stores = try exit_attach.flushStoreIndices(self.gpa, t);
+        if (t.isGlue() and self.carried.items.len != 0) return false;
+        self.flush_stores = try exit_attach.flushStores(self.gpa, t);
         self.store_of = try self.gpa.alloc(u32, n);
         @memset(self.store_of, NO_STORE);
         for (0..n) |gi| {
@@ -487,9 +487,8 @@ const Builder = struct {
         // 1. The stores of earlier bytecodes (and of the exit's own at a
         //    `post` record, `appliesAtExit`), in stream order.
         const stores_begin: u32 = @intCast(self.store_refs.items.len);
-        for (self.flush_stores) |e32| {
-            const e: usize = e32;
-            if (!exit_attach.appliesAtExit(t, gi, si, e)) continue;
+        var applied = self.flush_stores.applied(t, gi, si);
+        while (applied.next()) |e| {
             const idx = (try self.storeOf(e)) orelse return false;
             if (!self.storeHeldAt(e, gi)) return false;
             try self.store_refs.append(self.gpa, idx);
@@ -499,7 +498,7 @@ const Builder = struct {
         //    window's end: the slab `guard_room` proved is there.
         self.pending.clearRetainingCapacity();
         self.named.clearRetainingCapacity();
-        const extent = rec.slabExtent(t.exit_frames);
+        const extent = rec.slabExtent(t);
         for (snap_slots) |ss| {
             if (ss.slot >= extent) return false;
             const ref: usize = ss.ref;

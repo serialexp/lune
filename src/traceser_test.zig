@@ -240,8 +240,8 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 .deopt_mode = 2,
                 .inline_effects = 0,
                 .exit_snapshots = &.{
-                    .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .frames_begin = 0, .frames_len = 0, .flags = 0 },
-                    .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .frames_begin = std.math.maxInt(u32), .frames_len = 255, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
+                    .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 4, .top = 65535, .frames_begin = 0, .frames_len = 0, .pops = 0, .flags = 0 },
+                    .{ .resume_pc = std.math.maxInt(u32), .slots_begin = 2, .slots_len = 0, .register_count = 65535, .top = 0, .frames_begin = std.math.maxInt(u32), .frames_len = 255, .pops = 0, .flags = ser.snap_flag_coherent | ser.snap_flag_post },
                 },
                 .exit_snapshot_slots = &.{
                     .{ .slot = 0, .ref = 3 },
@@ -260,6 +260,30 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                     .phase = 253,
                 }},
                 .exit_snap_by_ord = &.{ 0, 1, 2, std.math.maxInt(u32) },
+                // Wire v11: the frames open where the trace starts.
+                .entry_pc = std.math.maxInt(u32) - 3,
+                .glue_pops = &.{},
+                .entry_frames = &.{ .{
+                    .proto_id = std.math.maxInt(u32) - 4,
+                    .base_off = 17,
+                    .caller_pc = 18,
+                    .closure = 0,
+                    .ret_dest = 19,
+                    .ret_count = 20,
+                    .protect = 0,
+                    .cont = 0,
+                    .phase = 0,
+                }, .{
+                    .proto_id = 21,
+                    .base_off = 22,
+                    .caller_pc = std.math.maxInt(u32),
+                    .closure = 0,
+                    .ret_dest = 65535,
+                    .ret_count = 23,
+                    .protect = 0,
+                    .cont = 0,
+                    .phase = 0,
+                } },
             },
             .{
                 .id = 7,
@@ -274,10 +298,13 @@ test "hand-built schema edge corpus round-trips byte-exact" {
                 // with the fact set.
                 .deopt_mode = 2,
                 .inline_effects = 1,
-                .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .frames_begin = 0, .frames_len = 0, .flags = 0 }},
+                .exit_snapshots = &.{.{ .resume_pc = 12345, .slots_begin = 0, .slots_len = 1, .register_count = 1, .top = 0, .frames_begin = 0, .frames_len = 0, .pops = 0, .flags = 0 }},
                 .exit_snapshot_slots = &.{.{ .slot = 0, .ref = 0 }},
                 .exit_frames = &.{},
                 .exit_snap_by_ord = &.{},
+                .entry_pc = 0,
+                .entry_frames = &.{},
+                .glue_pops = &.{},
             },
         },
     };
@@ -314,6 +341,7 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(u8, 0), t0.inline_effects);
     try testing.expectEqual(@as(usize, 2), t0.exit_snapshots.len);
     try testing.expectEqual(std.math.maxInt(u32), t0.exit_snapshots[1].resume_pc);
+    try testing.expectEqual(@as(u16, 65535), t0.exit_snapshots[0].top);
     try testing.expectEqual(@as(u16, 65535), t0.exit_snapshots[1].register_count);
     try testing.expectEqual(ser.snap_flag_coherent | ser.snap_flag_post, t0.exit_snapshots[1].flags);
     try testing.expectEqual(@as(u16, 65535), t0.exit_snapshot_slots[1].ref);
@@ -321,6 +349,9 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     // Wire v10: so do the frame records, at their fields' full widths.
     try testing.expectEqualDeep(file.traces[0].exit_snapshots, t0.exit_snapshots);
     try testing.expectEqualDeep(file.traces[0].exit_frames, t0.exit_frames);
+    // Wire v11: and the entry state.
+    try testing.expectEqual(std.math.maxInt(u32) - 3, t0.entry_pc);
+    try testing.expectEqualDeep(file.traces[0].entry_frames, t0.entry_frames);
 
     const t1 = got.traces[1];
     try testing.expectEqual(@as(u8, 0), t1.peeled);
@@ -330,6 +361,8 @@ test "hand-built schema edge corpus round-trips byte-exact" {
     try testing.expectEqual(@as(u8, 2), t1.deopt_mode);
     try testing.expectEqual(@as(u8, 1), t1.inline_effects);
     try testing.expectEqual(@as(u32, 12345), t1.exit_snapshots[0].resume_pc);
+    try testing.expectEqual(@as(u32, 0), t1.entry_pc);
+    try testing.expectEqual(@as(usize, 0), t1.entry_frames.len);
     try testing.expectEqual(@as(usize, 1), t1.exit_snapshot_slots.len);
 }
 
@@ -350,14 +383,17 @@ test "inlined frame stacks round-trip from a trace's own records (doc 89 §6.18,
     var b = trace_snapshot.Builder.init(gpa, .{});
     defer b.deinit();
     _ = try b.addFramed(1, 4, &.{.{ .slot = 0, .ref = 1 }}, false, &.{});
-    _ = try b.addFramed(2, 5, &.{.{ .slot = 12, .ref = 3 }}, false, &stack);
+    _ = try b.addBoundary(2, 5, &.{.{ .slot = 12, .ref = 3 }}, false, &stack, 4);
     _ = try b.addFramed(3, 5, &.{.{ .slot = 12, .ref = 4 }}, true, &stack);
     _ = try b.addFramed(4, 6, &.{}, false, &other);
     const owned = try b.finalize(gpa);
     defer owned.deinit(gpa);
 
+    var entry: trace_snapshot.EntryFrames = .{ .leaf_pc = 30, .len = 1 };
+    entry.buf[0] = .{ .proto_id = 31, .base_off = 32, .caller_pc = 33, .closure = 0, .ret_dest = 34, .ret_count = 1 };
     const code: TraceCode = .{
         .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id },
+        .entry_frames = entry,
         .instrs = &.{},
         .consts = &.{},
         .entry_slots = &.{},
@@ -380,11 +416,106 @@ test "inlined frame stacks round-trip from a trace's own records (doc 89 §6.18,
         .{ .proto_id = 9, .base_off = 11, .caller_pc = 12, .closure = 13, .ret_dest = 14, .ret_count = 15, .protect = 2, .cont = 0, .phase = 0 },
     }), dec.exit_frames);
     try testing.expectEqualDeep(@as([]const schema.SnapRecord, &.{
-        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 4, .frames_begin = 0, .frames_len = 0, .flags = 0 },
-        .{ .resume_pc = 2, .slots_begin = 1, .slots_len = 1, .register_count = 5, .frames_begin = 0, .frames_len = 2, .flags = 0 },
-        .{ .resume_pc = 3, .slots_begin = 2, .slots_len = 1, .register_count = 5, .frames_begin = 0, .frames_len = 2, .flags = ser.snap_flag_post },
-        .{ .resume_pc = 4, .slots_begin = 3, .slots_len = 0, .register_count = 6, .frames_begin = 2, .frames_len = 1, .flags = 0 },
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 4, .top = 0, .frames_begin = 0, .frames_len = 0, .pops = 0, .flags = 0 },
+        .{ .resume_pc = 2, .slots_begin = 1, .slots_len = 1, .register_count = 5, .top = 4, .frames_begin = 0, .frames_len = 2, .pops = 0, .flags = 0 },
+        .{ .resume_pc = 3, .slots_begin = 2, .slots_len = 1, .register_count = 5, .top = 0, .frames_begin = 0, .frames_len = 2, .pops = 0, .flags = ser.snap_flag_post },
+        .{ .resume_pc = 4, .slots_begin = 3, .slots_len = 0, .register_count = 6, .top = 0, .frames_begin = 2, .frames_len = 1, .pops = 0, .flags = 0 },
     }), dec.exit_snapshots);
+    try testing.expectEqual(@as(usize, 0), dec.glue_pops.len);
+    // Wire v11 (doc 89 §6.19): the frames the trace starts in.
+    try testing.expectEqual(@as(u32, 30), dec.entry_pc);
+    try testing.expectEqualDeep(@as([]const schema.SnapFrame, &.{
+        .{ .proto_id = 31, .base_off = 32, .caller_pc = 33, .closure = 0, .ret_dest = 34, .ret_count = 1, .protect = 0, .cont = 0, .phase = 0 },
+    }), dec.entry_frames);
+}
+
+test "wire v13 preserves a glue prefix, shared records and a pop-only leaf" {
+    const gpa = testing.allocator;
+    var callee_code = [_]bytecode.Instr{bytecode.Instr.op0(.halt)};
+    var caller_code: [20]bytecode.Instr = @splat(bytecode.Instr.op0(.halt));
+    var ancestor_code: [8]bytecode.Instr = @splat(bytecode.Instr.op0(.halt));
+    var anchor = bytecode.Proto{ .code = &callee_code, .name = "callee", .id = 618 };
+    var caller = bytecode.Proto{ .code = &caller_code, .name = "caller", .id = 70_001, .num_registers = 6 };
+    var ancestor = bytecode.Proto{ .code = &ancestor_code, .name = "ancestor", .id = 70_002, .num_registers = 10 };
+    var records = [_]trace_snapshot.Snapshot{
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 5, .frames_len = 1, .pops = 1 },
+        .{ .resume_pc = 2, .slots_begin = 0, .slots_len = 1, .register_count = 5, .frames_len = 1, .pops = 1, .post = true },
+        // Only the first real return has run: this pc is in caller, not ancestor or anchor.
+        .{ .resume_pc = 19, .slots_begin = 1, .slots_len = 1, .register_count = 6, .pops = 1 },
+    };
+    var slots = [_]trace_snapshot.SnapshotSlot{ .{ .slot = 28, .ref = 3 }, .{ .slot = 12, .ref = 4 } };
+    var frames = [_]trace_snapshot.FrameRecord{.{ .proto_id = 801, .base_off = 26, .caller_pc = 8, .closure = 2, .ret_dest = 3, .ret_count = 1 }};
+    var by_ord = [_]trace_ir.SnapIdx{ 0, 1, 2, 3 };
+    var instrs = [_]trace_ir.IrInstr{
+        .{ .op = .slot_load, .aux = 10 },
+        .{ .op = .slot_load, .aux = 11 },
+        .{ .op = .slot_load, .aux = 12 },
+        .{ .op = .slot_load, .aux = 13 },
+        .{ .op = .slot_load, .aux = 14 },
+        .{ .op = .guard_int, .a = 3, .snap = 1, .ord = 1 },
+        .{ .op = .guard_int, .a = 3, .snap = 2, .ord = 2 },
+        .{ .op = .guard_int, .a = 4, .snap = 3, .ord = 3 },
+    };
+    const code: TraceCode = .{
+        .anchor = .{ .proto = &anchor, .pc = 0, .proto_id = anchor.id },
+        .instrs = &instrs,
+        .consts = &.{},
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .deopt_mode = .committed,
+        .exit_snapshots = &records,
+        .exit_snapshot_slots = &slots,
+        .exit_frames = &frames,
+        .exit_snap_by_ord = &by_ord,
+        .glue = .{
+            .pops = .{
+                .{ .parent_proto = &caller, .parent_resume_pc = 4, .shift = 6, .ret_dest = 2, .ret_count = 1 },
+                .{ .parent_proto = &ancestor, .parent_resume_pc = 7, .shift = 10, .ret_dest = 4, .ret_count = 3 },
+                undefined,
+                undefined,
+            },
+            .pop_count = 2,
+            .total_pop_shift = 16,
+            .target_base_shift = 0,
+            .target_proto = &ancestor,
+        },
+    };
+    const bytes = try encodeFile(gpa, &.{.{ .id = 42, .code = &code }});
+    defer gpa.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const file = try schema.TraceFile.decode(arena.allocator(), bytes);
+    try testing.expectEqual(@as(u32, 13), file.version);
+    try testing.expectEqual(@as(usize, 1), file.traces.len);
+    const dec = file.traces[0];
+    try testing.expectEqual(@as(u32, 42), dec.id);
+    try testing.expectEqual(@as(u32, 618), dec.anchor_proto_id);
+    try testing.expectEqualDeep(@as([]const schema.GluePop, &.{
+        .{ .parent_proto_id = 70_001, .parent_resume_pc = 4, .shift = 6, .ret_dest = 2, .ret_count = 1 },
+        .{ .parent_proto_id = 70_002, .parent_resume_pc = 7, .shift = 10, .ret_dest = 4, .ret_count = 3 },
+    }), dec.glue_pops);
+    try testing.expectEqualDeep(@as([]const schema.SnapRecord, &.{
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 1, .register_count = 5, .top = 0, .frames_begin = 0, .frames_len = 1, .flags = 0, .pops = 1 },
+        .{ .resume_pc = 2, .slots_begin = 0, .slots_len = 1, .register_count = 5, .top = 0, .frames_begin = 0, .frames_len = 1, .flags = ser.snap_flag_post, .pops = 1 },
+        .{ .resume_pc = 19, .slots_begin = 1, .slots_len = 1, .register_count = 6, .top = 0, .frames_begin = 0, .frames_len = 0, .flags = 0, .pops = 1 },
+    }), dec.exit_snapshots);
+    try testing.expectEqualDeep(@as([]const schema.SnapSlot, &.{ .{ .slot = 28, .ref = 3 }, .{ .slot = 12, .ref = 4 } }), dec.exit_snapshot_slots);
+    try testing.expectEqualDeep(@as([]const schema.SnapFrame, &.{.{
+        .proto_id = 801,
+        .base_off = 26,
+        .caller_pc = 8,
+        .closure = 2,
+        .ret_dest = 3,
+        .ret_count = 1,
+        .protect = 0,
+        .cont = 0,
+        .phase = 0,
+    }}), dec.exit_frames);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, dec.exit_snap_by_ord);
+    for (dec.instrs[5..], 1..) |ins, i| try testing.expectEqual(@as(u32, @intCast(i)), ins.snap);
+    const again = try file.encode(gpa);
+    defer gpa.free(again);
+    try testing.expectEqualSlices(u8, bytes, again);
 }
 
 test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
@@ -520,7 +651,7 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     // Doc 82 §5: the template join.
     try testing.expectEqual(@as(u8, 101), @intFromEnum(IrOp.sjpart));
     try testing.expectEqual(@as(u8, 102), @intFromEnum(IrOp.sjoin));
-    try testing.expectEqual(@as(u8, 103), @intFromEnum(IrOp.guard_tostring));
+    // Wire ordinal 103 is retired.
     try testing.expectEqual(@as(u8, 104), @intFromEnum(IrOp.load_meta));
     try testing.expectEqual(@as(u8, 105), @intFromEnum(IrOp.uvload));
     try testing.expectEqual(@as(u8, 106), @intFromEnum(IrOp.guard_uvslot));
@@ -562,6 +693,7 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     try testing.expectEqual(@as(u8, 142), @intFromEnum(IrOp.sdecode));
     try testing.expectEqual(@as(u8, 143), @intFromEnum(IrOp.tlen));
     try testing.expectEqual(@as(u8, 144), @intFromEnum(IrOp.guard_room));
+    try testing.expectEqual(@as(u8, 145), @intFromEnum(IrOp.tset_run));
     // Exhaustiveness: if a member is added/removed, this count changes and forces
     // both this test and enums.ts to be revisited.
     try testing.expectEqual(@as(usize, 145), @typeInfo(IrOp).@"enum".field_names.len);
@@ -572,7 +704,7 @@ test "wire enum ordinals are a pinned contract (mirrored by viz/src/enums.ts)" {
     try testing.expectEqual(@as(u8, 0), @intFromEnum(DeoptMode.entry_replay));
     try testing.expectEqual(@as(u8, 2), @intFromEnum(DeoptMode.committed));
     try testing.expectEqual(@as(usize, 2), @typeInfo(DeoptMode).@"enum".field_names.len);
-    try testing.expectEqual(@as(u32, 10), format_version);
+    try testing.expectEqual(@as(u32, 13), format_version);
 
     const ObsType = trace_ir.ObsType;
     try testing.expectEqual(@as(u8, 0), @intFromEnum(ObsType.unknown));

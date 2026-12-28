@@ -11,6 +11,7 @@ const trace_ir = @import("trace_ir.zig");
 const basic = @import("stdlib/basic.zig");
 const bytecode = @import("bytecode.zig");
 const trace = @import("trace.zig");
+const exit_attach = @import("trace_exit_attach.zig");
 
 const Vm = interp.Vm;
 const TraceMode = util.TraceMode;
@@ -605,6 +606,50 @@ test "doc 77 §5.5: a store to another key leaves the chain read hoisted" {
     , "900\t300\n", .{ .inspect = expectChainHoisted });
 }
 
+/// An `hload` ran in a loop body and none was hoisted.
+fn expectHashReadInBody(vm: *Vm, mode: TraceMode) anyerror!void {
+    if (!optimized(mode)) return;
+    const pl = placementOf(vm, .hload);
+    try testing.expect(pl.body > 0);
+    try testing.expectEqual(@as(usize, 0), pl.pre);
+    if (mode == .record_execute_native) try testing.expect(vm.trace.native_entries > 0);
+}
+
+test "doc 77 §5.5: a read through a variable key stays in a loop that stores a constant key" {
+    // `k` never changes in the loop, so the cell is invariant, but `a.y` is
+    // that cell when k is 'y'. Every entry with 'x' is right either way.
+    try expectProgramTuned(
+        \\local function run(a, k, n)
+        \\  local s = 0
+        \\  for q = 1, n do
+        \\    a.y = q
+        \\    s = s + a[k]
+        \\  end
+        \\  return s
+        \\end
+        \\print(run({ x = 1, y = 2 }, 'x', 130))
+        \\print(run({ x = 1, y = 2 }, 'y', 130))
+    , "130\n8515\n", .{ .inspect = expectHashReadInBody });
+}
+
+test "doc 77 §5.5: a variable key read through an __index chain sees a store to that key" {
+    try expectProgramTuned(
+        \\local Base = { x = 1, y = 2 }
+        \\Base.__index = Base
+        \\local function run(o, k, n)
+        \\  local s = 0
+        \\  for q = 1, n do
+        \\    Base.y = q
+        \\    s = s + o[k]
+        \\  end
+        \\  return s
+        \\end
+        \\local o = setmetatable({}, Base)
+        \\print(run(o, 'x', 130))
+        \\print(run(o, 'y', 130))
+    , "130\n8515\n", .{ .inspect = expectHopsHoistedReadInBody });
+}
+
 test "doc 77 §5.5: the hoisted chain is read again at every entry" {
     // At i == 100 tier 0 replaces the `__index` table; the trace exits on
     // that branch, and the next entry runs its preheader against B.
@@ -1185,17 +1230,22 @@ test "doc 77 §7: a compare handler whose answer turns runs once per iteration, 
 }
 
 /// What `expectExitContract` saw: guards inside a handler (route 1), guards
-/// of an instruction after its handler returned (route 2), and attachable
-/// exits after a handler at a later instruction (route 3).
-const ExitRoutes = struct { inlined: usize = 0, mid: usize = 0, later_attachable: usize = 0 };
+/// of an instruction after its handler returned (route 2), those of them that
+/// attach at the handler's `ret`, and attachable exits after a handler at a
+/// later instruction (route 3).
+const ExitRoutes = struct { inlined: usize = 0, framed: usize = 0, mid: usize = 0, at_ret: usize = 0, later_attachable: usize = 0 };
 
 /// Doc 77 §7, read off each committed trace's exit provenance. Route 1: a
-/// guard at inline depth > 0 is coarse; it attaches nowhere, names no
-/// anchor source pc (which sibling handoff and the bridge classifiers go
-/// through) and is no bridge candidate. Route 2: a depth-0 guard of an
+/// guard at inline depth > 0 is coarse: it names no anchor source pc (which
+/// sibling handoff and the bridge classifiers go through) and is no bridge
+/// candidate. It attaches inside its frames (doc 89 §6.19), whose outermost
+/// the anchor frame pushed at a call or at an instruction the frame's return
+/// finishes. Route 2: a depth-0 guard of an
 /// instruction whose handler was inlined, placed after that handler, is
-/// coarse too, except a compare-and-branch's branch, which attaches at a
-/// successor and never at the instruction (§7 amendment). Route 3: a guard
+/// coarse too, with two exceptions: a compare-and-branch's branch attaches at
+/// a successor and never at the instruction (§7 amendment), and a guard on the
+/// handler's result attaches at the handler's `ret`, its frame still pushed
+/// (doc 89 §6.19). Route 3: a guard
 /// of a later instruction attaches as any guard does.
 fn exitRoutes(vm: *Vm) !ExitRoutes {
     var seen: ExitRoutes = .{};
@@ -1219,8 +1269,16 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
                 .link_terminal => continue,
             };
             if (gp.inline_depth == 0) continue;
-            try testing.expect(!c.exitAttachable(e.index));
-            try testing.expect(c.exitResumePc(e.index) == null);
+            if (c.exitAttachable(e.index)) {
+                try testing.expect(c.exitIsFramed(e.index));
+                const frames = exit_attach.exitFrames(c, e.index);
+                const f = frames[0];
+                if (f.cont == .finish_op)
+                    try testing.expect(Vm.finishesOp(proto.code[f.caller_pc].op))
+                else
+                    try testing.expectEqual(bytecode.OpCode.call, proto.code[f.caller_pc - 1].op);
+                seen.framed += 1;
+            } else try testing.expect(c.exitResumePc(e.index) == null);
             try testing.expect(c.anchorSourcePc(e.index) == null);
             try testing.expect(!c.isBridgeCandidate(e.index));
             seen.inlined += 1;
@@ -1239,7 +1297,22 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
                 seen.mid += 1;
                 if (gp.role == .branch_cond) {
                     if (c.exitResumePc(e.index)) |rp| try testing.expect(rp != gp.source_pc);
-                } else try testing.expect(!c.exitAttachable(e.index));
+                } else if (c.exitAttachable(e.index)) {
+                    // Inside the handler's frame, at the `ret` whose result
+                    // the instruction is waiting for: never past the handler
+                    // with its frame gone, which would run it again.
+                    try testing.expect(c.exitIsFramed(e.index));
+                    const frames = exit_attach.exitFrames(c, e.index);
+                    try testing.expect(frames[0].cont == .finish_op);
+                    try testing.expectEqual(gp.source_pc, frames[0].caller_pc);
+                    // An earlier pc would run the handler's tail again. A
+                    // handler that closes a variable leaves from the `ret`
+                    // of its `__close`, the innermost frame.
+                    const leaf = frames[frames.len - 1].proto.?;
+                    const at = leaf.code[c.exitResumePc(e.index).?].op;
+                    try testing.expect(at == .ret or at == .ret_close);
+                    seen.at_ret += 1;
+                }
                 continue;
             };
             if (last_call != 0 and e.index > last_call and c.exitAttachable(e.index)) seen.later_attachable += 1;
@@ -1249,12 +1322,18 @@ fn exitRoutes(vm: *Vm) !ExitRoutes {
 }
 
 fn expectExitContract(vm: *Vm, mode: TraceMode) anyerror!void {
+    const seen = try expectExitRoutes(vm, mode) orelse return;
+    if (mode != .record_only) try testing.expect(seen.framed > 0 and seen.at_ret > 0);
+}
+
+fn expectExitRoutes(vm: *Vm, mode: TraceMode) !?ExitRoutes {
     try expectMetaCallRan(vm, mode);
-    if (!recorded(mode)) return;
+    if (!recorded(mode)) return null;
     const seen = try exitRoutes(vm);
     try testing.expect(seen.inlined > 0);
     try testing.expect(seen.mid > 0);
     if (mode != .record_only) try testing.expect(seen.later_attachable > 0);
+    return seen;
 }
 
 test "doc 77 §7: exits by route, with every handler kind exiting once its answer turns" {

@@ -1508,8 +1508,9 @@ test "B-3b silent ordinary guard preserves M1 ramp deopt and prologue contracts"
     try expectRegionAccumEqual(oracle_prologue_accum, state.region_policy.region_profit.get(key).?);
 
     // Row-0 ramp deopt may itself be an armed Part-S handoff source. Rebuild
-    // the suppressed source row with local=9: the ramp sibling production must
-    // inherit that delta, continue normally, and never take the terminal-M1 arm.
+    // the suppressed source row with local=9: the source row already billed its
+    // 9 iterations, so the ramp sibling production runs with local=0 (no double
+    // count onto `ramp`), continues normally, and never takes the terminal-M1 arm.
     tags[2] = @intFromEnum(value.Tag.int);
     payloads[2] = @bitCast(@as(i64, 1));
     const sibling = try makeB3LinkTrace(gpa, &state, &proto, 63, 10, 10);
@@ -1589,7 +1590,7 @@ test "B-3b silent ordinary guard preserves M1 ramp deopt and prologue contracts"
         else => return error.TestUnexpectedResult,
     };
     try testing.expectEqual(sibling, handoff_driver);
-    try testing.expectEqual(ramp_hits_before + 1, ramp.hit_count);
+    try testing.expectEqual(ramp_hits_before, ramp.hit_count);
 
     // A ramp `.link_terminal` is the other non-terminal M1 successor shape.
     // It keeps its ordinary row receipt and link/follow steering while consuming
@@ -3275,6 +3276,37 @@ test "inc-B dormant admission: min-RegionId of the matching dormant regions admi
     try testing.expectEqual(@as(u8, 1), state.region_policy.region_defs.get(rid22).?.admission_failures);
 }
 
+test "doc 89 §6.19: a slept primary region keeps its links armed and wakes on a full ledger that proves its set" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    const proto = Proto{ .id = 1732, .code = &code, .name = "b3-slept", .num_registers = 2 };
+    const a = try makeB3LinkTrace(gpa, &state, &proto, 1, 1, 2);
+    const b = try makeB3LinkTrace(gpa, &state, &proto, 2, 2, 1);
+    try testing.expect(try state.armNativeLink(a, 0, b, .link_terminal));
+    try testing.expect(try state.armNativeLink(b, 0, a, .link_terminal));
+    const key: RegionKey = .{ .region_id = @enumFromInt(24), .activation = 73 };
+    try installB3PromotionRegion(&state, key, &.{ a, b });
+    const armed = state.registry.native_physical.armedLinks().len;
+    state.region_policy.region_defs.getPtr(key.region_id).?.receipts_debit = state.config.region_payoff_receipts - 1;
+    state.chargePayoffReceipt(key.region_id);
+    {
+        const d = state.region_policy.region_defs.get(key.region_id).?;
+        try testing.expect(d.dormant and !d.fallback_owner and !d.tombstoned);
+        try testing.expectEqual(@as(u8, 1), d.admission_failures);
+    }
+    try testing.expect(state.region_policy.region_profit.get(key) == null);
+    try testing.expectEqual(armed, state.registry.native_physical.armedLinks().len);
+
+    var buf: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    state.considerSilentPromotion(b3FullYieldedLedger(a, b, &buf));
+    const d = state.region_policy.region_defs.get(key.region_id).?;
+    try testing.expect(!d.dormant);
+    try testing.expectEqual(@as(u8, 1), d.admission_failures);
+}
+
 test "inc-B dormant admission: saturated admission_failures is terminal even for a ledger the region would match" {
     if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -4099,4 +4131,167 @@ test "an armed bridge out of a `.loop` source commits the carried homes its loca
     try testing.expectEqual(succ.id, ledger[1].id); // the successor ran
     try testing.expectEqual(@as(i64, 5), @as(i64, @bitCast(payloads[0]))); // E: the stepped i
     try testing.expectEqual(@as(i64, 104), @as(i64, @bitCast(payloads[2]))); // the carried acc
+}
+
+test "doc 87: driveSilentBurst with terminal loop_done_linked into glue prologue_fail excludes declined jump from fused count" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    code[1] = Instr.op0(.for_loop);
+    const proto = Proto{ .id = 1806, .code = &code, .name = "doc87-silent-glue", .num_registers = 4, .reg_live = .{ .words = 1, .bits = &all_dead_rows }, .maskable = true };
+    const glue = try makeB3LinkTrace(gpa, &state, &proto, 1, 2, 1);
+    glue.code.glue = .{ .pop_count = 1, .push_count = 1, .total_pop_shift = 0, .target_base_shift = 0, .target_proto = &proto };
+    const inner = try makeB3LoopDoneTrace(gpa, &state, &proto, 2, 1);
+    try testing.expect(try state.armNativeLink(glue, 0, inner, .link_terminal));
+    try testing.expect(try state.armNativeLink(inner, 5, glue, .loop_done_linked));
+
+    const rid: RegionId = @enumFromInt(1806);
+    const key: RegionKey = .{ .region_id = rid, .activation = 88 };
+    try installB3PromotionRegion(&state, key, &.{ glue, inner });
+    const observed = [_]trace_exec.LedgerEntry{
+        b3ObservedRow(glue, 0, .link_terminal),
+        b3ObservedRow(inner, 5, .loop_done_linked),
+        b3ObservedRow(glue, 0, .link_terminal),
+    };
+    const edges = state.detectPromotableSet(&observed, key) orelse return error.TestUnexpectedResult;
+    defer gpa.free(edges);
+    try state.promoteSet(edges, key);
+    const set = &state.registry.native_physical.promoted_sets.items[0];
+    set.summary[0] = .{
+        .region_work = 0,
+        .selection_work = 0,
+        .qualifying_rows = 0,
+        .productive_firings = 0,
+        .last_local = 0,
+        .last_productive_ordinal = 0,
+        .firings = 1,
+        .last_ordinal = 2,
+    };
+    set.summary[1] = .{
+        .region_work = 2,
+        .selection_work = 2,
+        .qualifying_rows = 2,
+        .productive_firings = 2,
+        .last_local = 1,
+        .last_productive_ordinal = 3,
+        .firings = 2,
+        .last_ordinal = 3,
+    };
+    state.ledger_scratch[0] = .{
+        .cum = 2,
+        .id = glue.id,
+        .exit = std.math.maxInt(u32),
+        .reason = .prologue_fail,
+        .kind = .prologue_fail,
+        .outcome = .normal,
+    };
+    state.region_policy.setContext(1, key.activation);
+
+    var completed: usize = 0;
+    var resume_pc: u32 = 0;
+    var hops: usize = 0;
+    const dir = state.driveSilentBurst(.{
+        .completed = 2,
+        .exit_instr = std.math.maxInt(u32),
+        .exit_reason = .prologue_fail,
+        .ledger_len = 1,
+        .silent_active = 1,
+        .silent_transitions = 3,
+        .silent_budget = state.config.silent_budget,
+        .barren_budget = state.config.max_barren_run,
+        .silent_cell = @intFromPtr(&set.metadata[1]),
+        .silent_cum = 2,
+        .silent_last_cell = @intFromPtr(&set.metadata[1]),
+        .silent_touched = touchFired(&state),
+    }, &proto, &completed, &resume_pc, &hops, 8, .inner_call, false, null);
+
+    switch (dir) {
+        .break_burst => |ck| try testing.expectEqual(trace.ChargeKind.entered, ck),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u32, 2), resume_pc);
+    // 2 loop_done_linked firings, 1 declined terminal into glue => 1 fused, not 2.
+    try testing.expectEqual(@as(u64, 1), state.native_loopdone_link_fused);
+    try testing.expectEqual(@as(u32, 0), glue.consec_refusals);
+}
+
+test "drainGlueSilentPrefix: barren exhaustion defers set demotion across replay walk until post-drain barrier" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    var code: [4]Instr = @splat(Instr.op0(.halt));
+    code[1] = Instr.op0(.for_loop);
+    const proto = Proto{ .id = 1807, .code = &code, .name = "doc87-glue-drain-barren-uaf", .num_registers = 4, .reg_live = .{ .words = 1, .bits = &all_dead_rows }, .maskable = true };
+    const glue = try makeB3LinkTrace(gpa, &state, &proto, 1, 2, 1);
+    glue.code.glue = .{ .pop_count = 1, .push_count = 1, .total_pop_shift = 0, .target_base_shift = 0, .target_proto = &proto };
+    const inner = try makeB3LoopDoneTrace(gpa, &state, &proto, 2, 1);
+    try testing.expect(try state.armNativeLink(glue, 0, inner, .link_terminal));
+    try testing.expect(try state.armNativeLink(inner, 5, glue, .loop_done_linked));
+
+    const rid: RegionId = @enumFromInt(1807);
+    const key: RegionKey = .{ .region_id = rid, .activation = 89 };
+    try installB3PromotionRegion(&state, key, &.{ glue, inner });
+    state.region_policy.region_defs.getPtr(rid).?.caller_keyed = true;
+    const observed = [_]trace_exec.LedgerEntry{
+        b3ObservedRow(glue, 0, .link_terminal),
+        b3ObservedRow(inner, 5, .loop_done_linked),
+        b3ObservedRow(glue, 0, .link_terminal),
+    };
+    const edges = state.detectPromotableSet(&observed, key) orelse return error.TestUnexpectedResult;
+    defer gpa.free(edges);
+    try state.promoteSet(edges, key);
+    const set = &state.registry.native_physical.promoted_sets.items[0];
+    set.summary[0] = .{
+        .region_work = 0,
+        .selection_work = 0,
+        .qualifying_rows = 0,
+        .productive_firings = 0,
+        .last_local = 0,
+        .last_productive_ordinal = 0,
+        .firings = 2,
+        .last_ordinal = 3,
+    };
+    set.summary[1] = .{
+        .region_work = 0,
+        .selection_work = 1,
+        .qualifying_rows = 0,
+        .productive_firings = 0,
+        .last_local = 0,
+        .last_productive_ordinal = 0,
+        .firings = 1,
+        .last_ordinal = 2,
+    };
+    state.region_policy.setCallerContext(1, key.activation);
+
+    const resume_pc = state.drainGlueSilentPrefix(.{
+        .completed = 0,
+        .exit_instr = std.math.maxInt(u32),
+        .exit_reason = .normal,
+        .ledger_len = 0,
+        .silent_active = 1,
+        .silent_transitions = 3,
+        .silent_budget = state.config.silent_budget,
+        .barren_budget = state.config.max_barren_run,
+        .cur_zero_run = state.config.max_barren_run,
+        .silent_cell = @intFromPtr(&set.metadata[0]),
+        .silent_cum = 0,
+        .silent_last_cell = @intFromPtr(&set.metadata[0]),
+        .silent_touched = touchFired(&state),
+    });
+
+    // Terminal edge is `glue` (`.link_terminal` -> pc 1).
+    try testing.expectEqual(@as(u32, 1), resume_pc);
+    try testing.expectEqual(@as(u64, 1), state.silent_barren_exhaustions);
+    try testing.expectEqual(@as(u32, 0), state.registry.native_physical.replay_walk_depth);
+    // Demotion triggered by `noteBarrenConsumed` must have been deferred until the post-drain barrier.
+    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.promotedSets().len);
+    try testing.expectEqual(@as(usize, 1), state.registry.native_physical.pending_demote.items.len);
+    state.applyPendingDisarms();
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promotedSets().len);
+    try testing.expectEqual(@as(usize, 0), state.registry.native_physical.pending_demote.items.len);
 }

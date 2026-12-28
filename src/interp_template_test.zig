@@ -305,9 +305,6 @@ const JitRun = struct {
     /// (`load_meta` → `href` → `hload`) across the committed traces: inlined
     /// handlers, held as real closure refs (doc 89 §6.18).
     handler_guards: usize,
-    /// `guard_tostring` ops across the committed traces. The recorder no
-    /// longer emits it, so this stays 0.
-    tostring_guards: usize,
 };
 
 /// Run `source` on a fresh VM under `mode`, asserting its output is `expected`.
@@ -333,12 +330,10 @@ fn jitRun(gpa: std.mem.Allocator, source: [:0]const u8, mode: JitMode, expected:
     try testing.expectEqualStrings(expected, sink.buffered());
     var joins: usize = 0;
     var handler_guards: usize = 0;
-    var tostring_guards: usize = 0;
     for (vm.trace.registry.cache.items) |t| {
         const instrs = t.code.instrs;
         for (instrs) |ins| {
             if (ins.op == .sjoin) joins += 1;
-            if (ins.op == .guard_tostring) tostring_guards += 1;
             if (ins.op == .guard_func and isMetaFieldLoad(instrs, ins.a)) handler_guards += 1;
         }
     }
@@ -348,7 +343,6 @@ fn jitRun(gpa: std.mem.Allocator, source: [:0]const u8, mode: JitMode, expected:
         .native_entries = vm.trace.native_entries,
         .joins = joins,
         .handler_guards = handler_guards,
-        .tostring_guards = tostring_guards,
     };
 }
 
@@ -470,7 +464,6 @@ test "[REQ-115.1] a table hole with a __tostring is recorded with its handler in
         try testing.expect(run.joins > 0);
         // Both handlers are pinned as closures loaded from their metatables.
         try testing.expect(run.handler_guards >= 2);
-        try testing.expectEqual(@as(usize, 0), run.tostring_guards);
         try testing.expect(run.entries > 0);
         if (mode == .native) try testing.expect(run.native_entries > 0);
         try ktu.expectSameStateAcrossTiers(ref.final_snap, run.snap);
@@ -515,7 +508,6 @@ test "[REQ-115.1] a __tostring handler that reads its upvalues answers as tier 0
         // The handlers were inlined with their closures (record_only commits
         // traces too), and ran on the trace in the executing modes.
         try testing.expect(run.handler_guards > 0);
-        try testing.expectEqual(@as(usize, 0), run.tostring_guards);
         if (mode == .record_only) {
             try testing.expectEqualSlices(u8, ref.final_snap, run.snap);
         } else {

@@ -7,8 +7,10 @@
 
 const std = @import("std");
 const testing = std.testing;
+const bytecode = @import("bytecode.zig");
 const interp = @import("interp.zig");
 const io = @import("io.zig");
+const nativegen = @import("nativegen.zig");
 const trace = @import("trace.zig");
 const util = @import("interp_testutil.zig");
 
@@ -45,6 +47,7 @@ fn expectParityCommitted(
         try util.runCapturedTuned(gpa, source, &wm, false, mode, .{
             .hotloop = 4,
             .committed_exits = committed_exits,
+            .record_aborts = true,
             .inspect = inspect,
         });
         try testing.expectEqualStrings(w0.buffered(), wm.buffered());
@@ -169,7 +172,9 @@ test "doc 87 phase 1: 1R0C return straight into caller numeric for (for_prep and
             var saw_1r0c = false;
             for (vm.trace.registry.cache.items) |t| {
                 if (t.code.glue) |gm| {
-                    if (gm.push_count == 0) saw_1r0c = true;
+                    if (gm.push_count != 0) continue;
+                    try testing.expect(gm.target_proto == gm.ancestorProto());
+                    if (gm.target_proto != t.code.anchor.proto) saw_1r0c = true;
                 }
             }
             try testing.expect(saw_1r0c);
@@ -483,7 +488,8 @@ test "doc 87 phase 1: mid-glue guard failure coarse-deopts cleanly to post_pc" {
             }
         }
     };
-    try expectParity(src, S.check);
+    try expectParityCommitted(src, S.check, false);
+    try expectParityCommitted(src, S.check, true);
 }
 
 test "doc 87 phase 1: dynamic all_results call arg breaks adjacency wall safely" {
@@ -1388,6 +1394,11 @@ test "doc 87 phase 5c: retiring a middle chained glue resets glue_caller_next to
             const slot = c1.glue_caller_next_slot orelse return error.TestUnexpectedResult;
             try testing.expectEqual(c2.ordinary_entry.?, c1.slots[slot]);
             try testing.expect(c1.glue_prologue_fail != 0);
+            // Attempt the reverse edge after the guest has stopped. A
+            // broken cycle wall must fail a bounded walk, not hang a VM.
+            const reversed = try vm.trace.armNativeLink(g2, 0, g1, .glue_caller_next);
+            try expectGlueChainEnds(vm, g1);
+            try testing.expect(!reversed);
             vm.trace.resetLinksTouching(g2);
             try testing.expectEqual(c1.glue_prologue_fail, c1.slots[slot]);
         }
@@ -1476,7 +1487,7 @@ test "doc 87: a glue trace seeds inline, and a drifted table falls back to the c
     ;
     const S = struct {
         fn check(vm: *Vm, mode: TraceMode) !void {
-            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+            if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
             var seeds: usize = 0;
             for (vm.trace.registry.cache.items) |t| {
                 if (!t.code.isGlue() or t.native != .compiled) continue;
@@ -1490,4 +1501,420 @@ test "doc 87: a glue trace seeds inline, and a drifted table falls back to the c
         }
     };
     try expectParity(src, S.check);
+}
+
+/// The glues `glue_caller_next` links lead through from `head`, which must
+/// come to an end: native code walks the links without a bound.
+fn expectGlueChainEnds(vm: *Vm, head: *const trace.Trace) !void {
+    const links = vm.trace.registry.native_physical.armedLinks();
+    var cur = head;
+    for (0..links.len + 1) |_| {
+        cur = for (links) |l| {
+            if (l.parent == cur and l.kind == .glue_caller_next) break l.child;
+        } else return;
+    }
+    return error.TestGlueChainCycle;
+}
+
+fn expectGlueChainsEnd(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native) return;
+    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+        if (l.child.code.isGlue()) try expectGlueChainEnds(vm, l.child);
+    }
+}
+
+test "doc 87 phase 5c: two exits that found the same glues in opposite orders do not link them in a circle" {
+    // Both programs leave one loop through several exits, each with its own
+    // first glue; the CLI's loop threshold gives the order that closes the
+    // circle, and a caller none of its glues fits then never left native code.
+    const hotloop = (trace.TraceConfig{}).hotloop;
+    try util.expectProgramTuned(
+        \\local t = {1,2,3,4,5,6,7}
+        \\local u = {1,2.5,3,4.25,5}
+        \\local function mk0(k) local n = 0 return function(i, a)
+        \\  return u[i % 5 + 1]
+        \\end end
+        \\local f0 = { mk0(1), mk0(100.5) }
+        \\local function f1(i, a)
+        \\  a = f0[i % 2 + 1](i, a)
+        \\end
+        \\local function f2(i, a)
+        \\  if t[i % 3 ] == 1 then
+        \\  else
+        \\    local v2_194 = a - i
+        \\    for j = 1, 3 do
+        \\      local v4_577 = f1(i, v2_194)
+        \\      v2_194 = f0[i % 2 + 1](i, v2_194)
+        \\    end
+        \\  end
+        \\  return a
+        \\end
+        \\local s, w = 0, 1.5
+        \\for r = 1, 62 do for i = 1, 40 do
+        \\      local v4_24 = f2(i, w)
+        \\    if u[i % 5 + 1] > 2.7 then
+        \\      w = f2(i, s)
+        \\  end
+        \\  s = (s + f2(i, w)) % 100003
+        \\  w = i
+        \\end end
+        \\print(s, w)
+    , "51674\t40\n", .{ .hotloop = hotloop, .inspect = expectGlueChainsEnd });
+    try util.expectProgramTuned(
+        \\local rec = {x=1,y=2.5,n=0}
+        \\local function mk0(k) local n = 0 return function(i, a)
+        \\  for j = 1, 3 do
+        \\    local v4_722 = k
+        \\    local v5_544 = a + j
+        \\    a = v4_722
+        \\  end
+        \\  return k
+        \\end end
+        \\local f0 = { mk0(1), mk0(100.5) }
+        \\local f1 = setmetatable({w=3}, {__index = {go = function(self, i, a)
+        \\  if 2.5 > 2.7 then
+        \\  else
+        \\    local v3_390 = f0[i % 2 + 1](i, self.w)
+        \\  end
+        \\  local v3_993 = f0[i % 2 + 1](i, i)
+        \\  local v4_235 = f0[i % 2 + 1](i, i)
+        \\  return rec.x
+        \\end}})
+        \\local co = coroutine.wrap(function()
+        \\  local s, w = 0, 1.5
+        \\  local i = 0 while i < 4000 do i = i + 1
+        \\    s = (s + f0[i % 2 + 1](i, w) * f1:go(i, w)) % 100003
+        \\  end
+        \\end)
+        \\for _ = 1, 3 do local ok, a, b = pcall(co) print(ok, a, b) end
+    , "true\tnil\tnil\nfalse\tcannot resume dead coroutine\tnil\nfalse\tcannot resume dead coroutine\tnil\n", .{ .hotloop = hotloop, .inspect = expectGlueChainsEnd });
+}
+
+test "doc 87: a comparison branch after a glue pop belongs to the caller" {
+    // The caller's comparison pc is outside sum's code. After the glue
+    // return and the __lt return there is no inline frame left, but the
+    // branch still belongs to outer, not to the recording's anchor sum.
+    try expectParity(
+        \\local mt = {}
+        \\mt.__lt = function(a, b) return a.v < b.v end
+        \\local a, b = setmetatable({ v = 1 }, mt), setmetatable({ v = 4 }, mt)
+        \\local function sum(n)
+        \\  local s = 0
+        \\  for i = 1, n do s = s + i end
+        \\  return s
+        \\end
+        \\local function outer(m)
+        \\  local t = 0
+        \\  for j = 1, m do
+        \\    t = t + sum(20)
+        \\    a.v = 1
+        \\    if a < b then t = t + 1 end
+        \\    if b < a then t = t + 100 end
+        \\  end
+        \\  return t
+        \\end
+        \\local r = 0
+        \\for k = 1, 3 do r = r + outer(40) end
+        \\print(r)
+    , null);
+}
+
+/// One way to enter `h`, which loops, from `frame` right after a loop of
+/// `inner` is left and `h` was called plainly at the same inline depth. No call
+/// passes an argument `h` leaves unread: a glue is not optimized, and one that
+/// keeps a dead load does not compile.
+const Entered = struct {
+    /// Statements that enter `h` for `obj` and may set `w`.
+    how: []const u8,
+    /// The metamethod `h` is, when `obj` needs one.
+    event: []const u8 = "__index",
+    into: enum {
+        /// The recording goes into `h` and finds at its loop that a glue
+        /// cannot push the frame (`buildGlueMeta`).
+        refused_frame,
+        /// The recording ends at the call, before there is a frame to push.
+        refused_call,
+        /// A glue pushes the frame: only a plain call's can be.
+        adjacent,
+        above_span,
+    } = .refused_frame,
+};
+
+fn expectEntered(comptime e: Entered) !void {
+    const src = "local t = {} for i = 1, 40 do t[i] = i end\n" ++
+        "local q = { n = 0 }\n" ++
+        "local function inner(n) local s = 0 for i = 1, n do s = s + t[i] end return s end\n" ++
+        "local function h()\n" ++
+        "  if q.n < 0 then return 1 end\n" ++
+        "  local s = 0\n" ++
+        "  for i = 1, 18 do s = s + t[i] end\n" ++
+        "  return s + q.n\n" ++
+        "end\n" ++
+        "local mt = { " ++ e.event ++ " = h }\n" ++
+        "local obj, other = setmetatable({}, mt), setmetatable({}, mt)\n" ++
+        "local box = { obj }\n" ++
+        "local function frame(k)\n" ++
+        "  local s = inner(20)\n" ++
+        "  q.n = -1\n" ++
+        "  local v = h()\n" ++
+        "  q.n = k\n" ++
+        "  local w = 0\n" ++
+        "  " ++ e.how ++ "\n" ++
+        "  return s + v + w\n" ++
+        "end\n" ++
+        "local a = 0\n" ++
+        "for r = 1, 10 do for k = 1, 40 do a = a + frame(k) end end\n" ++
+        "print(a)\n";
+    const S = struct {
+        fn check(vm: *Vm, mode: TraceMode) !void {
+            var into_h: usize = 0;
+            var hits: u64 = 0;
+            var armed: usize = 0;
+            for (vm.trace.registry.cache.items) |t| {
+                const gm = if (t.code.glue) |*g| g else continue;
+                for (gm.pushes[0..gm.push_count], 0..) |p, j| {
+                    if (!std.mem.eql(u8, p.callee_proto.name, "h")) continue;
+                    into_h += 1;
+                    hits += t.hit_count;
+                    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+                        if (l.child == t) armed += 1;
+                    }
+                    const caller_base = if (j == 0) 0 else gm.pushes[j - 1].base_off;
+                    const caller = if (j == 0) gm.ancestorProto() else gm.pushes[j - 1].callee_proto;
+                    const gap = p.base_off - caller_base - caller.num_registers;
+                    try testing.expectEqual(@as(u16, if (e.into == .above_span) 1 else 0), gap);
+                }
+            }
+            switch (e.into) {
+                .adjacent, .above_span => {
+                    // 400 calls of `frame`. A native page that declined would
+                    // leave the push to tier 1a or tier 0.
+                    try testing.expect(into_h != 0);
+                    try testing.expect(hits >= 300);
+                    if (mode == .record_execute_native and nativegen.is_x64_linux)
+                        try testing.expect(armed != 0);
+                },
+                // Where the recordings that leave `inner`'s loop end.
+                .refused_frame, .refused_call => {
+                    try testing.expectEqual(@as(usize, 0), into_h);
+                    const at: bytecode.OpCode = if (e.into == .refused_call) .call else .for_loop;
+                    var ended: usize = 0;
+                    for (vm.trace.abort_log.items) |r| {
+                        if (!std.mem.eql(u8, r.proto.name, "inner") or trace.anchorKind(r.anchor_pc) != .loop) continue;
+                        try testing.expectEqual(at, r.op);
+                        ended += 1;
+                    }
+                    try testing.expect(ended != 0);
+                },
+            }
+        }
+    };
+    errdefer std.debug.print("entered by: {s}\n", .{e.how});
+    try expectParity(src, S.check);
+    try expectParityCommitted(src, S.check, false);
+}
+
+test "doc 87: a glue pushes no frame of a metamethod" {
+    // Each of these returns a value as a call does, or none, but its closure
+    // is not where a pushed call's is. The plain `h()` before it, at the
+    // same depth, must not make it pass for a call.
+    try expectEntered(.{ .how = "w = obj[k]" });
+    try expectEntered(.{ .how = "w = box[1][k]" });
+    try expectEntered(.{ .how = "obj[k] = 1", .event = "__newindex" });
+    try expectEntered(.{ .how = "box[1][k] = 1", .event = "__newindex" });
+    try expectEntered(.{ .how = "w = obj + k", .event = "__add" });
+    try expectEntered(.{ .how = "w = -obj", .event = "__unm" });
+    try expectEntered(.{ .how = "w = #obj", .event = "__len" });
+    try expectEntered(.{ .how = "w = obj .. 'x'", .event = "__concat" });
+    try expectEntered(.{ .how = "if obj < other then w = 1 end", .event = "__lt" });
+    try expectEntered(.{ .how = "local b = obj == other; if b then w = 1 end", .event = "__eq" });
+    try expectEntered(.{ .how = "w = #`{obj}`", .event = "__tostring" });
+    try expectEntered(.{ .how = "do local c <close> = obj end", .event = "__close" });
+}
+
+test "doc 87: a glue recording ends at a protected call" {
+    // So no protected frame reaches `buildGlueMeta` here; that it refuses one
+    // is pinned by its unit test in `trace_recorder.zig`.
+    try expectEntered(.{ .how = "local ok, x = pcall(h); w = x", .into = .refused_call });
+    try expectEntered(.{ .how = "pcall(h)", .into = .refused_call });
+    try expectEntered(.{ .how = "local ok, x = xpcall(h, print); w = x", .into = .refused_call });
+}
+
+test "doc 87: a glue pushes a __call handler's frame where tier 0 lays it" {
+    try expectEntered(.{ .how = "w = h()", .into = .adjacent });
+    try expectEntered(.{ .how = "w = obj(k); local x, y, z, u = 1, 2, 3, 4", .event = "__call", .into = .adjacent });
+    // The span `[obj, args...]`, moved up one, ends past the caller's window.
+    try expectEntered(.{ .how = "w = obj(k, 7, 8, 9)", .event = "__call", .into = .above_span });
+}
+
+test "doc 87: glue .upvalue and .caller_upvalue snapshot seeds decline when cell is open at or above ancestor base" {
+    // 1. Glue `.upvalue` seed: `1R1C` glue popping callee -> `driver` -> pushing `sum`.
+    // Phase 1 calls `mk_closed()` (closed upvalue `y`), so the glue records a
+    // snapshot `.upvalue` seed. Phase 2 passes a local open-on-driver closure
+    // (`x` lives in `driver`'s frame >= `ancestor.base`) mutated between the
+    // callee and the loop exit: glue entry must decline rather than reading a
+    // stale snapshot.
+    const src_upval =
+        \\local function sum(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function driver(a, ext, n)
+        \\  local x = 100
+        \\  local function open_callee(arr)
+        \\    local s = 0
+        \\    for i = 1, #arr do s = s + arr[i] end
+        \\    return s + x
+        \\  end
+        \\  local fn = ext or open_callee
+        \\  local total = 0
+        \\  for r = 1, n do
+        \\    x = x + 1
+        \\    total = total + fn(a) + sum(a)
+        \\  end
+        \\  return total, open_callee
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local _, closed = driver(a, nil, 1)
+        \\print((driver(a, closed, 80)))
+        \\print((driver(a, nil, 80)))
+    ;
+    const CheckUpval = struct {
+        fn check(vm: *Vm, _: TraceMode) !void {
+            var saw_glue_upval = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.isGlue()) continue;
+                for (t.code.inputs) |inp| {
+                    if (inp.kind == .upvalue) saw_glue_upval = true;
+                }
+            }
+            try testing.expect(saw_glue_upval);
+            try testing.expect(vm.trace.glue_stats.declines.seed > 0);
+        }
+    };
+    try expectParity(src_upval, CheckUpval.check);
+    try expectParityCommitted(src_upval, CheckUpval.check, false);
+
+    // 2. Glue `.caller_upvalue` seed (`2R1C` glue): pops `leaf` -> `inter` -> `driver` -> `sum`.
+    // `inter` reads its own upvalue `caller_depth = 1`. First phase uses closed
+    // `mk_inter(9)` (records `.caller_upvalue` seed), second uses `open_inter`
+    // capturing `driver`'s local `x` (`>= ancestor.base`).
+    const src_caller =
+        \\local function sum(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function leaf(a)
+        \\  local s = 0
+        \\  for i = 1, #a do s = s + a[i] end
+        \\  return s
+        \\end
+        \\local function driver(a, ext, n)
+        \\  local x = 100
+        \\  local function open_inter(arr)
+        \\    return leaf(arr) + x
+        \\  end
+        \\  local fn = ext or open_inter
+        \\  local total = 0
+        \\  for r = 1, n do
+        \\    x = x + 1
+        \\    total = total + fn(a) + sum(a)
+        \\  end
+        \\  return total, open_inter
+        \\end
+        \\local a = {}
+        \\for i = 1, 16 do a[i] = i end
+        \\local _, closed = driver(a, nil, 1)
+        \\print((driver(a, closed, 80)))
+        \\print((driver(a, nil, 80)))
+    ;
+    const CheckCaller = struct {
+        fn check(vm: *Vm, _: TraceMode) !void {
+            var saw_caller_upval = false;
+            for (vm.trace.registry.cache.items) |t| {
+                if (!t.code.isGlue()) continue;
+                for (t.code.inputs) |inp| {
+                    if (inp.kind == .caller_upvalue) saw_caller_upval = true;
+                }
+            }
+            try testing.expect(saw_caller_upval);
+            try testing.expect(vm.trace.glue_stats.declines.seed > 0);
+        }
+    };
+    try expectParity(src_caller, CheckCaller.check);
+    try expectParityCommitted(src_caller, CheckCaller.check, false);
+
+    // 3. Control: an open cell strictly below `ancestor.base` stays admissible on glue.
+    const src_below =
+        \\local function run_outer()
+        \\  local below_val = 42
+        \\  local function mk_callee()
+        \\    return function(a)
+        \\      local s = 0
+        \\      for i = 1, #a do s = s + a[i] end
+        \\      return s + below_val
+        \\    end
+        \\  end
+        \\  local function sum(a)
+        \\    local s = 0
+        \\    for i = 1, #a do s = s + a[i] end
+        \\    return s
+        \\  end
+        \\  local function driver(a, fn)
+        \\    local total = 0
+        \\    for r = 1, 80 do total = total + fn(a) + sum(a) end
+        \\    return total
+        \\  end
+        \\  local a = {}
+        \\  for i = 1, 16 do a[i] = i end
+        \\  return driver(a, mk_callee())
+        \\end
+        \\print(run_outer())
+    ;
+    try expectParity(src_below, null);
+}
+
+test "doc 87: glue silent prefix barren exhaustion settles cleanly without UAF" {
+    const src =
+        \\local t={3,1,4,1,5,9,2,6}
+        \\local p={} for i=1,30 do p[i]=i%3==0 end
+        \\local x,c,f=0,0,0.0
+        \\local function g(r,x0)
+        \\  local x=x0
+        \\  for i=1,3 do
+        \\    do local w=0 repeat w=w+1 if (i*r)%3==1 then break end x=(x*3+i)%1009 until w>=3 end
+        \\    do local w=0 repeat w=w+1 if r%7<3 then break end x=x+t[i%8+1] until w>=3 end
+        \\    p[i]=not p[i]
+        \\  end
+        \\  return x
+        \\end
+        \\for r=1,900 do local v=g(r, r%1==0 and x or 1) if r%3==0 then x=(x+v)%2003 end end
+        \\print(x,c,f)
+        \\for i=1,30 do io.write(tostring(p[i]),' ') end
+    ;
+    const gpa = testing.allocator;
+    var buf0: [4096]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .record_execute_native) {
+                try testing.expect(vm.trace.silent_barren_exhaustions > 0);
+            }
+        }
+    };
+    var buf_n: [4096]u8 = undefined;
+    var wn = io.Writer.fixed(&buf_n);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .hotguard = 2,
+        .committed_exits = false,
+        .exit_side_native = false,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
 }

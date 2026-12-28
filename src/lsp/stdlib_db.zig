@@ -223,9 +223,10 @@ fn qualifiedName(comptime bn: function.BaseNative) []const u8 {
 
 /// Inventory names that are values, not callables, so no native backs them.
 const values = [_][]const u8{
-    "_G",           "_VERSION",        "io.stdin",          "io.stdout",
-    "io.stderr",    "package.cpath",   "package.config",    "package.loaded",
-    "package.path", "package.preload", "package.searchers",
+    "_G",               "_VERSION",        "io.stdin",          "io.stdout",
+    "io.stderr",        "package.cpath",   "package.config",    "package.loaded",
+    "package.path",     "package.preload", "package.searchers", "json.null",
+    "json.empty_array",
 };
 
 fn isValue(name: []const u8) bool {

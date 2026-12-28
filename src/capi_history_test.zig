@@ -607,3 +607,134 @@ test "doc 86 §9.6: two nested entries that raise from a native at the same step
     try testing.expectEqual(@as(usize, 1), twice.in_live);
     try testing.expectEqual(@as(usize, 0), twice.elsewhere);
 }
+
+test "doc 86 §9.6: stepping back from inside a __close handler an entry's error ran" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var relay: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, &Calls.destroy));
+    _ = try f.eval(
+        \\function inner(x) return x * 3 end
+        \\closer = setmetatable({}, { __close = function(_, e)
+        \\    n = relay(n)
+        \\    last = e
+        \\end })
+        \\function work()
+        \\    local c <close> = closer
+        \\    error("boom")
+        \\end
+        \\n = 1
+    , "c");
+    try f.breakAt("c", 4);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .@"continue", .@"continue", .{ .back = .{} }, .{ .back = .{} }, .{ .back = .{} } };
+    var n: usize = 0;
+    for (0..2) |_| {
+        try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, work, null, 0, null, 0, &n));
+        try testing.expectEqualStrings("c:8: boom", lastError(f.box));
+    }
+    // Live at the uncaught raise at 8, then in the handler at 4, for each
+    // call; from there back to 3, out to 8, and to 7; forward past the raise
+    // to the live stop.
+    try f.script.expectStops(&.{ 8, 4, 8, 4, 3, 8, 7, 8, 4 }, &.{ false, false, false, false, true, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 2), relay.in_live);
+    try testing.expectEqual(@as(usize, 0), relay.elsewhere);
+    // Back across the end of a failed entry, through its handler.
+    f.script.stops = 0;
+    f.script.n = 0;
+    f.script.plan = &.{.reverse_continue};
+    try f.breakAt("q", 1);
+    try f.breakAt("c", 4);
+    try expectInt(try f.eval("return n", "q"), 9);
+    try f.script.expectStops(&.{ 1, 4, 1 }, &.{ false, true, false });
+    try f.script.expectNoFailure();
+}
+
+test "doc 86 §9.6: stepping back from inside the __tostring of an entry's error object" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var relay: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, &Calls.destroy));
+    _ = try f.eval(
+        \\function inner(x) return x * 3 end
+        \\object = setmetatable({}, { __tostring = function()
+        \\    n = relay(n)
+        \\    return "n" .. n
+        \\end })
+        \\function work()
+        \\    error(object)
+        \\end
+        \\n = 1
+    , "o");
+    try f.breakAt("o", 4);
+    f.script.plan = &.{ .@"continue", .{ .back = .{} }, .{ .back = .{} } };
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, try f.global("work"), null, 0, null, 0, &n));
+    try testing.expectEqualStrings("n3", lastError(f.box));
+    // Live at the raise at 7, then at 4; back to 3 and out to 7, before the
+    // raise; forward past it to the live stop.
+    try f.script.expectStops(&.{ 7, 4, 3, 7, 7, 4 }, &.{ false, false, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 1), relay.in_live);
+    try testing.expectEqual(@as(usize, 0), relay.elsewhere);
+}
+
+/// `poison()`: ask for the VM to be interrupted, which nothing may catch.
+fn poison(vm: ?*capi.VmBox, _: ?*anyopaque, _: ?[*]const mh_value, _: usize, _: ?[*]mh_value, _: usize, nresults: *usize) callconv(.c) Status {
+    vm.?.vm.heap.requestInterrupt();
+    nresults.* = 0;
+    return .ok;
+}
+
+test "doc 59 §3.6: a VM a fatal error ended is freed with its session's keyframes and host records" {
+    var f: Fixture = undefined;
+    try f.init(4);
+    // Asserts that the free is accepted.
+    defer f.deinit();
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("poison"), capi.MH_FN_EFFECT, &poison, null, null));
+    _ = try f.eval(work_src, "w");
+    try f.breakAt("w", 3);
+    f.script.plan = &.{ .@"continue", .{ .back = .{} } };
+    const work = try f.global("work");
+    // Steps back once, so a scratch box was made and used.
+    for (0..4) |_| _ = try f.call(work, &.{capi.mh_int(1)});
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_eval(f.box, s("work(1) poison() while true do end"), s("x"), null, 0, &n));
+    try testing.expectEqualStrings("interrupted", lastError(f.box));
+    try testing.expect(f.box.block.fatal);
+    try testing.expect(f.session.hist.?.keyframes.items.len > 1 and f.session.hist.?.log.len() > 0);
+}
+
+test "doc 86 §9.6 / doc 76 D9: stepping back from inside a post-overflow __close handler" {
+    var f: Fixture = undefined;
+    try f.init(3);
+    defer f.deinit();
+    var relay: Calls = .{ .live = f.box };
+    try testing.expectEqual(Status.ok, capi.mh_register_fn(f.box, s("relay"), capi.MH_FN_EFFECT, &relayFn, &relay, &Calls.destroy));
+    _ = try f.eval(
+        \\function inner(x) return x * 3 end
+        \\function deep(n) if n > 0 then return 1 + deep(n - 1) end return 1 + deep(0) end
+        \\closer = setmetatable({}, { __close = function(_, e)
+        \\    n = relay(n)
+        \\    last = e
+        \\end })
+        \\function work()
+        \\    local c <close> = closer
+        \\    return deep(195)
+        \\end
+        \\n = 1
+    , "c");
+    try f.breakAt("c", 5);
+    const work = try f.global("work");
+    f.script.plan = &.{ .@"continue", .{ .back = .{} }, .{ .back = .{} } };
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_call(f.box, work, null, 0, null, 0, &n));
+    try testing.expect(std.mem.endsWith(u8, lastError(f.box), "stack overflow"));
+    try f.script.expectStops(&.{ 2, 5, 4, 2, 2, 5 }, &.{ false, false, true, true, true, false });
+    try f.script.expectNoFailure();
+    try testing.expectEqual(@as(usize, 1), relay.in_live);
+    try testing.expectEqual(@as(usize, 0), relay.elsewhere);
+}

@@ -10,7 +10,7 @@ and Phase 5a/5b/5c widening to `while`/`repeat`/generic `for`, multi-frame
 `kR mC`, and polymorphic `glue_caller_next` multi-site callers) have all
 landed on `master`.
 Owner: Bart
-Last updated: 2026-12-08
+Last updated: 2026-12-23
 
 ## Implementation status
 
@@ -116,6 +116,18 @@ inside them is checked.
     memo seeding into `startRecording` so continuations and glues retry after
     `.global_mutable`/`.upvalue_mutable` (unlocking `globals_script`'s `reap`
     `2R1C` glue: `runs=3046`).
+- [x] **A glue pushes plain calls' frames, and lays them where tier 0
+  does** (2026-12-23). Two bugs. The recorder kept the callee of each depth
+  in a list of its own, which a metamethod's frame never wrote: a glue
+  ending in a handler's loop could take the frame for an earlier plain call
+  and read its closure from a register that held a number (a segfault on
+  both tiers). `buildGlueMeta` now reads the live frame images, refuses a
+  handler's or a protected call's frame, and the list is gone. And the
+  native push laid each frame at its caller's window end, where tier 0 lays
+  a `__call` handler one slot higher when the shifted arguments pass that
+  end; it now uses the `base_off` the recorder wrote, as tier 1a did. Tests:
+  "doc 87: a glue pushes …" in `src/interp_glue_test.zig` and
+  `src/trace_recorder.zig`.
 
 ### Outstanding
 - [ ] **Seam, left open** (§5.6 follow-up, "What the trim leaves"): a

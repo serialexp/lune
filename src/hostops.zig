@@ -412,11 +412,15 @@ pub const Outcome = struct {
     err: ?Error = null,
 };
 
-/// Settle a fault from guest code run at `entry_depth`/`entry_top`: tell
-/// the sink while the frames are live, then restore the boundary unless
-/// the fault leaves the VM unusable. A replay's rewind is not a fault: it
-/// goes on up to the driver (C3).
-fn settle(vm: *Vm, err: Error, entry_depth: u32, entry_top: usize, sink: ?FaultSink) OpError!Outcome {
+/// Settle a fault from guest code run at `entry_depth`/`entry_top`: run the
+/// guest code it has left to run (`Vm.escapeHostEntry`), tell the sink
+/// while the frames are live, then restore the boundary, also for a fault
+/// that leaves the VM unusable (it can still be freed). A replay's rewind is
+/// not a fault: it goes on up to the driver (C3).
+fn settle(vm: *Vm, raised: Error, entry_depth: u32, entry_top: usize, sink: ?FaultSink) OpError!Outcome {
+    const prev_fault = vm.swapUncaughtFault(null);
+    defer vm.restoreUncaughtFault(prev_fault);
+    const err = vm.escapeHostEntry(entry_depth, raised);
     if (err == error.DebugRewind) return error.DebugRewind;
     if (sink) |s| s.fault(s.ctx, vm, err);
     const status: Status = switch (err) {
@@ -426,14 +430,14 @@ fn settle(vm: *Vm, err: Error, entry_depth: u32, entry_top: usize, sink: ?FaultS
         error.GuestCallRefused => .refused,
         // Doc 86 §9.4: not a fault; the entry's boundary is restored.
         error.DebugTerminated => .terminated,
-        else => if (interp.catchable(err)) .raised else return .{ .status = .fatal, .err = err },
+        else => if (interp.catchable(err)) .raised else .fatal,
     };
     vm.pending_error = null;
     // Doc 61 §4.2: a host entry at depth > 0 runs inside a host function,
     // whose frame was in flight at entry; an error only leaves flags set.
     std.debug.assert(status != .raised or entry_depth == 0 or vm.frames[entry_depth - 1].in_flight);
     vm.unwindTo(entry_depth, entry_top);
-    return .{ .status = status };
+    return .{ .status = status, .err = if (status == .fatal) err else null };
 }
 
 /// `t[k]`, metamethods included (`mh_table_get`), parked.
@@ -536,12 +540,12 @@ inline fn callIn(vm: *Vm, comptime mode: Mode, target: Target, args: []const Val
         .task => {},
     }
     for (args) |a| park(vm, a) catch return .{ .outcome = .{ .status = .oom } };
-    const callee = switch (target) {
-        .value => |v| v,
-        .task => |f| vm.taskFn(f) catch |e| return .{ .outcome = try settle(vm, e, vm.depth, vm.stack_top, sink) },
-    };
     const entry_depth = vm.depth;
     const entry_top = vm.stack_top;
+    const callee = switch (target) {
+        .value => |v| v,
+        .task => |f| vm.taskFn(f) catch |e| return .{ .outcome = try settle(vm, e, entry_depth, entry_top, sink) },
+    };
     var produced: usize = 0;
     if (mode != .plain and idle(vm) and vm.current == null and callee.isHeap() and callee.heapType() == .function) {
         const cl = function.Closure.fromHeader(callee.asHeap());

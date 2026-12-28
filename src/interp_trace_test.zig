@@ -4594,7 +4594,7 @@ test "recorder (hash field, doc 85): a native field records hload ty=.heap, pinn
     var n_builtin: usize = 0;
     for (t.code.instrs) |ins| switch (ins.op) {
         .guard_builtin => if (ins.a == ref) {
-            try testing.expectEqual(@as(i32, @intFromEnum(function.RecordedBuiltin.floor)), ins.aux);
+            try testing.expectEqual(@as(i32, @backingInt(function.RecordedBuiltin.floor)), ins.aux);
             n_builtin += 1;
         },
         .guard_func, .guard_table, .guard_string => try testing.expect(ins.a != ref),
@@ -4784,7 +4784,7 @@ test "recorder (array element, doc 85): a string element records a typed aload +
     var load: ?usize = null;
     for (t.code.instrs, 0..) |ins, i| {
         if (ins.op == .aload and ins.ty == .heap) {
-            try testing.expectEqual(@as(i32, @intFromEnum(array.Lane.value)), ins.aux);
+            try testing.expectEqual(@as(i32, @backingInt(array.Lane.value)), ins.aux);
             try testing.expect(load == null);
             load = i;
         }
@@ -5191,7 +5191,7 @@ test "recorder (assert, P4): statement-form assert records guard_builtin + guard
     var saw_builtin = false;
     var lt_ref: ?usize = null;
     for (t.code.instrs, 0..) |ins, i| {
-        if (ins.op == .guard_builtin and ins.aux == @intFromEnum(function.RecordedBuiltin.assert)) saw_builtin = true;
+        if (ins.op == .guard_builtin and ins.aux == @backingInt(function.RecordedBuiltin.assert)) saw_builtin = true;
         if (ins.op == .lt) lt_ref = i;
     }
     try testing.expect(saw_builtin);
@@ -6325,7 +6325,7 @@ test "recorder (head, doc 44 P0): a hot non-recursive call records a head trace 
     const last = t.code.instrs[t.code.instrs.len - 1];
     try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
     try testing.expectEqual(
-        @intFromEnum(trace.trace_ir.TerminalKind.return_interp),
+        @backingInt(trace.trace_ir.TerminalKind.return_interp),
         last.a,
     );
     // The end state publishes through φ writeback rows: `a + b` defines at
@@ -6369,14 +6369,14 @@ test "recorder (head, doc 44 P0): fib-shaped recursion records a head trace clos
                 heads += 1;
                 try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
                 try testing.expectEqual(
-                    @intFromEnum(trace.trace_ir.TerminalKind.self_call_interp),
+                    @backingInt(trace.trace_ir.TerminalKind.self_call_interp),
                     last.a,
                 );
             },
             .cont => {
                 conts += 1;
                 try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
-                switch (@as(trace.trace_ir.TerminalKind, @enumFromInt(@as(u16, @intCast(last.a))))) {
+                switch (@as(trace.trace_ir.TerminalKind, @fromBackingInt(@intCast(@as(u16, @intCast(last.a)))))) {
                     .self_call_interp => saw_cont_self_call = true,
                     .return_interp => saw_cont_return = true,
                     .call_interp, .backedge_interp => return error.TestUnexpectedResult, // no host calls or loops in fib
@@ -6384,6 +6384,7 @@ test "recorder (head, doc 44 P0): fib-shaped recursion records a head trace clos
                 }
             },
             .loop => return error.TestUnexpectedResult, // no loops in this program
+            .framed => return error.TestUnexpectedResult, // a self-call is never inlined
         }
     }
     try testing.expectEqual(@as(usize, 1), heads);
@@ -6484,7 +6485,7 @@ test "recorder (cont, doc 44 D12b): a hot NON-recursive call site forms a contin
         if (trace.anchorKind(t.code.anchor.pc) != .cont) continue;
         const last = t.code.instrs[t.code.instrs.len - 1];
         try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
-        if (last.a == @intFromEnum(trace.trace_ir.TerminalKind.return_interp))
+        if (last.a == @backingInt(trace.trace_ir.TerminalKind.return_interp))
             cont_return = true;
     }
     try testing.expect(cont_return);
@@ -7163,6 +7164,8 @@ const LoopLaneRun = struct {
     inline_traces: usize = 0,
     /// Records restored out of them.
     precise_resumes: u64 = 0,
+    /// Traces that start inside inlined frames (doc 89 §6.19).
+    framed_traces: usize = 0,
     /// Per trace: id, anchor pc, instruction count, native state, hit
     /// count, and the sum of its per-exit counts.
     rows: [6 * 32]u64 = @splat(0),
@@ -7211,14 +7214,17 @@ fn loopLaneRun(source: [:0]const u8, comptime tune: fn (*Vm) void) !LoopLaneRun 
     const cache = vm.trace.registry.cache.items;
     run.traces = cache.len;
     run.precise_resumes = vm.trace.precise_resumes;
-    for (cache) |t| run.inline_traces += @intFromBool(t.code.inline_effects);
+    for (cache) |t| {
+        run.inline_traces += @intFromBool(t.code.inline_effects);
+        run.framed_traces += @intFromBool(!t.code.entry_frames.isEmpty());
+    }
     try testing.expect(cache.len <= run.rows.len / 6);
     for (cache, 0..) |t, i| {
         var exits: u64 = 0;
         for (t.exit_counts) |c| exits += c;
         run.rows[i * 6 ..][0..6].* = .{
-            t.id,                   t.code.anchor.pc, t.code.instrs.len,
-            @intFromEnum(t.native), t.hit_count,      exits,
+            t.id,                  t.code.anchor.pc, t.code.instrs.len,
+            @backingInt(t.native), t.hit_count,      exits,
         };
     }
     return run;
@@ -7495,6 +7501,40 @@ test "loop lane (doc 89 Phase 4): with committed exits the lane and the long for
         };
     }
     try testing.expect(any_committed);
+}
+
+test "loop lane (doc 89 F4a): an exit inside an inlined callee heats in the lane and gets its child" {
+    // `f` goes its rare way on a few laps in a hundred, so its exit is cold
+    // when the visits start to enter through the lane, and is counted there.
+    if (!@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
+    const source =
+        \\local function f(v, k) if v * k % 97 < 3 then return v * 2 end return v - 1 end
+        \\local function sum(t, k)
+        \\  local s = 0
+        \\  for i = 1, #t do s = s + f(t[i], k) end
+        \\  return s
+        \\end
+        \\local t = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }
+        \\local a, b = {}, {}
+        \\local acc = 0
+        \\for round = 1, 400 do
+        \\  if a ~= b then acc = acc + sum(t, round) end
+        \\end
+        \\print(acc)
+    ;
+    const lane = try loopLaneRun(source, struct {
+        fn tune(_: *Vm) void {}
+    }.tune);
+    const long = try loopLaneRun(source, struct {
+        fn tune(vm: *Vm) void {
+            vm.trace.config.loop_lane = false;
+        }
+    }.tune);
+    errdefer std.debug.print("lane entries {d}, lean committed {d}, framed {d}\n", .{ lane.lane_entries, lane.lane_lean_committed, lane.framed_traces });
+    try testing.expect(lane.lane_lean_committed > 100);
+    try testing.expect(lane.framed_traces >= 1);
+    try testing.expectEqual(long.framed_traces, lane.framed_traces);
+    try expectSameLoopLaneRun(&long, &lane);
 }
 
 /// `lane` (the lane on) and `long` (`loop_lane` off) are the same run.
@@ -7826,13 +7866,13 @@ test "descent gate publication (doc 54 P0): prepareNativeEpisode computes descen
     try testing.expectEqual(@as(u8, 1), ctx.descent_ok);
 
     // Live region receipts → closed; drained again → open.
-    try vm.trace.region_policy.region_profit.put(gpa, .{ .region_id = @enumFromInt(999), .activation = 1 }, .{
+    try vm.trace.region_policy.region_profit.put(gpa, .{ .region_id = @fromBackingInt(@intCast(999)), .activation = 1 }, .{
         .root_frame_depth = 1,
         .root_call_seq = 1,
     });
     vm.prepareNativeEpisode(cl, &proto, 0);
     try testing.expectEqual(@as(u8, 0), ctx.descent_ok);
-    _ = vm.trace.region_policy.region_profit.remove(.{ .region_id = @enumFromInt(999), .activation = 1 });
+    _ = vm.trace.region_policy.region_profit.remove(.{ .region_id = @fromBackingInt(@intCast(999)), .activation = 1 });
     vm.prepareNativeEpisode(cl, &proto, 0);
     try testing.expectEqual(@as(u8, 1), ctx.descent_ok);
 
@@ -8274,7 +8314,7 @@ test "recorder (head, doc 44 D4): a depth-0 multret-forwarding return closes wit
     const t = vm.trace.registry.cache.items[0];
     const last = t.code.instrs[t.code.instrs.len - 1];
     try testing.expectEqual(trace.trace_ir.IrOp.terminal, last.op);
-    try testing.expectEqual(@intFromEnum(trace.trace_ir.TerminalKind.return_interp), last.a);
+    try testing.expectEqual(@backingInt(trace.trace_ir.TerminalKind.return_interp), last.a);
     // Window [r2, r4): end + 1 = 5.
     try testing.expectEqual(@as(u16, 5), last.b);
 }
@@ -8520,7 +8560,7 @@ fn expectNoGuardAfterOwnEffect(vm: *Vm, mode: TraceMode) !void {
             }
             switch (ins.op) {
                 .tnew, .tclone => effect_seen = true,
-                .tset => {
+                .tset, .tset_run => {
                     effect_seen = true;
                     stores += 1;
                 },
@@ -8548,6 +8588,7 @@ const PackMarks = struct {
         n = 0;
         const native = try vm.heap.newNative(&call, "mark");
         try vm.globals.set(vm.heap.gpa, try vm.heap.internValue("mark"), Value.heap(&native.header));
+        try util.installObjectId(vm);
     }
 
     /// The pins' own exits fired: between each pair of marks the program
@@ -8577,7 +8618,6 @@ test "doc 89 §6.17 P0: table.pack pins its arguments before the tnew, so a fail
     // key string `"n"` between calls, and each re-interning takes an id, on
     // every mode alike.
     try util.expectProgramByGc(
-        \\local function id(t) return tonumber(string.sub(tostring(t), 8)) end
         \\local function f1() end
         \\local function f2() end
         \\local mt = {}
@@ -8602,7 +8642,7 @@ test "doc 89 §6.17 P0: table.pack pins its arguments before the tnew, so a fail
         \\for k = 1, 5 do packt(3, meta) end
         \\mark()
         \\local m1 = {}
-        \\print(id(m1) - id(m0))
+        \\print(object_id(m1) - object_id(m0))
     , "632\n", "1261\n", .{ .setup = PackMarks.install, .inspect = PackMarks.inspect });
 }
 
@@ -9281,7 +9321,7 @@ test "executor (tnew OOM, doc 45 D5): a one-shot allocation failure exits precis
     // was written yet this iteration) state.
     try testing.expectEqual(@as(usize, 0), oom.completed);
     try testing.expectEqual(trace_exec.ExitReason.raise, oom.exit_reason);
-    try testing.expectEqual(@as(u32, @intFromEnum(table_runtime.Status.out_of_memory)), oom.runtime_error);
+    try testing.expectEqual(@as(u32, @backingInt(table_runtime.Status.out_of_memory)), oom.runtime_error);
     try testing.expectEqual(@as(usize, tnew_idx.?), @as(usize, oom.exit_instr));
     try testing.expectEqual(t.instrs[tnew_idx.?].snap, oom.snapshot_id);
     try testing.expectEqual(@as(u32, 0), oom.activation_base);
@@ -10068,7 +10108,7 @@ test "recorder (precise deopt, doc 89 §6.10): an exec-log session runs a precis
     for (file.traces) |dt| {
         if (dt.id != pt.id) continue;
         found = true;
-        try testing.expectEqual(@intFromEnum(pt.code.deopt_mode), dt.deopt_mode);
+        try testing.expectEqual(@backingInt(pt.code.deopt_mode), dt.deopt_mode);
         try testing.expectEqual(pt.code.exit_snapshots.len, dt.exit_snapshots.len);
         for (pt.code.exit_snapshots, dt.exit_snapshots) |o, d| try testing.expectEqual(o.resume_pc, d.resume_pc);
         try testing.expectEqual(pt.code.exit_snapshot_slots.len, dt.exit_snapshot_slots.len);
@@ -10817,7 +10857,7 @@ fn countTerminals(vm: *Vm, kind: trace.trace_ir.TerminalKind) usize {
     for (vm.trace.registry.cache.items) |t| {
         const k = t.code.instrs.len;
         if (k == 0 or t.code.instrs[k - 1].op != .terminal) continue;
-        if (t.code.instrs[k - 1].a == @intFromEnum(kind)) n += 1;
+        if (t.code.instrs[k - 1].a == @backingInt(kind)) n += 1;
     }
     return n;
 }
@@ -11363,22 +11403,76 @@ test "inline seed prologue: an inlined closure's upvalues seed inline, and a cal
         \\for r = 1, 200 do b = b + run(five, 8) end
         \\local t = setmetatable({}, { __call = function(self, x) return x + 1 end })
         \\print(a, b, run(t, 8), run(make(2.5), 8))
-    , "21600\t36000\t44\t90\n", .{ .hotloop = 4, .hotexit = 4, .inspect = &struct {
-        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
-            if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
-            var seen = false;
-            for (vm.trace.registry.cache.items) |ct| {
-                if (ct.native != .compiled) continue;
-                for (ct.code.inputs, 0..) |seed, i| {
-                    if (seed.kind == .callee_upvalue and (ct.native.compiled.seed_plan.bits >> @intCast(i)) & 1 != 0) seen = true;
+    , "21600\t36000\t44\t90\n", .{
+        .hotloop = 4,
+        .hotexit = 4,
+        .inspect = &struct {
+            fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+                if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+                var seen = false;
+                for (vm.trace.registry.cache.items) |ct| {
+                    if (ct.native != .compiled) continue;
+                    for (ct.code.inputs, 0..) |seed, i| {
+                        if (seed.kind == .callee_upvalue and (ct.native.compiled.seed_plan.bits >> @intCast(i)) & 1 != 0) seen = true;
+                    }
                 }
+                try testing.expect(seen);
+                // Hundreds of entries; only the callable table's may call out.
+                try testing.expect(vm.trace.seed_callouts >= 1);
+                try testing.expect(vm.trace.seed_callouts < 20);
             }
-            try testing.expect(seen);
-            // Hundreds of entries; only the callable table's may call out.
-            try testing.expect(vm.trace.seed_callouts >= 1);
-            try testing.expect(vm.trace.seed_callouts < 20);
-        }
-    }.inspect });
+        }.inspect,
+    });
+}
+
+test "inline seed prologue: a run of seeds checks its base once, and each seed still checks its own key" {
+    // `t` and `u` have one shape, `v` another, and the reads interleave them
+    // with the globals: seeds that took the previous seed's base for their
+    // own would read the wrong table. Later a key past the first of a run
+    // is gone, and a closure of a proto with fewer upvalues comes in.
+    try util.expectProgramTuned(
+        \\G1, G2, G3 = 1000, 2000, 3000
+        \\local function mk(x, y, z) return function(i) return i * x + y * z end end
+        \\local function one(x) return function(i) return i + x end end
+        \\local function run(t, u, v, f, n)
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    s = s + t.a + u.a + t.b + v.a + G1 + u.b + (t.c or 7) + G2 + v.c + f(i) + u.c + G3
+        \\  end
+        \\  return s
+        \\end
+        \\local t = { a = 1, b = 2, c = 3 }
+        \\local u = { a = 10, b = 20, c = 30 }
+        \\local v = { a = 100, b = 200, c = 300, d = 400, e = 500 }
+        \\local x, y = 0, 0
+        \\for r = 1, 200 do x = x + run(t, u, v, mk(2, 3, r), 4) end
+        \\for r = 1, 200 do y = y + run(u, t, v, mk(5, r, 7), 4) end
+        \\print(x, y, run(t, u, v, one(9), 4), run(v, u, t, mk(1, 1, 1), 4))
+        \\t.c = nil
+        \\t.z = 5
+        \\G3 = 5
+        \\print(run(t, u, v, mk(2, 3, 4), 4), run(v, v, v, one(1), 4))
+    , "5418000\t5745600\t25910\t26670\n13968\t18434\n", .{
+        .hotloop = 4,
+        .hotexit = 4,
+        .inspect = &struct {
+            fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+                if (mode != .record_execute_native or !@import("nativegen.zig").is_x64_linux) return;
+                var kinds: std.EnumSet(@FieldType(@import("trace.zig").InputSeed, "kind")) = .empty;
+                for (vm.trace.registry.cache.items) |ct| {
+                    if (ct.native != .compiled) continue;
+                    for (ct.code.inputs, 0..) |seed, i| {
+                        if (ct.native.compiled.seed_plan.isActive(i)) kinds.insert(seed.kind);
+                    }
+                }
+                try testing.expect(kinds.contains(.hash_cell) and kinds.contains(.callee_upvalue));
+                try testing.expect(kinds.contains(.global) or kinds.contains(.callee_global));
+                // Hundreds of entries; only the few whose shapes drifted call out.
+                try testing.expect(vm.trace.seed_callouts >= 1);
+                try testing.expect(vm.trace.seed_callouts < 60);
+            }
+        }.inspect,
+    });
 }
 
 test "--jit-counters: the counters print without coverage, and --jit-stats is them plus coverage" {
@@ -11604,7 +11698,7 @@ test "doc 89 §6.17 P1: an exit after the tnew in a later iteration writes the c
         \\print(f(300))
         \\print({})
         \\
-    , "89801.5\t300\ntable: 0x240\n", .{ .inspect = &P1Precise.executed });
+    , "89801.5\t300\ntable: 0x1\n", .{ .inspect = &P1Precise.executed, .next_heap_id = .{ 0x249, 0x249 } });
 }
 
 test "doc 89 §6.17 P3: a precise loop with no allocation and no host site has no guard_gc and runs under GC stress" {
@@ -11761,10 +11855,8 @@ const P3OwnEffect = struct {
         \\end
         \\print(n)
     ;
-    /// `set_list`'s `tset`s follow one another in one bytecode. The
-    /// constructor's `tnew` pre-sizes the array, so they never allocate and
-    /// every failure lands on the `tnew` (TODO.md: tier 0 would raise at
-    /// `set_list`); the recording still holds them after an own effect.
+    /// `set_list` lowers to one `tset_run` calling `Table.storeRun`, so
+    /// array allocation OOMs at `set_list`, matching tier 0.
     const set_list_source: [:0]const u8 =
         \\local n = 0
         \\for i = 1, 120 do
@@ -11786,8 +11878,35 @@ const P3OwnEffect = struct {
         // program under a failing allocator parks at that pc with an OOM.
         try testing.expectEqual(@as(usize, 1), pack.npcs);
         try testing.expect(try tier0Parks(pack_source, pack.pcs[0]));
-        const set_list = try P1Precise.sweepOom(set_list_source, .tset, tier, false, 30);
+        const set_list = try P1Precise.sweepOom(set_list_source, .tset_run, tier, false, 30);
         try testing.expect(set_list.through_precise >= 20);
+        // Both `new_table` (`tnew`) and `set_list` (`tset_run`) allocate on
+        // `heap.gpa`, parking at their own bytecodes (on tier 0, `set_list`
+        // grows through `vm.gpa` so `heap.gpa` injection only sees `new_table`).
+        try testing.expectEqual(@as(usize, 2), set_list.npcs);
+        const parser = @import("parser.zig");
+        const diag = @import("diag.zig");
+        var diags = diag.Diagnostics.init(testing.allocator);
+        defer diags.deinit();
+        var tree = try parser.parse(testing.allocator, set_list_source, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(testing.allocator);
+        defer vm.deinit();
+        var chunk = try compiler.compile(testing.allocator, vm.heap, set_list_source, tree.root, &diags);
+        defer chunk.deinit();
+        var saw_new_table = false;
+        var saw_set_list = false;
+        for (set_list.pcs[0..set_list.npcs]) |pc| {
+            switch (chunk.proto.code[pc].op) {
+                .new_table => {
+                    saw_new_table = true;
+                    try testing.expect(try tier0Parks(set_list_source, pc));
+                },
+                .set_list => saw_set_list = true,
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try testing.expect(saw_new_table and saw_set_list);
     }
 
     /// Whether a tier-0 run of `source` with a one-shot allocation failure
@@ -11823,11 +11942,18 @@ test "doc 89 §6.17 P3: a raising tset after an effect of its own bytecode raise
     try P3OwnEffect.checkRaises(.native);
 }
 
-test "doc 89 §6.17 P3: set_list's tsets after its first are recorded, outside the own-effect rule" {
+test "doc 89 §6.17 P3: set_list records one tset_run matching tier-0 storeRun" {
     try util.expectProgramTuned(P3OwnEffect.set_list_source ++ "\n", "600\n", .{ .inspect = &struct {
         fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
             if (mode == .off) return;
-            try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
+            var saw_tset_run = false;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (!ct.code.inline_effects) continue;
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .tset_run) saw_tset_run = true;
+                }
+            }
+            if (!vm.heap.gc_stress) try testing.expect(saw_tset_run);
         }
     }.inspect });
 }
@@ -11850,16 +11976,18 @@ test "doc 89 §6.17 P3: an exit after a codes step, in the same iteration, sees 
         \\end
         \\print(n, m, st[2], st[3])
         \\
-    , "22650\t153\t453\t303\n", .{ .inspect = &struct {
-        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
-            if (mode == .off) return;
-            try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
-            if (mode == .record_only or vm.heap.gc_stress) return;
-            // The branch exits (about one per two characters) are the
-            // run's only frequent ones.
-            try testing.expect(vm.trace.precise_resumes >= 100);
-        }
-    }.inspect });
+    , "22650\t153\t453\t303\n", .{
+        .inspect = &struct {
+            fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+                if (mode == .off) return;
+                try testing.expect(P3OwnEffect.holdsAfterOwnEffect(vm, .tset));
+                if (mode == .record_only or vm.heap.gc_stress) return;
+                // The branch exits (about one per two characters) are the
+                // run's only frequent ones.
+                try testing.expect(vm.trace.precise_resumes >= 100);
+            }
+        }.inspect,
+    });
 }
 
 test "doc 89 §6.17 P3: a string.char decline after an effect of an earlier bytecode resumes and tier 0 raises" {
@@ -12211,17 +12339,19 @@ test "tostring() of a table with a Lua __tostring keeps tier 0's object ids" {
     // Tier 0 runs the handler from the `.tostring` native activation, whose
     // fresh closure takes an object id. A trace that inlined the handler
     // minted no closure, so every later id shifted on both traced tiers
-    // (review round 28). The call is a host barrier now. The ids are read
-    // as a difference, which does not depend on where the VM's ids start.
+    // (review round 28). The call is a host barrier now. Read that allocation
+    // stream through the test witness and verify that the overridden table
+    // takes no display number.
     try util.expectProgramTuned(
-        \\local function id(v) return tonumber(string.match(tostring(v), "0x(%x+)"), 16) end
         \\local obj = setmetatable({}, {__tostring = function(t) return "x" end})
-        \\local before = id({})
+        \\local before = {}
+        \\tostring(before)
         \\local s = 0
         \\for i = 1, 2000 do s = s + #tostring(obj) end
-        \\print(s, id({}) - before)
+        \\local after = {}
+        \\print(s, object_id(after) - object_id(before), tostring(after))
         \\
-    , "2000\t2003\n", .{});
+    , "2000\t2002\ttable: 0x2\n", .{ .setup = util.installObjectId });
 }
 
 test "an inlined template __tostring handler raises tier 0's stack overflow at the depth tier 0 does" {
@@ -12310,4 +12440,1701 @@ test "inlined __index, __call and pcall callees raise tier 0's stack overflow at
         \\end
         \\
     , "300\t300\n194\ttrue\t300\n195\ttrue\t300\n196\ttrue\t300\n197\ttrue\t300\n198\tfalse\terr\n199\tfalse\terr\n", .{});
+}
+
+test "retargetBranchExit: refusing addShared at max_records clears snap on non-glue comparison exit" {
+    const Case = struct {
+        src: [:0]const u8,
+        expected: []const u8,
+    };
+    const mkRepeat = struct {
+        fn make(comptime mm: []const u8, comptime op: []const u8) Case {
+            return .{
+                .src = "local state = { calls = 0 }\n" ++
+                    "local mt = {\n" ++
+                    "  " ++ mm ++ " = function(x, y)\n" ++
+                    "    state.calls = state.calls + 1\n" ++
+                    "    return state.calls >= 80\n" ++
+                    "  end,\n" ++
+                    "}\n" ++
+                    "local a = setmetatable({}, mt)\n" ++
+                    "local b = setmetatable({}, mt)\n" ++
+                    "local function run()\n" ++
+                    "  local k = 0\n" ++
+                    "  repeat\n" ++
+                    "    k = k + 1\n" ++
+                    "  until a " ++ op ++ " b\n" ++
+                    "  return k\n" ++
+                    "end\n" ++
+                    "print(run(), state.calls)",
+                .expected = "80\t80\n",
+            };
+        }
+    }.make;
+    const mkWhile = struct {
+        fn make(comptime mm: []const u8, comptime op: []const u8) Case {
+            return .{
+                .src = "local state = { calls = 0 }\n" ++
+                    "local mt = {\n" ++
+                    "  " ++ mm ++ " = function(x, y)\n" ++
+                    "    state.calls = state.calls + 1\n" ++
+                    "    return state.calls < 80\n" ++
+                    "  end,\n" ++
+                    "}\n" ++
+                    "local a = setmetatable({}, mt)\n" ++
+                    "local b = setmetatable({}, mt)\n" ++
+                    "local function run()\n" ++
+                    "  local k = 0\n" ++
+                    "  while a " ++ op ++ " b do\n" ++
+                    "    k = k + 1\n" ++
+                    "  end\n" ++
+                    "  return k\n" ++
+                    "end\n" ++
+                    "print(run(), state.calls)",
+                .expected = "79\t80\n",
+            };
+        }
+    }.make;
+    const mkIf = struct {
+        fn make(comptime mm: []const u8, comptime op: []const u8) Case {
+            return .{
+                .src = "local state = { calls = 0 }\n" ++
+                    "local mt = {\n" ++
+                    "  " ++ mm ++ " = function(x, y)\n" ++
+                    "    state.calls = state.calls + 1\n" ++
+                    "    return state.calls >= 80\n" ++
+                    "  end,\n" ++
+                    "}\n" ++
+                    "local a = setmetatable({}, mt)\n" ++
+                    "local b = setmetatable({}, mt)\n" ++
+                    "local function run()\n" ++
+                    "  local k = 0\n" ++
+                    "  while true do\n" ++
+                    "    k = k + 1\n" ++
+                    "    if a " ++ op ++ " b then break end\n" ++
+                    "  end\n" ++
+                    "  return k\n" ++
+                    "end\n" ++
+                    "print(run(), state.calls)",
+                .expected = "80\t80\n",
+            };
+        }
+    }.make;
+    const cases = [_]Case{
+        mkRepeat("__lt", "<"),
+        mkRepeat("__le", "<="),
+        mkRepeat("__eq", "=="),
+        mkWhile("__lt", "<"),
+        mkWhile("__le", "<="),
+        mkWhile("__eq", "=="),
+        mkIf("__lt", "<"),
+        mkIf("__le", "<="),
+        mkIf("__eq", "=="),
+    };
+    const S = struct {
+        var limit: u32 = 0;
+        fn setup(vm: *Vm) anyerror!void {
+            vm.trace.config.snapshot_budget.max_records = limit;
+        }
+    };
+    for (cases) |c| {
+        for (1..45) |cap| {
+            S.limit = @intCast(cap);
+            try util.expectProgramTuned(c.src, c.expected, .{ .setup = &S.setup });
+        }
+    }
+}
+
+test "open upvalue snapshot: closed-then-open and foreign-then-open decline snapshot and specialize" {
+    const Case = struct {
+        name: []const u8,
+        src: [:0]const u8,
+        expected: []const u8,
+    };
+    const parity_only_cases = [_]Case{
+        .{
+            .name = "closed-then-open (set_upval)",
+            .src =
+            \\local function mk()
+            \\  local y = 0
+            \\  return function()
+            \\    y = y + 1
+            \\  end
+            \\end
+            \\local function run(g, n)
+            \\  local x = 0
+            \\  local function inc()
+            \\    x = x + 1
+            \\  end
+            \\  local h = g or inc
+            \\  for i = 1, n do
+            \\    x = x + i
+            \\    h()
+            \\  end
+            \\  return x
+            \\end
+            \\local g = mk()
+            \\for k = 1, 8 do print(run(g, 10)) end
+            \\for k = 1, 5 do print(run(nil, 200)) end
+            ,
+            .expected = "55\n55\n55\n55\n55\n55\n55\n55\n20300\n20300\n20300\n20300\n20300\n",
+        },
+        .{
+            .name = "foreign-then-open (set_upval)",
+            .src =
+            \\local g
+            \\local co = coroutine.wrap(function()
+            \\  local y = 0
+            \\  g = function()
+            \\    y = y + 1
+            \\  end
+            \\  coroutine.yield()
+            \\  return y
+            \\end)
+            \\co()
+            \\local function run(ext, n)
+            \\  local x = 0
+            \\  local function inc()
+            \\    x = x + 1
+            \\  end
+            \\  local h = ext or inc
+            \\  for i = 1, n do
+            \\    x = x + i
+            \\    h()
+            \\  end
+            \\  return x
+            \\end
+            \\for k = 1, 8 do print(run(g, 10)) end
+            \\for k = 1, 5 do print(run(nil, 200)) end
+            ,
+            .expected = "55\n55\n55\n55\n55\n55\n55\n55\n20300\n20300\n20300\n20300\n20300\n",
+        },
+    };
+    for (parity_only_cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        try expectProgram(c.src, c.expected);
+    }
+
+    const cases = [_]Case{
+        .{
+            .name = "foreign-then-open (read closure specializes)",
+            .src =
+            \\local g
+            \\local co = coroutine.wrap(function()
+            \\  local y = 0
+            \\  g = function() return y end
+            \\  coroutine.yield()
+            \\  return y
+            \\end)
+            \\co()
+            \\local function run(ext, n)
+            \\  local x = 0
+            \\  local function get() return x end
+            \\  local h = ext or get
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h()
+            \\  end
+            \\  return s
+            \\end
+            \\for k = 1, 8 do print(run(g, 10)) end
+            \\for k = 1, 5 do print(run(nil, 200)) end
+            ,
+            .expected = "0\n0\n0\n0\n0\n0\n0\n0\n20100\n20100\n20100\n20100\n20100\n",
+        },
+        .{
+            .name = "read-only snapshot callee_upvalue closed then open (same proto)",
+            .src =
+            \\local function run(g, n)
+            \\  local x = 0
+            \\  local function get() return x end
+            \\  local h = g or get
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h()
+            \\  end
+            \\  return s, get
+            \\end
+            \\local _, old = run(nil, 3)
+            \\for k = 1, 5 do print((run(old, 200))) end
+            \\for k = 1, 5 do print((run(nil, 200))) end
+            ,
+            .expected = "600\n600\n600\n600\n600\n20100\n20100\n20100\n20100\n20100\n",
+        },
+        .{
+            .name = "foreign-then-open (same proto)",
+            .src =
+            \\local function run(n, ext, y)
+            \\  local x = 0
+            \\  local function g() return x end
+            \\  local h = ext or g
+            \\  if y then coroutine.yield(g) end
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h()
+            \\  end
+            \\  return s, g
+            \\end
+            \\local co = coroutine.wrap(function() run(1, nil, true) end)
+            \\local old = co()
+            \\for k = 1, 5 do print((run(200, old))) end
+            \\for k = 1, 5 do print((run(200))) end
+            ,
+            .expected = "0\n0\n0\n0\n0\n20100\n20100\n20100\n20100\n20100\n",
+        },
+        .{
+            .name = "read-only snapshot callee_upvalue via callout fallback (mixed seeds)",
+            .src =
+            \\local ext_a = 1
+            \\local function run(g, n)
+            \\  local x = 0
+            \\  local function get() return x end
+            \\  local h = g or get
+            \\  local s = 0
+            \\  for i = 1, n do
+            \\    x = x + 1
+            \\    s = s + h() + ext_a
+            \\  end
+            \\  return s, get
+            \\end
+            \\local _, old = run(nil, 3)
+            \\for k = 1, 5 do print((run(old, 200))) end
+            \\for k = 1, 5 do print((run(nil, 200))) end
+            ,
+            .expected = "800\n800\n800\n800\n800\n20300\n20300\n20300\n20300\n20300\n",
+        },
+    };
+    const S = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .record_execute or mode == .record_execute_native) {
+                var run_traces: usize = 0;
+                var alias_hits: u64 = 0;
+                for (vm.trace.registry.cache.items) |t| {
+                    if (std.mem.eql(u8, t.code.anchor.proto.name, "run")) {
+                        run_traces += 1;
+                        for (t.code.inputs) |inp| {
+                            if (inp.kind == .upvalue_slot_alias) {
+                                alias_hits += t.hit_count;
+                                break;
+                            }
+                        }
+                    }
+                }
+                try testing.expect(run_traces >= 2);
+                try testing.expect(alias_hits >= 5);
+            }
+        }
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.name});
+        try util.expectProgramTuned(c.src, c.expected, .{ .inspect = &S.inspect });
+    }
+}
+
+test "open upvalue cross-thread (general-18516): foreign coroutine open upvalues do not trigger recUpvalSlotAlias assert or misread" {
+    // Regression for fuzz seed general-18516 (Fix 2a): a coroutine reading open
+    // upvalues living on main's stack must treat them as non-local rather than
+    // aliasing slots of the coroutine's own stack.
+    const src_18516 =
+        \\local _d1, _d2, _d3, _d4, _d5, _d6, _d7, _d8, _d9, _d10, _d11, _d12
+        \\local function pc(f, i, x) local _, v = pcall(f, i, x) return v end
+        \\local function f0() end
+        \\local m = { __lt = f0 }
+        \\local a, b = setmetatable({}, m), setmetatable({}, m)
+        \\local function f0G() return a < b end
+        \\local function f1(i, x) return x - x end
+        \\local function f2(i, x) f0G() return i - x end
+        \\local co = coroutine.wrap(function()
+        \\  local s, w = 0, 1.5
+        \\  for i = 1, 200 do
+        \\    w = pc(f2, i, s) % 1000
+        \\    s = (s + f1(i, s) * f1(i, w)) % 100003
+        \\  end
+        \\  return s
+        \\end)
+        \\print(co())
+    ;
+    try expectProgram(src_18516, "0\n");
+
+    // Two closures reaching different open upvalues on main's stack from a
+    // coroutine loop: a non-aborting value check so any stale `rel` read in
+    // ReleaseFast diverges visibly as well.
+    const src_multi =
+        \\local _d1, _d2, _d3, _d4, _d5, _d6, _d7, _d8, _d9, _d10, _d11, _d12
+        \\local a, b, c = 10, 20, 30
+        \\local function g1() return a + b end
+        \\local function g2() return b + c end
+        \\local function wrap(f) return f() end
+        \\local co = coroutine.wrap(function()
+        \\  local s = 0
+        \\  for i = 1, 200 do
+        \\    s = s + wrap(g1) + wrap(g2)
+        \\  end
+        \\  return s
+        \\end)
+        \\print(co())
+    ;
+    try expectProgram(src_multi, "16000\n");
+}
+
+test "open upvalue snapshot: native link transitions (sibling_handoff, loop_done_linked, call_head/ret_cont, framed)" {
+    // 1. sibling_handoff: anchor trace takes `(i % 2) == 0`, sibling trace takes `else -> x = x + 1; h()`.
+    // Entering `run(200, nil)` takes `sibling_handoff` at the branch; if the sibling's
+    // `.callee_upvalue` seed reads before `x = x + 1` without declining, `h()` sees stale `x`.
+    try expectProgram(
+        \\local function run(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    if (i % 2) == 0 then
+        \\      s = s + i
+        \\    else
+        \\      x = x + 1
+        \\      s = s + h()
+        \\    end
+        \\  end
+        \\  return s, get
+        \\end
+        \\local _, old = run(6)
+        \\for k = 1, 5 do print((run(200, old))) end
+        \\for k = 1, 5 do print((run(200))) end
+    ,
+        "10400\n10400\n10400\n10400\n10400\n15150\n15150\n15150\n15150\n15150\n",
+    );
+
+    // 2. loop_done_linked continuation entering open-on-running-stack callee
+    try expectProgram(
+        \\local function run(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local total = 0
+        \\  for outer = 1, n do
+        \\    local sub = 0
+        \\    for inner = 1, 20 do
+        \\      sub = sub + inner
+        \\    end
+        \\    x = x + 1
+        \\    total = total + sub + h()
+        \\  end
+        \\  return total, get
+        \\end
+        \\local _, old = run(2)
+        \\for k = 1, 5 do print((run(60, old))) end
+        \\for k = 1, 5 do print((run(60))) end
+    ,
+        "12720\n12720\n12720\n12720\n12720\n14430\n14430\n14430\n14430\n14430\n",
+    );
+
+    // 3. call_head / ret_cont recursive helper switching from closed same-proto to open
+    try expectProgram(
+        \\local function step(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local function rec(d, fn)
+        \\    if d <= 0 then
+        \\      x = x + 1
+        \\      return fn()
+        \\    end
+        \\    return rec(d - 1, fn) + fn()
+        \\  end
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    s = s + rec(3, h)
+        \\  end
+        \\  return s, get
+        \\end
+        \\local _, old = step(2)
+        \\for k = 1, 5 do print((step(90, old))) end
+        \\for k = 1, 5 do print((step(90))) end
+    ,
+        "720\n720\n720\n720\n720\n16380\n16380\n16380\n16380\n16380\n",
+    );
+
+    // 4. framed (`pcall`) entry recording closed snapshot then seeing open cell
+    try expectProgram(
+        \\local function run(n, ext)
+        \\  local x = 0
+        \\  local function get() return x end
+        \\  local h = ext or get
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    x = x + 1
+        \\    local ok, v = pcall(h)
+        \\    if ok then s = s + v end
+        \\  end
+        \\  return s, get
+        \\end
+        \\local _, old = run(3)
+        \\for k = 1, 5 do print((run(200, old))) end
+        \\for k = 1, 5 do print((run(200))) end
+    ,
+        "600\n600\n600\n600\n600\n20100\n20100\n20100\n20100\n20100\n",
+    );
+}
+
+test "open upvalue decline: alternating closed, open, and foreign closures bounds traces and reports SEED_MISMATCH_DECLINE" {
+    // All three closures (closed, live open on the running frame, and foreign
+    // open on a yielded coroutine) share ONE proto (`g` inside `run`) so
+    // `guard_func` cannot separate them. Starting with `g_closed` records a
+    // snapshot `.callee_upvalue` trace first; alternating in live `g` must
+    // decline via `seed_mismatch_decline` rather than misreading stale state.
+    const src =
+        \\local function run(mode, n, h_ext)
+        \\  local x = mode == 2 and 10 or (mode == 0 and 5 or 1)
+        \\  local function g() return x end
+        \\  if mode == 2 then
+        \\    coroutine.yield(g)
+        \\    return x
+        \\  end
+        \\  if mode == 0 then
+        \\    return g
+        \\  end
+        \\  local h = h_ext or g
+        \\  local s = 0
+        \\  for i = 1, n do
+        \\    x = x + 1
+        \\    s = s + h()
+        \\  end
+        \\  return s
+        \\end
+        \\local co = coroutine.wrap(function() return run(2, 0, nil) end)
+        \\local g_foreign = co()
+        \\local g_closed = run(0, 0, nil)
+        \\local acc = 0
+        \\for outer = 0, 239 do
+        \\  local m = outer % 3
+        \\  local r = (m == 0 and run(1, 80, g_closed))
+        \\         or (m == 1 and run(1, 80, nil))
+        \\         or run(1, 80, g_foreign)
+        \\  acc = (acc * 3 + r) % 1000000007
+        \\end
+        \\print(acc)
+    ;
+    var ref_buf: [256]u8 = undefined;
+    var ref_sink = io.Writer.fixed(&ref_buf);
+    try util.runCapturedTuned(testing.allocator, src, &ref_sink, false, .off, .{});
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .record_execute or mode == .record_execute_native) {
+                try testing.expect(vm.trace.seed_mismatch_declines > 0);
+                try testing.expectEqual(@as(u64, 0), vm.trace.seed_capacity_declines);
+                var max_per_anchor: usize = 0;
+                for (vm.trace.registry.cache.items) |t| {
+                    const n = vm.trace.countTracesAt(t.code.anchor);
+                    if (n > max_per_anchor) max_per_anchor = n;
+                }
+                try testing.expect(max_per_anchor > 0);
+                try testing.expect(max_per_anchor <= vm.trace.config.max_traces_per_anchor);
+            }
+        }
+    };
+    try util.expectProgramTuned(src, ref_sink.buffered(), .{ .inspect = &S.inspect });
+}
+
+test "AbiEvict: linked_loop_done sunk stores keep ABI shadow when exit snapshots are absent" {
+    // 1. Minimal SnapshotLimit shape (general-22426-min): refused=no_snapshot
+    // still compiles a native linked_loop_done stub whose sunk hstore writes
+    // into an ABI-evicted address register; missing exit_read clobbers ExitResult
+    // and double-counts `cnt` on tier-0 replay.
+    const min_src =
+        \\local rec = { x = 1, y = 2.5, n = 0, c = 0 }
+        \\local cnt = 0
+        \\local f0m = {}
+        \\f0m.__index = function(o, i)
+        \\  local a = o.v
+        \\  return a * 2
+        \\end
+        \\f0m.__lt = function(o, y)
+        \\  rec.c = rec.c + 1
+        \\  local i = rec.n
+        \\  return i < 75
+        \\end
+        \\f0m.__close = function(o)
+        \\end
+        \\local f0, f0b = setmetatable({ v = 3 }, f0m), setmetatable({ v = 1.5 }, f0m)
+        \\local f0d = { f0 }
+        \\do
+        \\  local s = 0
+        \\  for r = 1, 200 do
+        \\    for i = 1, 10 do s = s + f0d[1][i] % 1000 end
+        \\    for i = 1, 10 do
+        \\      if i < 1500 then
+        \\        if i < 150 then end
+        \\        for j = 1, 2 do
+        \\          do local c <close> = f0 local d <close> = f0b end
+        \\          if f0 < f0b then cnt = cnt + 1 end
+        \\        end
+        \\      end
+        \\    end
+        \\  end
+        \\end
+        \\print(rec.x, rec.y, rec.c, cnt)
+    ;
+    const S = struct {
+        var max_records: u32 = 0;
+        var max_slots: u32 = 0;
+        fn setupRecords(vm: *Vm) anyerror!void {
+            vm.trace.config.snapshot_budget.max_records = max_records;
+        }
+        fn setupBoth(vm: *Vm) anyerror!void {
+            vm.trace.config.snapshot_budget.max_records = max_records;
+            vm.trace.config.snapshot_budget.max_slots = max_slots;
+        }
+    };
+    for (1..13) |cap| {
+        S.max_records = @intCast(cap);
+        try util.expectProgramTuned(min_src, "1\t2.5\t4000\t4000\n", .{ .setup = &S.setupRecords });
+    }
+
+    // 2. Live sunk hstore values evicted to ABI regs + `mod` evicting rdx:
+    // without shadowing, emitAbiRestore clobbers rdx/rdi/rsi before emitLinkedLoopDoneSnapshot,
+    // writing garbage (pointers/NativeResult fields) into table cells.
+    const multi_hstore_src =
+        \\local rec = { c = 0, n = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0, f11 = 0, f12 = 0 }
+        \\local function run(rec)
+        \\  local cnt = 0
+        \\  for r = 1, 200 do
+        \\    if r < 1000 then
+        \\      for j = 1, 3 do
+        \\        if j < 100 then end
+        \\        local rem = (rec.n + j) % 3
+        \\        if rem < 10 and rec.n < 75 then cnt = cnt + 1 end
+        \\        local c0 = rec.c + 1 + (rem - rem)
+        \\        local v1 = c0 + 1
+        \\        local v2 = c0 + 2
+        \\        local v3 = c0 + 3
+        \\        local v4 = c0 + 4
+        \\        local v5 = c0 + 5
+        \\        local v6 = c0 + 6
+        \\        local v7 = c0 + 7
+        \\        local v8 = c0 + 8
+        \\        local v9 = c0 + 9
+        \\        local v10 = c0 + 10
+        \\        local v11 = c0 + 11
+        \\        local v12 = c0 + 12
+        \\        rec.c = v1
+        \\        rec.f1 = v1
+        \\        rec.f2 = v2
+        \\        rec.f3 = v3
+        \\        rec.f4 = v4
+        \\        rec.f5 = v5
+        \\        rec.f6 = v6
+        \\        rec.f7 = v7
+        \\        rec.f8 = v8
+        \\        rec.f9 = v9
+        \\        rec.f10 = v10
+        \\        rec.f11 = v11
+        \\        rec.f12 = v12
+        \\      end
+        \\    end
+        \\  end
+        \\  return rec.c, rec.f1, rec.f2, rec.f3, rec.f4, rec.f5, rec.f6, rec.f7, rec.f8, rec.f9, rec.f10, rec.f11, rec.f12, cnt
+        \\end
+        \\print(run(rec))
+    ;
+    const expected_multi = "1200\t1200\t1201\t1202\t1203\t1204\t1205\t1206\t1207\t1208\t1209\t1210\t1211\t600\n";
+    S.max_slots = 32;
+    for (1..9) |cap| {
+        S.max_records = @intCast(cap);
+        try util.expectProgramTuned(multi_hstore_src, expected_multi, .{ .setup = &S.setupBoth });
+    }
+
+    // 3. Default snapshot limits (max_records=2000, max_slots=65536): enough
+    // hoisted guards before the `for j = 1, 3` exhaust the default slot budget
+    // so only hoisted snapshots emit (`exit_snapshots` compacts to empty).
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll(
+        \\local rec = { c = 0, n = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0, f11 = 0, f12 = 0 }
+        \\local cfg = setmetatable({}, { __add = function(t, n) return 10 end })
+        \\local function run(cfg, rec)
+        \\  local cnt = 0
+        \\  for r = 1, 200 do
+        \\    if r < 1000 then
+        \\      for j = 1, 3 do
+        \\        local x0 = cfg + 1
+        \\
+    );
+    for (1..226) |k| {
+        try w.print("        local x{d} = x{d} + 1\n", .{ k, k - 1 });
+    }
+    try w.writeAll("        local y = x0\n");
+    for (0..290) |_| {
+        try w.writeAll("        y = y + 1\n");
+    }
+    try w.writeAll("        if j < 0 then\n          cnt = cnt + y\n");
+    for (0..226) |k| {
+        if (k % 30 == 0) try w.writeAll("          cnt = cnt");
+        try w.print(" + x{d}", .{k});
+        if (k % 30 == 29 or k == 225) try w.writeAll("\n");
+    }
+    try w.writeAll(
+        \\        end
+        \\        local rem = (rec.n + j) % 3
+        \\        if rem < 10 and rec.n < 75 then cnt = cnt + 1 end
+        \\        local c0 = rec.c + 1 + (rem - rem)
+        \\        local v1 = c0 + 1
+        \\        local v2 = c0 + 2
+        \\        local v3 = c0 + 3
+        \\        local v4 = c0 + 4
+        \\        local v5 = c0 + 5
+        \\        local v6 = c0 + 6
+        \\        local v7 = c0 + 7
+        \\        local v8 = c0 + 8
+        \\        local v9 = c0 + 9
+        \\        local v10 = c0 + 10
+        \\        local v11 = c0 + 11
+        \\        local v12 = c0 + 12
+        \\        rec.c = v1
+        \\        rec.f1 = v1
+        \\        rec.f2 = v2
+        \\        rec.f3 = v3
+        \\        rec.f4 = v4
+        \\        rec.f5 = v5
+        \\        rec.f6 = v6
+        \\        rec.f7 = v7
+        \\        rec.f8 = v8
+        \\        rec.f9 = v9
+        \\        rec.f10 = v10
+        \\        rec.f11 = v11
+        \\        rec.f12 = v12
+        \\      end
+        \\    end
+        \\  end
+        \\  return rec.c, rec.f1, rec.f2, rec.f3, rec.f4, rec.f5, rec.f6, rec.f7, rec.f8, rec.f9, rec.f10, rec.f11, rec.f12, cnt
+        \\end
+        \\print(run(cfg, rec))
+        \\
+    );
+    try w.writeByte(0);
+    const written = aw.written();
+    const default_src: [:0]const u8 = written[0 .. written.len - 1 :0];
+    try util.expectProgramTuned(default_src, expected_multi, .{});
+}
+
+test "row_view: whole-row grid reads never leak raw row_view in tier-1a or tier-1b" {
+    // 1. Exact f1.lua repro: pool of 400 inflated grids so each iteration visits
+    // an un-deflated `.grid` table even past hotloop.
+    try expectProgram(
+        \\local gs = {}
+        \\for i = 1, 400 do
+        \\  gs[i] = { { 1, 2, 3 }, { 4, i, 6 }, { 7, 8, 9 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local last
+        \\for i = 1, 400 do
+        \\  local g = gs[i]
+        \\  last = g[2]
+        \\end
+        \\local r = gs[400][2]
+        \\last[2] = 77
+        \\print(r[2], last[2])
+        \\r[2] = 5
+        \\print(last[2], gs[400][2][2])
+    , "77\t77\n5\t5\n");
+
+    // 2. `.precise` loop body (`inline_effects == true`): before the fix, this
+    // leaked a raw `row_view` even under `--trace --jit-native` because native
+    // bailed and tier-1a executed the UB-tainted trace.
+    try expectProgram(
+        \\local gs = {}
+        \\for i = 1, 400 do
+        \\  gs[i] = { { 1, 2, 3 }, { 4, i, 6 }, { 7, 8, 9 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local last, sink = nil, {}
+        \\for i = 1, 400 do
+        \\  local g = gs[i]
+        \\  local tmp = { i }
+        \\  sink[1] = tmp
+        \\  last = g[2]
+        \\end
+        \\local r = gs[400][2]
+        \\last[2] = 77
+        \\print(r[2], last[2])
+        \\r[2] = 5
+        \\print(last[2], gs[400][2][2])
+    , "77\t77\n5\t5\n");
+
+    // 3. Writes through both handles, #, ==, and setmetatable on both row and parent.
+    try expectProgram(
+        \\local gs = {}
+        \\for i = 1, 200 do
+        \\  gs[i] = { { 1, 2, 3 }, { 4, i, 6 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local rows = {}
+        \\for i = 1, 200 do
+        \\  local g = gs[i]
+        \\  rows[i] = g[2]
+        \\end
+        \\local rsum, gsum, eq = 0, 0, 0
+        \\for i = 1, 200 do
+        \\  local g = gs[i]
+        \\  local row = rows[i]
+        \\  if row == g[2] then eq = eq + 1 end
+        \\  rsum = rsum + #row
+        \\  gsum = gsum + #g
+        \\  row[2] = row[2] + 10
+        \\  g[2][3] = g[2][3] + i
+        \\end
+        \\local mt_row = { __index = function(_, k) return k * 100 end }
+        \\local mt_outer = { __index = function(_, k) return k * 1000 end }
+        \\setmetatable(rows[190], mt_row)
+        \\setmetatable(gs[190], mt_outer)
+        \\local a = gs[190]
+        \\print(rows[190] == a[2], #rows[190], #a, eq, rsum, gsum, a[2][2], a[2][3], a[2][9], a[9])
+    , "true\t3\t2\t200\t600\t400\t200\t196\t900\t9000\n");
+
+    // 4. Mixed plain + grid tables on absent reads, hash reads, rawget, present reads,
+    // and `{ __index = grid }` fused `get_index2` hops (`observedIndex`).
+    try expectProgram(
+        \\local function probe(t, k, rk)
+        \\  local miss_i = t[9]
+        \\  local miss_s = t.missing
+        \\  local miss_r = rawget(t, rk)
+        \\  local x = t[k]
+        \\  return (x[2] or 0) + (miss_i or 1) + (miss_s or 2) + (miss_r and miss_r[2] or 3)
+        \\end
+        \\local plain = { { 1, 10, 3 }, { 4, 20, 6 } }
+        \\local gs = {}
+        \\for i = 1, 100 do
+        \\  gs[i] = { { 1, 10, 3 }, { 4, 30, 6 } }
+        \\  gs[i][1][2] = i
+        \\end
+        \\local acc = 0
+        \\for i = 1, 200 do
+        \\  local t = (i <= 100) and plain or gs[i - 100]
+        \\  acc = acc + probe(t, 2, 10)
+        \\  acc = acc + (t[2][2] == 20 and 0 or 1)
+        \\end
+        \\local proxies = {}
+        \\for i = 1, 120 do
+        \\  local g = { { 1, 2, 3 }, { 4, i, 6 } }
+        \\  g[1][2] = i
+        \\  proxies[i] = setmetatable({}, { __index = g })
+        \\end
+        \\local ps = 0
+        \\for i = 1, 120 do
+        \\  ps = ps + proxies[i][2][2]
+        \\end
+        \\print(acc, #gs[100], gs[100][2][2], ps)
+    , "6300\t2\t30\t7260\n");
+}
+
+test "row_view: irinterp guard_lane and aload reject GRID_LANE instead of exposing row_view" {
+    const gpa = testing.allocator;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+
+    const outer = try heap.newTable();
+    for (0..2) |ri| {
+        const row = try heap.newTable();
+        try row.set(gpa, Value.int(1), Value.int(@intCast(ri + 10)));
+        try row.set(gpa, Value.int(2), Value.int(@intCast(ri + 20)));
+        try outer.set(gpa, Value.int(@intCast(ri + 1)), Value.heap(&row.header));
+    }
+    try testing.expect(heap.inflateToGrid(outer));
+    try testing.expect(outer.array.isGrid());
+
+    const TraceCode = @import("trace_code.zig").TraceCode;
+    const grid_lane = trace_ir.GRID_LANE;
+
+    // 0. Default guard_table (aux = 0) must reject a `.grid` table so ops
+    // whose tier-0 counterpart calls deflateGrid cannot skip deflation.
+    var gt_consts = [_]Value{};
+    var gt_instrs = [_]trace_ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0, .ty = .heap },
+        .{ .op = .guard_table, .a = 0 },
+        .{ .op = .loop },
+    };
+    const t_gt = TraceCode{
+        .anchor = undefined,
+        .instrs = &gt_instrs,
+        .consts = &gt_consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+    };
+    var regs_gt = [_]Value{Value.heap(&outer.header)};
+    var vals_gt: [gt_instrs.len]Value = undefined;
+    const r_gt = irinterp.executeValuesCtx(.{ .heap = &heap }, &t_gt, &regs_gt, &vals_gt);
+    try testing.expectEqual(@as(usize, 0), r_gt.completed);
+    try testing.expectEqual(@as(u32, 1), r_gt.exit_instr);
+
+    // 1. guard_lane(GRID_LANE) must fail-closed with a guard exit even when
+    // guard_table carries GUARD_TABLE_ALLOW_GRID.
+    var gl_consts = [_]Value{};
+    var gl_instrs = [_]trace_ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0, .ty = .heap },
+        .{ .op = .guard_table, .a = 0, .aux = trace_ir.GUARD_TABLE_ALLOW_GRID },
+        .{ .op = .guard_lane, .a = 0, .aux = grid_lane },
+        .{ .op = .loop },
+    };
+    const t_gl = TraceCode{
+        .anchor = undefined,
+        .instrs = &gl_instrs,
+        .consts = &gl_consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+    };
+    var regs_gl = [_]Value{Value.heap(&outer.header)};
+    var vals_gl: [gl_instrs.len]Value = undefined;
+    const r_gl = irinterp.executeValuesCtx(.{ .heap = &heap }, &t_gl, &regs_gl, &vals_gl);
+    try testing.expectEqual(@as(usize, 0), r_gl.completed);
+    try testing.expectEqual(@as(u32, 2), r_gl.exit_instr);
+
+    // 2. aload(GRID_LANE) must fail-closed with a guard exit instead of returning row_view.
+    var al_consts = [_]Value{Value.int(1)};
+    var al_instrs = [_]trace_ir.IrInstr{
+        .{ .op = .slot_load, .aux = 0, .ty = .heap },
+        .{ .op = .konst, .aux = 0, .ty = .int },
+        .{ .op = .aref, .a = 0, .b = 1, .aux = grid_lane },
+        .{ .op = .aload, .a = 2, .aux = grid_lane, .ty = .heap },
+        .{ .op = .loop },
+    };
+    const t_al = TraceCode{
+        .anchor = undefined,
+        .instrs = &al_instrs,
+        .consts = &al_consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+    };
+    var regs_al = [_]Value{Value.heap(&outer.header)};
+    var vals_al: [al_instrs.len]Value = undefined;
+    const r_al = irinterp.executeValuesCtx(.{ .heap = &heap }, &t_al, &regs_al, &vals_al);
+    try testing.expectEqual(@as(usize, 0), r_al.completed);
+    try testing.expectEqual(@as(u32, 3), r_al.exit_instr);
+}
+
+fn expectModesMatchTier0(source: [:0]const u8) !void {
+    var base_buf: [256]u8 = undefined;
+    var base_sink = io.Writer.fixed(&base_buf);
+    try util.runCapturedTuned(testing.allocator, source, &base_sink, false, .off, .{});
+    const expected = base_sink.buffered();
+    try testing.expect(expected.len > 0);
+    try expectProgram(source, expected);
+}
+
+test "grid_deflate: absent reads, rawget, ipairs EOF, and pure grid ops match tier-0 object ids" {
+    // 1. Exact absent-get-skips-grid-deflate repro: plain[1..80] then grid[81],
+    // absent string field read must side-exit and deflate g so tostring({}) id matches tier 0.
+    try expectModesMatchTier0(
+        \\local g = {}
+        \\for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\for i = 1, 4 do for j = 1, 4 do g[i][j] = i * j end end
+        \\local plain, xs = {}, {}
+        \\for i = 1, 80 do xs[i] = plain end
+        \\xs[81] = g
+        \\local n = 0
+        \\for i = 1, 81 do
+        \\  if xs[i].missing == nil then n = n + 1 end
+        \\end
+        \\print(n, tostring({}))
+    );
+
+    // 2. Absent numeric read (indexResolve) and rawget absent string/numeric reads.
+    try expectModesMatchTier0(
+        \\local function make_grid()
+        \\  local g = {}
+        \\  for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\  for i = 1, 4 do for j = 1, 4 do g[i][j] = i + j end end
+        \\  return g
+        \\end
+        \\local plain = {}
+        \\local xs1, xs2, xs3 = {}, {}, {}
+        \\for i = 1, 80 do
+        \\  xs1[i] = plain
+        \\  xs2[i] = plain
+        \\  xs3[i] = plain
+        \\end
+        \\xs1[81] = make_grid()
+        \\xs2[81] = make_grid()
+        \\xs3[81] = make_grid()
+        \\local n1, n2, n3 = 0, 0, 0
+        \\for i = 1, 81 do
+        \\  if xs1[i][9] == nil then n1 = n1 + 1 end
+        \\end
+        \\for i = 1, 81 do
+        \\  if rawget(xs2[i], "missing") == nil then n2 = n2 + 1 end
+        \\end
+        \\for i = 1, 81 do
+        \\  if rawget(xs3[i], 9) == nil then n3 = n3 + 1 end
+        \\end
+        \\print(n1, n2, n3, tostring({}))
+    );
+
+    // 3. Direct ipairs_iter EOF on mixed empty plain tables + grid: nInextN
+    // calls iterableArg which deflates the grid; trace EOF must side-exit.
+    try expectModesMatchTier0(
+        \\local g = {}
+        \\for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\for i = 1, 4 do for j = 1, 4 do g[i][j] = i * j end end
+        \\local plain, xs = {}, {}
+        \\for i = 1, 80 do xs[i] = plain end
+        \\xs[81] = g
+        \\local it = ipairs(plain)
+        \\local n = 0
+        \\for i = 1, 81 do
+        \\  if it(xs[i], 9) == nil then n = n + 1 end
+        \\end
+        \\print(n, tostring({}))
+    );
+
+    // 4. Grid-preserving pure ops (#, rawlen, type, getmetatable, rawequal, ==,
+    // loading/storing a grid reference, fused g[i][j]) must NOT deflate the grid
+    // and must keep identical object ids across all modes.
+    try expectModesMatchTier0(
+        \\local g = {}
+        \\for i = 1, 4 do g[i] = { 1, 2, 3, 4 } end
+        \\for i = 1, 4 do for j = 1, 4 do g[i][j] = i * j end end
+        \\local xs = {}
+        \\for i = 1, 100 do xs[i] = g end
+        \\local s = 0
+        \\for i = 1, 100 do
+        \\  local t = xs[i]
+        \\  s = s + #t + rawlen(t) + t[2][3]
+        \\  if type(t) == "table" and getmetatable(t) == nil and rawequal(t, g) and t == g then
+        \\    s = s + 1
+        \\  end
+        \\end
+        \\print(s, tostring({}))
+    );
+}
+
+test "JIT: string.encode in loop-carried string slot does not confuse Table as String" {
+    try util.expectProgram(
+        \\local function g(x)
+        \\  local s, acc = x, 0
+        \\  for i = 1, 2 do
+        \\    acc = acc + #s
+        \\    s = string.encode("abcdefgh")
+        \\  end
+        \\  return acc
+        \\end
+        \\local tot = 0
+        \\for k = 1, 200 do tot = tot + g("hi") end
+        \\print(tot)
+    , "2000\n");
+
+    try util.expectProgram(
+        \\local function roundtrip(x)
+        \\  local cur, acc = x, 0
+        \\  for i = 1, 4 do
+        \\    acc = acc + #cur
+        \\    if type(cur) == "string" then
+        \\      cur = string.encode(cur)
+        \\    else
+        \\      cur = string.decode(cur)
+        \\    end
+        \\  end
+        \\  return acc
+        \\end
+        \\local tot = 0
+        \\for k = 1, 150 do tot = tot + roundtrip("hello") end
+        \\print(tot)
+    , "3000\n");
+}
+
+test "JIT: loop-carried callee closures read upvalues per iteration (callee_upvalue, upvalue_slot_alias, upvalue_cell)" {
+    // 1. Carried callee with read-only closed upvalue (.callee_upvalue):
+    // must match tier 0 on both tiers AND stay traced via uvload.
+    const carried_ro_src =
+        \\local function make_adder(k)
+        \\  return function(x) return x + k end
+        \\end
+        \\local f, g = make_adder(1), make_adder(100)
+        \\local s = 0
+        \\for i = 1, 100 do
+        \\  s = s + f(i)
+        \\  f, g = g, f
+        \\end
+        \\print(s)
+    ;
+    try util.expectProgram(carried_ro_src, "10100\n");
+    {
+        const gpa = testing.allocator;
+        const parser = @import("parser.zig");
+        const diag = @import("diag.zig");
+        var diags = diag.Diagnostics.init(gpa);
+        defer diags.deinit();
+        var tree = try parser.parse(gpa, carried_ro_src, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try compiler.compile(gpa, vm.heap, carried_ro_src, tree.root, &diags);
+        defer chunk.deinit();
+        try testing.expect(!diags.hasErrors());
+        _ = try vm.run(chunk.proto);
+        try testing.expectEqualStrings("10100\n", sink.buffered());
+        try testing.expect(vm.trace.carried_callee_memo.count() >= 1);
+        var saw_uvload = false;
+        for (vm.trace.registry.cache.items) |t| {
+            for (t.code.instrs) |ins| {
+                if (ins.op == .uvload) saw_uvload = true;
+            }
+        }
+        try testing.expect(saw_uvload);
+    }
+
+    // 2. Carried callee with open upvalue aliasing anchor vs outer activation (.upvalue_slot_alias).
+    try util.expectProgram(
+        \\local function run(other)
+        \\  local a = 10
+        \\  local function read() return a end
+        \\  if other == nil then return run(read) end
+        \\  local f, g = read, other
+        \\  local s = 0
+        \\  for i = 1, 100 do
+        \\    s = s + f()
+        \\    a = i
+        \\    f, g = g, f
+        \\  end
+        \\  return s
+        \\end
+        \\print(run(nil))
+    , "2960\n");
+
+    // 2b. Two carried closures BOTH aliasing the same anchor slot stay traced via guard_uvslot.
+    const both_alias_src =
+        \\local a = 1
+        \\local function r1() return a + 1 end
+        \\local function r2() return a + 1 end
+        \\local f, g = r1, r2
+        \\local s = 0
+        \\for i = 1, 120 do
+        \\  a = i
+        \\  s = s + f()
+        \\  f, g = g, f
+        \\end
+        \\print(s)
+    ;
+    try util.expectProgram(both_alias_src, "7380\n");
+
+    // 3. Carried callee mutating a closed upvalue cell (.upvalue_cell).
+    try util.expectProgram(
+        \\local function make_ctr()
+        \\  local c = 0
+        \\  return function() c = c + 1; return c end
+        \\end
+        \\local f, g = make_ctr(), make_ctr()
+        \\for i = 1, 250 do
+        \\  f()
+        \\  f, g = g, f
+        \\end
+        \\print(f(), g())
+    , "126\t126\n");
+
+    // 4. Transitive nested closure chain (carried f -> upvalue inner -> upvalue k).
+    try util.expectProgram(
+        \\local function make_nested(k)
+        \\  local function inner(x) return x + k end
+        \\  return function(x) return inner(x) end
+        \\end
+        \\local f, g = make_nested(3), make_nested(50)
+        \\local s = 0
+        \\for i = 1, 120 do
+        \\  s = s + f(i)
+        \\  f, g = g, f
+        \\end
+        \\print(s)
+    , "10440\n");
+
+    // 5. Callback reassigned via inlined return, plus an invariant sibling callee
+    // in the same loop (invariant keeps its entry seed; carried routes via uvload).
+    try util.expectProgram(
+        \\local function make_inv(k) return function() return k end end
+        \\local function make_step(k)
+        \\  local nxt
+        \\  local function fn(x) return x + k, nxt end
+        \\  return fn, function(p) nxt = p end
+        \\end
+        \\local inv = make_inv(5)
+        \\local fa, set_a = make_step(1)
+        \\local fb, set_b = make_step(20)
+        \\set_a(fb)
+        \\set_b(fa)
+        \\local s = 0
+        \\for i = 1, 120 do
+        \\  local v
+        \\  v, fa = fa(i)
+        \\  s = s + v + inv()
+        \\end
+        \\print(s)
+    , "9120\n");
+}
+
+test "JIT: tset_run matches tier-0 array lanes, frozen bit, grid inflation, and keyframe bytes across all constructor shapes" {
+    const ktu = @import("keyframeser_testutil.zig");
+    const gpa = testing.allocator;
+
+    const cases = [_][:0]const u8{
+        // 1. Deopt between new_table and set_list (former TnewHint grid-inflation divergence):
+        //    on the failing iteration tier 0 finishes set_list on a fresh cap==0 table.
+        \\local flag = {}
+        \\for i = 1, 100 do flag[i] = 1 end
+        \\flag[80] = 1.5
+        \\local function make(n)
+        \\  local out = {}
+        \\  for i = 1, n do
+        \\    local a = flag[i]
+        \\    out[i] = { a, 2 }
+        \\  end
+        \\  return out
+        \\end
+        \\local m = make(100)
+        \\m[1][1] = 9
+        \\print(m[1][1], m[80][2], tostring({}))
+        ,
+        // 2. Varying integer widths inside one traced loop (u8, i8, i16, i32, i64):
+        //    each table's lane and frozen bit must depend only on its own runtime values.
+        \\local vals = { 1, 200, -5, 1000, 100000, 5000000000 }
+        \\res = {}
+        \\for i = 1, 180 do
+        \\  local v = vals[(i % 6) + 1]
+        \\  res[i] = { v, v + 1, v + 2 }
+        \\end
+        \\print(res[1][1], res[6][3], tostring({}))
+        ,
+        // 3. Mixed types, nil holes, float widening, closures/natives:
+        //    {1, "a"} starts narrow (frozen=true, lane=.value), {"a", 1} starts .value (frozen=false).
+        \\local function f1() return 1 end
+        \\local vals = { 1, "a", 1.5, f1, math.abs, nil }
+        \\res = {}
+        \\for i = 1, 150 do
+        \\  local a = vals[(i % 6) + 1]
+        \\  local b = vals[((i + 2) % 6) + 1]
+        \\  res[i] = { a, b, i }
+        \\end
+        \\print(#res, res[1][3], tostring({}))
+        ,
+        // 4. Full 64-element set_list batch (gc.stage_max == bytecode.set_list_batch):
+        \\res = {}
+        \\for i = 1, 80 do
+        \\  res[i] = {
+        \\    i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        \\    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        \\    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+        \\    49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+        \\  }
+        \\end
+        \\print(#res[80], res[80][1], res[80][64], tostring({}))
+        ,
+    };
+
+    const runOne = struct {
+        fn call(alloc: std.mem.Allocator, src: [:0]const u8, mode: TraceMode) !struct { out: []u8, snap: []u8, entries: u64 } {
+            const parser = @import("parser.zig");
+            const diag = @import("diag.zig");
+            const keyframeser = @import("keyframeser.zig");
+            var diags = diag.Diagnostics.init(alloc);
+            defer diags.deinit();
+            var tree = try parser.parse(alloc, src, &diags);
+            defer tree.deinit();
+            var vm = try Vm.init(alloc);
+            defer vm.deinit();
+            var buf: [4096]u8 = undefined;
+            var sink = io.Writer.fixed(&buf);
+            vm.out = &sink;
+            configTraceMode(&vm, mode);
+            vm.trace.config.hotloop = 8;
+            vm.trace.config.hotguard = 2;
+            var chunk = try compiler.compile(alloc, vm.heap, src, tree.root, &diags);
+            defer chunk.deinit();
+            try testing.expect(!diags.hasErrors());
+            _ = try vm.run(chunk.proto);
+            return .{
+                .out = try alloc.dupe(u8, sink.buffered()),
+                .snap = try keyframeser.encodeSnapshot(alloc, &vm),
+                .entries = vm.trace.entries,
+            };
+        }
+    }.call;
+
+    const modes = [_]TraceMode{ .record_execute, .record_execute_noopt, .record_execute_native };
+    for (cases) |src| {
+        const ref = try runOne(gpa, src, .off);
+        defer gpa.free(ref.out);
+        defer gpa.free(ref.snap);
+        for (modes) |mode| {
+            const got = try runOne(gpa, src, mode);
+            defer gpa.free(got.out);
+            defer gpa.free(got.snap);
+            try testing.expectEqualStrings(ref.out, got.out);
+            try testing.expect(got.entries > 0);
+            try ktu.expectSameStateAcrossTiers(ref.snap, got.snap);
+        }
+    }
+}
+
+test "JIT: fresh-table alias freeze and setmetatable preserve guards and match tier 0 (including keyframes)" {
+    const ktu = @import("keyframeser_testutil.zig");
+    const gpa = testing.allocator;
+
+    const cases = [_][:0]const u8{
+        // 1. tnew escaped into bucket, frozen via alias, then t[1] = 99 (pcall outside loop):
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok, err = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = { i }
+        \\    b[2] = t
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    t[1] = 99
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 2. tnew escaped into bucket, setmetatable(__newindex) via alias, then t[1] = 99:
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local hits = 0
+        \\local mt = { __newindex = function(t, key, v) hits = hits + 1 rawset(t, key, v + 10) end }
+        \\local sum = 0
+        \\for i = 1, 200 do
+        \\  local t = {}
+        \\  b[2] = t
+        \\  local u = b[k[i]]
+        \\  setmetatable(u, mt)
+        \\  t[1] = 99
+        \\  sum = sum + (t[1] or 0)
+        \\  b[1] = {}
+        \\end
+        \\print(hits, sum, tostring({}))
+        ,
+        // 3. tclone escaped into bucket, frozen via alias, then rawset(t, 1, 99):
+        \\local src = { 10, 20 }
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = table.clone(src)
+        \\    b[2] = t
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    rawset(t, 1, 99)
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 4. tclone escaped into bucket, setmetatable(__newindex) via alias, then t.x = 7:
+        \\local src = { 10, 20 }
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local hits, sum = 0, 0
+        \\local mt = { __newindex = function(t, key, v) hits = hits + 1 rawset(t, key, v + 5) end }
+        \\for i = 1, 200 do
+        \\  local t = table.clone(src)
+        \\  b[2] = t
+        \\  local u = b[k[i]]
+        \\  setmetatable(u, mt)
+        \\  t.x = 7
+        \\  sum = sum + t.x
+        \\  b[1] = {}
+        \\end
+        \\print(hits, sum, tostring({}))
+        ,
+        // 5. sencode escaped into bucket, frozen via alias, then t[1] = 99:
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = string.encode("abc")
+        \\    b[2] = t
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    t[1] = 99
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 6. tnew escaped via nested constructor ({ {}, t } -> sfmt_arg + tset_run) and frozen via alias:
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    local t = { i }
+        \\    local pair = { {}, t }
+        \\    local u = pair[k[i]]
+        \\    table.freeze(u)
+        \\    t[1] = 99
+        \\    last = i
+        \\  end
+        \\end)
+        \\print(ok, last, tostring({}))
+        ,
+        // 7. Back-edge carried table frozen via alias on a late iteration:
+        \\local prev = { 1 }
+        \\local b = { {} }
+        \\local k = {}
+        \\for i = 1, 200 do k[i] = 1 end
+        \\k[120] = 2
+        \\local last = 0
+        \\local ok = pcall(function()
+        \\  for i = 1, 200 do
+        \\    b[2] = prev
+        \\    local u = b[k[i]]
+        \\    table.freeze(u)
+        \\    prev[1] = i
+        \\    prev = { i }
+        \\    last = i
+        \\    b[1] = {}
+        \\  end
+        \\end)
+        \\print(ok, last, prev[1], tostring({}))
+        ,
+        // 8. Table library mutators (insert, remove, sort) after alias freeze on fresh table:
+        \\local function run_op(which)
+        \\  local b = { {} }
+        \\  local k = {}
+        \\  for i = 1, 200 do k[i] = 1 end
+        \\  k[120] = 2
+        \\  local last = 0
+        \\  local ok = pcall(function()
+        \\    for i = 1, 200 do
+        \\      local t = { 3, 1, 2 }
+        \\      b[2] = t
+        \\      local u = b[k[i]]
+        \\      table.freeze(u)
+        \\      if which == 1 then table.insert(t, 4)
+        \\      elseif which == 2 then table.remove(t)
+        \\      else table.sort(t) end
+        \\      last = i
+        \\      b[1] = {}
+        \\    end
+        \\  end)
+        \\  return ok, last
+        \\end
+        \\local ok1, l1 = run_op(1)
+        \\local ok2, l2 = run_op(2)
+        \\local ok3, l3 = run_op(3)
+        \\print(ok1, l1, ok2, l2, ok3, l3, tostring({}))
+        ,
+    };
+
+    const runOne = struct {
+        fn call(alloc: std.mem.Allocator, src: [:0]const u8, mode: TraceMode) !struct { out: []u8, snap: []u8 } {
+            const parser = @import("parser.zig");
+            const diag = @import("diag.zig");
+            const keyframeser = @import("keyframeser.zig");
+            var diags = diag.Diagnostics.init(alloc);
+            defer diags.deinit();
+            var tree = try parser.parse(alloc, src, &diags);
+            defer tree.deinit();
+            var vm = try Vm.init(alloc);
+            defer vm.deinit();
+            var buf: [4096]u8 = undefined;
+            var sink = io.Writer.fixed(&buf);
+            vm.out = &sink;
+            configTraceMode(&vm, mode);
+            vm.trace.config.hotloop = 8;
+            vm.trace.config.hotguard = 2;
+            var chunk = try compiler.compile(alloc, vm.heap, src, tree.root, &diags);
+            defer chunk.deinit();
+            try testing.expect(!diags.hasErrors());
+            _ = try vm.run(chunk.proto);
+            return .{
+                .out = try alloc.dupe(u8, sink.buffered()),
+                .snap = try keyframeser.encodeSnapshot(alloc, &vm),
+            };
+        }
+    }.call;
+
+    const modes = [_]TraceMode{ .record_execute_noopt, .record_execute, .record_execute_native };
+    for (cases) |src| {
+        const ref = try runOne(gpa, src, .off);
+        defer gpa.free(ref.out);
+        defer gpa.free(ref.snap);
+        for (modes) |mode| {
+            if (mode == .record_execute_native and comptime !@import("nativegen.zig").is_x64_linux) continue;
+            const got = try runOne(gpa, src, mode);
+            defer gpa.free(got.out);
+            defer gpa.free(got.snap);
+            try testing.expectEqualStrings(ref.out, got.out);
+            try ktu.expectSameStateAcrossTiers(ref.snap, got.snap);
+        }
+    }
+}
+
+test "JIT: clean fresh-table loop elides all redundant guard_table ops via tropt.elideTableGuards" {
+    const src: [:0]const u8 =
+        \\local sum = 0
+        \\for i = 1, 150 do
+        \\  local t = { i, i + 1, i + 2 }
+        \\  t[4] = i + 3
+        \\  sum = sum + t[1] + t[4]
+        \\end
+        \\print(sum)
+    ;
+    try util.expectProgramTuned(src ++ "\n", "23100\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) anyerror!void {
+            if (mode != .record_execute and mode != .record_execute_native) return;
+            if (vm.heap.gc_stress) return;
+            var saw_tnew = false;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (!ct.code.inline_effects) continue;
+                for (ct.code.instrs) |ins| {
+                    if (ins.op == .tnew) saw_tnew = true;
+                    if (ins.op == .guard_table) {
+                        const target_op = ct.code.instrs[ins.a].op;
+                        try testing.expect(!trace_ir.opSpec(target_op).fresh_table);
+                    }
+                }
+            }
+            try testing.expect(saw_tnew);
+        }
+    }.inspect });
+}
+
+test "sibling_handoff 0-progress cap-yield: 25-line hotguard=1 max_records=2 repro terminates and matches tier-0" {
+    const src: [:0]const u8 =
+        \\local t = { 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8 }
+        \\local p = {} for i = 1, 32 do p[i] = (i % 3 == 0) end
+        \\local h = { a = 1, b = 2, c = 3, m = 0 }
+        \\local x, c, f = 0, 0, 0.0
+        \\local function g(r, x0)
+        \\  local lx = x0
+        \\  for i = 1, 5 do
+        \\    if (i + r) % 2 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 1 end
+        \\    if i % 2 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 2 end
+        \\    p[i] = not p[i]
+        \\  end
+        \\  return lx
+        \\end
+        \\for r = 1, 1800 do
+        \\  local v = g(r, (r % 5 == 0 and x or 1))
+        \\  if r > 450 and r <= 1200 then
+        \\    if r % 2 == 0 then x = (x + v) % 2003 else c = (c + v) % 2003 end
+        \\  elseif r > 1200 then
+        \\    x = (x + v) % 2003
+        \\  else
+        \\    if r % 7 == 0 then x = (x + v) % 2003 end
+        \\  end
+        \\end
+        \\local ps = 0 for i = 1, 32 do if p[i] then ps = ps + i end end
+        \\print(x, c, f, h.a, h.m, ps)
+        \\
+    ;
+    const gpa = testing.allocator;
+    var buf0: [256]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+
+    const S = struct {
+        fn setup(vm: *Vm) !void {
+            vm.trace.config.snapshot_budget.max_records = 2;
+        }
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(vm.trace.sibling_handoff_fused > 0);
+            }
+        }
+    };
+    var bufn: [256]u8 = undefined;
+    var wn = io.Writer.fixed(&bufn);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .hotguard = 1,
+        .setup = &S.setup,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
+
+test "sibling_handoff 0-progress cap-yield: no-committed-exits hotguard=3 repro terminates and matches tier-0" {
+    const src: [:0]const u8 =
+        \\local t={3,1,4,1,5,9,2,6}
+        \\local p={} for i=1,30 do p[i]=i%3==0 end
+        \\local x,c,f=0,0,0.0
+        \\local j=1
+        \\local function g(r,x0)
+        \\  local x=x0
+        \\  for i=1,2 do
+        \\    if (i+j)%3==0 then x=x+t[i%8+1] else p[i]=not p[i] end
+        \\    if i%2==0 then x=x+t[i%8+1] else x=x+1 end
+        \\  end
+        \\  return x
+        \\end
+        \\for r=1,4000 do
+        \\  local v=g(r, r%4==0 and x or 1)
+        \\  if r>400 then x=(x+v)%2003 end
+        \\end
+        \\print(x,c,f)
+        \\
+    ;
+    const gpa = testing.allocator;
+    var buf0: [256]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(vm.trace.sibling_handoff_fused > 0);
+            }
+        }
+    };
+    var bufn: [256]u8 = undefined;
+    var wn = io.Writer.fixed(&bufn);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .hotguard = 3,
+        .committed_exits = false,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
+
+test "sibling_handoff 0-progress cap-yield: default-flags repro terminates and matches tier-0" {
+    const gpa = testing.allocator;
+    var src_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer src_buf.deinit(gpa);
+    try src_buf.appendSlice(gpa,
+        \\local p = {} for i = 1, 32 do p[i] = (i % 3 == 0) end
+        \\local abort_b1_t0, abort_b1_t1, abort_b2 = false, false, false
+        \\local inner_m = 1
+        \\local function poison() return coroutine.running() end
+        \\local function g(aa, bb)
+        \\  local lx = 0
+        \\  for i = 1, 5 do
+        \\    lx = lx + 1
+        \\    if aa[i] then
+        \\      if abort_b1_t0 then poison() end
+        \\      lx = lx + 3
+        \\    else
+        \\      if abort_b1_t1 then poison() end
+        \\      lx = lx + 1
+        \\    end
+        \\    local k = 0
+        \\    if bb[i] then
+        \\      lx = lx + 5
+        \\    else
+        \\      repeat
+        \\        k = k + 1
+        \\        if abort_b2 then poison() end
+        \\        lx = lx + 2
+        \\      until k >= inner_m
+        \\    end
+        \\    local 
+    );
+    for (1..161) |i| {
+        if (i > 1) try src_buf.appendSlice(gpa, ", ");
+        var num_buf: [16]u8 = undefined;
+        try src_buf.appendSlice(gpa, std.fmt.bufPrint(&num_buf, "v{d}", .{i}) catch unreachable);
+    }
+    try src_buf.appendSlice(gpa, " = ");
+    for (1..161) |i| {
+        if (i > 1) try src_buf.appendSlice(gpa, ", ");
+        try src_buf.appendSlice(gpa, "1");
+    }
+    try src_buf.appendSlice(gpa, "\n");
+    for (0..450) |_| {
+        try src_buf.appendSlice(gpa, "    lx = lx + 1\n");
+    }
+    try src_buf.appendSlice(gpa, "    if lx < 0 then lx = lx");
+    for (1..161) |i| {
+        var num_buf: [16]u8 = undefined;
+        try src_buf.appendSlice(gpa, std.fmt.bufPrint(&num_buf, " + v{d}", .{i}) catch unreachable);
+    }
+    try src_buf.appendSlice(gpa, " end\n    p[i] = not p[i]\n");
+    try src_buf.appendSlice(gpa,
+        \\  end
+        \\  return lx
+        \\end
+        \\local x = 0
+        \\local ft_a  = { false, false, false, false, false }
+        \\local ft_b  = { true,  true,  true,  true,  true  }
+        \\local a0_t1 = { false, false, false, true,  false }
+        \\local tt_a  = { false, true,  true,  true,  true  }
+        \\local a1_t0 = { false, true,  true,  true,  false }
+        \\local tf_a  = { false, true,  true,  true,  true  }
+        \\local tf_b  = { true,  true,  true,  true,  false }
+        \\local ff_a  = { false, false, false, false, false }
+        \\local ff_b  = { false, true,  true,  true,  true  }
+        \\for r = 1, 20 do coroutine.running(); x = (x + g(ft_a, ft_b)) % 2003 end
+        \\abort_b1_t0 = true
+        \\for r = 1, 20 do coroutine.running(); x = (x + g(a0_t1, ft_b)) % 2003 end
+        \\abort_b1_t0 = false
+        \\for r = 1, 25 do coroutine.running(); x = (x + g(tt_a, ft_b)) % 2003 end
+        \\abort_b1_t1 = true
+        \\for r = 1, 25 do coroutine.running(); x = (x + g(a1_t0, ft_b)) % 2003 end
+        \\abort_b1_t1 = false
+        \\for r = 1, 80 do coroutine.running(); x = (x + g(a0_t1, ft_b)) % 2003 end
+        \\abort_b2 = true
+        \\for r = 1, 25 do coroutine.running(); x = (x + g(tf_a, tf_b)) % 2003 end
+        \\abort_b2 = false
+        \\for r = 1, 60 do coroutine.running(); x = (x + g(tf_a, tf_b)) % 2003 end
+        \\inner_m = 300
+        \\x = (x + g(ff_a, ff_b)) % 2003
+        \\inner_m = 1
+        \\for r = 1, 80 do coroutine.running(); x = (x + g(a0_t1, ft_b)) % 2003 end
+        \\for r = 1, 500 do coroutine.running(); x = (x + g(ft_a, ft_b)) % 2003 end
+        \\local arm0_a = { true,  true,  true,  true,  true  }
+        \\local arm0_b = { true,  true,  true,  true,  false }
+        \\for r = 1, 50 do coroutine.running(); x = (x + g(arm0_a, arm0_b)) % 2003; x = (x + g(ft_a, ft_b)) % 2003 end
+        \\local hang_a = { false, false, false, false, true  }
+        \\local hang_b = { true,  true,  true,  true,  false }
+        \\x = (x + g(hang_a, hang_b)) % 2003
+        \\print(x)
+        \\
+    );
+    const src = try src_buf.toOwnedSliceSentinel(gpa, 0);
+    defer gpa.free(src);
+
+    var buf0: [64]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+    try testing.expectEqualStrings("1917\n", w0.buffered());
+
+    const S = struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode == .record_execute_native and comptime @import("nativegen.zig").is_x64_linux) {
+                try testing.expect(vm.trace.sibling_handoff_fused > 0);
+                try testing.expectEqual(@as(u64, 0), vm.trace.exit_side_revivals);
+            }
+        }
+    };
+    var bufn: [64]u8 = undefined;
+    var wn = io.Writer.fixed(&bufn);
+    try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .inspect = &S.inspect,
+    });
+    try testing.expectEqualStrings(w0.buffered(), wn.buffered());
 }

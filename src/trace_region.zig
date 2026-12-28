@@ -120,6 +120,9 @@ pub const CloseReason = enum {
     /// opening activations. Its last window neither strikes nor recovers:
     /// residency is the opposite of low yield.
     resident,
+    /// Doc 89 §6.19: the region's accounting costs more than it saves, so it
+    /// stops opening activations (`sleepRegion`). No verdict either.
+    dormant,
     /// An outer-loop region transitioned natively (`.known_trace`) into a
     /// compiled inner loop-root trace outside the region. A productive short
     /// segment (`work > 0 and work < min_useful`) is a clean nested-loop
@@ -208,6 +211,11 @@ pub const ObserverHot = struct {
     span_pcs: u32 = 0,
     depth: u32 = 0,
     call_seq: u64 = 0,
+    /// The cached accumulator's root frame depth. A point in any deeper
+    /// frame survives, whatever its proto: the callees of a region's loop
+    /// need no span. The maximum (no point is deeper) when there is no
+    /// single accumulator to answer for.
+    root_depth: u32 = std.math.maxInt(u32),
 };
 
 fn regionIdLess(_: void, a: RegionId, b: RegionId) bool {
@@ -291,6 +299,10 @@ pub const RegionDef = struct {
     /// ring stays inside one activation and can promote to a silent (and resident)
     /// set. Member loops run one frame above `root_frame_depth`.
     caller_keyed: bool = false,
+    /// Out of the receipt maps, opening no activations, until a full ledger
+    /// proves a promotable set. Doc 89 §6.19: a primary region goes dormant
+    /// when its accounting does not pay (`sleepRegion`).
+    ///
     /// Doc 47 Increment B follow-up (demand-driven admission): a fallback-elected
     /// region mints DORMANT — excluded from the source/dest receipt maps so
     /// `receiptsInert()` keeps short-circuiting and receipts pay nothing for it.

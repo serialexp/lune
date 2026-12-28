@@ -294,6 +294,31 @@ test("replay: stepping advances the line and grows stdout; the full replay match
   expect(view!.globals.some((g) => g.label === "print")).toBe(true);
 });
 
+test("replay shows display numbers only after program conversion", () => {
+  const src = "shown = {}\nunseen = {}\nprint(shown)\nprint(shown)\n";
+  const run = mod.runSource(src);
+  expect(run.stdout).toBe("table: 0x1\ntable: 0x1\n");
+  let sawBefore = false;
+  let sawAfter = false;
+  for (let k = 1; k <= run.safepointCount; k++) {
+    const step = mod.replay(src, run.effects, k);
+    if (step.finished) break;
+    const view = decodeSnapshot(step.keyframe)!;
+    const shown = view.globals.find((g) => g.label === "shown");
+    const unseen = view.globals.find((g) => g.label === "unseen");
+    if (unseen) expect(unseen.value).toMatch(/^table#\d+$/);
+    if (!shown) continue;
+    if (step.stdout.length === 0) {
+      expect(shown.value).toMatch(/^table#\d+$/);
+      sawBefore = true;
+    } else {
+      expect(shown.value).toBe("table: 0x1");
+      sawAfter = true;
+    }
+  }
+  expect(sawBefore && sawAfter).toBe(true);
+});
+
 test("doc 61 Phase K: a replay step's keyframe tombstones the locals no path reads again", () => {
   // `a` (r0) is read once, by `b = a * 2`; from then on it is dead, while
   // `b` (r1) stays live until `print(b)` reads it.

@@ -50,14 +50,14 @@ pub const Stack = struct {
     /// lanes, so it can't be shared between stacks (a native that re-enters
     /// Lua may resume a coroutine while its own scratch region is live).
     boundary_scratch: []Value,
-    frames: *[interp.max_call_depth]CallFrame,
+    frames: *[interp.max_error_call_depth]CallFrame,
 
     const region_align = stack_mem.block_align.toByteUnits();
     const scratch_at = 0;
-    const payloads_at = std.mem.alignForward(usize, scratch_at + interp.stack_slots * @sizeOf(Value), region_align);
-    const tags_at = std.mem.alignForward(usize, payloads_at + interp.stack_slots * @sizeOf(u64), region_align);
-    const frames_at = std.mem.alignForward(usize, tags_at + interp.stack_slots, region_align);
-    const block_size = std.mem.alignForward(usize, frames_at + @sizeOf([interp.max_call_depth]CallFrame), region_align);
+    const payloads_at = std.mem.alignForward(usize, scratch_at + interp.total_stack_slots * @sizeOf(Value), region_align);
+    const tags_at = std.mem.alignForward(usize, payloads_at + interp.total_stack_slots * @sizeOf(u64), region_align);
+    const frames_at = std.mem.alignForward(usize, tags_at + interp.total_stack_slots, region_align);
+    const block_size = std.mem.alignForward(usize, frames_at + @sizeOf([interp.max_error_call_depth]CallFrame), region_align);
     /// GC pacing units a coroutine's stack is charged while held (doc 73):
     /// the memory even a shallow coroutine keeps committed, one page in
     /// each of the four regions, so dropped suspended coroutines bring the
@@ -96,9 +96,9 @@ pub const Stack = struct {
         std.debug.assert(block.len == block_size);
         return .{
             .block = block,
-            .boundary_scratch = @as([*]Value, @ptrCast(@alignCast(block.ptr + scratch_at)))[0..interp.stack_slots],
-            .payloads = @as([*]u64, @ptrCast(@alignCast(block.ptr + payloads_at)))[0..interp.stack_slots],
-            .tags = block[tags_at..][0..interp.stack_slots],
+            .boundary_scratch = @as([*]Value, @ptrCast(@alignCast(block.ptr + scratch_at)))[0..interp.total_stack_slots],
+            .payloads = @as([*]u64, @ptrCast(@alignCast(block.ptr + payloads_at)))[0..interp.total_stack_slots],
+            .tags = block[tags_at..][0..interp.total_stack_slots],
             .frames = @ptrCast(@alignCast(block.ptr + frames_at)),
         };
     }
@@ -238,8 +238,10 @@ pub const SavedContext = struct {
     tags: []u8,
     payloads: []u64,
     boundary_scratch: []Value,
-    frames: *[interp.max_call_depth]CallFrame,
+    frames: *[interp.max_error_call_depth]CallFrame,
     depth: u32 = 0,
+    depth_limit: u32 = interp.max_call_depth,
+    reg_limit: usize = interp.stack_slots,
     stack_top: usize = 0,
     reg_top: usize = 0,
     open_upvalues: std.ArrayList(interp.OpenUpvalue) = .empty,
@@ -304,6 +306,8 @@ test "save then load restores every per-stack field" {
     var vm = try Vm.initBare(gpa);
     defer vm.deinit();
     vm.depth = 3;
+    vm.depth_limit = interp.max_error_call_depth;
+    vm.reg_limit = interp.error_reg_limit;
     vm.stack_top = 40;
     vm.reg_top = 12;
     vm.open_upvalue_ceiling = 7;
@@ -315,11 +319,15 @@ test "save then load restores every per-stack field" {
     const fresh = SavedContext.fresh(other);
     load(&vm, &fresh);
     try std.testing.expectEqual(@as(u32, 0), vm.depth);
+    try std.testing.expectEqual(interp.max_call_depth, vm.depth_limit);
+    try std.testing.expectEqual(interp.stack_slots, vm.reg_limit);
     try std.testing.expectEqual(other.tags.ptr, vm.tags.ptr);
     try std.testing.expectEqual(other.frames, vm.frames);
 
     load(&vm, &main);
     try std.testing.expectEqual(@as(u32, 3), vm.depth);
+    try std.testing.expectEqual(interp.max_error_call_depth, vm.depth_limit);
+    try std.testing.expectEqual(interp.error_reg_limit, vm.reg_limit);
     try std.testing.expectEqual(@as(usize, 40), vm.stack_top);
     try std.testing.expectEqual(@as(usize, 12), vm.reg_top);
     try std.testing.expectEqual(@as(usize, 7), vm.open_upvalue_ceiling);

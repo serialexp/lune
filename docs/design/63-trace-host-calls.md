@@ -10,7 +10,7 @@ arrays included. Phase 4 not started. Revision 6, approved by Codex and
 Antigravity (confirmation round 6, receipts `docs/reviews/doc63/*-rev6.md`).
 Q1–Q5 decided by Bart (2026-10-10; §9). Review history in §11–§15.
 Owner: Bart
-Last updated: 2026-11-01
+Last updated: 2026-12-24
 
 ## Implementation status
 
@@ -882,6 +882,12 @@ cover the new ones:
 | `type_error` | 2 | the host returned a malformed value (`fromC`) | `Error.TypeError` |
 | `lua_error` | 3 | the host failed; `cHostCall` already set the pending error value via `raiseLocatedError`, located at `B` (§5.5) | `Error.LuaError`; the VM owns the pending value, as in tier-0 |
 | `stack_overflow` | 4 | `host_out` exhausted | `Error.StackOverflow` |
+
+**Follow-up (2026-12-24).** A fifth failure exists: `uncatchable = 5`. The
+callback re-entered the VM and that entry ended the run (`os.exit`, an
+interrupt, a fatal error), which none of the four above can say. `hostStatus`
+keeps the error itself in `TraceState.host_error`, and the dispatcher raises
+that one.
 
 On any status but `ok` the trace exits `.precise_error` through `C_B`:
 nothing is written back, so the callback's changes stay, and nothing is

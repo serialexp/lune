@@ -493,17 +493,20 @@ test "doc 89 §6.4 step 3: a carried slot dead at the exit is not restored, so i
         \\  s = s + x % 7
         \\end
         \\print(s)
-    , "6005\n", .{ .committed_exits = true, .inspect = struct {
-        fn f(vm: *Vm, mode: TraceMode) !void {
-            try expectNativeRestored(vm, mode);
-            if (!executes(mode)) return;
-            const t = try loopTrace(vm);
-            try testing.expectEqual(DeoptMode.committed, t.deopt_mode);
-            try testing.expectEqual(@as(?bool, true), try inPlace(t, 0)); // s
-            try testing.expectEqual(@as(?bool, true), try inPlace(t, 1)); // x
-            try testing.expectEqual(@as(?bool, true), try inPlace(t, 2)); // the index
-        }
-    }.f });
+    , "6005\n", .{
+        .committed_exits = true,
+        .inspect = struct {
+            fn f(vm: *Vm, mode: TraceMode) !void {
+                try expectNativeRestored(vm, mode);
+                if (!executes(mode)) return;
+                const t = try loopTrace(vm);
+                try testing.expectEqual(DeoptMode.committed, t.deopt_mode);
+                try testing.expectEqual(@as(?bool, true), try inPlace(t, 0)); // s
+                try testing.expectEqual(@as(?bool, true), try inPlace(t, 1)); // x
+                try testing.expectEqual(@as(?bool, true), try inPlace(t, 2)); // the index
+            }
+        }.f,
+    });
 }
 
 test "doc 89 §6.13: a committed page's exit adapter is armed and fuses into its child" {
@@ -929,7 +932,7 @@ test "doc 89 §6.10: a committed trace round-trips its mode, every resume pc and
             for (cache, file.traces) |t, d| {
                 const c = &t.code;
                 try testing.expectEqual(t.id, d.id);
-                try testing.expectEqual(@intFromEnum(c.deopt_mode), d.deopt_mode);
+                try testing.expectEqual(@backingInt(c.deopt_mode), d.deopt_mode);
                 for (c.instrs, d.instrs) |o, w| try testing.expectEqual(o.snap, w.snap);
                 try testing.expectEqualSlices(trace_ir.SnapIdx, c.exit_snap_by_ord, d.exit_snap_by_ord);
                 try testing.expectEqual(c.exit_snapshots.len, d.exit_snapshots.len);
@@ -1123,7 +1126,6 @@ test "doc 89 §6.15: an own-record exit restores carried aliases alike on both p
         \\print(s, a, b)
     , "926960\t45150\t45150\n", .{ .committed_exits = true, .inspect = expectOwnRecordBothPaths });
 }
-
 
 /// Doc 89 §6.15 item 5 (review round 10): the consumers of a `.committed`
 /// firing. Each classifies the firing once (`committedRoutes`), before its
@@ -1371,8 +1373,10 @@ fn expectLastAttemptChargesForward(comptime c: CommittedConsumer) fn (*Vm, Trace
             try testing.expectEqual(exit_attach.ExitSide.wanted, t.exitSideAt(e));
 
             for ([_]usize{ 0, 0, 2, 2 }, [_]bool{ true, false, true, false }) |local, counts| {
-                // Back to wanted with `tryside - 1` attempts spent.
+                // Back to wanted with `tryside - 1` attempts spent. A
+                // given-up exit's count is latched, so it restarts too.
                 t.exit_side[e] = .wanted;
+                t.exit_counts[e] = ts.config.hotexit;
                 t.exit_side_budget[e] = .{};
                 for (1..tryside) |k| {
                     ts.noteTakenExit(t, e, 1, .native_direct);
@@ -1487,7 +1491,7 @@ fn expectRegionWorkAlikeAcrossRowKinds(vm: *Vm, mode: TraceMode) !void {
 
     // A live activation of a region that owns the exit (`ForwardTwin`'s
     // setup, `trace_gate_test.zig`, on the real trace).
-    const rid: trace_mod.RegionId = @enumFromInt(4000);
+    const rid: trace_mod.RegionId = @fromBackingInt(@intCast(4000));
     const key: trace_mod.RegionKey = .{ .region_id = rid, .activation = 3 };
     try ts.region_policy.region_defs.put(gpa, rid, .{
         .members = try gpa.dupe(trace_mod.StructuralEdgeId, &.{}),
@@ -1946,6 +1950,17 @@ fn expectOwedRetryOutlivesTheLimits(vm: *Vm, mode: TraceMode) !void {
     try testing.expectEqual(@as(u4, 1), t.exit_side_budget[e].attempts);
     try testing.expectEqual(limit, t.exit_side_budget[e].retry_firings);
     t.exit_side_budget[e] = .{};
+
+    // Given up, the exit has nothing left to route: it resumes past the
+    // anchor, so it asks for no recording there, and its next firing latches
+    // the count that stops every later one at the first test.
+    try testing.expect(!t.code.exitReplaysEntry(e));
+    t.exit_side[e] = .gave_up;
+    t.exit_counts[e] = ts.config.hotexit;
+    ts.noteTakenExit(t, e, 0, .native_direct);
+    try testing.expectEqual(trace_mod.Trace.EXIT_COUNT_DONE, t.exit_counts[e]);
+    try testing.expectEqual(@as(?trace_mod.AnchorKey, null), ts.wants_side_trace);
+    try testing.expectEqual(@as(?trace_mod.AnchorKey, null), ts.wants_prime_side);
 }
 
 test "doc 47 A: an exit owed a link-peel retry asks once more at its limits, and gives up after it" {
@@ -2180,7 +2195,7 @@ const RefusalCollections = struct {
         if (exact and dropped > 0) masked_at_p += 1;
         // A slot the exit's record writes holds a heap value and is kept.
         for (a.slots[0..a.n]) |s| {
-            if (vm.tags[base + s] != @intFromEnum(@import("value.zig").Tag.heap_ref)) continue;
+            if (vm.tags[base + s] != @backingInt(@import("value.zig").Tag.heap_ref)) continue;
             const bit = base + s;
             if ((vm.gc_keep[bit / 64] >> @intCast(bit % 64)) & 1 == 0) continue;
             heap_at_p += 1;
@@ -2238,7 +2253,6 @@ test "doc 89 §6.15 failure path: a collection at P right after a bound child's 
         \\print(s, c, a[1], b[1])
     , "20247750\t0\t1\t2\n", .{ .committed_exits = true, .setup = RefusalCollections.setup, .inspect = RefusalCollections.inspect });
 }
-
 
 /// The armed exit-side link whose parent is a committed trace and whose
 /// exit attaches from its own record, or null.
@@ -2496,8 +2510,7 @@ fn expectRawHeaderRootEntered(vm: *Vm, mode: TraceMode) !void {
     };
     // Each directive ran the root at its header, for at least one
     // iteration, before tier 0 ran any of the loop's body
-    // (`RootEntryWitness`, Safe builds).
-    if (std.debug.runtime_safety) try testing.expectEqual(ts.exit_side_root_entries, ts.witness.root_entry.ran);
+    // (`RootEntryWitness`, Safe builds).    if (std.debug.runtime_safety) try testing.expectEqual(ts.exit_side_root_entries, ts.witness.root_entry.ran);
     // The bound exit's entry is its own resume pc, a raw header, where a
     // loop root is anchored; on native its slot is armed into that root.
     var bound: usize = 0;
@@ -3394,7 +3407,8 @@ fn boundExitSide(ts: *trace_mod.TraceState) ?BoundExit {
 }
 
 /// Where a server of a bound exit sits: at its resume pc `P` (a
-/// continuation, or a root anchored there), at the header behind the
+/// continuation, or a root anchored there) or, for an exit in inlined
+/// frames, at the framed anchor that stands for `P`; at the header behind the
 /// `.loop` marker at `P`, or either.
 const ServerAt = enum { any, p, header };
 
@@ -3402,7 +3416,7 @@ const ServerAt = enum { any, p, header };
 /// (`exitSideTarget`), the ones the retirement's logical step looks for.
 fn serversOf(ts: *trace_mod.TraceState, b: BoundExit, at: ServerAt, out: []*trace_mod.Trace) []*trace_mod.Trace {
     const proto = b.parent.code.anchor.proto;
-    const p = b.parent.code.exitResumePc(b.exit).?;
+    const p = b.parent.code.exitServePc(b.exit).?;
     var pcs: [2]u32 = .{ p, p };
     var npcs: usize = 1;
     if (p < proto.code.len and proto.code[p].op == .loop) {
@@ -3512,7 +3526,7 @@ fn installRetire(vm: *Vm) !void {
         fn call(ctx: *anyopaque, args: []const Value) anyerror!Value {
             const v: *Vm = @ptrCast(@alignCast(ctx));
             const ts = &v.trace;
-            const what: RetireWhat = @enumFromInt(@as(u8, @intCast(args[0].asInt())));
+            const what: RetireWhat = @fromBackingInt(@intCast(@as(u8, @intCast(args[0].asInt()))));
             const b = boundExitSide(ts) orelse return Value.nil();
             var buf: [8]*trace_mod.Trace = undefined;
             const at: ServerAt = switch (what) {
@@ -3548,6 +3562,15 @@ fn installRetire(vm: *Vm) !void {
                 .restores = genericRestores(b.parent, e) catch null,
             };
             if (what == .gave_up) {
+                // A framed anchor that still takes traces answers a misfit
+                // with a sibling (§6.19 E7), so it is full first.
+                const cap = ts.config.max_traces_per_anchor;
+                if (b.parent.code.exitIsFramed(e)) {
+                    ts.noteExitSideChain(b.parent, e, .misfit, true);
+                    if (b.parent.exit_side_misses[e] != 0) return error.TestOpenAnchorStruck;
+                    ts.config.max_traces_per_anchor = 1;
+                }
+                defer ts.config.max_traces_per_anchor = cap;
                 for (0..ts.config.tryside) |_| ts.noteExitSideChain(b.parent, e, .misfit, true);
                 if (b.parent.exitSideAt(e) != .gave_up or !waitingFor(ts, b)) return error.TestNotWaiting;
             }
@@ -3634,6 +3657,41 @@ fn expectReplaced(comptime committed: bool) fn (*Vm, TraceMode) anyerror!void {
             if (mode == .record_execute_native) try testing.expect(vm.trace.exit_side_native_hops > m.native_hops);
         }
     }.inspect;
+}
+
+/// `retireCycleSrc` with the branch inside a callee (doc 89 §6.19): the
+/// bound exit leaves two frames, and its continuation starts in the callee.
+fn retireFramedSrc(comptime which: []const u8) [:0]const u8 {
+    return
+    \\local t = { 1, 2, 3, 4 }
+    \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+    \\local s = 0
+    \\for j = 1, 3 do
+    \\  for i = 1, 1000 do s = s + f(i) end
+    \\  if j == 1 then retire(
+    ++ which ++
+        \\) end
+        \\end
+        \\print(s)
+    ;
+}
+
+fn expectFramedReplaced(vm: *Vm, mode: TraceMode) !void {
+    if (mode == .record_execute or mode == .record_execute_native) {
+        var framed: usize = 0;
+        for (vm.trace.registry.cache.items) |t| framed += @intFromBool(!t.code.entry_frames.isEmpty());
+        if (mode != .record_execute_native or nativegen.is_x64_linux) try testing.expect(framed >= 1);
+    }
+    try expectReplaced(true)(vm, mode);
+}
+
+test "doc 89 §6.19: retiring a framed child, its parent or both revives or rebinds the framed exit" {
+    // The servers, the parent, both, the servers of a given-up exit, and
+    // the servers under a suspension.
+    inline for (.{ "1", "2", "3", "6", "7" }) |which| {
+        errdefer std.debug.print("retire({s})\n", .{which});
+        try expectProgramTuned(retireFramedSrc(which), "1501500\n", .{ .committed_exits = true, .setup = installRetire, .inspect = expectFramedReplaced });
+    }
 }
 
 /// A `while` exit of a `for` root resumes at the `.loop` marker in front of
@@ -4215,14 +4273,20 @@ fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
     const p = parent.code.exitResumePc(ei).?;
     try testing.expectEqual(p, child.code.anchor.pc);
     const Entry = trace_exec.LedgerEntry;
-    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline }) |kind| {
-        const reason: trace_exec.ExitReason = if (kind == .seed_hash_decline) .seed_hash_decline else .seed_capacity_decline;
+    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline }) |kind| {
+        const reason: trace_exec.ExitReason = switch (kind) {
+            .seed_hash_decline => .seed_hash_decline,
+            .seed_capacity_decline => .seed_capacity_decline,
+            .seed_mismatch_decline => .seed_mismatch_decline,
+            else => unreachable,
+        };
         const rows = [_]Entry{
             .{ .cum = 3, .id = parent.id, .exit = ei, .reason = .exit_side, .kind = .exit_side, .outcome = .normal },
             .{ .cum = 3, .id = child.id, .exit = std.math.maxInt(u32), .reason = reason, .kind = kind, .outcome = .normal },
         };
         const hash0 = ts.seed_hash_declines;
         const cap0 = ts.seed_capacity_declines;
+        const mis0 = ts.seed_mismatch_declines;
         const refusals0 = child.consec_refusals;
         var lc: usize = 0;
         var rpc: u32 = 999;
@@ -4236,6 +4300,7 @@ fn expectOwnRecordSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
         try testing.expect(r.exitSide() == null);
         try testing.expectEqual(hash0 + @intFromBool(kind == .seed_hash_decline), ts.seed_hash_declines);
         try testing.expectEqual(cap0 + @intFromBool(kind == .seed_capacity_decline), ts.seed_capacity_declines);
+        try testing.expectEqual(mis0 + @intFromBool(kind == .seed_mismatch_decline), ts.seed_mismatch_declines);
         try testing.expectEqual(refusals0, child.consec_refusals);
         try testing.expect(ts.pending_exit_side_disarm == null);
         try testing.expect(ts.hasArmedExitSide(parent, ei, child));
@@ -4360,6 +4425,102 @@ fn expectSilentPrefixEndsInExit(vm: *Vm, mode: TraceMode) !void {
 
 test "doc 89 §6.15 failure path: a silent prefix ending in an own-record exit resumes at P" {
     try expectProgramTuned(own_record_cycle_src, "6749250\t0\n", .{ .committed_exits = true, .setup = silentBudget(5), .inspect = expectSilentPrefixEndsInExit });
+}
+
+/// The armed exit-side link whose child starts in inlined frames, or null.
+fn framedExitSideArm(vm: *Vm) ?trace_mod.NativeLink {
+    for (vm.trace.registry.native_physical.armedLinks()) |l| {
+        if (l.kind == .exit_side and !l.child.code.entry_frames.isEmpty()) return l;
+    }
+    return null;
+}
+
+const framed_cycle_src =
+    \\local t = { 1, 2, 3, 4 }
+    \\local function f(i) if t[i % 4 + 1] > 2 then return i + 1 end return i - 1 end
+    \\local s = 0
+    \\for i = 1, 3000 do s = s + f(i) end
+    \\print(s)
+;
+
+fn expectSilentPrefixEndsInFramedExit(vm: *Vm, mode: TraceMode) !void {
+    try expectCommittedFired(vm, mode);
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    _ = framedExitSideArm(vm) orelse return error.TestNoFramedArm;
+    try testing.expect(vm.trace.silent_budget_exhaustions > 0);
+    try testing.expect(vm.trace.silent_exit_side_ends > 0);
+}
+
+test "doc 89 §6.19 E7: a silent prefix ending in a framed exit resumes in the callee" {
+    try expectProgramTuned(framed_cycle_src, "4501500\n", .{ .committed_exits = true, .setup = silentBudget(5), .inspect = expectSilentPrefixEndsInFramedExit });
+}
+
+/// The replay's half of a framed child's entry decline: the run ends at the
+/// framed anchor, for which the dispatcher pushes the frames, and the arm
+/// stays. The rows are hand-made, as in `expectOwnRecordSeedDeclineReplay`.
+fn expectFramedSeedDeclineReplay(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    const l = framedExitSideArm(vm) orelse return error.TestNoFramedArm;
+    const p = l.parent.code.exitServePc(l.slot_index).?;
+    try testing.expectEqual(p, l.child.code.anchor.pc);
+    const Entry = trace_exec.LedgerEntry;
+    for ([_]trace_exec.LedgerKind{ .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline }) |kind| {
+        const reason: trace_exec.ExitReason = switch (kind) {
+            .seed_hash_decline => .seed_hash_decline,
+            .seed_capacity_decline => .seed_capacity_decline,
+            .seed_mismatch_decline => .seed_mismatch_decline,
+            else => unreachable,
+        };
+        const rows = [_]Entry{
+            .{ .cum = 3, .id = l.parent.id, .exit = l.slot_index, .reason = .exit_side, .kind = .exit_side, .outcome = .normal },
+            .{ .cum = 3, .id = l.child.id, .exit = std.math.maxInt(u32), .reason = reason, .kind = kind, .outcome = .normal },
+        };
+        const cap0 = ts.seed_capacity_declines;
+        const mis0 = ts.seed_mismatch_declines;
+        var lc: usize = 0;
+        var rpc: u32 = 999;
+        var hops: usize = 0;
+        const r = switch (ts.replayLedger(&rows, l.parent, l.parent.code.anchor.pc, l.parent.code.anchor.proto, &lc, &rpc, &hops, 8, .dispatcher_root, false, null)) {
+            .return_result => |x| x,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(p, r.resume_pc.?);
+        try testing.expectEqual(@as(usize, 3), r.completed);
+        try testing.expectEqual(cap0 + @intFromBool(kind == .seed_capacity_decline), ts.seed_capacity_declines);
+        try testing.expectEqual(mis0 + @intFromBool(kind == .seed_mismatch_decline), ts.seed_mismatch_declines);
+        try testing.expect(ts.pending_exit_side_disarm == null);
+        try testing.expect(ts.hasArmedExitSide(l.parent, l.slot_index, l.child));
+    }
+}
+
+test "doc 89 §6.19 E7: a framed child's seed decline ends the run at the framed anchor and keeps the arm" {
+    try expectProgramTuned(framed_cycle_src, "4501500\n", .{ .committed_exits = true, .inspect = expectFramedSeedDeclineReplay });
+}
+
+fn expectFramedSeedDeclined(vm: *Vm, mode: TraceMode) !void {
+    if (mode != .record_execute_native or !nativegen.is_x64_linux) return;
+    const ts = &vm.trace;
+    errdefer std.debug.print("framed seed decline: hash={d} disarms={d} giveups={d} binds={d} refusals={d}\n", .{ ts.seed_hash_declines, ts.exit_side_disarms, ts.exit_side_giveups, ts.exit_side_binds, ts.framed_refusals });
+    try testing.expect(ts.seed_hash_declines > 0);
+    if (std.debug.runtime_safety) try testing.expect(ts.witness.exit_side_seed_declines > 0);
+    const l = framedExitSideArm(vm) orelse return error.TestNoFramedArm;
+    try testing.expect(l.child.code.inputs.len != 0);
+}
+
+test "doc 89 §6.19 E7: a framed child whose seeded table changed shape declines natively, and tier 0 goes on in the callee" {
+    // Only the child reads `o.v`; `o.w = 5` changes the shape under the arm.
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4 }
+        \\local o = { v = 3 }
+        \\local function f(i) if t[i % 4 + 1] < 4 then return i end return o.v end
+        \\local s = 0
+        \\for j = 1, 3 do
+        \\  if j == 2 then o.w = 5 end
+        \\  for i = 1, 1000 do s = s + f(i) end
+        \\end
+        \\print(s)
+    , "1128000\n", .{ .committed_exits = true, .inspect = expectFramedSeedDeclined });
 }
 
 // ---- Doc 89 §6.16: one-shot traces commit with every exit merged ----
@@ -4815,7 +4976,7 @@ test "doc 89 §6.16: a committed one-shot trace round-trips through the trace fi
             for (cache, file.traces) |t, d| {
                 const c = &t.code;
                 try testing.expectEqual(t.id, d.id);
-                try testing.expectEqual(@intFromEnum(DeoptMode.committed), d.deopt_mode);
+                try testing.expectEqual(@backingInt(DeoptMode.committed), d.deopt_mode);
                 for (c.instrs, d.instrs) |o, w| try testing.expectEqual(o.snap, w.snap);
                 try testing.expectEqualSlices(trace_ir.SnapIdx, c.exit_snap_by_ord, d.exit_snap_by_ord);
                 try testing.expectEqual(c.exit_snapshots.len, d.exit_snapshots.len);
@@ -4974,4 +5135,56 @@ test "F1: an inlined comparison resumes the caller, not the metamethod's ret" {
         \\end
         \\print(s)
     , "570\n", .{ .committed_exits = true, .inspect = expectNativeRestored });
+}
+
+test "M1 sub-case (f) VM: fused ordinary_guard into committed ramp under tight snapshot budget" {
+    const Setup = struct {
+        fn run(vm: *Vm) !void {
+            vm.trace.config.snapshot_budget.max_records = 18;
+            vm.trace.config.snapshot_budget.max_slots = 32;
+        }
+    };
+    const def_cfg = trace_mod.TraceConfig{};
+    try expectProgramTuned(
+        \\local t = { 1, 2, 3, 4, 5, 6, 7 }
+        \\local u = { 1, 2.5, 3, 4.25, 5 }
+        \\local rec = { x = 1, y = 2.5, n = 0, c = 0 }
+        \\local function pick(ok, v, w) return v, w end
+        \\local function eh(e) return e + 0.5 end
+        \\local function pc(f, i, x) local ok, v = pcall(f, i, x) if ok then return v end return v % 13 end
+        \\local function xp(f, i, x) local ok, v = xpcall(f, eh, i, x) return v end
+        \\local function f0(i, a)
+        \\  return a * 3
+        \\end
+        \\do
+        \\  local s, w = 0, 1.5
+        \\  for i = 1, 900 do
+        \\    rec.n = i
+        \\    if t[i % 3 + 1] == 3 then
+        \\      w = pc(f0, i, i)
+        \\    end
+        \\    if t[i % 7 + 1] > 1 then
+        \\      for j = 1, 4 do
+        \\        s = w + s
+        \\      end
+        \\      if i < 700 then
+        \\      end
+        \\    else
+        \\      local v4 = u[i % 5 + 1]
+        \\      s = xp(f0, i, v4)
+        \\    end
+        \\    if i % 2 == 1 then
+        \\      local v5 = (select(2, pcall(f0, i, w)))
+        \\      if i % 5 ~= 3 then
+        \\      end
+        \\    else
+        \\      if t[i % 3 + 1] == 1 then
+        \\      end
+        \\    end
+        \\    s = (s + (pick(pcall(f0, i, s)))) % 100003
+        \\    w = xp(f0, i, i) % 1000
+        \\  end
+        \\end
+        \\print(rec.n, rec.x)
+    , "900\t1\n", .{ .hotloop = def_cfg.hotloop, .setup = Setup.run, .committed_exits = true });
 }

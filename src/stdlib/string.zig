@@ -1184,14 +1184,7 @@ fn sFormat(ctx: *anyopaque, args: []const Value) anyerror!Value {
             },
             'p' => {
                 const spec = try checkSpec(vm, sr, flags_char, false, span, conv);
-                // Lua prints the object's address; mahina its stable id, the
-                // same one `tostring` shows. A value with no identity (a
-                // number, boolean or nil) is "(null)", as in Lua.
-                const text = switch (arg.tag) {
-                    .heap_ref => std.fmt.bufPrint(&nbuf, "0x{x}", .{arg.asHeap().id}) catch unreachable,
-                    .row_view => std.fmt.bufPrint(&nbuf, "0x{x}#{d}", .{ arg.rowViewParent().id, arg.rowViewRow() }) catch unreachable,
-                    else => "(null)",
-                };
+                const text = try io.programPointerText(&nbuf, vm.heap, arg);
                 try emitString(&out, gpa, text, text.len, spec);
             },
             'q' => {
@@ -1202,7 +1195,7 @@ fn sFormat(ctx: *anyopaque, args: []const Value) anyerror!Value {
                 // `luaL_tolstring`: `__tostring` first, then the value's own text.
                 const sobj: ?*const String = if (try vm.metaToString(arg)) |ts| strObjOf(ts) else strObjOf(arg);
                 var tbuf: [128]u8 = undefined;
-                const full = if (sobj) |so| so.bytes() else plainText(&tbuf, arg);
+                const full = if (sobj) |so| so.bytes() else try io.programValueText(&tbuf, vm.heap, arg);
                 if (span.len == 0) {
                     try out.appendSlice(gpa, full);
                     continue;
@@ -1237,11 +1230,10 @@ fn sFormat(ctx: *anyopaque, args: []const Value) anyerror!Value {
     return vm.heap.internValue(out.items);
 }
 
-/// `tostring`'s text for a value with no `__tostring` and no string of its
-/// own: a number, nil, a boolean, or the `kind: 0x<id>` of an object.
-fn plainText(buf: *[128]u8, v: Value) []const u8 {
+/// The traced `%s` path only reaches this fallback for scalars.
+fn scalarText(buf: *[128]u8, v: Value) []const u8 {
     var w = io.Writer.fixed(buf);
-    io.writeValue(&w, v) catch unreachable; // bounded: scalars and identity forms
+    io.writeValue(&w, v) catch unreachable;
     return w.buffered();
 }
 
@@ -1452,7 +1444,7 @@ pub fn sformatFillScratch(heap: *gc.Heap, fmt: []const u8, args: []const Value) 
                     return .decline;
                 }
                 var tbuf: [128]u8 = undefined;
-                const full = if (sobj) |so| so.bytes() else plainText(&tbuf, arg);
+                const full = if (sobj) |so| so.bytes() else scalarText(&tbuf, arg);
                 if (span.len == 0) {
                     out.appendSlice(gpa, full) catch return .oom;
                     continue;
@@ -2026,6 +2018,7 @@ pub fn sgsubFillScratch(
 ) GsubScratchStatus {
     const s = sobj.bytes();
     const is_table = repl_hdr.type == .table;
+    if (!is_table and repl_hdr.type != .string) return .decline;
     const repl_tbl: ?*Table = if (is_table) Table.fromHeader(repl_hdr) else null;
     const repl_str: []const u8 = if (!is_table) String.fromHeader(repl_hdr).bytes() else "";
     const repl_has_pct = !is_table and std.mem.indexOfScalar(u8, repl_str, '%') != null;

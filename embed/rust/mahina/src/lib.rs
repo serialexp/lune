@@ -237,8 +237,11 @@ impl VmInner {
 impl Drop for VmInner {
     fn drop(&mut self) {
         // Refcounting guarantees no Value or Script is alive (they hold an
-        // Rc; the VM's own callbacks hold a Weak), so the free cannot be
-        // refused for liveness reasons.
+        // Rc; the VM's own callbacks hold a Weak) and that no entry runs, so
+        // the VM is idle, also after a fatal error, and the free is accepted.
+        // It is refused only for a `Debugger` the host forgot
+        // (`mem::forget`), whose session still points into the VM: then the
+        // VM leaks with it.
         unsafe {
             let _ = sys::mh_vm_free(self.live);
         }

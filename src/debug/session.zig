@@ -561,7 +561,7 @@ pub const Session = struct {
     /// (§7.3: `evaluate` hands back a reference when the value has children).
     pub fn describe(self: *Session, arena: std.mem.Allocator, name: []const u8, val: eval.Val) inspect.Error!inspect.Variable {
         return switch (val) {
-            .value => |v| self.inspector.variable(arena, name, v),
+            .value => |v| self.inspector.variable(self.cur(), arena, name, v),
             .text => |t| .{ .name = name, .value = try arena.dupe(u8, t) },
         };
     }

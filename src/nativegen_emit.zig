@@ -1783,10 +1783,10 @@ pub fn emitInlineGlueEnter(
     try a.addRegImm32(.rcx, slot_bound);
     try a.cmpRegMem(.rcx, .r9, @offsetOf(Ctx, "reg_capacity"));
     try a.jcc(.a, decline);
-    // Step 9: call_seq headroom for pushed frames (`next_call_seq <= maxInt(u64) - push_count`).
-    if (gm.push_count > 0) {
+    // Step 9: sequence headroom for the link and every restoring exit.
+    if (gm.sequenceCount() > 0) {
         try a.movRegMem(.rcx, .r8, abi.vm_next_call_seq_off);
-        try a.movRegImm64(.r11, @bitCast(std.math.maxInt(u64) - @as(u64, gm.push_count)));
+        try a.movRegImm64(.r11, @bitCast(gm.lastEntrySequence()));
         try a.cmpRegReg(.rcx, .r11);
         try a.jcc(.a, decline);
     }
@@ -1899,10 +1899,10 @@ pub fn emitInlineGlueMove(
         var j: usize = 0;
         while (j < gm.push_count) : (j += 1) {
             const gcall = gm.pushes[j];
-            const prev_nreg: i32 = @intCast(if (j == 0)
-                gm.ancestorProto().num_registers
-            else
-                gm.pushes[j - 1].callee_proto.num_registers);
+            // The caller's register count, or more: a `__call`'s shifted
+            // argument span can end past the caller's window, and tier 0
+            // puts the callee above it (`enterCallee`, doc 61 P1).
+            const base_step: i32 = gcall.base_off - if (j == 0) 0 else gm.pushes[j - 1].base_off;
             // Freeze immediate caller's resume PC.
             try a.movMemImm32(.r10, abi.frame_pc_off, @intCast(gcall.call_pc + 1));
             // new_cl = payloads[ancestor_base + callee_slot].
@@ -1913,9 +1913,9 @@ pub fn emitInlineGlueMove(
             try a.movMemReg(.rax, abi.frame_call_seq_off, .rcx);
             try a.addRegImm32(.rcx, 1);
             try a.movMemReg(.r8, abi.vm_next_call_seq_off, .rcx);
-            // Adjacent frame base: parent.base + prev_nreg.
+            // Frame base, from the immediate caller's.
             try a.movRegMem(.rcx, .r10, abi.frame_base_off);
-            if (prev_nreg != 0) try a.addRegImm32(.rcx, prev_nreg);
+            if (base_step != 0) try a.addRegImm32(.rcx, base_step);
             try a.movMemReg(.rax, abi.frame_base_off, .rcx);
             // Return wiring, varargs, cache invalidation, flags.
             try a.movRegImm64(.rcx, gcall.ret_dest);
@@ -2268,6 +2268,57 @@ pub fn emitCalloutSave(a: *x64.Assembler, alloc: *const Alloc) !void {
     std.debug.assert(off == alloc.callout_save_base + alloc.callout_save_count);
 }
 
+/// Extract the C-ABI return type of a callee function or function-pointer type.
+pub fn CalloutReturnType(comptime FnOrPtr: type) type {
+    return switch (@typeInfo(FnOrPtr)) {
+        .@"fn" => |f| f.return_type.?,
+        .pointer => |p| switch (@typeInfo(p.child)) {
+            .@"fn" => |f| f.return_type.?,
+            else => @compileError("expected function or function pointer, got " ++ @typeName(FnOrPtr)),
+        },
+        else => @compileError("expected function or function pointer, got " ++ @typeName(FnOrPtr)),
+    };
+}
+
+/// Widen a SysV x86-64 integer/bool/enum/pointer return value from `src`
+/// (typically `.rax`) into `dst`, using the EXACT ABI width of `Ret`.
+///
+/// The SysV x86-64 ABI leaves upper bits above the return type's width
+/// undefined (e.g. bits 32..63 of `rax` for `u32` / `enum(u32)` returns).
+/// Deriving the move/extension instruction from `Ret` at comptime ensures no
+/// callout can compare or store uninitialized upper bits, or silently
+/// truncate a wider enum/integer.
+pub fn emitCopyReturn(a: *x64.Assembler, dst: x64.Reg, src: x64.Reg, comptime Ret: type) !void {
+    switch (@typeInfo(Ret)) {
+        .bool => try a.movzxRegReg8(dst, src),
+        .pointer => if (dst != src) try a.movRegReg(dst, src),
+        .@"enum" => |e| try emitCopyReturn(a, dst, src, e.tag_type),
+        .int => |int| switch (int.bits) {
+            8 => if (int.signedness == .unsigned)
+                try a.movzxRegReg8(dst, src)
+            else
+                try a.movsxRegReg8(dst, src),
+            16 => if (int.signedness == .unsigned)
+                try a.movzxRegReg16(dst, src)
+            else
+                try a.movsxRegReg16(dst, src),
+            32 => if (int.signedness == .unsigned)
+                try a.movRegReg32(dst, src)
+            else
+                try a.movsxdRegReg(dst, src),
+            64 => if (dst != src) try a.movRegReg(dst, src),
+            else => @compileError("unsupported C-ABI return width: " ++ @typeName(Ret)),
+        },
+        else => @compileError("unsupported C-ABI integer return type: " ++ @typeName(Ret)),
+    }
+}
+
+/// Copy a C-ABI callout's return register into `dst`, deriving the exact
+/// zero/sign-extension width from `CalleeFn`'s return type.
+pub fn emitCopyCalloutReturn(a: *x64.Assembler, dst: x64.Reg, src: x64.Reg, comptime CalleeFn: type) !void {
+    try emitCopyReturn(a, dst, src, CalloutReturnType(CalleeFn));
+}
+
 /// Restore everything `emitCalloutSave` saved, in reverse order. Deliberately
 /// never touches rax/rcx (GP scratch) or xmm0/xmm1 (float scratch): a callout
 /// stashes its result there so it survives the restore. Restore must happen
@@ -2394,6 +2445,8 @@ pub fn emitFloorCeilCallout(
     try a.movRegImm64(.rax, @bitCast(kernel));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
+    comptime std.debug.assert(CalloutReturnType(@TypeOf(fmath.floorRuntime)) == CalloutReturnType(@TypeOf(fmath.ceilRuntime)));
+    try emitCopyCalloutReturn(a, .rax, .rax, @TypeOf(fmath.floorRuntime));
 
     // Restore callee-saved regs (rax is the return value, not clobbered
     // by the restore — the restore touches only r8–r11/rdi/rsi/rdx/xmm2+).
@@ -2548,7 +2601,7 @@ pub fn emitStrResultCheck(
     i: usize,
     exit_labels: []?x64.Label,
 ) !void {
-    try a.movRegReg(.rcx, .rax);
+    try emitCopyReturn(a, .rcx, .rax, stralloc.StrResult);
     try emitCalloutRestore(a, alloc);
     try a.cmpRegImm32(.rcx, @intCast(stralloc.StrResult.fail_limit));
     try jccNativeExit(a, exit_labels, i, .b); // failure word → side-exit / raise
@@ -2707,7 +2760,8 @@ pub fn emitScpCallout(
     // rax = the codepoint, or −1 (empty range). The result check must come
     // AFTER the restore (the deopt flush relies on slot homes being correct),
     // so stash it in rcx — scratch, never a home, untouched by the restore.
-    try a.movRegReg(.rcx, .rax);
+    comptime std.debug.assert(CalloutReturnType(@TypeOf(stralloc.scpRuntime)) == CalloutReturnType(@TypeOf(stralloc.scodesStepRuntime)));
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(stralloc.scpRuntime));
     try emitCalloutRestore(a, alloc);
     try a.cmpRegImm32(.rcx, -1);
     try jccNativeExit(a, exit_labels, i, .e); // −1 → side-exit, tier-0 replays to nil
@@ -2792,7 +2846,12 @@ pub fn emitMatchCallout(
 
     // The result check must come AFTER the restore (the deopt flush relies on
     // slot homes being correct), so stash the status in rcx.
-    try a.movRegReg(.rcx, .rax);
+    comptime {
+        const R = CalloutReturnType(@TypeOf(stralloc.sfindpRuntime));
+        std.debug.assert(CalloutReturnType(@TypeOf(stralloc.smatchRuntime)) == R);
+        std.debug.assert(CalloutReturnType(@TypeOf(stralloc.sgmatchRuntime)) == R);
+    }
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(stralloc.sfindpRuntime));
     try emitCalloutRestore(a, alloc);
     try a.cmpRegImm32(.rcx, 0);
     if (ins.op == .sfindp)
@@ -2855,8 +2914,9 @@ pub fn emitStr2NumCallout(
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
 
-    try a.movRegReg(.rcx, .rax); // status
-    try a.movRegReg(.rax, .rdx); // raw value bits
+    comptime std.debug.assert(CalloutReturnType(@TypeOf(stralloc.str2numRuntime)) == stralloc.Str2NumResult);
+    try emitCopyReturn(a, .rcx, .rax, @FieldType(stralloc.Str2NumResult, "status"));
+    try emitCopyReturn(a, .rax, .rdx, @FieldType(stralloc.Str2NumResult, "value"));
     try emitCalloutRestore(a, alloc);
     const expected: i32 = if (ins.op == .str2num_i) 0 else 1;
     try a.cmpRegImm32(.rcx, expected);
@@ -2897,7 +2957,7 @@ pub fn emitSgmSetposCallout(
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
 
-    try a.movRegReg(.rcx, .rax);
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(stralloc.sgmSetposRuntime));
     try emitCalloutRestore(a, alloc);
     try a.cmpRegImm32(.rcx, 0);
     try jccNativeExit(a, exit_labels, i, .ne); // bad_layout → side-exit
@@ -2957,7 +3017,7 @@ pub fn emitHrefCallout(
     // come AFTER the restore (the deopt flush at jccNativeExit relies on slot
     // homes being correct), so stash rax in rcx — scratch, not a home, and
     // emitCalloutRestore never touches it — then restore, then test rcx.
-    try a.movRegReg(.rcx, .rax);
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(resolveHashCell));
 
     // 5. Restore everything saved in step 1 (rcx/xmm0 untouched).
     try emitCalloutRestore(a, alloc);
@@ -2985,7 +3045,7 @@ pub fn emitTlenCallout(
     try a.movRegImm64(.rax, @bitCast(@intFromPtr(&tableLengthRuntime)));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
-    try a.movRegReg(.rcx, .rax);
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(tableLengthRuntime));
     try emitCalloutRestore(a, alloc);
     try regToPlace(a, placeOfRef(alloc, i), .rcx);
 }
@@ -3156,7 +3216,8 @@ pub fn emitGuardAbsent(
     try a.movRegImm64(.rax, @bitCast(@as(u64, helper)));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
-    try a.movRegReg(.rcx, .rax);
+    comptime std.debug.assert(CalloutReturnType(@TypeOf(runtime.absentInt)) == CalloutReturnType(@TypeOf(runtime.absentString)));
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(runtime.absentInt));
     try emitCalloutRestore(a, alloc);
     try a.cmpRegImm32(.rcx, 0);
     try jccNativeExit(a, exit_labels, i, .e); // helper says "not absent" → guard fails
@@ -3286,7 +3347,7 @@ pub fn emitTnext(
     try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tnextRuntime))));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
-    try a.movRegReg(.rcx, .rax);
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(runtime.tnextRuntime));
     try emitCalloutRestore(a, alloc);
     if (expect_eof) {
         try a.cmpRegImm32(.rcx, 1);
@@ -3351,7 +3412,34 @@ pub fn emitTset(
     try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tset))));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
-    try a.movzxRegReg8(.rcx, .rax);
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(runtime.tset));
+    try emitCalloutRestore(a, alloc);
+    try a.cmpRegImm32(.rcx, 0);
+    try jccNativeExit(a, exit_labels, i, .ne);
+}
+
+/// Positional constructor store `tset_run` via `table_runtime.tsetRun(heap, hdr, k0, n)`.
+/// Values `0..n-1` were staged in `heap.fmt_args` by preceding `sfmt_arg` ops.
+pub fn emitTsetRun(
+    a: *x64.Assembler,
+    alloc: *const Alloc,
+    heap: *gc.Heap,
+    ins: trace.IrInstr,
+    i: usize,
+    exit_labels: []?x64.Label,
+) !void {
+    std.debug.assert(alloc.callout_save_count != 0);
+    try emitCalloutSave(a, alloc);
+    try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
+    try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(heap))));
+    try a.movRegImm32(.rdx, @intCast(ins.aux));
+    try a.movRegImm32(.rcx, ins.b);
+    const runtime = @import("table_runtime.zig");
+    try a.subRegImm32(.rsp, 8);
+    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tsetRun))));
+    try a.callReg(.rax);
+    try a.addRegImm32(.rsp, 8);
+    try emitCopyCalloutReturn(a, .rcx, .rax, @TypeOf(runtime.tsetRun));
     try emitCalloutRestore(a, alloc);
     try a.cmpRegImm32(.rcx, 0);
     try jccNativeExit(a, exit_labels, i, .ne);
@@ -3366,8 +3454,17 @@ fn emitMutStatusExit(
     alloc: *const Alloc,
     i: usize,
     exit_labels: []?x64.Label,
+    comptime CalleeFn: type,
 ) !void {
-    try a.movRegReg(.rcx, .rax);
+    const runtime = @import("table_runtime.zig");
+    comptime {
+        std.debug.assert(CalloutReturnType(CalleeFn) == runtime.MutStatus);
+        std.debug.assert(@intFromEnum(runtime.MutStatus.ok) == 0);
+        std.debug.assert(@as(u8, @truncate(@intFromEnum(runtime.MutStatus.decline))) == 0);
+        std.debug.assert(@intFromEnum(runtime.MutStatus.out_of_memory) == @intFromEnum(runtime.Status.out_of_memory));
+        std.debug.assert(@intFromEnum(runtime.MutStatus.out_of_memory) < 256);
+    }
+    try emitCopyCalloutReturn(a, .rcx, .rax, CalleeFn);
     try emitCalloutRestore(a, alloc);
     try a.cmpRegImm32(.rcx, 0);
     // `movzx` leaves EFLAGS intact: ZF=0 for both 0x001 and 0x100, while
@@ -3413,7 +3510,8 @@ pub fn emitTinsert(
         try a.callReg(.rax);
         try a.addRegImm32(.rsp, 8);
     }
-    try emitMutStatusExit(a, alloc, i, exit_labels);
+    comptime std.debug.assert(CalloutReturnType(@TypeOf(runtime.tinsertAppend)) == CalloutReturnType(@TypeOf(runtime.tinsertAt)));
+    try emitMutStatusExit(a, alloc, i, exit_labels, @TypeOf(runtime.tinsertAppend));
 }
 
 /// `table_runtime.tremove(heap, hdr, has_pos, pos_in, expect_spec)`.
@@ -3443,7 +3541,7 @@ pub fn emitTremove(
     try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tremove))));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
-    try emitMutStatusExit(a, alloc, i, exit_labels);
+    try emitMutStatusExit(a, alloc, i, exit_labels, @TypeOf(runtime.tremove));
 
     if (ins.ty != .unknown and ins.ty != .nil) {
         const pay_addr = @intFromPtr(&heap.next_pair[0].payload);
@@ -3480,7 +3578,7 @@ pub fn emitTmove(
     try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tmove))));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
-    try emitMutStatusExit(a, alloc, i, exit_labels);
+    try emitMutStatusExit(a, alloc, i, exit_labels, @TypeOf(runtime.tmove));
 }
 
 /// `table_runtime.tsort(heap, hdr)` (default `<` comparator heapsort).
@@ -3501,34 +3599,7 @@ pub fn emitTsort(
     try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&runtime.tsort))));
     try a.callReg(.rax);
     try a.addRegImm32(.rsp, 8);
-    try emitMutStatusExit(a, alloc, i, exit_labels);
-}
-
-/// `guard_tostring` (doc 82 §5): the table's metatable still carries the
-/// `__tostring` closure the inlined handler call was recorded against. One
-/// callout into `stralloc.tostringHandlerRuntime`, THE predicate tier-1a runs
-/// (a type check, a metatable load, a hash lookup, a proto-id compare: no
-/// inline fast path worth the layout coupling). rdi = the value, rsi = the
-/// interned key, rdx = the proto id; 0 → side-exit.
-pub fn emitGuardTostring(
-    a: *x64.Assembler,
-    alloc: *const Alloc,
-    ins: trace.IrInstr,
-    i: usize,
-    exit_labels: []?x64.Label,
-) !void {
-    try emitCalloutSave(a, alloc);
-    try placeToReg(a, .rdi, placeOfRef(alloc, ins.a));
-    try placeToReg(a, .rsi, placeOfRef(alloc, ins.b));
-    try a.movRegImm64(.rdx, @as(i64, ins.aux));
-    try a.subRegImm32(.rsp, 8);
-    try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&stralloc.tostringHandlerRuntime))));
-    try a.callReg(.rax);
-    try a.addRegImm32(.rsp, 8);
-    try a.movRegReg(.rcx, .rax);
-    try emitCalloutRestore(a, alloc);
-    try a.cmpRegImm32(.rcx, 0);
-    try jccNativeExit(a, exit_labels, i, .e); // not the recorded handler → guard fails
+    try emitMutStatusExit(a, alloc, i, exit_labels, @TypeOf(runtime.tsort));
 }
 
 pub fn emitHStore(a: *x64.Assembler, kinds: []const Kind, alloc: *const Alloc, ins: trace.IrInstr) !void {

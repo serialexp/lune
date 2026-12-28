@@ -89,12 +89,23 @@ pub const GUARD_TABLE_ANY_META: i32 = 2;
 /// entry for an invariant table. Guards on one table merge by OR on it.
 pub const GUARD_TABLE_NO_GRID: i32 = 4;
 
-/// `guard_table`'s `aux` bit for ops whose tier-0 native (`tableArg` /
-/// `iterableArg`) deflates a grid table: the table must NOT currently be in
-/// the `.grid` array lane (`!tbl.array.isGrid()`). Unlike `GUARD_TABLE_NO_GRID`
-/// (which checks the permanent `no_grid` mark), any ordinary non-grid table
-/// passes regardless of its array lane. Guards merge by OR on it.
-pub const GUARD_TABLE_NOT_GRID: i32 = 8;
+/// `guard_table`'s `aux` bit for a table that may still be in the `.grid`
+/// array lane: by default (bit unset), `guard_table` rejects `.grid` tables
+/// (`!tbl.array.isGrid()`) so any recorded op whose tier-0 counterpart calls
+/// `deflateGrid` (reads, `rawget`, `ipairs`/`pairs`/`next`, `table.*`, stores,
+/// etc.) cannot silently skip deflation and shift later object ids. Ops that
+/// do not deflate a grid on tier 0 (`#t`, `rawlen`, `type`, `getmetatable`,
+/// `rawequal`, `==`, loading/carrying a table reference) or are immediately
+/// followed by a stricter guard that already rejects `.grid` (`guard_lane`,
+/// `guard_hash`/`href`, `load_meta`, `GUARD_TABLE_NO_GRID`) explicitly opt in
+/// with `GUARD_TABLE_ALLOW_GRID`. Guards on one table merge by AND on this bit
+/// (tropt): the merged guard allows a grid only if every guard it absorbed did.
+pub const GUARD_TABLE_ALLOW_GRID: i32 = 8;
+
+/// `array.Lane.grid` ordinal. Scalar array IR ops (`guard_lane`, `aref`,
+/// `aload`, `astore`, `astore_append`) must never carry this lane, because
+/// reading a grid element yields a raw `row_view`.
+pub const GRID_LANE: i32 = @intFromEnum(array.Lane.grid);
 
 pub const IrOp = enum(u8) {
     // ---- inputs ----
@@ -171,7 +182,9 @@ pub const IrOp = enum(u8) {
     /// table must also not be frozen (doc 76 §5), or tier-0 raises;
     /// `GUARD_TABLE_ANY_META`, a metatable is allowed (doc 77 §4.1);
     /// `GUARD_TABLE_NO_GRID`, the table is marked `no_grid` (a fused store's
-    /// container, doc 14). 0 means a metatable-free table, frozen or not.
+    /// container, doc 14); `GUARD_TABLE_ALLOW_GRID`, a `.grid` table is allowed
+    /// (by default `.grid` side-exits so tier-0 `deflateGrid` is never skipped).
+    /// 0 means a metatable-free, non-grid table, frozen or not.
     guard_table,
     /// `a`=table value ref, `aux`=lane → the table's array lane equals `aux`
     /// (bails if a monotonic widen moved it past the recorded lane).
@@ -869,15 +882,7 @@ pub const IrOp = enum(u8) {
     /// the ONE `Heap.internJoin` tier-0's `interp` also uses; the id stream
     /// is therefore tier-0's. Wire ordinal 102.
     sjoin,
-    /// `guard_tostring` (doc 82 §5): `a` = a table value ref, `b` = the konst
-    /// ref of the interned key `"__tostring"`, `aux` = a `Proto.id`. Passes
-    /// iff `a` is a table whose metatable's raw `__tostring` is a Lua closure
-    /// of that proto: the identity an inlined handler call was recorded
-    /// against (the `guard_func` discipline, reached through the metatable).
-    /// Reads the heap, so it is ordered like `guard_absent` (`.astore` kind)
-    /// and counts as a heap read for the store-after-load rule. One shared
-    /// predicate (`stralloc.tostringHandlerIs`) in every tier. Wire ordinal 103.
-    guard_tostring,
+    // Wire ordinal 103 (the old template handler guard) is retired.
     /// `load_meta` (doc 77 §5.1): `a` = a guarded table ref; the result is
     /// that table's metatable, `ty = .heap`. Side-exits at the load when the
     /// table has none (a fused producer exit, like `hload`'s tag check), so
@@ -885,7 +890,7 @@ pub const IrOp = enum(u8) {
     /// nil. The field's only writer is `setmetatable`, which no trace calls
     /// (doc 77 §4.2). A memory load (tropt's `.aload` class) and a heap read
     /// for the store-after-load rule. Wire ordinal 104.
-    load_meta,
+    load_meta = 104,
     /// `uvload` (doc 77 §6.6): an inlined callee's upvalue, read through the
     /// closure the trace holds. `a` = the callee ref (a closure, its proto
     /// pinned by a `guard_func`, so the cell index is in range); `aux` =
@@ -1003,6 +1008,10 @@ pub const IrOp = enum(u8) {
     /// PC: a side trace at a full stack would only exit again), like
     /// `guard_gc`. Produces no value. Wire ordinal 144.
     guard_room,
+    /// Positional constructor run store (`set_list`, doc 72): `a` = table,
+    /// `b` = count `1..gc.stage_max` (staged in `heap.fmt_args[0..b]`),
+    /// `aux` = 1-based start key `k0 >= 1`. Calls `table_runtime.tsetRun`. Wire ordinal 145.
+    tset_run,
 };
 
 /// `guard_room`'s `aux` (doc 89 §6.12): the frames pushed past the trace's
@@ -1288,7 +1297,7 @@ test "UvloadAux round-trips" {
 /// is side-trace evidence, not thrash.
 pub fn isSideExitGuardOp(op: IrOp) bool {
     return switch (op) {
-        .guard_absent, .guard_tostring, .load_meta, .guard_uvslot => true,
+        .guard_absent, .load_meta, .guard_uvslot => true,
         .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool => true,
         .guard_step_up, .guard_step_down, .guard_for_nov => true,
         .guard_int, .guard_float, .guard_number, .guard_true, .guard_false, .int_of_float, .guard_table, .guard_lane, .guard_bounds, .guard_present, .guard_fits, .guard_append, .guard_func, .guard_hash, .guard_builtin, .guard_grid, .guard_stride, .guard_gcol, .guard_gpresent, .alen => true,
@@ -1364,6 +1373,97 @@ pub fn isSideExitInstr(ins: IrInstr) bool {
     return isSideExitGuardOp(ins.op) or isTypedLoad(ins) or ins.op == .href;
 }
 
+/// Static guest-value result type of an `IrOp` — the single source of truth
+/// that the recorder (`isProvenStringRef`, `boolTyped`, `arithResultType`,
+/// fresh-table checks), finalizer (`tableGuardedBefore`), nativegen prover
+/// (Pass B safety witness), and nativegen allocator (`isStringProducerOp`,
+/// `isTransient`) all derive from. Every `IrOp` has an explicit entry in
+/// `opSpec` (exhaustive switch, no `else`), so adding a new op forces
+/// classifying its result type in one place.
+pub const ResultType = enum {
+    /// Produces no guest value (guards, stores/effects, staging ops, markers,
+    /// terminators).
+    none,
+    /// Produces an internal address/cursor token (`aref`, `href`, `uref`,
+    /// `garow`, `gcell`, or `tnext`). Not a guest `Value`.
+    ref,
+    /// Always produces an integer (`Value.int`).
+    int,
+    /// Always produces a float (`Value.float`).
+    float,
+    /// Always produces a boolean (`Value.boolean`).
+    boolean,
+    /// Always produces an interned `*String` (`Value.heap`, `ObjectType.string`).
+    string,
+    /// Always produces a `*Table` (`Value.heap`, `ObjectType.table`).
+    table,
+    /// Result type depends on the instruction's operands, `ty`, `aux`, or
+    /// runtime/pool data (`slot_load`, `konst`, `phi`, polymorphic arithmetic,
+    /// typed/polymorphic loads, `tremove`, `host_result`).
+    dynamic,
+};
+
+pub const OpSpec = struct {
+    result: ResultType,
+    /// True iff the op allocates a fresh, non-frozen, non-grid table (`tnew`,
+    /// `tclone`, `sencode`) — never `_G` and guaranteed to be a mutable table
+    /// at the point it is produced.
+    fresh_table: bool = false,
+};
+
+/// Single-source-of-truth result-type metadata for every `IrOp`.
+pub fn opSpec(op: IrOp) OpSpec {
+    return switch (op) {
+        // Inputs / SSA / polymorphic arithmetic / polymorphic loads
+        .slot_load, .konst, .phi => .{ .result = .dynamic },
+        .add, .sub, .mul, .idiv, .mod, .rem, .neg => .{ .result = .dynamic },
+        .aload, .hload, .uload, .gload, .uvload, .kvload, .tremove, .host_result => .{ .result = .dynamic },
+
+        // Always-float producers
+        .div, .pow => .{ .result = .float },
+        .fsqrt, .fsin, .fcos, .fabs, .fmin, .fmax => .{ .result = .float },
+        .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .ftrunc, .fmodf_frac => .{ .result = .float },
+        .str2num_f => .{ .result = .float },
+
+        // Always-int producers
+        .band, .bor, .bxor, .shl, .shr, .sar, .bnot => .{ .result = .int },
+        .int_of_float, .ffloor, .fceil, .iabs, .imin, .imax => .{ .result = .int },
+        .alen, .tlen, .slen => .{ .result = .int },
+        .scp, .scodes_step, .tbounds, .sfindp, .smatch, .sgmatch, .scap_int, .str2num_i => .{ .result = .int },
+
+        // Always-boolean producers
+        .not, .eq, .ne, .lt, .le, .ult, .tis_frozen => .{ .result = .boolean },
+
+        // Always-string producers (`*String` by construction)
+        .tostr_int, .tostr_num => .{ .result = .string },
+        .ssub, .srev, .schar1, .srep2, .supper, .slower, .sdecode => .{ .result = .string },
+        .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => .{ .result = .string },
+
+        // Always-table producers (`*Table` by construction)
+        .tnew, .tclone, .sencode => .{ .result = .table, .fresh_table = true },
+        .load_meta => .{ .result = .table },
+
+        // Internal address / cursor tokens (not guest values)
+        .aref, .href, .uref, .garow, .gcell, .tnext => .{ .result = .ref },
+
+        // Guards (produce no value)
+        .guard_int, .guard_float, .guard_number, .guard_true, .guard_false => .{ .result = .none },
+        .guard_table, .guard_lane, .guard_bounds, .guard_present, .guard_fits, .guard_append => .{ .result = .none },
+        .guard_func, .guard_hash, .guard_builtin => .{ .result = .none },
+        .guard_grid, .guard_stride, .guard_gcol, .guard_gpresent => .{ .result = .none },
+        .guard_string, .guard_gc, .guard_sid, .guard_absent => .{ .result = .none },
+        .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool => .{ .result = .none },
+        .guard_native, .guard_host_epoch => .{ .result = .none },
+        .guard_step_up, .guard_step_down, .guard_for_nov => .{ .result = .none },
+        .guard_uvslot, .guard_room => .{ .result = .none },
+
+        // Stores, effects, staging ops, markers, terminators (produce no value)
+        .astore, .astore_append, .hstore, .gstore, .sgm_setpos, .ustore => .{ .result = .none },
+        .tset, .tset_run, .call_host, .sfmt_arg, .tfreeze, .tinsert, .tmove, .tsort, .tsetmt => .{ .result = .none },
+        .loop, .preheader, .link, .terminal => .{ .result = .none },
+    };
+}
+
 /// The allocating string ops, whose native callout returns a `StrResult`
 /// and ends in `nativegen_emit.emitStrResultCheck`. A precise exit stub
 /// keys its decline/OOM split on this set, so it must match the emitters
@@ -1387,7 +1487,7 @@ pub fn isStrAllocOp(op: IrOp) bool {
 /// Allocating producers (`tostr_*`, `snew`, …) only intern and are not here.
 pub fn isStateEffectOp(op: IrOp) bool {
     return switch (op) {
-        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
+        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
         .call_host => true,
         else => false,
     };
@@ -1419,7 +1519,7 @@ pub fn requiresPreciseSnapshot(op: IrOp) bool {
         .aload, .href, .hload, .uload, .load_meta, .tis_frozen, .uvload, .guard_uvslot, .tnext, .kvload => true,
         .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .sdecode, .tbounds, .tconcat, .sgsub, .sfmt_arg, .sfmt => true,
         .scp, .scodes_step, .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .sgm_setpos => true,
-        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
+        .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
         .guard_native, .call_host, .guard_host_epoch, .host_result => true,
         else => false,
     };
@@ -1539,6 +1639,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         // ssub's third operand rides aux as a ref (codex #4); scp shares the
         // encoding (doc 26 D3), as do doc 30's sfindp/smatch.
         .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .tset_run => try w.print("%{d}  n={d}  k0={d}", .{ ins.a, ins.b, ins.aux }),
         .tremove => try w.print("%{d}  %{d}  spec=0x{x}", .{ ins.a, ins.b, @as(u32, @bitCast(ins.aux)) }),
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
         .sgmatch => try w.print("%{d}  pat=k{d}", .{ ins.a, ins.aux }),

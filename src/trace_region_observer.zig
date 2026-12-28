@@ -42,6 +42,10 @@ pub inline fn observeFast(self: *RegionPolicy, point: ProgramPoint, ctx: RegionC
     const depth = ctx.depth;
     const call_seq = ctx.call_seq;
     const h = &self.observer_hot;
+    if (depth > h.root_depth) {
+        self.setContext(depth, call_seq);
+        return true;
+    }
     const words = h.words orelse return false;
     if (h.proto_id != proto_id or h.depth != depth or h.call_seq != call_seq) return false;
     const off = pc -% h.base_pc;
@@ -83,6 +87,7 @@ pub fn nextDeparture(self: *RegionPolicy, point: ProgramPoint, ctx: RegionContex
                             .span_pcs = s.limit_pc - s.base_pc,
                             .depth = depth,
                             .call_seq = call_seq,
+                            .root_depth = f.root_frame_depth,
                         };
                         return null;
                     }

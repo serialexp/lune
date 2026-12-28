@@ -914,6 +914,80 @@ test "e2e: dynamic multret — call-arg and return position expand (all_results)
     );
 }
 
+test "e2e: json null is a value in every position; empty arrays are distinct and mutable" {
+    try expectProgram(
+        \\local j = require('json')
+        \\assert(j == json and j.null ~= nil and j.null ~= j.empty_array)
+        \\assert(j.decode('null') == j.null and j.encode(nil) == 'null')
+        \\local data = j.decode('{"x":null}', 'strict')
+        \\assert(data.x == j.null and data.missing == nil and next(data) == 'x')
+        \\print(j.encode(data))
+        \\local a = j.decode('[null, [], {}, [], null]')
+        \\assert(#a == 5 and a[1] == j.null and a[5] == j.null and a[2] ~= a[4])
+        \\print(j.encode(a))
+        \\a[2][1] = j.null
+        \\print(j.encode(a), j.encode(j.empty_array))
+        \\assert(not pcall(rawset, j.null, 'x', true))
+        \\assert(not pcall(rawset, j.empty_array, 1, 1))
+        \\local enc, dec = j.encode, j.decode
+        \\j.null, j.empty_array = {}, {}
+        \\assert(dec('null') == a[1] and enc(a[1]) == 'null' and enc(j.null) == '{}')
+    ,
+        "{\"x\":null}\n[null,[],{},[],null]\n[null,[null],{},[],null]\t[]\n",
+    );
+}
+
+test "e2e: json dialects, Unicode identifiers, escapes, numeric fidelity and strict mode" {
+    try expectProgram(
+        \\local dec, enc = json.decode, json.encode
+        \\local a = dec([=[// comment
+        \\{東京: '雪', $x: +0x2a, \u0061b: -.5, café: 1.e2, á: '\x41\v\0\q', 𐐀2: -0Xf,
+        \\ url: 'https://example.org/*x*/', /* comment */ list: [NaN, +Infinity, -Infinity,],}]=])
+        \\assert(a['東京'] == '雪' and a['$x'] == 42 and a.ab == -0.5 and a['café'] == 100)
+        \\assert(a['a\u{301}'] == 'A\v\0q' and a['𐐀2'] == -15 and a.url == 'https://example.org/*x*/')
+        \\assert(a.list[1] ~= a.list[1] and a.list[2] == math.huge and a.list[3] == -math.huge)
+        \\assert(dec("'a\\\r\nb\\\nc\\\u{2028}d'") == 'abcd')
+        \\assert(dec('\u{feff}\u{a0}// text\u{2029}\u{2005}42\u{3000}') == 42)
+        \\assert(dec('"\\ud83d\\ude00"', 'strict') == '😀')
+        \\for _, s in ipairs({'1.', '.5', '+1', '0xff', 'NaN', 'Infinity', '[1,]', '{a:0}', "'x'", '1//eof', '/*x*/0', '"\\x41"'}) do
+        \\  assert(pcall(dec, s) and not pcall(dec, s, 'strict'))
+        \\end
+        \\local s = '\0\1\n\r\b\f\t"\\雪😀'
+        \\assert(dec(enc(s), 'strict') == s)
+        \\for _, n in ipairs({math.maxinteger, math.mininteger, 1.0, -0.0, 1.2345678901234567, 1e300, 5e-324}) do
+        \\  local x = dec(enc(n), 'strict')
+        \\  assert(n == x and math.type(x) == math.type(n) and 1/n == 1/x)
+        \\end
+        \\print('ok')
+    ,
+        "ok\n",
+    );
+}
+
+test "e2e: json rejects invalid syntax, ambiguous tables, cycles and excessive depth" {
+    try expectProgram(
+        \\local dec, enc = json.decode, json.encode
+        \\assert(not pcall(dec) and not pcall(enc) and not pcall(dec, 1) and not pcall(dec, '1', 'typo'))
+        \\for _, bad in ipairs({'', '01', '1e', 'true false', '[1,,]', '{,}', '/*/', '1/*/', '{x:false,"x":2}',
+        \\  '{x:null,\\u0078:1}', '{1:0}', '{😀:0}', '{\\u0030x:1}', "'\\08'", "'\\9'", "'\\x0'", '"a\nb"',
+        \\  '"\\uD800"', '"\\udc00"', '.', '+.', '0x', '0x1p2', '-01', '+ 1', 'NaNx', 'undefined'}) do
+        \\  assert(not pcall(dec, bad), bad)
+        \\end
+        \\local cycle = {}; cycle.x = cycle
+        \\for _, bad in ipairs({cycle, {1,x=2}, {[2]=1}, {[0]=1}, {[false]=1}, {print}, math.huge, 0/0}) do
+        \\  assert(not pcall(enc, bad))
+        \\end
+        \\local shared = {json.null}
+        \\assert(enc({shared, shared}) == '[[null],[null]]')
+        \\local deep = string.rep('[', 64)..string.rep(']', 64)
+        \\assert(enc(dec(deep)) == deep)
+        \\assert(not pcall(dec, '['..deep..']') and not pcall(enc, {dec(deep)}))
+        \\print('ok')
+    ,
+        "ok\n",
+    );
+}
+
 test "e2e: table library — unpack/pack/insert/remove/concat/move" {
     // Drives `stdlib/table.zig` through all five modes + stress GC. `unpack` is a
     // multi native, so `print(table.unpack(t))` also re-exercises the `all_results`

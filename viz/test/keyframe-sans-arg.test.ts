@@ -54,6 +54,8 @@ class Kf {
         io_output_id: 0,
         next_file_id: 0,
         next_obj_id: this.id,
+        next_display_number: 1n,
+        display_numbers: [],
         gc_target: 1024n,
         objects: this.objs,
         stack: [],

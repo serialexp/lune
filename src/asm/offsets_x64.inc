@@ -18,6 +18,7 @@
 .set VMBOX_VM, 80
 .set VM_DEPTH_SIZE, 4
 .set VM_STACK_TOP_SIZE, 8
+.set VM_REG_LIMIT_SIZE, 8
 .set VM_NEXT_CALL_SEQ_SIZE, 8
 .set VM_NATIVE_REENTRY_DEPTH_SIZE, 2
 .set TRACE_FAST_BLOCK_SIZE, 2
@@ -26,31 +27,33 @@
 
 // The safety-dependent offsets.
 #if MAHINA_RUNTIME_SAFETY
-.set VM_TRACE, 896
-.set VM_TAGS, 256
-.set VM_PAYLOADS, 272
-.set VM_STACK_TOP, 456
-.set VM_NEXT_CALL_SEQ, 512
-.set VM_FRAMES, 504
-.set VM_DEPTH, 16744
-.set VM_NATIVE_REENTRY_DEPTH, 16752
-.set TRACE_FAST_BLOCK, 10452
-.set VM_PARKED_INLINE, 288
-.set VM_PARKED_INLINE_LEN, 16748
-.set VM_PARKED_RESULTS, 424
+.set VM_TRACE, 968
+.set VM_TAGS, 360
+.set VM_PAYLOADS, 376
+.set VM_STACK_TOP, 584
+.set VM_REG_LIMIT, 576
+.set VM_NEXT_CALL_SEQ, 640
+.set VM_FRAMES, 632
+.set VM_DEPTH, 23788
+.set VM_NATIVE_REENTRY_DEPTH, 23796
+.set TRACE_FAST_BLOCK, 21518
+.set VM_PARKED_INLINE, 448
+.set VM_PARKED_INLINE_LEN, 23792
+.set VM_PARKED_RESULTS, 544
 #else
-.set VM_TRACE, 848
-.set VM_TAGS, 248
-.set VM_PAYLOADS, 264
-.set VM_STACK_TOP, 440
-.set VM_NEXT_CALL_SEQ, 488
-.set VM_FRAMES, 480
-.set VM_DEPTH, 13928
-.set VM_NATIVE_REENTRY_DEPTH, 13936
-.set TRACE_FAST_BLOCK, 7708
-.set VM_PARKED_INLINE, 280
-.set VM_PARKED_INLINE_LEN, 13932
-.set VM_PARKED_RESULTS, 416
+.set VM_TRACE, 920
+.set VM_TAGS, 352
+.set VM_PAYLOADS, 368
+.set VM_STACK_TOP, 568
+.set VM_REG_LIMIT, 560
+.set VM_NEXT_CALL_SEQ, 616
+.set VM_FRAMES, 608
+.set VM_DEPTH, 14188
+.set VM_NATIVE_REENTRY_DEPTH, 14196
+.set TRACE_FAST_BLOCK, 11990
+.set VM_PARKED_INLINE, 440
+.set VM_PARKED_INLINE_LEN, 14192
+.set VM_PARKED_RESULTS, 536
 #endif
 
 // Slices (Q12 (a)): {ptr, len} words. The order is checked at run time
@@ -69,9 +72,9 @@
 .set CF_BASE_SIZE, 8
 .set CF_PC, 24
 .set CF_PC_SIZE, 8
-.set CF_RET_DEST, 76
+.set CF_RET_DEST, 80
 .set CF_RET_DEST_SIZE, 2
-.set CF_RET_COUNT, 78
+.set CF_RET_COUNT, 82
 .set CF_RET_COUNT_SIZE, 2
 .set CF_VARARGS_BASE, 32
 .set CF_VARARGS_BASE_SIZE, 8
@@ -79,9 +82,9 @@
 .set CF_VARARGS_COUNT_SIZE, 8
 .set CF_CODE_CACHE_GEN, 64
 .set CF_CODE_CACHE_GEN_SIZE, 8
-.set CF_IN_FLIGHT, 82
+.set CF_IN_FLIGHT, 86
 .set CF_IN_FLIGHT_SIZE, 1
-.set CF_CTL, 83
+.set CF_CTL, 87
 .set CF_CTL_SIZE, 1
 
 // Closure, Proto, and the heap object header's type byte.
@@ -112,15 +115,15 @@
 .set PARKED_INLINE_CAP, 6
 .set ARGS_MAX, 8
 
-// FrameResult: a packed u32, reg in the low half, count in the high.
-.set FRAMERESULT_SIZE, 4
+// FrameResult: a packed u64, reg in the low half, count in the high.
+.set FRAMERESULT_SIZE, 8
 .set FRAMERESULT_REG_BIT, 0
-.set FRAMERESULT_COUNT_BIT, 16
+.set FRAMERESULT_COUNT_BIT, 32
 
-// ChainResult: status, then the FrameResult, returned whole in rax.
-.set CHAINRESULT_SIZE, 8
+// ChainResult: status in rax, then the FrameResult in rdx.
+.set CHAINRESULT_SIZE, 16
 .set CHAINRESULT_STATUS, 0
-.set CHAINRESULT_FRAME_RESULT, 4
+.set CHAINRESULT_FRAME_RESULT, 8
 .set MH_OK, 0
 
 // Alignments the code relies on.

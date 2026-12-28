@@ -44,6 +44,10 @@ const abi_stress = @import("build_options").abi_stress;
 
 /// Where a value lives during the loop body.
 pub const Loc = union(enum) {
+    /// No physical location: homeless/pin-only/snapshot-only slots and
+    /// value-less instructions (guards, terminators, const-key `aref`s).
+    /// Replaces `undefined` homes and fake `.{ .spill = 0 }` placeholders.
+    none,
     reg: Reg, // a general-purpose register (int/bool/ptr/aref)
     xmm: Reg, // an XMM register (float) — same 0..15 index space, disjoint pool
     spill: u32, // frame slot index; byte displacement = index * 8 (kind-agnostic 8-B cell)
@@ -104,7 +108,7 @@ pub const SlotInfo = struct {
     slot: u16,
     class: SlotClass,
     kind: Kind, // box tag at commit/flush (int/ptr for carried/invariant; store_ref's for write_only)
-    home: Loc, // valid for carried/invariant
+    home: Loc = .none, // `.none` when homeless, `pin_only`, or `kind == .none`
     load_ref: i32, // the slot_load ref, or -1
     store_ref: i32, // the exit_store ref feeding it, or -1
     /// For a `.ptr` (table) invariant slot: the bool-lane ordinal its `guard_lane`
@@ -128,8 +132,10 @@ pub const SlotInfo = struct {
     /// `GUARD_TABLE_NO_GRID`, so the prologue also checks once that the table
     /// is marked `no_grid` (a fused store's container, doc 14).
     no_grid: bool = false,
-    /// For a `.ptr` (table) invariant slot: a covering `guard_table` carries
-    /// `GUARD_TABLE_NOT_GRID`, so the prologue checks once that `array.lane != .grid`.
+    /// For a `.ptr` (table) invariant slot: at least one covering `guard_table`
+    /// lacks `GUARD_TABLE_ALLOW_GRID`, so the prologue checks once that
+    /// `array.lane != .grid`. False when no `guard_table` covers the slot (e.g.
+    /// a `guard_grid`-only slot) or every covering guard carries `ALLOW_GRID`.
     not_grid: bool = false,
     /// For a `.func` (cross-frame callee snapshot) invariant slot: the recorded
     /// `Proto.id` its covering `guard_func` pins, checked once in the prologue
@@ -546,54 +552,8 @@ pub const AnalyzeError = std.mem.Allocator.Error || error{
 /// and the loop marker produce no value.
 pub fn isTransient(op: trace_ir.IrOp) bool {
     return switch (op) {
-        .konst, .add, .sub, .mul, .div, .band, .bor, .bxor, .shl, .shr, .sar, .neg, .bnot, .iabs, .fabs, .imin, .imax, .fmin, .fmax, .eq, .ne, .lt, .le, .ult => true,
-        // doc 57: `not` materializes its 0/1 bool result.
-        .not => true,
-        // aref materializes idx0 in a register; aload materializes the decoded bool.
-        .aref, .aload => true,
-        // int_of_float materializes the converted int limit in a register; alen
-        // the border int.
-        .int_of_float, .ffloor, .fceil, .alen, .tlen => true,
-        // fsqrt materializes the `@sqrt` result in a float home (XMM/spill);
-        // fsin/fcos/pow materialize their `fmath` kernel callout's result
-        // likewise.
-        .fsqrt, .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .ftrunc, .fmodf_frac, .pow => true,
-        // doc 25: int mod/idiv materialize the floor-adjusted idiv result in
-        // a GP home; the float lane its fmath kernel callout result in a
-        // float home.
-        .mod, .idiv, .rem => true,
-        // doc 24: tostr_* materialize the interned `*GcHeader` in a GP home;
-        // slen the cp_len int. The snew class (c3) likewise materializes its
-        // fresh-or-interned `*GcHeader` result in a GP home.
-        .tostr_int, .tostr_num, .slen, .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .sconcat, .tbounds, .tconcat, .sgsub, .sfmt => true,
-        // doc 26: the case producers materialize their `*GcHeader` in a GP
-        // home like the snew class; scp its scalar codepoint int.
-        .supper, .slower, .sencode, .sdecode, .scp, .scodes_step => true,
-        // doc 30: the match/parse class materialize their status / index /
-        // scratch word / `*GcHeader` / parsed number in a home. sgm_setpos
-        // and guard_sid are value-less effects/guards — NOT here.
-        .sfindp, .smatch, .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f => true,
-        // href materializes the seeded cell pointer in a register (like aref); hload
-        // materializes the decoded scalar field value. hstore/guard_hash are effects.
-        // Doc 43 P5: uref/uload are their closed-upvalue-cell twins (uref the
-        // seeded cell pointer, uload the decoded scalar); ustore is an effect.
-        .href, .hload, .uref, .uload, .tnext, .kvload => true,
-        // doc 77 §5.1: load_meta materializes the metatable's `*GcHeader`
-        // in a GP home (kind `.heap`).
-        .load_meta, .tis_frozen => true,
-        // doc 77 §6.6: uvload materializes the cell's value.
-        .uvload => true,
-        // grid (doc 14): garow materializes the row base (row0, like aref), gcell the
-        // flat cell index, gload the decoded int cell. gstore/the grid guards are
-        // effects/value-less.
-        .garow, .gcell, .gload => true,
-        // doc 45 D6: tnew materializes the fresh `*Table`'s `*GcHeader` in a
-        // GP home (kind `.heap`), like the snew producer class.
-        .tnew, .tclone, .tremove => true,
-        // doc 63: host_result materializes the result the shim wrote to the
-        // slab, by its kind.
-        .host_result => true,
-        else => false,
+        .slot_load, .phi => false,
+        else => trace_ir.opSpec(op).result != .none,
     };
 }
 
@@ -611,9 +571,9 @@ pub fn isCommutative(op: trace_ir.IrOp) bool {
 
 /// Whether two `Loc`s name the same physical home (register or spill slot).
 pub fn locEql(x: Loc, y: Loc) bool {
-    // A flags compare or an immediate (int or pooled float) has no home, so it
-    // shares one with nothing.
-    if (x == .flags or y == .flags or x == .imm or y == .imm or x == .fk or y == .fk) return false;
+    // `.none`, flags compares, and immediates (int or pooled float) have no
+    // home, so they share one with nothing.
+    if (x == .none or y == .none or x == .flags or y == .flags or x == .imm or y == .imm or x == .fk or y == .fk) return false;
     return Place.eql(locToPlace(x), locToPlace(y));
 }
 
@@ -644,10 +604,7 @@ fn tablePinned(t: *const Trace, ref: u16) bool {
 /// treat as a string would be type confusion in the body's static string
 /// facts (`slen`, snew operands).
 pub fn isStringProducerOp(op: trace_ir.IrOp) bool {
-    return switch (op) {
-        .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sencode, .sdecode, .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => true,
-        else => false,
-    };
+    return trace_ir.opSpec(op).result == .string;
 }
 
 /// The home-less location konst `i` lowers to, or null when it needs a home:
@@ -789,7 +746,7 @@ pub fn findOrAddSlot(slots: *std.ArrayListUnmanaged(SlotInfo), gpa: std.mem.Allo
         .slot = slot,
         .class = undefined,
         .kind = .none,
-        .home = undefined,
+        .home = .none,
         .load_ref = -1,
         .store_ref = -1,
         .lane = -1,
@@ -812,14 +769,15 @@ pub fn findOrAddSlot(slots: *std.ArrayListUnmanaged(SlotInfo), gpa: std.mem.Allo
 /// coalescing reads `last_use`). Cost O(exits × (snapshot + stores)).
 fn extendExitSideLiveness(gpa: std.mem.Allocator, t: *const Trace, last_use: []u32) std.mem.Allocator.Error!void {
     if (t.inline_effects or t.peeled or t.exit_snapshots.len == 0) return;
-    const stores = try exit_attach.flushStoreIndices(gpa, t);
-    defer gpa.free(stores);
+    const stores = try exit_attach.flushStores(gpa, t);
+    defer stores.deinit(gpa);
     for (0..t.instrs.len) |gi| {
         if (!t.exitAttachable(gi)) continue;
         const ext: ExitNeedExtender = .{ .t = t, .gi = gi, .last_use = last_use };
         const si = t.exitSideSnapIdx(gi).?; // attachable implies a snapshot
         const s = t.exit_snapshots[si - 1];
         for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| ext.need(ss.ref);
+        for (t.exit_frames[s.frames_begin..][0..s.frames_len]) |f| ext.need(f.closure);
         exit_attach.forEachStoreRead(t, gi, si, stores, ext);
     }
 }
@@ -862,7 +820,7 @@ pub fn carriedHomeRow(t: *const Trace, si: trace_ir.SnapIdx, slot: u16, load_ref
     // suspended, so its slots are live by its own frozen pc, not by the
     // innermost frame's `resume_pc`.
     const stack = t.exit_frames[rec.frames_begin..][0..rec.frames_len];
-    return trace_snapshot.recordSlotLive(t.anchor.proto, stack, rec.resume_pc, slot);
+    return trace_snapshot.recordSlotLive(rec.survivor(t), stack, rec.resume_pc, slot);
 }
 
 /// The slot id whose home carried-row slot `sid` is written from: the
@@ -882,8 +840,8 @@ pub fn carriedRowSource(slots: []const SlotInfo, sid: usize) ?usize {
 /// any allocation decision. Cost O(exits × (record + stores)).
 fn extendCommittedLiveness(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind, slots: []const SlotInfo, slot_id_of_ref: []const i32, last_use: []u32) std.mem.Allocator.Error!void {
     if (!t.restoresRecords()) return;
-    const stores = try exit_attach.flushStoreIndices(gpa, t);
-    defer gpa.free(stores);
+    const stores = try exit_attach.flushStores(gpa, t);
+    defer stores.deinit(gpa);
     for (0..t.instrs.len) |gi| {
         if (!committedExit(t, kinds, slots, slot_id_of_ref, gi)) continue;
         const ext: ExitNeedExtender = .{ .t = t, .gi = gi, .last_use = last_use };
@@ -1281,22 +1239,24 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var has_aref = false;
         var guards: u32 = 0;
         var any_meta_guards: u32 = 0;
+        var allow_grid_guards: u32 = 0;
         for (t.instrs) |g| {
             if (g.op == .aref and g.a == lr) has_aref = true;
             if (g.op == .guard_lane and g.a == lr) {
                 s.lane = g.aux;
-                if (trace_code.anchorKind(t.anchor.pc) != .loop and !t.inline_effects)
+                if (trace_code.isOneShotAnchor(t.anchor.pc) and !t.inline_effects)
                     s.lane_in_body = true;
             }
             if (g.op == .guard_table and g.a == lr) {
                 guards += 1;
                 if (g.aux & trace.GUARD_TABLE_ANY_META != 0) any_meta_guards += 1;
+                if (g.aux & trace.GUARD_TABLE_ALLOW_GRID != 0) allow_grid_guards += 1;
                 if (g.aux & trace.GUARD_TABLE_WRITABLE != 0) s.writable = true;
                 if (g.aux & trace.GUARD_TABLE_NO_GRID != 0) s.no_grid = true;
-                if (g.aux & trace.GUARD_TABLE_NOT_GRID != 0) s.not_grid = true;
             }
         }
         s.meta_ok = guards != 0 and any_meta_guards == guards;
+        s.not_grid = guards != 0 and allow_grid_guards != guards;
         if (has_aref and s.lane < 0) return error.Bail; // array access without a pinned lane
     }
     // A `.ptr` table accessed as a GRID (doc 14) carries no `guard_lane`; instead a
@@ -1392,8 +1352,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // classification arm above; this block is the invariant half only.)
     // Doc 63: the other path is a `guard_native`-covered host callee, which
     // its body guard identity-checks against the native constant, so it needs
-    // no type pin. Doc 82: a `guard_tostring`-covered table is the third: its
-    // callout type-checks the header every time it runs (never `is_string`).
+    // no type pin. A table has its own guard.
     for (slots.items) |*s| {
         if (s.class != .invariant or s.kind != .heap) continue;
         const lr: u16 = @intCast(s.load_ref);
@@ -1401,7 +1360,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var host = false;
         for (t.instrs) |g| {
             if (g.op == .guard_string and g.a == lr) string = true;
-            if ((g.op == .guard_native or g.op == .guard_tostring or g.op == .guard_table) and g.a == lr) host = true;
+            if ((g.op == .guard_native or g.op == .guard_table) and g.a == lr) host = true;
         }
         if (!string and !host) return error.Bail;
         s.is_string = string;
@@ -1536,7 +1495,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
     // --- allocation: pin slot homes, then linear-scan the transients ---
     const loc = try gpa.alloc(Loc, n);
     errdefer gpa.free(loc);
-    for (loc) |*l| l.* = .{ .spill = 0 }; // placeholder for value-less refs (guards/loop)
+    for (loc) |*l| l.* = .none; // explicit no-location for value-less refs (guards/loop/const-aref)
 
     var free: u16 = comptime blk: {
         var m: u16 = 0;
@@ -1596,14 +1555,11 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         }
         if (s.prologue_only and (s.home == .reg or s.home == .xmm)) try evictable.append(gpa, @intCast(sid));
     }
-    // Resolve slot_load refs to their slot home. A `.none` (snapshot-only)
-    // slot has no home — its loc stays the value-less placeholder, and every
-    // consumer (there are none in the body; no exit's restore writes it)
-    // must never read it.
+    // Resolve slot_load refs to their slot home (`.none` for homeless,
+    // `pin_only`, and snapshot-only `.none`-kinded slots).
     for (t.instrs, 0..) |ins, i| {
         if (ins.op != .slot_load) continue;
         const s = slots.items[@intCast(slot_id_of_ref[i])];
-        if (s.kind == .none or s.pin_only) continue;
         loc[i] = s.home;
     }
 
@@ -2193,9 +2149,10 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         var seen: u16 = 0;
         var seen_xmm: u16 = 0;
         for (slots.items) |s| {
-            // A `.none` (snapshot-only) slot has no home: its `home` is
-            // undefined, exactly as the allocation loop above leaves it.
-            if (s.class.homeless() or s.pin_only or s.kind == .none) continue;
+            if (s.class.homeless() or s.pin_only or s.kind == .none) {
+                std.debug.assert(s.home == .none);
+                continue;
+            }
             switch (s.home) {
                 .reg => |r| {
                     const b = regBit(r);
@@ -2208,7 +2165,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     seen_xmm |= b;
                 },
                 .spill, .slab => {},
-                .flags, .imm, .fk => unreachable, // a slot home is a register or a cell
+                .none, .flags, .imm, .fk => unreachable, // a materialized slot home is a register or a cell
             }
         }
         // Computed homes (preheader values + internal φs) are also register-disjoint
@@ -2227,7 +2184,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     seen_xmm |= b;
                 },
                 .spill => {},
-                .flags, .imm, .fk, .slab => unreachable, // a computed home is a register or a frame cell
+                .none, .flags, .imm, .fk, .slab => unreachable, // a computed home is a register or a frame cell
             }
         }
         // [Phase 2] Invariant array-base homes are register-disjoint from slot homes,
@@ -2252,6 +2209,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 .reg => |r| std.debug.assert(home_reg_mask & regBit(r) == 0),
                 .xmm => |r| std.debug.assert(home_xmm_mask & regBit(r) == 0),
                 .spill, .flags, .imm, .fk => {},
+                .none => std.debug.assert(kinds[i] == .none or prove.arefConstIdx(t, i) != null),
                 .slab => unreachable, // only a slot home is a slab cell
             }
         }
@@ -2292,13 +2250,13 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                     switch (l) {
                         .reg => |r| gp.* |= regBit(r),
                         .xmm => |r| xmm.* |= regBit(r),
-                        .spill, .flags, .imm, .fk, .slab => {},
+                        .none, .spill, .flags, .imm, .fk, .slab => {},
                     }
                 }
             }.f;
             for (loc) |l| noteLoc(l, &gp_used, &xmm_used);
             for (slots.items) |s| {
-                if (!s.class.homeless()) noteLoc(s.home, &gp_used, &xmm_used);
+                noteLoc(s.home, &gp_used, &xmm_used);
                 for ([_]?Reg{ s.data_home, s.present_home, s.len_home }) |maybe| {
                     if (maybe) |r| gp_used |= regBit(r);
                 }
@@ -2488,9 +2446,9 @@ pub inline fn locToPlace(l: Loc) Place {
         .xmm => |r| .{ .xmm = r },
         .spill => |idx| .{ .mem = .frame(@as(i32, @intCast(idx)) * 8) },
         .slab => |slot| .{ .mem = .{ .base = .rsi, .disp = @as(i32, slot) * 8 } },
-        // Only its guard reads a flags compare, and that guard branches on
-        // the flags without asking for a place.
-        .flags => unreachable,
+        // `.none` has no location, and only its guard reads a flags compare
+        // (branching on flags without asking for a place).
+        .none, .flags => unreachable,
         .imm => |v| .{ .imm = v },
         .fk => |bits| .{ .fk = bits },
     };
@@ -2722,9 +2680,21 @@ const AbiEvict = struct {
         errdefer self.deinit(gpa);
         self.exit_read = try gpa.alloc(bool, n);
         @memset(self.exit_read, false);
-        if (firstExit(t)) |fe| markExitReads(t, fe, self.exit_read);
+        const fe = firstExit(t);
+        const lld = firstLinkedLoopDoneExit(t);
+        if (fe) |f| markExitReads(t, f, self.exit_read);
+        if (lld) |l| {
+            // Even when exit snapshots were dropped (SnapshotLimit /
+            // refused=no_snapshot) or start later in the body, an emitted
+            // linked_loop_done stub runs after `emitAbiRestore` and executes
+            // every sunk store below `l`.
+            if (fe == null or l < fe.?) markSunkStoresFrom(t, l, self.exit_read);
+        }
         for (t.instrs) |ins| {
-            if (ins.op == .phi) self.exit_read[ins.b] = true;
+            if (ins.op == .phi) {
+                self.exit_read[ins.b] = true;
+                if (t.peeled and ins.a != 0 and ins.a < n) self.exit_read[ins.a] = true;
+            }
         }
         self.callouts_below = try gpa.alloc(u32, n + 1);
         self.divs_below = try gpa.alloc(u32, n + 1);
@@ -2835,6 +2805,28 @@ pub fn firstExit(t: *const Trace) ?usize {
     return null;
 }
 
+/// First guard in the trace that emits a native `linked_loop_done` stub.
+/// Such a stub runs after `emitAbiRestore` even if the trace retains zero
+/// exit snapshots (`firstExit` is null).
+fn firstLinkedLoopDoneExit(t: *const Trace) ?usize {
+    if (t.deopt_mode == .committed) return null;
+    for (0..t.instrs.len) |i| {
+        if (t.nativeLinkedLoopDone(i)) return i;
+    }
+    return null;
+}
+
+/// Mark every operand (and address-token chain) read by sunk stores below
+/// `from`, which execute in exit stubs after `emitAbiRestore`.
+fn markSunkStoresFrom(t: *const Trace, from: usize, needed: []bool) void {
+    for (from + 1..t.instrs.len) |i| {
+        const ins = t.instrs[i];
+        if (!isSunkStoreOp(ins.op)) continue;
+        markStoreRead(t, needed, ins.a, i);
+        markStoreRead(t, needed, ins.b, i);
+    }
+}
+
 /// The values an exit reads where the body left them (doc 56 §4.2): every
 /// ref an exit snapshot restores, every closure its inlined frames name
 /// (doc 89 §6.18 D3a), and every value a sunk store below the
@@ -2853,12 +2845,7 @@ pub fn markExitReads(t: *const Trace, fe: usize, needed: []bool) void {
     for (t.exit_frames) |f| {
         if (f.closure < n) needed[f.closure] = true;
     }
-    for (fe + 1..n) |i| {
-        const ins = t.instrs[i];
-        if (!isSunkStoreOp(ins.op)) continue;
-        markStoreRead(t, needed, ins.a, i);
-        markStoreRead(t, needed, ins.b, i);
-    }
+    markSunkStoresFrom(t, fe, needed);
 }
 
 /// The deferred store ops `finalize` sinks below every guard (the
@@ -3061,6 +3048,7 @@ pub fn opMayExitInBody(
         .int_lane => ins.ty == .int,
         .value_lane => ins.aux == VALUE_LANE,
         .narrow_lane => layout.fitsGuardExits(ins.aux),
+        .room => !trace_ir.RoomAux.decode(ins.aux).fits(0, 0),
         .truth_true => kinds[ins.a] == .nil or kinds[ins.a] == .bool,
         .truth_false => kinds[ins.a] != .nil,
         .dyn_table => isDynTableRoot(kinds, slots, slot_id_of_ref, ins.a),
@@ -3077,7 +3065,7 @@ pub fn opMayExitInBody(
 /// inventory): never, always, or only for the operand shape named. Split out
 /// so the op-level inventory can be checked against the IR's exit sites
 /// (doc 89: every op that can exit natively is a `trace_ir.isExitSiteOp`).
-pub const BodyExit = enum { never, always, int_lane, value_lane, narrow_lane, truth_true, truth_false, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
+pub const BodyExit = enum { never, always, int_lane, value_lane, narrow_lane, room, truth_true, truth_false, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
 
 /// The op-level half of `opMayExitInBody`; see there.
 pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
@@ -3085,7 +3073,6 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         .guard_bounds,
         .guard_present,
         .guard_absent,
-        .guard_tostring,
         .guard_append,
         .int_of_float,
         .guard_step_up,
@@ -3114,8 +3101,6 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // snew callouts exit on a null return (OOM, or — snew — the collapsed
         // tier-0 raise: invalid codepoint / negative count).
         .guard_gc,
-        // Doc 89 §6.12: the frame-room guard exits when a wall is reached.
-        .guard_room,
         .tostr_int,
         .tostr_num,
         .ssub,
@@ -3153,6 +3138,7 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // Doc 45 D6: tnew exits on a non-.ok Status (OOM → `.raise`).
         .tnew,
         .tset,
+        .tset_run,
         .tclone,
         .tinsert,
         .tremove,
@@ -3176,6 +3162,9 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // Only a narrow int lane's range check exits; i64, f64 and bool
         // lanes' `guard_fits` emits nothing (`layout.fitsGuardExits`).
         .guard_fits => .narrow_lane,
+        // A push into space freed by earlier logical returns may need
+        // neither frame nor register headroom. Lowering emits no branch.
+        .guard_room => .room,
         // A truth test on a proven kind folds: a non-bool, non-nil value is
         // always truthy, nil always falsy. Lowering's `.guard_true`/
         // `.guard_false` arms emit an exit exactly where these say.
@@ -3244,9 +3233,6 @@ pub const BodyCallout = enum {
     resolve_hash_cell,
     /// Full raw lookup, no mutation/allocation/collection.
     table_absent,
-    /// `stralloc.tostringHandlerRuntime` (doc 82): a metatable field read and
-    /// a proto-id compare; allocates and collects nothing.
-    tostring_handler,
     /// `fmath.sinRuntime`: the shared noinline `math.sin` kernel (doc 23 D4) —
     /// a pure f64 → f64 function; allocates nothing.
     fsin,
@@ -3371,6 +3357,8 @@ pub const BodyCallout = enum {
     tnew,
     /// `table_runtime.tset` (doc 45 D3/D5): precise-only general table store.
     tset,
+    /// `table_runtime.tsetRun` (doc 72): precise-only positional constructor store.
+    tset_run,
     /// `table_runtime.tclone`: precise-only shallow table clone.
     tclone,
     /// `table_runtime.tinsertAppend` / `tinsertAt`: precise-only array insert.
@@ -3401,7 +3389,7 @@ pub const BodyCallout = enum {
 /// per-row above and accounted by the `guard_gc` budget instead.
 pub fn calloutMayCollect(c: BodyCallout) bool {
     return switch (c) {
-        .resolve_hash_cell, .table_absent, .tostring_handler => false,
+        .resolve_hash_cell, .table_absent => false,
         .fsin, .fcos, .fexp, .flog, .flogb, .ftan, .fasin, .facos, .fatan2, .frem, .ftrunc, .fmodf_frac, .ffloor, .fceil, .fpow, .fmod, .ffloordiv => false,
         .tostr_int, .tostr_num => false,
         .ssub, .srev, .schar1, .srep2, .sjpart, .sjoin, .sconcat => false,
@@ -3412,7 +3400,7 @@ pub fn calloutMayCollect(c: BodyCallout) bool {
         .sfindp, .smatch, .sgmatch, .scap_str, .str2num, .sgm_setpos => false,
         // Doc 45 D6: tnew allocates (≤1 link, guard_gc-budgeted) but never
         // collects — see the enum row.
-        .tnew, .tset, .tclone, .tinsert, .tremove, .tmove, .tsort, .tlen => false,
+        .tnew, .tset, .tset_run, .tclone, .tinsert, .tremove, .tmove, .tsort, .tlen => false,
         .host_call => true,
     };
 }
@@ -3435,7 +3423,6 @@ pub fn bodyCalloutOf(
         .href => if (isDynHref(t, kinds, slots, slot_id_of_ref, idx) and
             trace_ir.HrefAux.decode(effectiveHrefAux(t, kinds, slots, slot_id_of_ref, idx)) == null) .resolve_hash_cell else null,
         .guard_absent => .table_absent,
-        .guard_tostring => .tostring_handler,
         .fsin => .fsin,
         .fcos => .fcos,
         .fexp => .fexp,
@@ -3486,6 +3473,7 @@ pub fn bodyCalloutOf(
         // Doc 45 D6: precise-only table allocation callout.
         .tnew => .tnew,
         .tset => .tset,
+        .tset_run => .tset_run,
         .tclone => .tclone,
         .tinsert => .tinsert,
         .tremove => .tremove,
@@ -3534,7 +3522,7 @@ pub fn computeSeedPlan(
             // non-hash_cell family active preserves seed-order dependencies
             // (this seed reads `slots[callee_slot]`, which an earlier
             // upvalue/global seed may populate).
-            .upvalue, .global, .callee_upvalue, .callee_global, .upvalue_cell, .upvalue_slot_alias, .globals, .caller_upvalue, .lib_native, .string_metatable => plan.activate(i),
+            .upvalue, .global, .callee_upvalue, .callee_global, .upvalue_cell, .upvalue_slot_alias, .globals, .caller_upvalue, .lib_native, .string_metatable, .entry_closure => plan.activate(i),
             .hash_cell => {
                 for (t.instrs) |ins| {
                     if (ins.op != .href) continue;
@@ -3549,4 +3537,14 @@ pub fn computeSeedPlan(
         }
     }
     return plan;
+}
+
+test "doc 89 F2: a room guard without either wall has no native exit stub" {
+    var instrs = [_]trace_ir.IrInstr{.{ .op = .guard_room }};
+    var t: Trace = undefined;
+    t.instrs = &instrs;
+    for ([_]trace_ir.RoomAux{ .{ .frames = 0, .extent = 0 }, .{ .frames = 1, .extent = 0 }, .{ .frames = 0, .extent = 1 } }, 0..) |room, i| {
+        instrs[0].aux = room.encode();
+        try std.testing.expect(opMayExitInBody(&t, &.{}, &.{}, &.{}, 0) == (i != 0));
+    }
 }

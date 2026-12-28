@@ -48,6 +48,7 @@ const bc_names = @import("bc_names.zig");
 const ast = @import("ast.zig");
 const stdmath = @import("stdlib/math.zig");
 const stdtable = @import("stdlib/table.zig");
+const stdjson = @import("stdlib/json.zig");
 const native_act = @import("native_act.zig");
 const stdbase = @import("stdlib/base.zig");
 const stdbasic = @import("stdlib/basic.zig");
@@ -181,6 +182,17 @@ pub const Error = error{
 /// handed to one frame stays valid while a nested call runs above it. 64Ki
 /// `Value` slots = 1 MiB.
 pub const stack_slots: usize = regwindow.stack_slots;
+/// Doc 76 §6.5 (D10): register slots reserved exclusively for error unwinding
+/// and `xpcall` message handlers so they have room even when normal execution
+/// filled `stack_slots`. Kept a multiple of 64 to match `gc_keep`/`tagMask`.
+pub const error_stack_slack: usize = regwindow.error_stack_slack;
+pub const total_stack_slots: usize = regwindow.total_stack_slots;
+/// Doc 76 §6.5: register cap while running error `__close` and `xpcall`
+/// handlers (`total_stack_slots - 1`). Reserving the last slot ensures every
+/// frame (normal or slack) keeps `slot + 1 <= total_stack_slots`, so
+/// `closeUnwound` can always seat the single error value without overflowing
+/// the slab.
+pub const error_reg_limit: usize = total_stack_slots - 1;
 
 /// Maximum call depth for the tier-0 interpreter. `exec` runs on an explicit
 /// `Vm.frames` call-stack array of this fixed size (no host-stack recursion per
@@ -188,6 +200,10 @@ pub const stack_slots: usize = regwindow.stack_slots;
 /// `StackOverflow` — `pushFrame` is the single guard. Tier-0 is the correctness
 /// oracle, not the deep-recursion tier.
 pub const max_call_depth: u32 = 200;
+/// Doc 76 §6.5 (D9): Lua frame depth slack granted only while unwinding an
+/// error (`__close` handlers) or running an `xpcall` message handler.
+pub const error_depth_slack: u32 = 20;
+pub const max_error_call_depth: u32 = max_call_depth + error_depth_slack;
 
 /// Maximum nesting of native→VM reentry (`callValue`). Each level is a native
 /// (e.g. `pcall`/`table.sort`/`gsub`) that calls back into the dispatch loop on
@@ -308,7 +324,7 @@ pub const mahina_version = "mahina 0.0.0";
 pub const base_natives = core_natives ++ stdmath.natives ++ stdtable.natives ++
     stdbase.natives ++ stdbasic.natives ++ stdstring.natives ++ stderrors.natives ++
     stddebug.natives ++ stdload.natives ++ stdpackage.natives ++ stdio.natives ++ stdos.natives ++
-    stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives;
+    stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives ++ stdjson.natives;
 
 comptime {
     // `pure ⇒ !effect` (doc 17, H-4 / 9-A(i)). `pure` and `effect` are independent
@@ -447,11 +463,10 @@ pub const builtin_global_names = blk: {
 
 /// Result of running one frame: the `count` return values live at
 /// `regs[reg .. reg + count]` of that frame's window (i.e. `stack[base + reg]`).
-/// Packed into one word so `opRet` publishes it with a single 4-byte store:
-/// as two `u16` fields it was written half by half and then read back whole
-/// by the boundary (`callValue`'s `st.step` switch), a load that cannot be
-/// store-forwarded — the single biggest stall of an embedder call.
-pub const FrameResult = packed struct(u32) { reg: u16, count: u16 };
+/// Packed into one 64-bit word so `opRet` publishes it with a single 8-byte
+/// store (zero store-forwarding stall) while allowing result counts up to
+/// `total_stack_slots`.
+pub const FrameResult = packed struct(u64) { reg: u32, count: u32 };
 
 /// Doc 21 Phase A: the top-level result span published at a genuine finish.
 /// `stack_top` is the (possibly B-6-raised) value the description is valid
@@ -466,7 +481,9 @@ pub const OpenUpvalue = struct { index: usize, cell: *function.Upvalue };
 
 // Doc 61 §6: word-level helpers over the collector's keep-set (`Vm.gc_keep`).
 comptime {
-    std.debug.assert(stack_slots % 64 == 0);
+    std.debug.assert(stack_slots < error_reg_limit);
+    std.debug.assert(error_reg_limit < total_stack_slots);
+    std.debug.assert(total_stack_slots % 64 == 0);
 }
 
 /// The low `n` bits of a word (all of it for `n >= 64`).
@@ -556,7 +573,7 @@ pub const Protect = enum(u2) {
     /// How far the protected function's slot sits above `pcall`'s callee
     /// slot: past `f` for `pcall`, past `f, handler` for `xpcall`.
     pub fn shift(self: Protect) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -592,8 +609,6 @@ fn entrySignal(e: anyerror) ?EntryKind {
     return null;
 }
 
-
-
 comptime {
     // Doc 68: the inline native push and the `.S` host-call frame write clear
     // `in_flight` and `ctl` with one 16-bit store at `in_flight`.
@@ -620,9 +635,12 @@ pub const CallFrame = struct {
     /// `close`'s cursor (`closeStep`).
     ret_dest: u16 = 0,
     /// How many results the parent wants (the call instruction's `c`). Unused for
-    /// the bottom frame. In a `.finish_op` frame, the span of a `return f()`
-    /// its `ret_close` keeps (`closeStep`).
+    /// the bottom frame (`all_results = 65535`).
     ret_count: u16 = 0,
+    /// In a `.finish_op` frame, the span of a `return f()` its `ret_close`
+    /// keeps (`closeStep`), widened to `u32` so returns past 65,535 inside error
+    /// slack do not wrap. Fills the 4-byte alignment gap before `varargs_base`.
+    close_span: u32 = 0,
     /// Varargs cursor: absolute stack index of this frame's first `...` value.
     /// The extra arguments (beyond `proto.num_params`) are left in the *caller's*
     /// window by the `.call` layout and never relocated — the shared `stack` is a
@@ -785,6 +803,19 @@ pub const SuspendedCoroutine = struct {
 /// tracebacks do, or on through the resumers stopped at their resumes
 /// (doc 73), as the step debugger shows the call chain.
 pub const BacktraceScope = enum { running, chain };
+
+/// Pre-unwind traceback and leaf site captured in `closeEscaped` when an
+/// uncaught catchable error unwinds frames holding `<close>` variables
+/// (doc 76 §6.5). Owned by `Vm.gpa` until cleared/restored by host entries,
+/// `beginTopLevelEpoch`, `abandonRun`, `closeUncaught`, or `Vm.deinit`.
+pub const UncaughtFault = struct {
+    frames: []FaultFrame,
+    chunk: []const u8 = "?",
+    proto_id: u32 = 0,
+    line: u32 = 0,
+    start: u32 = 0,
+    end: u32 = 0,
+};
 
 /// A located, human-readable description of a runtime error — what
 /// `describeFault` synthesizes from the faulting frame. `start`/`end` are byte
@@ -1129,7 +1160,7 @@ pub const Vm = struct {
     /// and an 8-byte payload (scale-8) with no 16-byte index scaling and no
     /// 16-byte arithmetic-temporary spill. Both fixed-size and never reallocated
     /// (see `stack_slots`), so frame windows stay valid across nested calls.
-    /// `tags.len == payloads.len == stack_slots` always. Doc 73 §5.1: these
+    /// `tags.len == payloads.len == total_stack_slots` always. Doc 73 §5.1: these
     /// and the other `coroutine.SavedContext` fields describe whichever stack
     /// is running (`main_stack` or a coroutine's).
     tags: []u8,
@@ -1158,8 +1189,14 @@ pub const Vm = struct {
     /// the host keeps what it returns alive until it returns.
     host_out: []Value = &.{},
     host_out_top: usize = 0,
-    /// Current call depth (number of active frames; guarded by `max_call_depth`).
+    /// Current call depth (number of active frames; guarded by `depth_limit`).
     depth: u32 = 0,
+    /// Per-stack frame depth cap (`max_call_depth`, raised to
+    /// `max_error_call_depth` inside `enterErrorLimits`).
+    depth_limit: u32 = max_call_depth,
+    /// Per-stack register slot cap (`stack_slots`, raised to `error_reg_limit`
+    /// inside `enterErrorLimits`).
+    reg_limit: usize = stack_slots,
     /// High-water mark of live register slots across all active frames:
     /// `stack[0 .. stack_top]` is exactly the live window the collector scans.
     /// Raised atomically with each `pushFrame` and recomputed on every pop, so it
@@ -1187,7 +1224,7 @@ pub const Vm = struct {
     /// Behind a pointer (doc 73 P0): each coroutine owns its own array and a
     /// switch repoints this, so the array's address is stable but not fixed
     /// relative to `Vm` (native code and `hostcall_x64.S` load it).
-    frames: *[max_call_depth]CallFrame,
+    frames: *[max_error_call_depth]CallFrame,
     /// Next transient activation identity. Monotonic for this VM run; exhaustion
     /// is checked at frame push so a wrapped/duplicate identity is never exposed.
     next_call_seq: u64 = 0,
@@ -1226,6 +1263,9 @@ pub const Vm = struct {
     /// static text, no heap reference, so it is no GC root and is never
     /// cleared or serialized.
     fused_fault: ?FusedFault = null,
+    /// Pre-unwind traceback + leaf site for an escaping error with `<close>`
+    /// handlers (`closeEscaped`). Freed on clear / restore / deinit.
+    uncaught_fault: ?UncaughtFault = null,
     /// Doc 68 §5.1: the state a resumable native left when it signalled
     /// `error.ActivateNative`, for its activation's first step (or the Zig
     /// fallback, `nativeUnparkedFailed`) to take. Set and taken within one
@@ -1675,16 +1715,16 @@ pub const Vm = struct {
     /// then the host's.
     pub const TaskFn = enum(u8) { spawn = 1, wait, drain, pending, settle, tick, result, call, enter };
     comptime {
-        std.debug.assert(@intFromEnum(TaskFn.spawn) == @intFromEnum(ast.Intrinsic.task_spawn) + 1);
-        std.debug.assert(@intFromEnum(TaskFn.wait) == @intFromEnum(ast.Intrinsic.task_await) + 1);
-        std.debug.assert(@intFromEnum(TaskFn.drain) == @typeInfo(ast.Intrinsic).@"enum".field_names.len + 1);
+        std.debug.assert(@backingInt(TaskFn.spawn) == @backingInt(ast.Intrinsic.task_spawn) + 1);
+        std.debug.assert(@backingInt(TaskFn.wait) == @backingInt(ast.Intrinsic.task_await) + 1);
+        std.debug.assert(@backingInt(TaskFn.drain) == @typeInfo(ast.Intrinsic).@"enum".field_names.len + 1);
     }
-    const task_drain_index = @intFromEnum(TaskFn.drain);
+    const task_drain_index = @backingInt(TaskFn.drain);
 
     /// The task library's function `f`, loading the library if need be.
     pub fn taskFn(self: *Vm, f: TaskFn) Error!Value {
         const lib = try self.taskLib();
-        return lib.get(Value.int(@intFromEnum(f)));
+        return lib.get(Value.int(@backingInt(f)));
     }
 
     /// Doc 73 §7: the task library, compiled and run the first time a
@@ -1747,7 +1787,7 @@ pub const Vm = struct {
         self.fillNil(0, nreg);
         self.regSet(0, Value.heap(&results.header));
         try self.pushFrame(drain, 0, 0, 0);
-        return self.execWith(1, null);
+        return self.execWith(1, null) catch |err| return self.closeUncaught(err);
     }
 
     pub fn init(gpa: std.mem.Allocator) Error!Vm {
@@ -1820,7 +1860,7 @@ pub const Vm = struct {
     /// `type(v)`'s result: the cached interned name, or a fresh intern in a
     /// bare VM (no cache).
     pub fn typeNameValue(self: *Vm, v: Value) std.mem.Allocator.Error!Value {
-        const cached = self.type_names[@intFromEnum(v.typeNameId())];
+        const cached = self.type_names[@backingInt(v.typeNameId())];
         if (!cached.isNil()) return cached;
         return self.heap.internValue(v.typeName());
     }
@@ -1920,7 +1960,7 @@ pub const Vm = struct {
     pub fn initBare(gpa: std.mem.Allocator) std.mem.Allocator.Error!Vm {
         const main_stack = try coroutine.Stack.init(gpa);
         errdefer main_stack.deinit(gpa);
-        const gc_keep = try gpa.alloc(u64, stack_slots / 64);
+        const gc_keep = try gpa.alloc(u64, total_stack_slots / 64);
         errdefer gpa.free(gc_keep);
         // Stable-address heap (see the `heap` field doc): native pages bake
         // pointers to its collection counters, so it cannot live inside the
@@ -2015,6 +2055,7 @@ pub const Vm = struct {
             coroutine.load(self, &self.main_saved);
             self.current = null;
         }
+        self.clearUncaughtFault();
         self.trace.deinit();
         self.open_upvalues.deinit(self.gpa);
         if (self.effect_log_owned) {
@@ -2055,34 +2096,40 @@ pub const Vm = struct {
 
     /// Read the register at absolute stack index `i` (gather both lanes).
     pub inline fn regGet(self: *const Vm, i: usize) Value {
-        return .{ .tag = @enumFromInt(self.tags[i]), .payload = .{ .bits = self.payloads[i] } };
+        return .{ .tag = @fromBackingInt(@intCast(self.tags[i])), .payload = .{ .bits = self.payloads[i] } };
     }
 
     /// Write the register at absolute stack index `i` (scatter both lanes; raw
     /// payload bits).
     pub inline fn regSet(self: *Vm, i: usize, v: Value) void {
-        self.tags[i] = @intFromEnum(v.tag);
+        self.tags[i] = @backingInt(v.tag);
         self.payloads[i] = v.payload.bits;
     }
 
-    /// Total register slots the stack can hold. Used by the structural bounds
-    /// checks (`base + nreg > capacity` → StackOverflow).
+    /// Active register-slot capacity of the running stack (normal `stack_slots`,
+    /// or `error_reg_limit` inside `enterErrorLimits`).
     pub inline fn regCapacity(self: *const Vm) usize {
-        return self.payloads.len;
+        return self.reg_limit;
+    }
+
+    /// Active call-depth capacity of the running stack (normal `max_call_depth`,
+    /// or `max_error_call_depth` inside `enterErrorLimits`).
+    pub inline fn depthLimit(self: *const Vm) u32 {
+        return self.depth_limit;
     }
 
     /// Doc 89 §6.12: the room `guard_room` checks for a trace entered on a
-    /// frame based at `base` — frames left below `max_call_depth` and slots
-    /// left above `base`.
+    /// frame based at `base` — stays capped at `max_call_depth` / `stack_slots`
+    /// so traces decline to tier 0 inside error slack (doc 76 §6.5).
     pub fn roomAt(self: *const Vm, base: usize) irinterp.ExecCtx.Room {
-        return .{ .depth_left = max_call_depth -| self.depth, .slots_left = self.regCapacity() -| base };
+        return .{ .depth_left = max_call_depth -| self.depth, .slots_left = stack_slots -| base };
     }
 
     /// Nil-fill `count` registers starting at absolute index `from` — set the tag
     /// lane to nil and zero the payload lane (mirrors `Value.nil()` exactly so a
     /// gathered slot is byte-identical to the AoS layout).
     pub inline fn fillNil(self: *Vm, from: usize, count: usize) void {
-        @memset(self.tags[from .. from + count], @intFromEnum(value.Tag.nil));
+        @memset(self.tags[from .. from + count], @backingInt(value.Tag.nil));
         @memset(self.payloads[from .. from + count], 0);
     }
 
@@ -2118,11 +2165,16 @@ pub const Vm = struct {
     /// byte-identical (zero-iteration exit → tier-0 re-runs). `upvalue`/`global`
     /// seeds never touch it (their staleness is caught by an ordinary guard on the
     /// trace, not at seed time).
-    fn seedTraceInputs(self: *Vm, ct: *const trace.TraceCode, base: usize, closure: *const function.Closure, proto: *const Proto, narrow: RegWindow, native_eligible: *bool) ?RegWindow {
-        if (ct.inputs.len == 0) return narrow;
-        var count: usize = proto.num_registers;
+    const SeedInputsResult = union(enum) {
+        ok: RegWindow,
+        decline: DeclineReason,
+    };
+
+    fn seedTraceInputs(self: *Vm, ct: *const trace.TraceCode, base: usize, closure: *const function.Closure, proto: *const Proto, narrow: RegWindow, native_eligible: *bool) SeedInputsResult {
+        if (ct.inputs.len == 0) return .{ .ok = narrow };
+        var count: usize = ct.entryWindow();
         for (ct.inputs) |seed| count = @max(count, @as(usize, seed.slot) + 1);
-        if (base + count > self.regCapacity()) return null;
+        if (base + count > stack_slots) return .{ .decline = .capacity };
         for (ct.inputs) |seed| {
             // Doc 43 P5: an `upvalue_cell` seed resolves `&cell.loc.closed` (a
             // `*Value`) — writer paths stash it raw (tagged `.int`, the
@@ -2135,9 +2187,11 @@ pub const Vm = struct {
             // exists. Earlier seeds may already have written their (dead
             // scratch) slots; that is harmless, nothing runs this trace.
             if (seed.kind == .upvalue_cell) {
-                const bits = self.resolveUpvalueCellBits(base, closure, seed) orelse return null;
+                const bits = self.resolveUpvalueCellBits(base, closure, seed) orelse
+                    return .{ .decline = .mismatch };
                 if (seed.verify) {
-                    if (self.regGet(base + seed.slot).payload.bits != bits) return null;
+                    if (self.regGet(base + seed.slot).payload.bits != bits)
+                        return .{ .decline = .mismatch };
                 } else {
                     self.regSet(base + seed.slot, Value{ .tag = .int, .payload = .{ .bits = bits } });
                 }
@@ -2148,13 +2202,29 @@ pub const Vm = struct {
             // the whole candidate (same grammar as `upvalue_cell`, same reason:
             // nothing to re-derive from).
             if (seed.kind == .upvalue_slot_alias) {
-                if (!self.upvalueSlotAliasOk(base, seed)) return null;
+                if (!self.upvalueSlotAliasOk(base, seed))
+                    return .{ .decline = .mismatch };
                 continue;
             }
             const v = switch (seed.kind) {
                 .upvalue_cell, .upvalue_slot_alias => unreachable, // handled above
-                .upvalue => closure.upvalues[seed.source].get(),
-                .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
+                .upvalue => blk: {
+                    const cell = closure.upvalues[seed.source];
+                    if (ct.glue != null) {
+                        if (self.cellOpenAtOrAbove(cell, base))
+                            return .{ .decline = .mismatch };
+                    } else if (std.debug.runtime_safety) {
+                        std.debug.assert(!self.cellOpenAtOrAbove(cell, base));
+                    }
+                    break :blk cell.get();
+                },
+                .caller_upvalue => blk: {
+                    if (self.depth <= seed.caller_depth) break :blk Value.nil();
+                    const cell = self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, base))
+                        return .{ .decline = .mismatch };
+                    break :blk cell.get();
+                },
                 .lib_native => if (seed.source < self.lib_natives.len) (if (self.lib_natives[seed.source]) |n| Value.heap(&n.header) else Value.nil()) else Value.nil(),
                 .string_metatable => if (self.string_metatable) |smt| Value.heap(&smt.header) else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
@@ -2181,7 +2251,10 @@ pub const Vm = struct {
                     if (!callee_val.isHeap() or callee_val.heapType() != .function) break :blk Value.nil();
                     const callee_cl = function.Closure.fromHeader(callee_val.asHeap());
                     if (seed.source >= callee_cl.upvalues.len) break :blk Value.nil();
-                    break :blk callee_cl.upvalues[seed.source].get();
+                    const cell = callee_cl.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, base))
+                        return .{ .decline = .mismatch };
+                    break :blk cell.get();
                 },
                 // Doc 43 P4: a global read inside an inlined callee — the name
                 // was copied into the TRACE's const pool at record time (the
@@ -2189,11 +2262,28 @@ pub const Vm = struct {
                 .callee_global => self.seedGlobal(ct.consts[seed.source]),
                 // Doc 81 §7: the globals table a recorded `set_global` roots on.
                 .globals => Value.heap(&self.globals.header),
+                // Doc 89 §6.19 E3: the staged closure of a frame it starts in.
+                .entry_closure => Value.heap(@ptrFromInt(self.trace.exit_frames.closures[seed.source])),
             };
             self.regSet(base + seed.slot, v);
         }
-        if (ct.upvalue_disjoint_check and !self.upvalueClassesDisjoint(base, closure, ct)) return null;
-        return self.frameWindow(base, count);
+        if (ct.upvalue_disjoint_check and !self.upvalueClassesDisjoint(base, closure, ct))
+            return .{ .decline = .mismatch };
+        return .{ .ok = self.frameWindow(base, count) };
+    }
+
+    /// True iff `cell` is currently open on the RUNNING stack at or above
+    /// `min_slot` (`seed_base` — the lowest slot the trace may write or alias).
+    /// A snapshot seed (`.upvalue`, `.caller_upvalue`, `.callee_upvalue`) must
+    /// decline when true, because trace execution (including inlined or glue
+    /// frames) can mutate `min_slot..` after entry seeding and stale the
+    /// snapshot. Open cells on other coroutines or below `min_slot` stay valid.
+    inline fn cellOpenAtOrAbove(self: *const Vm, cell: *const function.Upvalue, min_slot: usize) bool {
+        const running: ?*object.GcHeader = if (self.current) |t| &t.header else null;
+        return switch (cell.loc) {
+            .open => |idx| cell.owner == running and idx >= min_slot,
+            .closed => false,
+        };
     }
 
     /// Doc 43 P5: resolve one `upvalue_cell` access path to the raw address of
@@ -2304,14 +2394,15 @@ pub const Vm = struct {
     /// - Resolves only the plan's ACTIVE seeds (§A.1b): a seed the carried-heap
     ///   rewrite made redundant is skipped entirely — its slab slot stays
     ///   unwritten and its validation cannot spuriously decline the entry.
-    /// - Returns the tri-state decline grammar instead of (null, *bool):
+    /// - Returns the four-state decline grammar instead of (null, *bool):
     ///   `SEED_CAPACITY_DECLINE` if the seed slots don't fit (before ANY slab
-    ///   write) or — doc 43 P5 — an `upvalue_cell` seed failed to resolve /
-    ///   verify (mid-loop; earlier seeds' dead-scratch slots may already be
-    ///   written, which is harmless since the decline means nothing runs this
-    ///   candidate), `SEED_HASH_DECLINE` if a hash_cell seed failed validation
-    ///   (the 0-bits slot is still written, exactly like the original, so
-    ///   tier-1a sees the same slab state), else `SEED_OK`.
+    ///   write), `SEED_MISMATCH_DECLINE` if an `upvalue_cell` /
+    ///   `upvalue_slot_alias` / snapshot-open-cell / disjointness check failed
+    ///   (mid-loop; earlier seeds' dead-scratch slots may already be written,
+    ///   which is harmless since the decline means nothing runs this candidate),
+    ///   `SEED_HASH_DECLINE` if a `hash_cell` seed failed validation (the
+    ///   0-bits slot is still written, exactly like the original, so tier-1a
+    ///   sees the same slab state), else `SEED_OK`.
     /// - Allocation-free and GC-safe: resolution + validation only (upvalue
     ///   reads, global lookups, hash-chain walks). Deliberately NOT a
     ///   `nativegen.BodyCallout` row — that enum answers "can a heap φ die
@@ -2340,7 +2431,7 @@ pub const Vm = struct {
         var count: usize = if (ct.glue) |*gm|
             gm.entrySlotBound(proto.num_registers)
         else
-            proto.num_registers;
+            ct.entryWindow();
         {
             var m = plan.bits;
             while (m != 0) : (m &= m - 1) {
@@ -2360,10 +2451,10 @@ pub const Vm = struct {
             // must not run either (`uref` has nothing to re-derive from).
             if (seed.kind == .upvalue_cell) {
                 const bits = self.resolveUpvalueCellBits(seed_base, closure, seed) orelse
-                    return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+                    return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
                 if (seed.verify) {
                     if (self.regGet(seed_base + seed.slot).payload.bits != bits)
-                        return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+                        return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
                 } else {
                     self.regSet(seed_base + seed.slot, Value{ .tag = .int, .payload = .{ .bits = bits } });
                 }
@@ -2373,13 +2464,30 @@ pub const Vm = struct {
             // arm — whole-candidate decline, nothing to re-derive from.
             if (seed.kind == .upvalue_slot_alias) {
                 if (!self.upvalueSlotAliasOk(seed_base, seed))
-                    return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+                    return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
                 continue;
             }
+            // The page copied it from the run's result (`emitEntryClosures`).
+            if (seed.kind == .entry_closure) continue;
             const v = switch (seed.kind) {
-                .upvalue_cell, .upvalue_slot_alias => unreachable, // handled above
-                .upvalue => closure.upvalues[seed.source].get(),
-                .caller_upvalue => if (self.depth > seed.caller_depth) self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source].get() else Value.nil(),
+                .upvalue_cell, .upvalue_slot_alias, .entry_closure => unreachable, // handled above
+                .upvalue => blk: {
+                    const cell = closure.upvalues[seed.source];
+                    if (ct.glue != null) {
+                        if (self.cellOpenAtOrAbove(cell, seed_base))
+                            return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
+                    } else if (std.debug.runtime_safety) {
+                        std.debug.assert(!self.cellOpenAtOrAbove(cell, seed_base));
+                    }
+                    break :blk cell.get();
+                },
+                .caller_upvalue => blk: {
+                    if (self.depth <= seed.caller_depth) break :blk Value.nil();
+                    const cell = self.frames[self.depth - 1 - seed.caller_depth].closure.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, seed_base))
+                        return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
+                    break :blk cell.get();
+                },
                 .lib_native => if (seed.source < self.lib_natives.len) (if (self.lib_natives[seed.source]) |n| Value.heap(&n.header) else Value.nil()) else Value.nil(),
                 .string_metatable => if (self.string_metatable) |smt| Value.heap(&smt.header) else Value.nil(),
                 .global => self.seedGlobal(proto.constants[seed.source]),
@@ -2395,7 +2503,10 @@ pub const Vm = struct {
                     if (!callee_val.isHeap() or callee_val.heapType() != .function) break :blk Value.nil();
                     const callee_cl = function.Closure.fromHeader(callee_val.asHeap());
                     if (seed.source >= callee_cl.upvalues.len) break :blk Value.nil();
-                    break :blk callee_cl.upvalues[seed.source].get();
+                    const cell = callee_cl.upvalues[seed.source];
+                    if (self.cellOpenAtOrAbove(cell, seed_base))
+                        return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
+                    break :blk cell.get();
                 },
                 // Doc 43 P4: same as seedTraceInputs's callee_global arm — the
                 // name lives in the trace const pool, resolution is proto-free.
@@ -2408,7 +2519,7 @@ pub const Vm = struct {
         // Every upvalue seed is active (`computeSeedPlan`), so the proof sees
         // the same seeds as `seedTraceInputs`'s.
         if (ct.upvalue_disjoint_check and !self.upvalueClassesDisjoint(seed_base, closure, ct))
-            return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+            return trace.NativeSeedCtx.SEED_MISMATCH_DECLINE;
         return if (ok) trace.NativeSeedCtx.SEED_OK else trace.NativeSeedCtx.SEED_HASH_DECLINE;
     }
 
@@ -2456,13 +2567,22 @@ pub const Vm = struct {
         const self: *Vm = @ptrCast(@alignCast(ctx.vm));
         const closure: *const function.Closure = @ptrCast(@alignCast(ctx.closure));
         const proto: *const Proto = @ptrCast(@alignCast(ctx.proto.?));
+        const seed_base: usize = if (ct.glue) |*gm| blk: {
+            if (self.depth < @as(usize, gm.pop_count) + 1) return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
+            break :blk self.frames[self.depth - 1 - gm.pop_count].base;
+        } else ctx.base;
         var native_eligible = true;
-        _ = self.seedTraceInputs(ct, ctx.base, closure, proto, RegWindow.empty, &native_eligible) orelse
-            return trace.NativeSeedCtx.SEED_CAPACITY_DECLINE;
-        return if (native_eligible)
-            trace.NativeSeedCtx.SEED_OK
-        else
-            trace.NativeSeedCtx.SEED_HASH_DECLINE;
+        return switch (self.seedTraceInputs(ct, seed_base, closure, proto, RegWindow.empty, &native_eligible)) {
+            .ok => if (native_eligible)
+                trace.NativeSeedCtx.SEED_OK
+            else
+                trace.NativeSeedCtx.SEED_HASH_DECLINE,
+            .decline => |why| switch (why) {
+                .capacity => trace.NativeSeedCtx.SEED_CAPACITY_DECLINE,
+                .mismatch => trace.NativeSeedCtx.SEED_MISMATCH_DECLINE,
+                .unusable => unreachable,
+            },
+        };
     }
 
     // (Doc 44 D11's `nativeSelfCallPush` C-ABI push helper lived here until
@@ -2521,7 +2641,7 @@ pub const Vm = struct {
         ctx.vm = self;
         ctx.closure = closure;
         ctx.base = base;
-        ctx.reg_capacity = self.regCapacity();
+        ctx.reg_capacity = stack_slots;
         ctx.proto = proto;
         ctx.call_seq = self.frames[self.depth - 1].call_seq;
         ctx.globals = self.trace.rec_globals_header;
@@ -2606,7 +2726,7 @@ pub const Vm = struct {
         const payloads = self.payloads.ptr;
         const scratch = self.boundary_scratch.ptr;
         var i = lo;
-        while (i < hi) : (i += 1) scratch[i] = .{ .tag = @enumFromInt(tags[i]), .payload = .{ .bits = payloads[i] } };
+        while (i < hi) : (i += 1) scratch[i] = .{ .tag = @fromBackingInt(@intCast(tags[i])), .payload = .{ .bits = payloads[i] } };
         return self.boundary_scratch[lo..hi];
     }
 
@@ -2625,7 +2745,7 @@ pub const Vm = struct {
         const scratch = self.boundary_scratch.ptr;
         var i = lo;
         while (i < hi) : (i += 1) {
-            tags[i] = @intFromEnum(scratch[i].tag);
+            tags[i] = @backingInt(scratch[i].tag);
             payloads[i] = scratch[i].payload.bits;
         }
     }
@@ -2639,6 +2759,7 @@ pub const Vm = struct {
             if (bn.groups == system.Groups.none) try self.defineNative(bn, template);
         }
         for (base_constants) |c| try self.defineConstant(c);
+        try stdjson.install(self);
         // `arg` is a real (initially empty) table so the lint, tests, the wasm
         // host, and keyframe restore all see a table; `arg[i]` is nil until the
         // CLI host fills it from process args (`main.zig`, at the host boundary).
@@ -2738,9 +2859,13 @@ pub const Vm = struct {
         // `package.searchers`, which `installPackageRuntime` places into an array).
         // One with a `slot` is created here, into its slot only.
         if (bn.manual and bn.slot == null) return;
-        const native = try self.heap.newNativeFrom(template);
+        // Library initializers fill any bound cells before the VM can run.
+        const native = if (bn.bound == 0)
+            try self.heap.newNativeFrom(template)
+        else
+            try self.heap.newBoundNative(template, bn.bound);
         if (bn.slot) |s| {
-            const cell = &self.lib_natives[@intFromEnum(s)];
+            const cell = &self.lib_natives[@backingInt(s)];
             std.debug.assert(cell.* == null);
             cell.* = native;
         }
@@ -2850,6 +2975,7 @@ pub const Vm = struct {
     /// `clearRetainingCapacity()` goes here too, after this same guard.
     fn beginTopLevelEpoch(self: *Vm) Error!void {
         if (self.depth != 0) return error.DirtyTopLevelEntry;
+        self.clearUncaughtFault();
         self.retireFinalCut(); // doc 21: the previous run's cut is stale now
         self.trace.disarmAllLinks();
         // Retire the whole trace cache at the epoch boundary (doc 17 H-2 part 3): a
@@ -2986,7 +3112,7 @@ pub const Vm = struct {
     /// restorer refuses a real run's snapshot that lacks one; nil only in a
     /// hand-built VM, where calling it raises as any nil call does.
     pub fn libNative(self: *const Vm, comptime which: function.LibNative) Value {
-        const n = self.lib_natives[@intFromEnum(which)] orelse return Value.nil();
+        const n = self.lib_natives[@backingInt(which)] orelse return Value.nil();
         return Value.heap(&n.header);
     }
 
@@ -3083,32 +3209,38 @@ pub const Vm = struct {
         if (coerceConcat(ev, &nbuf)) |bytes| {
             return arena.dupe(u8, bytes);
         } else |_| {
-            return std.fmt.allocPrint(arena, "(error object is a {s} value)", .{ev.typeName()});
+            return arena.dupe(u8, errorObjectText(ev, &nbuf));
         }
     }
 
-    /// `renderErrorValue` for an error nothing caught: like Lua's standalone
-    /// interpreter, an error object with a `__tostring` metamethod reports
-    /// that text. A handler that fails, or returns a non-string, falls back
-    /// to the plain rendering.
-    fn renderUncaughtError(self: *Vm, ev: Value, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        if (strBytes(ev) == null and !ev.isNumber()) {
-            const saved = self.pending_error;
-            defer self.pending_error = saved;
-            // The faulting frames are still live (the report reads them), so
-            // the handler runs above them; a failing one is unwound back to
-            // here, as `protectedCallSync` does, so the report is unchanged.
-            const entry_depth = self.depth;
-            const entry_top = self.stack_top;
-            const entry_in_flight = entry_depth > 0 and self.frames[entry_depth - 1].in_flight;
-            if (self.metaToString(ev)) |s| {
-                if (s) |text| return arena.dupe(u8, strBytes(text).?);
-            } else |_| {
-                self.unwindTo(entry_depth, entry_top);
-                if (entry_depth > 0) self.frames[entry_depth - 1].in_flight = entry_in_flight;
-            }
-        }
-        return renderErrorValue(ev, arena);
+    fn errorObjectText(ev: Value, buf: *[64]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "(error object is a {s} value)", .{ev.typeName()}) catch unreachable;
+    }
+
+    /// The `__tostring` text of `ev`, the pending error nothing caught, or
+    /// null when it is a string or a number, or has no `__tostring`. The
+    /// handler is guest code and runs protected, above the faulting frames,
+    /// which the report still reads: an error in it unwinds back to here,
+    /// its own to-be-closed variables closed, and is returned. `ev` is the
+    /// pending error again after.
+    fn uncaughtToString(self: *Vm, ev: Value) Error!?Value {
+        if (strBytes(ev) != null or ev.isNumber()) return null;
+        const slot = try self.parkTemp(ev);
+        // What faults in there is a new error, so `ev` is not the one in
+        // flight meanwhile.
+        self.pending_error = null;
+        self.reg_top_pending = false;
+        defer self.pending_error = self.unparkTemp(slot);
+        const entry_depth = self.depth;
+        const entry_top = self.stack_top;
+        const entry_in_flight = entry_depth > 0 and self.frames[entry_depth - 1].in_flight;
+        return self.metaToString(ev) catch |e| {
+            const final = self.closeEscaped(entry_depth, e, false);
+            self.reg_top_pending = false;
+            self.unwindTo(entry_depth, entry_top);
+            if (entry_depth > 0) self.frames[entry_depth - 1].in_flight = entry_in_flight;
+            return final;
+        };
     }
 
     /// The native at the current call site (the `.call` that invoked the running
@@ -3275,16 +3407,10 @@ pub const Vm = struct {
             return self.raiseLocatedError("host input is not valid UTF-8", 1);
     }
 
-    /// Build a located, human-readable description of a runtime error, read from
-    /// the un-popped top frame (`exec` does not unwind `self.frames` on error —
-    /// see the `frame.pc = cur_pc` sync in `exec`). The faulting instruction's
-    /// opcode and live operand *values* tell us the operation and the offending
-    /// type; its `Proto.spans[pc]` gives the source range and line.
-    ///
-    /// Call only immediately after `run`/`exec` returned `err`: it inspects live
-    /// registers, so nothing must have executed since. `arena` owns the returned
-    /// message.
-    pub fn describeFault(self: *Vm, err: Error, arena: std.mem.Allocator) std.mem.Allocator.Error!Fault {
+    /// Located fault text and source span without walking `backtraceFrames`.
+    /// Shared by `describeFault` and `synthErrorText` (doc 76 §6.5 D11) so a
+    /// bare runtime fault caught by `pcall` never allocates a `[]FaultFrame`.
+    fn faultSummary(self: *Vm, err: Error, arena: std.mem.Allocator) std.mem.Allocator.Error!Fault {
         // Doc 65 §4.5, §4.4: recording-level faults, not a place in the
         // program; the message is the whole report (`self_located`).
         if (err == Error.EffectLogLimit) return .{
@@ -3318,7 +3444,6 @@ pub const Vm = struct {
         if (err == Error.Interrupted) return .{
             .message = try arena.dupe(u8, "interrupted"),
             .self_located = true,
-            .frames = try self.backtraceFrames(arena, .running),
         };
         // Doc 65 §7: not a fault; a host that reports it anyway says what
         // happened.
@@ -3332,19 +3457,19 @@ pub const Vm = struct {
         // its line for the traceback header. With no frame (an embedder called
         // `error` itself) the value is all there is: no line, no frames.
         if (err == Error.LuaError) {
+            const captured = self.uncaught_fault;
+            const cs = if (captured == null) self.callSiteAt(1) else null;
             const message = if (self.pending_error) |ev|
-                try self.renderUncaughtError(ev, arena)
+                try renderErrorValue(ev, arena)
             else
                 try arena.dupe(u8, "error");
-            const cs = self.callSiteAt(1);
             return .{
                 .message = message,
-                .chunk = if (cs) |c| c.proto.chunk else "?",
-                .proto_id = if (cs) |c| c.proto.id else 0,
-                .line = if (cs) |c| c.line else 0,
-                .start = if (cs) |c| c.span.start else 0,
-                .end = if (cs) |c| c.span.end else 0,
-                .frames = try self.backtraceFrames(arena, .running),
+                .chunk = if (captured) |uf| uf.chunk else if (cs) |c| c.proto.chunk else "?",
+                .proto_id = if (captured) |uf| uf.proto_id else if (cs) |c| c.proto.id else 0,
+                .line = if (captured) |uf| uf.line else if (cs) |c| c.line else 0,
+                .start = if (captured) |uf| uf.start else if (cs) |c| c.span.start else 0,
+                .end = if (captured) |uf| uf.end else if (cs) |c| c.span.end else 0,
                 .self_located = true,
             };
         }
@@ -3467,15 +3592,54 @@ pub const Vm = struct {
             },
         };
 
-        const frames = try self.backtraceFrames(arena, .running);
         // Doc 68 §5.1: a fault in a resumable native's activation (a call it
         // made that could not be made) is the native's, so it is located
         // where the native was called, as any native's fault is.
         if (native_act.kindOf(proto) != null and self.depth >= 2) {
             const site = self.siteOf(self.depth - 2);
-            return .{ .message = message, .chunk = site.proto.chunk, .proto_id = site.proto.id, .line = site.line, .start = site.span.start, .end = site.span.end, .frames = frames };
+            return .{ .message = message, .chunk = site.proto.chunk, .proto_id = site.proto.id, .line = site.line, .start = site.span.start, .end = site.span.end };
         }
-        return .{ .message = message, .chunk = proto.chunk, .proto_id = proto.id, .line = line, .start = span.start, .end = span.end, .frames = frames };
+        return .{ .message = message, .chunk = proto.chunk, .proto_id = proto.id, .line = line, .start = span.start, .end = span.end };
+    }
+
+    /// Build a located, human-readable description of a runtime error, read from
+    /// the un-popped top frame (`exec` does not unwind `self.frames` on error —
+    /// see the `frame.pc = cur_pc` sync in `exec`). The faulting instruction's
+    /// opcode and live operand *values* tell us the operation and the offending
+    /// type; its `Proto.spans[pc]` gives the source range and line.
+    ///
+    /// Call only immediately after `run`/`exec` returned `err`: it inspects live
+    /// registers, so nothing must have executed since. `arena` owns the returned
+    /// message.
+    pub fn describeFault(self: *Vm, err: Error, arena: std.mem.Allocator) std.mem.Allocator.Error!Fault {
+        var out = try self.faultSummary(err, arena);
+        switch (err) {
+            Error.EffectLogLimit,
+            Error.ProcNotRecordable,
+            Error.IoErrorModeMismatch,
+            Error.DebugTerminated,
+            Error.DebugRewind,
+            Error.GuestCallRefused,
+            Error.Exit,
+            => return out,
+            Error.LuaError => {
+                out.frames = if (self.uncaught_fault) |uf|
+                    try arena.dupe(FaultFrame, uf.frames)
+                else
+                    try self.backtraceFrames(arena, .running);
+                return out;
+            },
+            Error.Interrupted => {
+                out.frames = try self.backtraceFrames(arena, .running);
+                return out;
+            },
+            else => {
+                if (self.depth > 0 and self.frames[self.depth - 1].pc < self.frames[self.depth - 1].closure.proto.code.len) {
+                    out.frames = try self.backtraceFrames(arena, .running);
+                }
+                return out;
+            },
+        }
     }
 
     /// `Vm.fused_fault`: the activation that faulted, and the message's
@@ -3788,7 +3952,7 @@ pub const Vm = struct {
     /// `pushFrame` plus an explicit varargs cursor (`.call` computes it for vararg
     /// callees; everyone else uses the zero defaults via `pushFrame`).
     pub fn pushFrameVararg(self: *Vm, closure: *const Closure, base: usize, ret_dest: u16, ret_count: u16, varargs_base: usize, varargs_count: usize) Error!void {
-        if (self.depth >= max_call_depth) return Error.StackOverflow;
+        if (self.depth >= self.depthLimit()) return Error.StackOverflow;
         // Doc 21: a frame push implies the cut is already invalid — every
         // execution path reaching here started at a cold boundary that nulled
         // it (`beginTopLevelEpoch` for run/start, `callValue` entry for host
@@ -3828,7 +3992,7 @@ pub const Vm = struct {
     /// is `closure`'s image at generation `code_gen`.
     inline fn pushFrameImage(self: *Vm, closure: *const Closure, nreg: usize, base: usize, ret_dest: u16, ret_count: u16, varargs_base: usize, varargs_count: usize, code: []const Instr, code_gen: u64) void {
         std.debug.assert(self.final_cut == null);
-        std.debug.assert(self.depth < max_call_depth);
+        std.debug.assert(self.depth < self.depthLimit());
         std.debug.assert(base + nreg <= self.regCapacity());
         const call_seq = self.next_call_seq;
         if (call_seq == std.math.maxInt(u64)) @panic("VM call_seq space exhausted");
@@ -3878,7 +4042,7 @@ pub const Vm = struct {
     /// `stack_top` are never seen unrooted by the collector.
     inline fn bindAndPushClosure(self: *Vm, cl: *const Closure, args: []const Value) Error!usize {
         const cp = cl.proto;
-        if (self.depth >= max_call_depth) return Error.StackOverflow;
+        if (self.depth >= self.depthLimit()) return Error.StackOverflow;
         if (!cp.is_vararg or args.len <= cp.num_params) {
             // No surplus varargs ⇒ the separate arg region below the
             // window is redundant: bind params straight into the callee
@@ -3993,7 +4157,8 @@ pub const Vm = struct {
     /// entry (`host_entry`) to the entry's boundary, as the live entry ran
     /// it: under the entry's reentry, which the restore counted, and the
     /// bounded dispatch of the main stack. Never through `exec`, whose task
-    /// drain and closing of an uncaught error the live entry did not run.
+    /// drain the live entry did not run, and whose closing of an uncaught
+    /// error is the entry's own to do (`escapeHostEntry`).
     /// Returns what `runHostEntry` did; the entry is left either way, as
     /// the live one is.
     pub fn resumeHostEntry(self: *Vm) Error!FrameResult {
@@ -4061,7 +4226,7 @@ pub const Vm = struct {
     fn hostCallThunk(ctx: *anyopaque, record: *anyopaque, site: u32, regs: RegWindow) u32 {
         const self: *Vm = @ptrCast(@alignCast(ctx));
         const ct: *trace.Trace = @ptrCast(@alignCast(record));
-        return @intFromEnum(self.traceHostCall(ct, site, regs));
+        return @backingInt(self.traceHostCall(ct, site, regs));
     }
 
     /// Doc 63 §5.8: the C-ABI shim a native `call_host` calls
@@ -4076,7 +4241,7 @@ pub const Vm = struct {
         const site = ct.code.host_sites[site_ix];
         const frame = &self.frames[self.depth - 1];
         const regs = self.frameWindow(frame.base, @as(usize, site.a) + @max(@as(usize, site.nargs) + 1, site.nwanted));
-        return @intFromEnum(self.traceHostCall(ct, site_ix, regs));
+        return @backingInt(self.traceHostCall(ct, site_ix, regs));
     }
 
     /// Doc 63 §5.8: the shim a traced `call_host` runs. Mirrors tier-0's host
@@ -4100,7 +4265,7 @@ pub const Vm = struct {
         }
         const nat = function.Native.fromHeader(regs.get(site.a).asHeap());
         const args = self.gatherScratch(frame.base + site.a + 1, frame.base + site.a + 1 + site.nargs);
-        const res = self.callHostNative(nat, args, site.nwanted, true) catch |e| return hostStatus(e);
+        const res = self.callHostNative(nat, args, site.nwanted, true) catch |e| return self.hostStatus(e);
         // A failure above leaves `in_flight` set and `pc` at B, as tier-0 does.
         var k: usize = 0;
         while (k < res.len) : (k += 1) regs.set(site.a + k, res[k]);
@@ -4119,16 +4284,29 @@ pub const Vm = struct {
         return function.Native.fromHeader(k.asHeap()).disturbs >= function.disturb_threshold;
     }
 
-    /// Doc 63 §5.8: the status a failed host call raises. A host call's failure
-    /// set is exactly these four (`capi.zig` stages nothing else).
-    fn hostStatus(e: Error) table_runtime.Status {
+    /// Doc 63 §5.8: the status a failed host call raises. The catchable
+    /// failures are exactly these three (`capi.zig` stages nothing else); an
+    /// error nothing may catch, which an entry nested in the call ended
+    /// with, is kept for `raisedError`.
+    fn hostStatus(self: *Vm, e: Error) table_runtime.Status {
         return switch (e) {
             error.OutOfMemory => .out_of_memory,
             error.TypeError => .type_error,
             error.LuaError => .lua_error,
             error.StackOverflow => .stack_overflow,
-            else => unreachable,
+            else => {
+                std.debug.assert(!catchable(e));
+                self.trace.host_error = e;
+                return .uncatchable;
+            },
         };
+    }
+
+    /// The error a trace's failed operation raises (`ExecResult.runtime_error`).
+    fn raisedError(self: *const Vm, runtime_error: u32) Error {
+        const status: table_runtime.Status = @fromBackingInt(@intCast(runtime_error));
+        if (status != .uncatchable) return table_runtime.toError(status);
+        return narrowError(self.trace.host_error);
     }
 
     /// `traced` (a traced call's shim, doc 63 §5.8) drops the recording
@@ -4168,7 +4346,6 @@ pub const Vm = struct {
         const produced = hb.call(hb.ctx, @ptrCast(self), args, buf) catch |e| return narrowError(e);
         return buf[0..@min(produced, n)];
     }
-
 
     /// `callHostNative`'s call under a debug session (doc 86 §9.6). Of a
     /// host function a replay cannot repeat, the session is told first, and
@@ -4524,6 +4701,33 @@ pub const Vm = struct {
         return null;
     }
 
+    /// Saved `depth_limit` and `reg_limit` bracketed by `enterErrorLimits` /
+    /// `restore` during error `__close` unwinding and `xpcall` error handlers.
+    const ErrorLimits = struct {
+        prev_depth_limit: u32,
+        prev_reg_limit: usize,
+
+        fn restore(self: ErrorLimits, vm: *Vm) void {
+            vm.depth_limit = self.prev_depth_limit;
+            vm.reg_limit = self.prev_reg_limit;
+        }
+    };
+
+    /// Doc 76 §6.5 (D9/D10): grant depth and register slack on the current
+    /// stack for error `__close` handlers and `xpcall` message handlers,
+    /// restored on every exit edge via `defer limits.restore(self)`. Caps at
+    /// `error_reg_limit` (`total_stack_slots - 1`) so every frame leaves at
+    /// least one slot inside `total_stack_slots` for `closeUnwound`'s error.
+    fn enterErrorLimits(self: *Vm) ErrorLimits {
+        const prev: ErrorLimits = .{
+            .prev_depth_limit = self.depth_limit,
+            .prev_reg_limit = self.reg_limit,
+        };
+        self.depth_limit = max_error_call_depth;
+        self.reg_limit = error_reg_limit;
+        return prev;
+    }
+
     /// Doc 76 §6.3: before a catcher discards frames `[lo, depth)`, close
     /// their to-be-closed variables, top frame first, passing `err`. `keep`
     /// are values the catcher holds off the stack (an `xpcall` handler's
@@ -4533,27 +4737,71 @@ pub const Vm = struct {
     /// past a call (`coroutine.close`). Returns the error a `__close` raised
     /// last, or null if none did.
     fn closeUnwound(self: *Vm, lo: u32, err: Value, keep: []Value, at_fault: bool) Error!?Value {
-        const top = self.depth;
-        for (self.frames[lo..top]) |*f| {
-            if (f.closure.proto.tbc_vars.len != 0) break;
-        } else return null;
-        const slot = self.stack_top;
-        if (slot + 1 + keep.len > self.regCapacity()) return Error.StackOverflow;
-        self.regSet(slot, err);
-        for (keep, 0..) |v, k| self.regSet(slot + 1 + k, v);
-        self.stack_top = slot + 1 + keep.len;
+        const orig_top = self.depth;
+        if (!holdsTbc(self.frames[lo..orig_top])) return null;
+        const err_limits = self.enterErrorLimits();
+        defer err_limits.restore(self);
         var raised = false;
-        var i = top;
+        var has_slot = false;
+        var prev_slot: usize = 0;
+        var keep_len = keep.len;
+        var i = orig_top;
         while (i > lo) {
             i -= 1;
-            const f = &self.frames[i];
-            if (f.closure.proto.tbc_vars.len == 0) continue;
-            const fpc: usize = if ((at_fault and i == top - 1) or f.in_flight) f.pc else f.pc -| 1;
-            if (try self.closeFrameVars(i, fpc, 0, self.closeCursor(i, top), true, slot)) raised = true;
+            const proto = self.frames[i].closure.proto;
+            if (proto.tbc_vars.len == 0) continue;
+            const fpc: usize = if ((at_fault and i == orig_top - 1) or self.frames[i].in_flight)
+                self.frames[i].pc
+            else
+                self.frames[i].pc -| 1;
+            const cursor = self.closeCursor(i, self.depth);
+            const slot = self.frames[i].base + proto.num_registers;
+            std.debug.assert(slot + 1 <= self.tags.len);
+            // Close open upvalues above `slot` before seating `err`/`keep` there.
+            self.closeUpvaluesFrom(slot);
+            self.dropRegionActivationsFromDepth(i + 1);
+            var overflowed_keep = false;
+            if (slot + 1 + keep_len > self.tags.len) {
+                // `keep` pushes past `total_stack_slots`: drop `keep` and turn
+                // the stack overflow into the current error, leaving `slot + 1`
+                // inside `tags.len` so this frame's `<close>` and lower ones still run.
+                keep_len = 0;
+                raised = true;
+                overflowed_keep = true;
+            }
+            if (!has_slot) {
+                if (!overflowed_keep) {
+                    self.regSet(slot, err);
+                    for (keep[0..keep_len], 0..) |v, k| self.regSet(slot + 1 + k, v);
+                } else {
+                    self.regSet(slot, Value.nil());
+                }
+                has_slot = true;
+            } else {
+                std.debug.assert(slot <= prev_slot);
+                if (!overflowed_keep) {
+                    for (0..1 + keep_len) |k| self.regSet(slot + k, self.regGet(prev_slot + k));
+                } else {
+                    self.regSet(slot, Value.nil());
+                }
+            }
+            prev_slot = slot;
+            self.depth = i + 1;
+            self.stack_top = slot + 1 + keep_len;
+            self.frames[i].pc = fpc;
+            self.frames[i].in_flight = true;
+            if (overflowed_keep) {
+                // Synthesize after rewinding depth/pc so the overflow is
+                // attributed to frame `i` like a `callClose` overflow.
+                self.regSet(slot, try self.synthErrorValue(Error.StackOverflow));
+            }
+            if (try self.closeFrameVars(i, fpc, 0, cursor, true, slot)) raised = true;
         }
-        for (keep, 0..) |*v, k| v.* = self.regGet(slot + 1 + k);
-        self.stack_top = slot;
-        return if (raised) self.regGet(slot) else null;
+        if (!has_slot) return null;
+        for (keep[0..keep_len], 0..) |*v, k| v.* = self.regGet(prev_slot + 1 + k);
+        const ret: ?Value = if (raised) self.regGet(prev_slot) else null;
+        self.stack_top = prev_slot;
+        return ret;
     }
 
     /// Doc 68 P2: the close cursor of frame `fi` (of `top` frames) when it
@@ -4620,6 +4868,8 @@ pub const Vm = struct {
             out[0] = Value.boolean(false);
             var n: usize = 1;
             if (handler) |h| {
+                const err_limits = self.enterErrorLimits();
+                defer err_limits.restore(self);
                 // `callValue` lays the handler's window above the faulting
                 // registers and marks the top faulting frame in flight for
                 // its run (doc 61 §4.4).
@@ -4634,12 +4884,10 @@ pub const Vm = struct {
                 };
             } else if (results.len > 0) results[0] = errval;
             // Doc 76 §6.3: the faulting frames' `__close`s get the error the
-            // call returns, and an error one raises replaces it.
+            // call returns, and an error one raises replaces it. Non-catchable
+            // faults propagate at once with the frames still live.
             const kept = results[0..@min(n, results.len)];
-            if (try self.closeUnwound(entry_depth, if (kept.len > 0) kept[0] else errval, kept, true)) |e2| {
-                n = 1;
-                if (results.len > 0) results[0] = e2;
-            }
+            const closed = try self.closeUnwound(entry_depth, if (kept.len > 0) kept[0] else errval, kept, true);
             // Discard the faulting (and handler) frames, closing their open
             // upvalues first so an escaped closure keeps its value once
             // `stack_top` drops below their slots.
@@ -4649,6 +4897,10 @@ pub const Vm = struct {
             self.stack_top = entry_top;
             if (entry_depth > 0) self.frames[entry_depth - 1].in_flight = entry_in_flight;
             self.retireFinalCut(); // doc 21: the unwind reuses the stack
+            if (closed) |e2| {
+                n = 1;
+                if (results.len > 0) results[0] = e2;
+            }
             return @min(out.len, 1 + n);
         };
         std.debug.assert(self.pending_error == null);
@@ -4691,7 +4943,7 @@ pub const Vm = struct {
     }
 
     fn synthErrorText(self: *Vm, e: Error, a: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        const fault = try self.describeFault(e, a);
+        const fault = try self.faultSummary(e, a);
         // A raised value (`error`/`assert`/`badArg`) already carries its own
         // `chunk:line:`; intern it verbatim. A bare runtime fault (`nil + 1`,
         // indexing nil, a native's generic bad-argument) is reported by Lua with a
@@ -4895,12 +5147,17 @@ pub const Vm = struct {
     /// multiple-result pair pending, as a host leaves the VM after an error
     /// it has handled. The VM can run again.
     pub fn abandonRun(self: *Vm) void {
+        std.debug.assert(self.depth_limit == max_call_depth and self.reg_limit == stack_slots);
+        self.clearUncaughtFault();
         self.pending_error = null;
         self.reg_top_pending = false;
         self.unwindTo(0, 0);
     }
 
     pub fn unwindTo(self: *Vm, entry_depth: u32, entry_top: usize) void {
+        if (entry_depth == 0 and entry_top == 0) {
+            std.debug.assert(self.depth_limit == max_call_depth and self.reg_limit == stack_slots);
+        }
         self.closeUpvaluesFrom(entry_top);
         self.dropRegionActivationsFromDepth(entry_depth);
         self.depth = entry_depth;
@@ -4974,7 +5231,7 @@ pub const Vm = struct {
     /// both register passes of a collection a linear scan of the tag bytes.
     inline fn tagMask(self: *const Vm, at: usize, tag: value.Tag) u64 {
         const block: @Vector(64, u8) = self.tags[at..][0..64].*;
-        return @bitCast(block == @as(@Vector(64, u8), @splat(@intFromEnum(tag))));
+        return @bitCast(block == @as(@Vector(64, u8), @splat(@backingInt(tag))));
     }
 
     /// `cb` on every kept register holding a heap value, in stack order. A
@@ -5196,23 +5453,123 @@ pub const Vm = struct {
         return outcome;
     }
 
-    /// Doc 76 §6.2: an error that leaves the main stack closes its pending
-    /// to-be-closed variables, top frame first, as the `pcall` `lua.c` runs a
-    /// chunk under does. The frames stay, so the host still reports where the
-    /// error happened; an error a `__close` raises replaces it, reported as
-    /// raised (its own traceback is gone with the close's frames). Returns the
-    /// error the run ends with.
-    fn closeUncaught(self: *Vm, err: Error) Error {
-        if (!catchable(err) or self.current != null or self.depth == 0) return err;
-        const saved = self.pending_error;
-        const errval = saved orelse (self.synthErrorValue(err) catch |e| return e);
-        const raised = self.closeUnwound(0, errval, &.{}, true) catch |e| return e;
-        if (raised) |e2| {
-            self.pending_error = e2;
-            return Error.LuaError;
+    /// Swap `Vm.uncaught_fault` across a nested host entry (paired with `restoreUncaughtFault`).
+    pub fn swapUncaughtFault(self: *Vm, next: ?UncaughtFault) ?UncaughtFault {
+        const prev = self.uncaught_fault;
+        self.uncaught_fault = next;
+        return prev;
+    }
+
+    /// Free any active `Vm.uncaught_fault` and restore the outer entry's `prev`.
+    pub fn restoreUncaughtFault(self: *Vm, prev: ?UncaughtFault) void {
+        self.clearUncaughtFault();
+        self.uncaught_fault = prev;
+    }
+
+    fn clearUncaughtFault(self: *Vm) void {
+        if (self.uncaught_fault) |uf| {
+            self.gpa.free(uf.frames);
+            self.uncaught_fault = null;
         }
-        self.pending_error = saved;
-        return err;
+    }
+
+    /// Doc 76 §6.2/§6.5: an error that leaves the main stack closes its pending
+    /// to-be-closed variables, top frame first, as the `pcall` `lua.c` runs a
+    /// chunk under does. Before `closeUnwound` unwinds frames above each
+    /// handler, `closeEscaped` captures the pre-unwind traceback and leaf site
+    /// in `uncaught_fault` so the host still reports where the original error
+    /// happened even if a `__close` replaces the error value.
+    fn closeUncaught(self: *Vm, err: Error) Error {
+        if (self.current != null) return err;
+        self.clearUncaughtFault();
+        return self.finishUncaughtError(self.closeEscaped(0, err, true));
+    }
+
+    /// Doc 76 §6.2, doc 59 §3.6: what every host entry does first with an
+    /// error `err` its guest code raised, the frames above `entry_depth`
+    /// still live: run the guest code the error has left to run. That is the
+    /// pending `__close` handlers, then an error object's `__tostring`, whose
+    /// text becomes the pending error: the host sees an error as text, and
+    /// what renders it after this runs no guest code, so a replay, which
+    /// renders nothing, runs what the live entry ran (doc 86 §9.6). Returns
+    /// the error the entry ends with, which may be another kind: a handler
+    /// can call `os.exit`. An error nothing may catch runs nothing. The
+    /// caller unwinds.
+    pub fn escapeHostEntry(self: *Vm, entry_depth: u32, err: Error) Error {
+        const final = self.closeEscaped(entry_depth, err, true);
+        self.reg_top_pending = false;
+        return self.finishUncaughtError(final);
+    }
+
+    /// Commit uncaught error text before handing control to the reporter. Replay
+    /// runs the same conversion even when it has no reporter. Protected calls
+    /// retain the original value as long as the error stays inside the program.
+    fn finishUncaughtError(self: *Vm, final: Error) Error {
+        if (final != Error.LuaError) return final;
+        const ev = self.pending_error orelse return final;
+        const text = self.uncaughtToString(ev) catch |e| blk: {
+            if (!catchable(e)) return e;
+            break :blk null;
+        };
+        if (text) |t| {
+            self.pending_error = t;
+        } else if (ev.isRowView() or (ev.isHeap() and ev.heapType() != .string)) {
+            var buf: [128]u8 = undefined;
+            const bytes = io.programValueText(&buf, self.heap, ev) catch return Error.OutOfMemory;
+            self.pending_error = self.heap.internValue(bytes) catch return Error.OutOfMemory;
+        }
+        return final;
+    }
+
+    /// Leaf call site `faultSummary` associates with `err` on the live stack.
+    fn faultLeafSite(self: *Vm, err: Error) ?CallSite {
+        if (err == Error.LuaError) return self.callSiteAt(1);
+        if (self.depth == 0) return null;
+        const frame = &self.frames[self.depth - 1];
+        const proto = frame.closure.proto;
+        if (frame.pc >= proto.code.len) return null;
+        if (native_act.kindOf(proto) != null and self.depth >= 2) return self.siteOf(self.depth - 2);
+        return self.siteOf(self.depth - 1);
+    }
+
+    /// Close the pending to-be-closed variables of frames `[entry_depth,
+    /// depth)`, which `err` is about to discard, as `pcall` does, and return
+    /// the error it is then: with variables to close, a `LuaError` holding
+    /// the value the closes got, since a close can write the registers and
+    /// tables `describeFault` would read a bare fault's message from. When
+    /// `capture` is set, save the pre-unwind traceback and leaf site before
+    /// any frame is discarded so `describeFault` can report the original site
+    /// even if a `__close` replaces the error.
+    fn closeEscaped(self: *Vm, entry_depth: u32, err: Error, capture: bool) Error {
+        if (!catchable(err) or !holdsTbc(self.frames[entry_depth..self.depth])) return err;
+        const errval = self.pending_error orelse (self.synthErrorValue(err) catch |e| return e);
+        if (capture) {
+            const cs = self.faultLeafSite(err);
+            const frames = self.backtraceFrames(self.gpa, .running) catch |e| return e;
+            self.clearUncaughtFault();
+            self.uncaught_fault = .{
+                .frames = frames,
+                .chunk = if (cs) |c| c.proto.chunk else "?",
+                .proto_id = if (cs) |c| c.proto.id else 0,
+                .line = if (cs) |c| c.line else 0,
+                .start = if (cs) |c| c.span.start else 0,
+                .end = if (cs) |c| c.span.end else 0,
+            };
+        }
+        // The closes run guest code: what faults in there is a new error.
+        self.pending_error = null;
+        self.reg_top_pending = false;
+        const raised = self.closeUnwound(entry_depth, errval, &.{}, true) catch |e| return e;
+        self.pending_error = raised orelse errval;
+        return Error.LuaError;
+    }
+
+    /// Has any of `frames` a to-be-closed variable, open or not?
+    fn holdsTbc(frames: []const CallFrame) bool {
+        for (frames) |*f| {
+            if (f.closure.proto.tbc_vars.len != 0) return true;
+        }
+        return false;
     }
 
     /// `exec`, bounded by a stop depth. The dispatch loop returns `.finished` the
@@ -5258,10 +5615,12 @@ pub const Vm = struct {
             switch (@call(.never_inline, chainEntry(.fast), .{ &st, 0, undefined, self, st.regs.tags, st.regs.payloads })) {
                 .finished => {
                     self.trace.clearPendingExitAnchor();
-                    return .{ .finished = switch (st.step) {
-                        .finished => |fr| fr,
-                        else => unreachable, // chain `.finished` always stamps `.step`
-                    } };
+                    return .{
+                        .finished = switch (st.step) {
+                            .finished => |fr| fr,
+                            else => unreachable, // chain `.finished` always stamps `.step`
+                        },
+                    };
                 },
                 .suspended => {
                     self.trace.clearPendingExitAnchor();
@@ -5272,7 +5631,7 @@ pub const Vm = struct {
                 .yielded => unreachable,
                 // Doc 68 §5: a caught error resumes in the protected
                 // call's caller, in the general loop.
-                .err => if (!try self.catchExec(st.err.?, entry_ctx, stop_depth)) return st.err.?,
+                .err => try self.catchExec(st.err.?, entry_ctx, stop_depth),
             }
         }
         // The nested errdefers in `execWith` re-run ours on an error edge;
@@ -5312,8 +5671,8 @@ pub const Vm = struct {
                 // dispatch; its caller resumes after the call. Doc 73: or
                 // the coroutine it happened in dies, and its resumer
                 // resumes after the resume.
-                if (try self.catchExec(e, entry_ctx, stop_depth)) continue;
-                return e;
+                try self.catchExec(e, entry_ctx, stop_depth);
+                continue;
             };
             switch (step) {
                 .finished => |fr| {
@@ -5340,11 +5699,16 @@ pub const Vm = struct {
     /// coroutine dies and its resume returns `false, err` in its resumer.
     /// An error nothing may catch kills every coroutine between the running
     /// one and the entry context, and propagates from the entry context.
-    fn catchExec(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!bool {
+    ///
+    /// Returns once something caught it. Otherwise fails with the error the
+    /// dispatch ends with, which is not always `e`: a `wrap` function's call
+    /// raises its coroutine's error again, as a `LuaError`.
+    fn catchExec(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!void {
         // Doc 86 §5.4: an error stop, before anything unwinds.
         if (self.debug) |d| d.onRaise(self, e, null);
-        if (self.current == entry_ctx) return self.catchProtected(e, stop_depth);
-        return self.catchInCoroutine(e, entry_ctx, stop_depth);
+        if (self.current != entry_ctx) return self.catchInCoroutine(e, entry_ctx, stop_depth);
+        if (try self.catchProtected(e, stop_depth)) return;
+        return e;
     }
 
     /// Doc 68 §5/§7.1: catch error `e`, unwinding out of a dispatch bounded
@@ -5397,6 +5761,8 @@ pub const Vm = struct {
         const out = self.scratchOut(dst, self.regCapacity());
         var n: usize = 1;
         if (kind == .xpcall) {
+            const err_limits = self.enterErrorLimits();
+            defer err_limits.restore(self);
             // Lua runs the message handler before the stack unwinds, as a
             // call on top of the faulting frames, so `debug.traceback` in it
             // sees where the error happened. `callValue` marks the faulting
@@ -5417,11 +5783,9 @@ pub const Vm = struct {
             };
         } else out[0] = errval;
         // Doc 76 §6.3: the discarded frames' `__close`s get the error the
-        // call returns, and an error one raises replaces it.
-        if (try self.closeUnwound(p, out[0], out[0..n], true)) |e2| {
-            out[0] = e2;
-            n = 1;
-        }
+        // call returns, and an error one raises replaces it. Non-catchable
+        // faults propagate at once with the frames still live.
+        const closed = try self.closeUnwound(p, out[0], out[0..n], true);
         // Discard the protected frame and the frames above it. Each sits
         // at or above the end of its window, so that is where their open
         // upvalues start; the parent (suspended at its `.call`) survives.
@@ -5435,6 +5799,10 @@ pub const Vm = struct {
         // partial iteration.
         self.trace.abortRaised();
         self.trace.clearPendingExitAnchor();
+        if (closed) |e2| {
+            out[0] = e2;
+            n = 1;
+        }
         self.regSet(dst - 1, Value.boolean(false));
         if (want == bytecode.all_results) {
             self.scatterScratch(dst, dst + n);
@@ -5491,11 +5859,11 @@ pub const Vm = struct {
     fn writeAcross(to: *const coroutine.SavedContext, dst: usize, want: u16, head: ?Value, vals: anytype) Error!usize {
         const h: usize = @intFromBool(head != null);
         const count: usize = if (want == bytecode.all_results) h + vals.n else want;
-        if (dst + count > to.tags.len) return Error.StackOverflow;
+        if (dst + count > to.reg_limit) return Error.StackOverflow;
         var k: usize = 0;
         while (k < count) : (k += 1) {
             const v = if (k < h) head.? else if (k - h < vals.n) vals.get(k - h) else Value.nil();
-            to.tags[dst + k] = @intFromEnum(v.tag);
+            to.tags[dst + k] = @backingInt(v.tag);
             to.payloads[dst + k] = v.payload.bits;
         }
         return count;
@@ -5530,7 +5898,7 @@ pub const Vm = struct {
         const native = co.body.heapType() == .native;
         const lead: usize = @intFromBool(native);
         const cl = if (native) try self.heap.newClosure(try self.nativeBodyProto(), 0) else Closure.fromHeader(co.body.asHeap());
-        if (lead + args.n + cl.proto.num_registers > stack_slots) return Error.StackOverflow;
+        if (lead + args.n + cl.proto.num_registers > co.saved.reg_limit) return Error.StackOverflow;
         // Staged in the coroutine's own scratch, idle until it runs; no
         // safepoint comes before the push roots them.
         const staged = co.saved.boundary_scratch[0 .. lead + args.n];
@@ -5590,18 +5958,17 @@ pub const Vm = struct {
     /// `catchExec` in a coroutine the dispatch resumed: its own protected
     /// frames, above its body frame, come first; with none it dies, and its
     /// resume returns `false, err`, or its `wrap` function's call raises
-    /// `err` again in the resumer.
-    noinline fn catchInCoroutine(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!bool {
+    /// `err` again in the resumer. Returns and fails as `catchExec` does.
+    noinline fn catchInCoroutine(self: *Vm, e: Error, entry_ctx: ?*coroutine.Thread, stop_depth: u32) Error!void {
         @branchHint(.cold);
-        const caught = self.catchProtected(e, 1) catch |e2| {
-            // An `xpcall` handler's own fault that nothing may catch.
+        if (self.catchProtected(e, 1) catch |e2| {
+            // An `xpcall` handler's or `__close`'s non-catchable fault.
             self.leaveUntil(entry_ctx);
             return e2;
-        };
-        if (caught) return true;
+        }) return;
         if (!catchable(e)) {
             self.leaveUntil(entry_ctx);
-            return false;
+            return e;
         }
         // The value comes from the faulting frames, still live.
         const raw = self.pending_error orelse self.synthErrorValue(e) catch |e2| {
@@ -5643,7 +6010,6 @@ pub const Vm = struct {
             self.leaveUntil(entry_ctx);
             return e2;
         };
-        return true;
     }
 
     /// Raise again, from the call of a `coroutine.wrap` function, the error
@@ -5669,9 +6035,7 @@ pub const Vm = struct {
     /// an error one raises becomes `co.death`, which `close` returns.
     pub fn closeCoroutine(self: *Vm, co: *coroutine.Thread) Error!void {
         std.debug.assert(co.status == .suspended);
-        for (co.saved.frames[0..co.saved.depth]) |*f| {
-            if (f.closure.proto.tbc_vars.len != 0) break;
-        } else return self.discardCoroutine(co);
+        if (!holdsTbc(co.saved.frames[0..co.saved.depth])) return self.discardCoroutine(co);
         const r = self.current;
         self.switchInto(co);
         co.death = self.closeUnwound(0, Value.nil(), &.{}, false) catch |e| {
@@ -5983,6 +6347,7 @@ pub const Vm = struct {
     /// implicitly keyed by the frame's closure (immutable for a live frame);
     /// push-time defaults invalidate on slot reuse.
     inline fn cachedCodeFor(self: *Vm, frame: *CallFrame, proto: *const Proto) []const Instr {
+        std.debug.assert(frame.closure.proto == proto);
         const gen = self.trace.registry.entry_registry.image_gen;
         // Doc 54 P0: a sentinel-gen frame is INVALID, never "cached at gen
         // maxInt"; `bumpImageGen` keeps `image_gen` off the sentinel, so a
@@ -6026,6 +6391,26 @@ pub const Vm = struct {
         m.code_memo = img.ptr;
         m.code_memo_gen = gen;
         return img;
+    }
+
+    /// Re-resolve `st`'s fetch image if its generation moved, for the frame
+    /// `st` points at: a drain or an entry can install a patch or clone the
+    /// proto's image.
+    inline fn refreshCode(self: *Vm, st: *ExecState) void {
+        const gen = self.trace.registry.entry_registry.image_gen;
+        if (gen == st.code_gen) return;
+        st.code = self.cachedCodeFor(st.frame, st.proto);
+        st.code_gen = gen;
+    }
+
+    /// `refreshCode` after a trace entry that returned `directive`. When the
+    /// run moved frames, `st` is stale until the directive's
+    /// `reloadTopFrame`, which resolves the image itself: `st.frame` may be
+    /// a slot of `frames` that now holds a different frame, and refreshing
+    /// here would cache `st.proto`'s code in it as current.
+    inline fn refreshCodeAfter(self: *Vm, st: *ExecState, directive: *const EntryDirective) void {
+        if (self.trace.registry.entry_registry.image_gen == st.code_gen or directive.movedFrames()) return;
+        self.refreshCode(st);
     }
 
     inline fn reloadTopFrame(st: *ExecState) void {
@@ -6092,23 +6477,23 @@ pub const Vm = struct {
     fn buildSlowTable(comptime mode: ExecMode) [op_count]*const HandlerFn {
         var t: [op_count]*const HandlerFn = undefined;
         for (&t) |*h| h.* = noSlowPath;
-        t[@intFromEnum(bytecode.OpCode.get_global)] = opGetGlobalSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.get_index)] = opGetIndexSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.set_index)] = opSetIndexSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.get_field)] = opGetFieldSlow(mode);
-        t[@intFromEnum(bytecode.OpCode.set_field)] = opSetFieldSlow(mode);
-        inline for (.{ .idiv, .mod, .idiv_rk, .mod_rk, .idiv_kr, .mod_kr }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opModIdivSlow(mode, op);
-        inline for (.{ .eq, .ne }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opEqNeSlow(mode, op);
-        inline for (.{ .eq_n, .ne_n }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opEqNSlow(mode, op);
-        inline for (.{ .lt, .le, .gt, .ge }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opCompareSlow(mode, op);
-        inline for (.{ .jlt, .jle, .jgt, .jge, .jlt_k, .jle_k, .jgt_k, .jge_k }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opJOrderSlow(mode, op);
-        inline for (.{ .jeq, .jeq_n }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opJEqSlow(mode, op);
-        t[@intFromEnum(bytecode.OpCode.itern)] = opIternSlow(mode);
-        inline for (.{ .add, .sub, .mul, .div, .add_rk, .sub_rk, .mul_rk, .div_rk, .add_kr, .sub_kr, .mul_kr, .div_kr }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
-        t[@intFromEnum(bytecode.OpCode.for_loop)] = opForLoopSlow(mode);
-        inline for (.{ .band, .bor, .bxor, .shl, .shr, .sar, .band_rk, .bor_rk, .bxor_rk, .shl_rk, .shr_rk }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
-        inline for (.{ .neg, .bnot }) |op| t[@intFromEnum(@as(bytecode.OpCode, op))] = opUnArithSlow(mode, op);
-        t[@intFromEnum(bytecode.OpCode.len)] = opLenSlow(mode);
+        t[@backingInt(bytecode.OpCode.get_global)] = opGetGlobalSlow(mode);
+        t[@backingInt(bytecode.OpCode.get_index)] = opGetIndexSlow(mode);
+        t[@backingInt(bytecode.OpCode.set_index)] = opSetIndexSlow(mode);
+        t[@backingInt(bytecode.OpCode.get_field)] = opGetFieldSlow(mode);
+        t[@backingInt(bytecode.OpCode.set_field)] = opSetFieldSlow(mode);
+        inline for (.{ .idiv, .mod, .idiv_rk, .mod_rk, .idiv_kr, .mod_kr }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opModIdivSlow(mode, op);
+        inline for (.{ .eq, .ne }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opEqNeSlow(mode, op);
+        inline for (.{ .eq_n, .ne_n }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opEqNSlow(mode, op);
+        inline for (.{ .lt, .le, .gt, .ge }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opCompareSlow(mode, op);
+        inline for (.{ .jlt, .jle, .jgt, .jge, .jlt_k, .jle_k, .jgt_k, .jge_k }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opJOrderSlow(mode, op);
+        inline for (.{ .jeq, .jeq_n }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opJEqSlow(mode, op);
+        t[@backingInt(bytecode.OpCode.itern)] = opIternSlow(mode);
+        inline for (.{ .add, .sub, .mul, .div, .add_rk, .sub_rk, .mul_rk, .div_rk, .add_kr, .sub_kr, .mul_kr, .div_kr }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
+        t[@backingInt(bytecode.OpCode.for_loop)] = opForLoopSlow(mode);
+        inline for (.{ .band, .bor, .bxor, .shl, .shr, .sar, .band_rk, .bor_rk, .bxor_rk, .shl_rk, .shr_rk }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opArithMeta(mode, op);
+        inline for (.{ .neg, .bnot }) |op| t[@backingInt(@as(bytecode.OpCode, op))] = opUnArithSlow(mode, op);
+        t[@backingInt(bytecode.OpCode.len)] = opLenSlow(mode);
         return t;
     }
 
@@ -6123,19 +6508,19 @@ pub const Vm = struct {
     fn buildColdTable(comptime mode: ExecMode) [op_count]*const HandlerFn {
         var t: [op_count]*const HandlerFn = undefined;
         for (&t) |*h| h.* = noSlowPath;
-        t[@intFromEnum(bytecode.OpCode.itern)] = opIternCall(mode);
-        t[@intFromEnum(bytecode.OpCode.set_index)] = opSetIndexAppend(mode);
-        t[@intFromEnum(bytecode.OpCode.new_table)] = opNewTableSized(mode);
-        t[@intFromEnum(bytecode.OpCode.ret)] = opCoroutineReturn(mode);
+        t[@backingInt(bytecode.OpCode.itern)] = opIternCall(mode);
+        t[@backingInt(bytecode.OpCode.set_index)] = opSetIndexAppend(mode);
+        t[@backingInt(bytecode.OpCode.new_table)] = opNewTableSized(mode);
+        t[@backingInt(bytecode.OpCode.ret)] = opCoroutineReturn(mode);
         // `ret_close` tail-calls `opRet` with its own instruction.
-        t[@intFromEnum(bytecode.OpCode.ret_close)] = opCoroutineReturn(mode);
-        t[@intFromEnum(bytecode.OpCode.halt)] = opCoroutineReturn(mode);
+        t[@backingInt(bytecode.OpCode.ret_close)] = opCoroutineReturn(mode);
+        t[@backingInt(bytecode.OpCode.halt)] = opCoroutineReturn(mode);
         return t;
     }
 
     inline fn coldTail(comptime mode: ExecMode, st: *ExecState, pc: usize, instr: *const Instr, vm: *Vm, tags: [*]u8, payloads: [*]u64) HandlerResult {
         const table_ = if (mode == .fast) &cold_table_fast else &cold_table_full;
-        return @call(.always_tail, table_[@intFromEnum(instr.op)], .{ st, pc, instr, vm, tags, payloads });
+        return @call(.always_tail, table_[@backingInt(instr.op)], .{ st, pc, instr, vm, tags, payloads });
     }
 
     /// `itern`'s lanes for a native iterator other than `next`, indexed by
@@ -6151,7 +6536,7 @@ pub const Vm = struct {
 
     inline fn iternLaneTail(comptime mode: ExecMode, lane: function.IternLane, st: *ExecState, pc: usize, instr: *const Instr, vm: *Vm, tags: [*]u8, payloads: [*]u64) HandlerResult {
         const table_ = if (mode == .fast) &itern_lanes_fast else &itern_lanes_full;
-        return @call(.always_tail, table_[@intFromEnum(lane)], .{ st, pc, instr, vm, tags, payloads });
+        return @call(.always_tail, table_[@backingInt(lane)], .{ st, pc, instr, vm, tags, payloads });
     }
 
     /// Where `set_index`'s append lane sends a store that is not an append:
@@ -6176,7 +6561,7 @@ pub const Vm = struct {
     /// instruction from the start.
     inline fn slowTail(comptime mode: ExecMode, st: *ExecState, pc: usize, instr: *const Instr, vm: *Vm, tags: [*]u8, payloads: [*]u64) HandlerResult {
         const table_ = if (mode == .fast) &slow_table_fast else &slow_table_full;
-        return @call(.always_tail, table_[@intFromEnum(instr.op)], .{ st, pc, instr, vm, tags, payloads });
+        return @call(.always_tail, table_[@backingInt(instr.op)], .{ st, pc, instr, vm, tags, payloads });
     }
 
     /// Doc 42 §4.2: the dispatch tail — the complete per-instruction prologue
@@ -6433,9 +6818,12 @@ pub const Vm = struct {
         // loop's note): `frame.pc` points at the instruction about to
         // execute.
         st.frame.pc = cur;
-        // (7) Fetch. The handler receives `cur + 1` as its `pc` (one
-        // past itself — `cur_pc` is derivable as `pc - 1`).
-        const i = iptr.*;
+        // (7) The handler receives `cur + 1` as its `pc` (one past itself
+        // — `cur_pc` is derivable as `pc - 1`). `iptr.*` is read where it is
+        // used, not copied here: steps (8)–(11) can commit a trace, whose
+        // drain (`drainEntryPatchWork`) restores or patches this very
+        // element. A handler picked by the old opcode would read the new
+        // instruction's operands.
         // Doc 63 §5.9: while the JIT is suspended, steps (8)–(11) neither
         // close, start nor feed a recording, and leave every pending anchor
         // for the code that set it.
@@ -6496,26 +6884,32 @@ pub const Vm = struct {
         // IR *before* tier-0 executes it.
         if (jit_live and self.trace.isRecording()) {
             // Doc 20 §R1-3: the mirror always records the CANONICAL
-            // instruction. `i` came from the fetch `code` slice, which
+            // instruction. `iptr` is into the fetch `code` slice, which
             // may be a patched image — a recording crossing a patched
             // pc (a sibling loop of the one being recorded) must see
             // the virgin back-edge (`.for_loop`, `.tfor_loop`, or — doc
             // 58 — the `.loop` marker) and virgin shape checks,
             // byte-identical with or without the patch. `proto.code` is
             // canonical by construction (§R1).
-            const mi = recordingMirrorInstr(st.proto, cur, i);
+            const mi = recordingMirrorInstr(st.proto, cur, iptr.*);
             const resolved: Value = switch (mi.op) {
                 .get_upval => st.closure.upvalues[mi.b].get(),
                 .get_global => self.globals.get(st.proto.constants[mi.b]),
                 else => Value.nil(),
             };
             // Doc 43 §3.1 (P0a): supply an OPEN get_upval cell's backing slab
-            // index so the recorder can reject a snapshot that aliases the
-            // trace-writable window. Closed cells and non-upvalue ops → null.
+            // index only when the cell belongs to the executing thread's stack
+            // (`cell.owner == running`), so an open cell on another coroutine's
+            // stack is treated as non-local and takes the snapshot/uvload path
+            // instead of colliding with slots of the running stack.
             self.trace.rec_upval_open = switch (mi.op) {
-                .get_upval => switch (st.closure.upvalues[mi.b].loc) {
-                    .open => |idx| idx,
-                    .closed => null,
+                .get_upval => blk: {
+                    const cell = st.closure.upvalues[mi.b];
+                    const running: ?*object.GcHeader = if (self.current) |t| &t.header else null;
+                    break :blk switch (cell.loc) {
+                        .open => |idx| if (cell.owner == running) idx else null,
+                        .closed => null,
+                    };
                 },
                 else => null,
             };
@@ -6535,15 +6929,15 @@ pub const Vm = struct {
             self.trace.rec_ret_has_open_upvals = (mi.op == .ret or mi.op == .ret_close) and self.open_upvalue_ceiling > st.base;
             self.trace.recordInstr(mi, st.regs, st.proto, @intCast(cur + 1), resolved);
         }
-        // The instruction rides as a POINTER into the fetch image (or
-        // `patch.orig`), not by value: a by-value 12-byte `Instr`
+        // The instruction rides as a POINTER into the fetch image, not
+        // by value: a by-value 12-byte `Instr`
         // lowers to a byval STACK argument on wasm32, and wasm tail
         // calls reject stack arguments outright ("does not support
         // tail calling with stack arguments") — found by the T-7 wasm
         // build, doc 42 §4.1 amendment. `*const Instr` is
         // register-sized on every target; the pointee is the code
         // image element just fetched (same hot cache line).
-        return @call(.always_tail, handlerTable(mode)[@intFromEnum(i.op)], .{ st, cur + 1, iptr, vm, tags, payloads });
+        return @call(.always_tail, handlerTable(mode)[@backingInt(iptr.op)], .{ st, cur + 1, iptr, vm, tags, payloads });
     }
 
     /// Doc 42 §4.1: the ORDINARY (non-musttail) entry into the handler chain.
@@ -6611,6 +7005,7 @@ pub const Vm = struct {
         switch (trace.anchorKind(a.pc)) {
             .loop => g.arriveLoop(f, a.proto, a.pc),
             .head, .cont => g.arriveOneShot(f, trace.entryPc(a.pc)),
+            .framed => unreachable, // entered from its exit, not at a dispatch
         }
     }
 
@@ -6743,8 +7138,14 @@ pub const Vm = struct {
     /// epilogue to do. `resume_tier0` = the old `continue :outer` (pc possibly
     /// advanced by a chain resume); `switch_mode_at` = park pc and flip the
     /// dispatch mode (the old `frame.pc = pc; return .switch_mode`).
+    const DeclineReason = enum {
+        capacity,
+        mismatch,
+        unusable,
+    };
+
     const EntryDirective = union(enum) {
-        next_candidate,
+        next_candidate: DeclineReason,
         resume_tier0: usize,
         switch_mode_at: usize,
         /// Doc 44 D11/D12c: the native run moved real VM frames (self-call
@@ -6782,6 +7183,16 @@ pub const Vm = struct {
         /// back-edge entry (`enterLoopAt`), as the loop's own back-edge
         /// would, instead of running a body first.
         enter_loop_at: EnterLoopAt,
+
+        /// The native run moved frames: the handler reloads the top frame
+        /// before it uses `st`.
+        fn movedFrames(self: *const EntryDirective) bool {
+            return switch (self.*) {
+                .resume_frame_motion, .resume_frame_motion_closed_ret, .raise_frame_motion_at => true,
+                .enter_loop_at => |e| e.motion,
+                .next_candidate, .resume_tier0, .switch_mode_at, .resume_closed_ret, .raise_at => false,
+            };
+        }
     };
 
     /// `EntryDirective.enter_loop_at`: the loop's `header` and its back-edge
@@ -6807,7 +7218,28 @@ pub const Vm = struct {
     /// the canonical back-edge instruction, as the loop's own back-edge does.
     inline fn tailEnterLoop(comptime mode: ExecMode, st: *ExecState, e: LoopEntry, vm: *Vm) HandlerResult {
         if (std.debug.runtime_safety) vm.trace.witness.root_entry.open(st.proto, e.header);
+        vm.trace.coverage_no_lap = vm.trace.config.coverage;
         return @call(.always_tail, backEdgeHandler(mode), .{ st, e.header, &st.proto.code[e.back_edge], vm, st.regs.tags, st.regs.payloads });
+    }
+
+    /// Doc 89 §6.19: the loop to enter when a run the ledger cap cut short
+    /// stopped at raw loop header `pc`, which has a trace. Only called after
+    /// the capped burst made forward progress (`result.completed > 0 or
+    /// chain.completed > 0`): no path may re-enter native code on the same
+    /// iteration without progress. Resuming tier 0 on a productive cap-yield
+    /// would interpret one lap per full ledger, and a call in that lap runs
+    /// traces under its own activation, which demotes the silent set the
+    /// ledger has just promoted: the cycle then never runs silently. Null
+    /// when a collection or an interrupt is due, which tier 0's next dispatch
+    /// serves. A marker loop needs none of this: its patched entry takes the
+    /// resume.
+    fn loopToReenter(self: *Vm, proto: *const Proto, pc: u32) ?EnterLoopAt {
+        if (self.heap.shouldCollect()) return null;
+        const ext = bytecode.loopExtentFor(proto, pc) orelse return null;
+        if (ext.back_edge_op != .for_loop and ext.back_edge_op != .tfor_loop) return null;
+        if (!self.trace.hasTrace(.{ .proto = proto, .pc = pc, .proto_id = proto.id })) return null;
+        self.trace.ledger_cap_reentries +|= 1;
+        return .{ .header = pc, .back_edge = ext.back_edge_pc };
     }
 
     /// The resume a `.terminal` completion hands tier 0: at `term.aux`, with
@@ -6815,7 +7247,7 @@ pub const Vm = struct {
     /// `motion`: the native run moved frames (a pushed descent).
     fn terminalDirective(term: trace.trace_ir.IrInstr, comptime motion: bool) EntryDirective {
         const rpc: usize = @intCast(term.aux);
-        const closed = term.a == @intFromEnum(trace.trace_ir.TerminalKind.return_closed_interp);
+        const closed = term.a == @backingInt(trace.trace_ir.TerminalKind.return_closed_interp);
         if (motion) return if (closed) .{ .resume_frame_motion_closed_ret = rpc } else .{ .resume_frame_motion = rpc };
         return if (closed) .{ .resume_closed_ret = rpc } else .{ .resume_tier0 = rpc };
     }
@@ -6960,7 +7392,7 @@ pub const Vm = struct {
         // (`RegionPolicy.receiptInertFor`). A one-shot trace is outside
         // every region, so only the stitched loop root pays the lookup.
         if (!ts.region_policy.noOpenActivation()) return null;
-        if (trace.anchorKind(ct.code.anchor.pc) == .loop) {
+        if (!trace.isOneShotAnchor(ct.code.anchor.pc)) {
             if (!ts.region_policy.receiptInertFor(ct.id)) return null;
         } else if (std.debug.runtime_safety) {
             std.debug.assert(ts.region_policy.receiptInertFor(ct.id));
@@ -7181,7 +7613,7 @@ pub const Vm = struct {
                             }
                         }
                         ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
-                        return .next_candidate;
+                        return .{ .next_candidate = .unusable };
                     }
                     // Real zero exit of the LAST owner — verbatim the scalar
                     // head zero-exit consumer, including the walk-local
@@ -7192,7 +7624,7 @@ pub const Vm = struct {
                         ts.head_walk_fail = .{ .trace_id = owner.id, .exit_instr = row.exit };
                     ts.noteTakenExit(owner, row.exit, seg_local, .legacy);
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
-                    return .next_candidate;
+                    return .{ .next_candidate = .unusable };
                 },
                 .prologue_fail => {
                     // A fused successor's hoisted entry-type guard failed:
@@ -7201,14 +7633,19 @@ pub const Vm = struct {
                     ts.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ owner.id, true, @tagName(row.reason), row.exit, row.cum });
                     ts.noteOneShotPrologueFail(owner);
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entry_refusal);
-                    return .next_candidate;
+                    return .{ .next_candidate = .unusable };
                 },
                 .seed_capacity_decline => {
                     // Verbatim scalar decline semantics: no receipt, no
-                    // strike — an entry-condition mismatch, not a failure.
+                    // strike — an entry-condition decline, not a failure.
                     ts.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ owner.id, owner.code.anchor.pc });
                     ts.seed_capacity_declines +|= 1;
-                    return .next_candidate;
+                    return .{ .next_candidate = .capacity };
+                },
+                .seed_mismatch_decline => {
+                    ts.dbg("seed-mismatch-decline: trace={d} anchor={d}", .{ owner.id, owner.code.anchor.pc });
+                    ts.seed_mismatch_declines +|= 1;
+                    return .{ .next_candidate = .mismatch };
                 },
                 // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
                 // a record (an ordinary committed one merges every exit).
@@ -7222,7 +7659,7 @@ pub const Vm = struct {
                     ts.dbg("head-burst precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
                     ts.precise_resumes +|= 1;
                     ts.onSideExitReceipt(owner, seg_local, row.exit, seg_local, .deferred, .entered);
-                    if (snap.resume_pc == trace.entryPc(owner.code.anchor.pc)) return .next_candidate;
+                    if (snap.resume_pc == trace.entryPc(owner.code.anchor.pc)) return .{ .next_candidate = .unusable };
                     return .{ .resume_tier0 = @intCast(snap.resume_pc) };
                 },
                 .raise => {
@@ -7232,7 +7669,7 @@ pub const Vm = struct {
                     const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
                     std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
                     std.debug.assert(snap.resume_pc < proto.code.len);
-                    const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
+                    const err: Error = self.raisedError(result.runtime_error);
                     ts.dbg("head-burst precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ owner.id, row.exit, result.snapshot_id, snap.resume_pc });
                     ts.precise_errors +|= 1;
                     return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
@@ -7306,7 +7743,7 @@ pub const Vm = struct {
             const row = ledger[i];
             const owner = ts.traceById(row.id) orelse @panic("pushed descent: row owner did not resolve");
             if (owner.code.anchor.proto != proto) @panic("pushed descent: row owner proto mismatch");
-            if (trace.anchorKind(owner.code.anchor.pc) == .loop)
+            if (!trace.isOneShotAnchor(owner.code.anchor.pc))
                 @panic("pushed descent: loop owner in one-shot ledger");
             if (row.outcome == .yielded) {
                 if (i != ledger.len - 1 or ledger.len != trace_exec.LEDGER_CAP)
@@ -7357,149 +7794,149 @@ pub const Vm = struct {
     ) EntryDirective {
         const ts = &self.trace;
         switch (row.kind) {
-                .head_terminal => {
-                    // The descent's LAST activation refused a further push
-                    // (depth/capacity wall, rebound callee, …) and ran the
-                    // plain terminal: a genuine completion of that
-                    // activation's body. Verbatim the scalar terminal
-                    // receipt; the reloaded leaf resumes AT the unexecuted
-                    // self-call, which tier-0 re-executes generically
-                    // (raising any overflow error with intact frames).
-                    if (row.outcome != .normal) @panic("pushed descent: yielded head_terminal");
-                    if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
-                        @panic("pushed descent: head_terminal row does not name a terminal instr");
-                    const term = owner.code.instrs[row.exit];
-                    ts.dbg("pushed-descent terminal: pushed={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, ledger_len, owner.id, term.aux });
-                    ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
-                    self.noteHostCallTerminal(term);
-                    // D12a: want retirement moved to the single funnel above
-                    // (keyed on the ENTERED trace, round-6 change 5 — a second
-                    // call here would double-fire with a different id).
-                    return terminalDirective(term, true);
-                },
-                .call_push => {
-                    // A cont page committed a real push but its call-head slot
-                    // missed (or the cap forced a cut before the jump). The new
-                    // top frame is the callee at pc 0. Record the deterministic
-                    // arm request only here, after observing the actual push;
-                    // the next selected head page supplies the child.
-                    if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
-                        @panic("pushed descent: yielded call_push below full cap");
-                    if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
-                        @panic("pushed descent: final call_push does not name a terminal instr");
-                    if (trace.anchorKind(owner.code.anchor.pc) != .cont)
-                        @panic("pushed descent: final call_push owner is not cont");
-                    ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
-                    // A cap cut followed an already armed slot, not a miss.
-                    if (row.outcome == .normal) {
-                        owner.call_head_watch_count +|= 1;
-                        if (owner.call_head_watch_count >= ts.config.hotguard) {
-                            owner.call_head_watch_count = 0;
-                            ts.fileCallHeadArm(owner, row.exit, self.frames[self.depth - 1].call_seq);
-                        }
+            .head_terminal => {
+                // The descent's LAST activation refused a further push
+                // (depth/capacity wall, rebound callee, …) and ran the
+                // plain terminal: a genuine completion of that
+                // activation's body. Verbatim the scalar terminal
+                // receipt; the reloaded leaf resumes AT the unexecuted
+                // self-call, which tier-0 re-executes generically
+                // (raising any overflow error with intact frames).
+                if (row.outcome != .normal) @panic("pushed descent: yielded head_terminal");
+                if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
+                    @panic("pushed descent: head_terminal row does not name a terminal instr");
+                const term = owner.code.instrs[row.exit];
+                ts.dbg("pushed-descent terminal: pushed={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, ledger_len, owner.id, term.aux });
+                ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
+                self.noteHostCallTerminal(term);
+                // D12a: want retirement moved to the single funnel above
+                // (keyed on the ENTERED trace, round-6 change 5 — a second
+                // call here would double-fire with a different id).
+                return terminalDirective(term, true);
+            },
+            .call_push => {
+                // A cont page committed a real push but its call-head slot
+                // missed (or the cap forced a cut before the jump). The new
+                // top frame is the callee at pc 0. Record the deterministic
+                // arm request only here, after observing the actual push;
+                // the next selected head page supplies the child.
+                if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
+                    @panic("pushed descent: yielded call_push below full cap");
+                if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
+                    @panic("pushed descent: final call_push does not name a terminal instr");
+                if (trace.anchorKind(owner.code.anchor.pc) != .cont)
+                    @panic("pushed descent: final call_push owner is not cont");
+                ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
+                // A cap cut followed an already armed slot, not a miss.
+                if (row.outcome == .normal) {
+                    owner.call_head_watch_count +|= 1;
+                    if (owner.call_head_watch_count >= ts.config.hotguard) {
+                        owner.call_head_watch_count = 0;
+                        ts.fileCallHeadArm(owner, row.exit, self.frames[self.depth - 1].call_seq);
                     }
-                    return .{ .resume_frame_motion = 0 };
-                },
-                .ret_pop => {
-                    // Doc 44 D12c: the final activation COMMITTED a native
-                    // frame pop (`return_interp` terminal, inline pop) — the top
-                    // frame is the popped-into CALLER and its `pc` is the
-                    // frozen one-past-call cursor the push wrote. Resume
-                    // there: that pc may hold a `jcont` patch, making the
-                    // continuation the very next episode (`.ret_cont` links
-                    // will later take this hop without leaving native). A
-                    // DECLINED final pop appends `head_terminal` instead and
-                    // takes the arm above (leaf re-executes its `ret`).
-                    if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
-                        @panic("pushed descent: yielded ret_pop below full cap");
-                    if (result.popped_frames == 0) @panic("pushed descent: ret_pop row without pops");
-                    if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
-                        @panic("pushed descent: ret_pop row does not name a terminal instr");
-                    ts.dbg("pushed-descent ret-pop: pushed={d} popped={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, result.popped_frames, ledger_len, owner.id, self.frames[self.depth - 1].pc });
-                    ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
-                    const resume_pc: u32 = @intCast(self.frames[self.depth - 1].pc);
-                    ts.noteRetContTransition(owner, resume_pc, self.frames[self.depth - 1].call_seq);
-                    // Tier-0's `opRet` counts each return toward the CALLER's
-                    // continuation anchor; a native pop that ends the episode
-                    // at a resume pc is that same return. Without the count a
-                    // continuation whose returns are all popped natively (a
-                    // borrowed pop — the frame's tier-0 push predates the
-                    // episode) never gets hot, and `noteRetContTransition`'s
-                    // arm request has no child to link.
-                    const top = &self.frames[self.depth - 1];
-                    if (top.ctl.protect == .none)
-                        ts.onRetResume(top.closure.proto, resume_pc, top.base, top.call_seq, self.cachedCodeFor(top, top.closure.proto));
-                    return .{ .resume_frame_motion = resume_pc };
-                },
-                .deopt => {
-                    // Guard deopt at some depth (normal), or a full-cap
-                    // `.yielded` cut: either way the deopt flush left the
-                    // LEAF window coherent at pc 0 and the leaf's own walk
-                    // owns the event's accounting on re-entry — charging it
-                    // here too would double-count one semantic failure.
-                    if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
-                        @panic("pushed descent: yielded row below full cap");
-                    assertOneShotReplays(owner, row.exit);
-                    // Doc 44 D12a (A2): the final real-guard deopt happened IN
-                    // the leaf activation — carry it as walk-local failer
-                    // evidence for the leaf's own upcoming walk, pinned to the
-                    // leaf frame's `call_seq` (consume-or-discard at the walk
-                    // start). Never for `.yielded` (a CUT, not a failure —
-                    // the last exit is armed and live, the D10 rationale) and
-                    // only for a real guard exit (the scalar provenance bar).
-                    if (row.outcome == .normal and row.exit != std.math.maxInt(u32)) {
-                        ts.pending_descent_fail = .{
-                            .exit = .{ .trace_id = owner.id, .exit_instr = row.exit },
-                            .call_seq = self.frames[self.depth - 1].call_seq,
-                        };
-                    }
-                    ts.dbg("pushed-descent deopt: pushed={d} rows={d} last t={d} exit={d} yielded={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, row.outcome == .yielded });
-                    return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
-                },
-                .prologue_fail => {
-                    // Arg types changed at some depth: the post-push re-entry
-                    // refused before touching regs. Leaf walk owns it.
-                    ts.dbg("pushed-descent prologue-fail: pushed={d} rows={d} last t={d}", .{ result.pushed_frames, ledger_len, owner.id });
-                    return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
-                },
-                .seed_capacity_decline, .seed_hash_decline => {
-                    // The post-push seed prologue declined. Both resume the
-                    // leaf at pc 0 — the hash decline explicitly must not
-                    // take the entry activation's scalar tier-1a rerun.
-                    ts.dbg("pushed-descent seed-decline: pushed={d} rows={d} last t={d} kind={s}", .{ result.pushed_frames, ledger_len, owner.id, @tagName(row.kind) });
-                    return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
-                },
-                // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
-                // a record (an ordinary committed one merges every exit).
-                .committed => {
-                    std.debug.assert(owner.code.inline_effects);
-                    std.debug.assert(result.exit_reason == .committed);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
-                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
-                    const top_proto = self.frames[self.depth - 1].closure.proto;
-                    std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
-                    std.debug.assert(snap.resume_pc < top_proto.code.len);
-                    ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d} loop={} pre={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
-                    ts.precise_resumes +|= 1;
-                    if (snap.resume_pc != trace.entryPc(owner.code.anchor.pc))
-                        ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
-                    return .{ .resume_frame_motion = @intCast(snap.resume_pc) };
-                },
-                .raise => {
-                    std.debug.assert(owner.code.inline_effects);
-                    std.debug.assert(result.exit_reason == .raise);
-                    std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
-                    const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
-                    const top_proto = self.frames[self.depth - 1].closure.proto;
-                    std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
-                    std.debug.assert(snap.resume_pc < top_proto.code.len);
-                    const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
-                    ts.dbg("pushed-descent precise-error: pushed={d} rows={d} trace={d} exit={d} raise_pc={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
-                    ts.precise_errors +|= 1;
-                    return .{ .raise_frame_motion_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
-                },
-                else => @panic("pushed descent: terminal row kind outside the head grammar"),
-            }
+                }
+                return .{ .resume_frame_motion = 0 };
+            },
+            .ret_pop => {
+                // Doc 44 D12c: the final activation COMMITTED a native
+                // frame pop (`return_interp` terminal, inline pop) — the top
+                // frame is the popped-into CALLER and its `pc` is the
+                // frozen one-past-call cursor the push wrote. Resume
+                // there: that pc may hold a `jcont` patch, making the
+                // continuation the very next episode (`.ret_cont` links
+                // will later take this hop without leaving native). A
+                // DECLINED final pop appends `head_terminal` instead and
+                // takes the arm above (leaf re-executes its `ret`).
+                if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
+                    @panic("pushed descent: yielded ret_pop below full cap");
+                if (result.popped_frames == 0) @panic("pushed descent: ret_pop row without pops");
+                if (row.exit >= owner.code.instrs.len or owner.code.instrs[row.exit].op != .terminal)
+                    @panic("pushed descent: ret_pop row does not name a terminal instr");
+                ts.dbg("pushed-descent ret-pop: pushed={d} popped={d} rows={d} final t={d} resume={d}", .{ result.pushed_frames, result.popped_frames, ledger_len, owner.id, self.frames[self.depth - 1].pc });
+                ts.onSideExitReceipt(owner, 1, row.exit, 1, .deferred, .entered);
+                const resume_pc: u32 = @intCast(self.frames[self.depth - 1].pc);
+                ts.noteRetContTransition(owner, resume_pc, self.frames[self.depth - 1].call_seq);
+                // Tier-0's `opRet` counts each return toward the CALLER's
+                // continuation anchor; a native pop that ends the episode
+                // at a resume pc is that same return. Without the count a
+                // continuation whose returns are all popped natively (a
+                // borrowed pop — the frame's tier-0 push predates the
+                // episode) never gets hot, and `noteRetContTransition`'s
+                // arm request has no child to link.
+                const top = &self.frames[self.depth - 1];
+                if (top.ctl.protect == .none)
+                    ts.onRetResume(top.closure.proto, resume_pc, top.base, top.call_seq, self.cachedCodeFor(top, top.closure.proto));
+                return .{ .resume_frame_motion = resume_pc };
+            },
+            .deopt => {
+                // Guard deopt at some depth (normal), or a full-cap
+                // `.yielded` cut: either way the deopt flush left the
+                // LEAF window coherent at pc 0 and the leaf's own walk
+                // owns the event's accounting on re-entry — charging it
+                // here too would double-count one semantic failure.
+                if (row.outcome == .yielded and ledger_len != trace_exec.LEDGER_CAP)
+                    @panic("pushed descent: yielded row below full cap");
+                assertOneShotReplays(owner, row.exit);
+                // Doc 44 D12a (A2): the final real-guard deopt happened IN
+                // the leaf activation — carry it as walk-local failer
+                // evidence for the leaf's own upcoming walk, pinned to the
+                // leaf frame's `call_seq` (consume-or-discard at the walk
+                // start). Never for `.yielded` (a CUT, not a failure —
+                // the last exit is armed and live, the D10 rationale) and
+                // only for a real guard exit (the scalar provenance bar).
+                if (row.outcome == .normal and row.exit != std.math.maxInt(u32)) {
+                    ts.pending_descent_fail = .{
+                        .exit = .{ .trace_id = owner.id, .exit_instr = row.exit },
+                        .call_seq = self.frames[self.depth - 1].call_seq,
+                    };
+                }
+                ts.dbg("pushed-descent deopt: pushed={d} rows={d} last t={d} exit={d} yielded={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, row.outcome == .yielded });
+                return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
+            },
+            .prologue_fail => {
+                // Arg types changed at some depth: the post-push re-entry
+                // refused before touching regs. Leaf walk owns it.
+                ts.dbg("pushed-descent prologue-fail: pushed={d} rows={d} last t={d}", .{ result.pushed_frames, ledger_len, owner.id });
+                return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
+            },
+            .seed_capacity_decline, .seed_mismatch_decline, .seed_hash_decline => {
+                // The post-push seed prologue declined. Both resume the
+                // leaf at pc 0 — the hash decline explicitly must not
+                // take the entry activation's scalar tier-1a rerun.
+                ts.dbg("pushed-descent seed-decline: pushed={d} rows={d} last t={d} kind={s}", .{ result.pushed_frames, ledger_len, owner.id, @tagName(row.kind) });
+                return .{ .resume_frame_motion = trace.entryPc(owner.code.anchor.pc) };
+            },
+            // Doc 89 §6.17 P2: only an `inline_effects` one-shot restores
+            // a record (an ordinary committed one merges every exit).
+            .committed => {
+                std.debug.assert(owner.code.inline_effects);
+                std.debug.assert(result.exit_reason == .committed);
+                std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
+                const top_proto = self.frames[self.depth - 1].closure.proto;
+                std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
+                std.debug.assert(snap.resume_pc < top_proto.code.len);
+                ts.dbg("pushed-descent precise-resume: pushed={d} rows={d} trace={d} exit={d} resume={d} loop={} pre={}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc, ts.dbgOn() and trace.anchorKind(owner.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(owner, row.exit) });
+                ts.precise_resumes +|= 1;
+                if (snap.resume_pc != trace.entryPc(owner.code.anchor.pc))
+                    ts.onSideExitReceipt(owner, 0, row.exit, 0, .deferred, .entered);
+                return .{ .resume_frame_motion = @intCast(snap.resume_pc) };
+            },
+            .raise => {
+                std.debug.assert(owner.code.inline_effects);
+                std.debug.assert(result.exit_reason == .raise);
+                std.debug.assert(result.snapshot_id >= 1 and result.snapshot_id <= owner.code.exit_snapshots.len);
+                const snap = owner.code.exit_snapshots[result.snapshot_id - 1];
+                const top_proto = self.frames[self.depth - 1].closure.proto;
+                std.debug.assert(snap.frames_len == 0 and snap.register_count == top_proto.num_registers);
+                std.debug.assert(snap.resume_pc < top_proto.code.len);
+                const err: Error = self.raisedError(result.runtime_error);
+                ts.dbg("pushed-descent precise-error: pushed={d} rows={d} trace={d} exit={d} raise_pc={d}", .{ result.pushed_frames, ledger_len, owner.id, row.exit, snap.resume_pc });
+                ts.precise_errors +|= 1;
+                return .{ .raise_frame_motion_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
+            },
+            else => @panic("pushed descent: terminal row kind outside the head grammar"),
+        }
     }
 
     /// Doc 54 P2: the row-free frame-motion consumer — the totals path of
@@ -7532,7 +7969,7 @@ pub const Vm = struct {
         const row = ts.ledger_scratch[0];
         const owner = ts.traceById(row.id) orelse @panic("motion totals: final row owner did not resolve");
         if (owner.code.anchor.proto != proto) @panic("motion totals: final row owner proto mismatch");
-        if (trace.anchorKind(owner.code.anchor.pc) == .loop)
+        if (!trace.isOneShotAnchor(owner.code.anchor.pc))
             @panic("motion totals: loop owner in a frame-motion episode");
         // A row-free episode's ledger holds at most this one row, so the
         // forced-yield cap can never have fired; the motion-refusal
@@ -7556,7 +7993,7 @@ pub const Vm = struct {
             const rec: *const nativegen.LinkHitCounter = @ptrFromInt(addr);
             std.debug.assert(rec.gen == ctx.episode_gen);
             std.debug.assert(rec.count > 0);
-            switch (@as(nativegen.LinkHitKind, @enumFromInt(rec.kind))) {
+            switch (@as(nativegen.LinkHitKind, @fromBackingInt(@intCast(rec.kind)))) {
                 .ret_cont => ts.ret_cont_link_hits +|= rec.count,
                 .call_head => ts.call_head_link_hits +|= rec.count,
                 // Doc 56 Phase 5: exit-side cells are never followed
@@ -7571,7 +8008,7 @@ pub const Vm = struct {
                     // else means a stray publication and is a bug.
                     const rec_owner = ts.traceById(rec.owner_id) orelse
                         @panic("motion totals: sibling record owner did not resolve");
-                    if (trace.anchorKind(rec_owner.code.anchor.pc) == .loop)
+                    if (!trace.isOneShotAnchor(rec_owner.code.anchor.pc))
                         @panic("motion totals: sibling record on a loop-page owner");
                     const oc = switch (rec_owner.native) {
                         .compiled => |*cc| cc,
@@ -7645,6 +8082,7 @@ pub const Vm = struct {
         // from the raw fields below.
         var nr: nativegen.NativeResult = undefined;
         nt.enterQuiet(regs, &nr);
+        if (std.debug.runtime_safety) ts.glue_probe.executed(ct, self.frames[self.depth - 1], nr.exit_instr, true);
         // What the predicate bought (no promoted sets ⇒ no silent state):
         std.debug.assert(nr.silent_active == 0);
         if (nr.pushed_frames > 0 or nr.ledger_len > 1) {
@@ -7666,7 +8104,7 @@ pub const Vm = struct {
             ts.last_exit_instr = result.exit_instr; // full-path diagnostic parity
             return self.consumeHeadBurst(ct, result, ts.ledger_scratch[0..result.ledger_len], proto);
         }
-        const exit_reason: trace_exec.ExitReason = @enumFromInt(nr.exit_reason);
+        const exit_reason: trace_exec.ExitReason = @fromBackingInt(@intCast(nr.exit_reason));
         const exit_instr = nr.exit_instr;
         if (std.debug.runtime_safety) {
             // The scalar fields read below are the ones the decode reports.
@@ -7680,11 +8118,16 @@ pub const Vm = struct {
         std.debug.assert(nr.final_trace_id == ct.id);
         std.debug.assert(exit_reason != .seed_hash_decline);
         if (exit_reason == .seed_capacity_decline) {
-            // Verbatim the full path's handler: an entry-condition mismatch,
+            // Verbatim the full path's handler: an entry-condition decline,
             // not a guard failure — no receipt, no `last_exit_instr`.
             ts.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
             ts.seed_capacity_declines +|= 1;
-            return .next_candidate;
+            return .{ .next_candidate = .capacity };
+        }
+        if (exit_reason == .seed_mismatch_decline) {
+            ts.dbg("seed-mismatch-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
+            ts.seed_mismatch_declines +|= 1;
+            return .{ .next_candidate = .mismatch };
         }
         if (exit_reason == .raise) {
             std.debug.assert(ct.code.inline_effects);
@@ -7692,7 +8135,7 @@ pub const Vm = struct {
             const snap = ct.code.exit_snapshots[nr.snapshot_id - 1];
             std.debug.assert(snap.frames_len == 0 and snap.register_count == proto.num_registers);
             std.debug.assert(snap.resume_pc < proto.code.len);
-            const err: Error = table_runtime.toError(@enumFromInt(nr.runtime_error));
+            const err: Error = self.raisedError(nr.runtime_error);
             ts.dbg("quiet precise-error: trace={d} exit={d} snap={d} raise_pc={d}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc });
             ts.precise_errors +|= 1;
             return .{ .raise_at = .{ .pc = @intCast(snap.resume_pc), .err = err } };
@@ -7709,7 +8152,7 @@ pub const Vm = struct {
             ts.dbg("quiet precise-resume: trace={d} exit={d} snap={d} resume_pc={d} loop={} pre={}", .{ ct.id, exit_instr, nr.snapshot_id, snap.resume_pc, ts.dbgOn() and trace.anchorKind(ct.code.anchor.pc) == .loop, ts.dbgOn() and trace.TraceState.exitIsMergeCandidate(ct, exit_instr) });
             ts.precise_resumes +|= 1;
             ts.onSideExitReceipt(ct, 0, exit_instr, 0, .deferred, .entered);
-            if (snap.resume_pc == trace.entryPc(ct.code.anchor.pc)) return .next_candidate;
+            if (snap.resume_pc == trace.entryPc(ct.code.anchor.pc)) return .{ .next_candidate = .unusable };
             return .{ .resume_tier0 = @intCast(snap.resume_pc) };
         }
         ts.last_exit_instr = exit_instr;
@@ -7767,7 +8210,7 @@ pub const Vm = struct {
             .deferred,
             if (exit_reason == .prologue_fail) .entry_refusal else .entered,
         );
-        return .next_candidate;
+        return .{ .next_candidate = .unusable };
     }
 
     /// Doc 56 Phases 3–4: consume a direct `.exit_side` exit of `ct`, from
@@ -7803,7 +8246,7 @@ pub const Vm = struct {
         if (tier == .native_only) ts.exit_side_native_hops +|= 1;
         ts.dbg("exit-side hop: trace={d} exit={d} state={s} tier={s} resume pc={d} completed={d}", .{ ct.id, ei, @tagName(ct.exitSideAt(ei)), @tagName(tier), p, result.completed });
         _ = ts.exitSideDirectReceipt(ct, ei, result.completed, if (tier == .native_only) .native_direct else .tier1a_direct);
-        return self.routeExitSide(mode, tier, ct, result, proto, regs, base, safe_to_arm, true);
+        return self.routeExitSide(mode, tier, ct, result, proto, regs, base, safe_to_arm, true, 0);
     }
 
     /// Doc 56 Phase 5: an UNARMED exit adapter ended a replayed native
@@ -7824,7 +8267,7 @@ pub const Vm = struct {
         std.debug.assert(es.trace.exitSideAt(es.exit).materializes());
         ts.dbg("exit-side hop: trace={d} exit={d} state={s} tier=native_ledger resume pc={d} done={d}", .{ es.trace.id, es.exit, @tagName(es.trace.exitSideAt(es.exit)), es.trace.code.exitResumePc(es.exit).?, es.done });
         ts.exitSideTerminalReceipt(es);
-        return self.routeExitSide(mode, .native_only, es.trace, .{ .completed = es.done -| 1, .exit_instr = es.exit }, proto, regs, base, safe_to_arm, true);
+        return self.routeExitSide(mode, .native_only, es.trace, .{ .completed = es.done -| 1, .exit_instr = es.exit }, proto, regs, base, safe_to_arm, true, 0);
     }
 
     /// Doc 89 §6.15 item 4: whether committed exit `exit` of `owner` takes
@@ -7855,23 +8298,66 @@ pub const Vm = struct {
     /// What it leaves to tier 0's own rules: each frame mints a fresh
     /// `call_seq` (D4), and no callee's head counter ticks (D5), as an
     /// inlined call never ticked one.
-    noinline fn pushExitFrames(self: *Vm, t: *const trace.Trace, exit: u32, entry_base: usize) EntryDirective {
-        const ts = &self.trace;
+    fn pushExitFrames(self: *Vm, t: *const trace.Trace, exit: u32, entry_base: usize) EntryDirective {
         const code = &t.code;
         const si = code.instrs[exit].snap;
         const rec = &code.exit_snapshots[si - 1];
-        const frames = code.exit_frames[rec.frames_begin..][0..rec.frames_len];
-        const closures = ts.exit_frames.closures[0..frames.len];
-        const image_gen = ts.registry.entry_registry.image_gen;
         // A raise never has frame motion: only `inline_effects` traces
         // raise, and their recording inlines no call.
-        std.debug.assert(frames.len != 0 and !code.inline_effects);
+        std.debug.assert(!code.inline_effects);
+        std.debug.assert(rec.hasMotion());
+        std.debug.assert(self.frames[self.depth - 1].closure.proto == code.anchor.proto);
+        const directive: EntryDirective = if (rec.frames_len == 0)
+            .{ .resume_frame_motion = rec.resume_pc }
+        else blk: {
+            std.debug.assert(self.trace.exit_frames.snapshot_id == si);
+            self.trace.dbg("frame-restore: trace={d} exit={d} snap={d} frames={d} resume_pc={d}", .{ t.id, exit, si, rec.frames_len, rec.resume_pc });
+            break :blk self.pushInlinedFrames(code.exit_frames[rec.frames_begin..][0..rec.frames_len], rec.resume_pc, entry_base);
+        };
+        // Only the consumer sees scratch above nreg. Never extend stack_top
+        // or publish a new call sequence for a top-only exit.
+        if (rec.top != 0) {
+            const leaf = &self.frames[self.depth - 1];
+            if (std.debug.runtime_safety) std.debug.assert(rec.validTop(leaf.closure.proto.code[rec.resume_pc]));
+            self.setPendingTop(leaf.base + (rec.top - 1));
+        }
+        return directive;
+    }
+
+    /// Doc 89 §6.19 E7: `pushExitFrames` for a run that ended at framed
+    /// anchor `pc`: the slab holds the anchor's entry state, which no
+    /// trace's record names any more, and the staged closures are those of
+    /// the exit that brought the run there.
+    fn pushAnchorFrames(self: *Vm, pc: u32, entry_base: usize) EntryDirective {
+        const ts = &self.trace;
+        const entry = ts.frame_anchors.framesOf(pc);
+        if (std.debug.runtime_safety)
+            std.debug.assert(self.frames[self.depth - 1].closure.proto.id == ts.frame_anchors.rootProtoOf(pc));
+        ts.dbg("frame-restore: anchor #{d} frames={d} resume_pc={d}", .{ trace.frameAnchorIndex(pc), entry.len, entry.leaf_pc });
+        return self.pushInlinedFrames(entry.items(), entry.leaf_pc, entry_base);
+    }
+
+    /// The body `pushExitFrames` and `pushAnchorFrames` share: `frames` go
+    /// up over the entry frame at `entry_base`, and tier 0 resumes at
+    /// `resume_pc` in the innermost.
+    noinline fn pushInlinedFrames(self: *Vm, frames: []const FrameRecord, resume_pc: u32, entry_base: usize) EntryDirective {
+        const base = self.frames[self.depth - 1].base;
+        std.debug.assert(base == entry_base);
+        return self.installFrameImages(frames, resume_pc, entry_base, false);
+    }
+
+    /// Offsets are from the slab origin, not necessarily the current frame:
+    /// a glue exit may have popped only part of its reserved caller chain.
+    fn installFrameImages(self: *Vm, frames: []const FrameRecord, resume_pc: u32, entry_base: usize, comptime link: bool) EntryDirective {
+        const ts = &self.trace;
+        const closures = ts.exit_frames.closures[0..frames.len];
+        const image_gen = ts.registry.entry_registry.image_gen;
+        std.debug.assert(frames.len != 0);
         std.debug.assert(!self.reg_top_pending);
         if (std.debug.runtime_safety) {
             const top = &self.frames[self.depth - 1];
-            std.debug.assert(top.base == entry_base and top.closure.proto == code.anchor.proto and !top.in_flight);
-            std.debug.assert(ts.exit_frames.snapshot_id == si);
-            std.debug.assert(ts.exec_heap == null or ts.exit_frames.next_obj_id == self.heap.next_obj_id);
+            std.debug.assert(top.base >= entry_base and !top.in_flight);
+            if (!link) std.debug.assert(ts.exec_heap == null or ts.exit_frames.next_obj_id == self.heap.next_obj_id);
         }
         for (frames, closures) |*f, closure| {
             const cl = Closure.fromHeader(@ptrFromInt(closure));
@@ -7897,27 +8383,117 @@ pub const Vm = struct {
                 self.glueCall(g, f.caller_pc - 1, cp, protect != .none, false);
             }
             self.pushFrameImage(cl, cp.num_registers, entry_base + f.base_off, f.ret_dest, f.ret_count, 0, 0, self.closureCode(cl, cp), image_gen);
+            if (link) ts.tickCallEntry();
             self.frames[self.depth - 1].ctl = .{
                 .cont = if (finishes) .finish_op else .none,
                 .phase = f.phase,
                 .protect = protect,
             };
             if (finishes) {
+                self.frames[self.depth - 1].close_span = f.ret_count;
                 if (ts.glue) |g| self.glueMetaCall(g, cp);
                 caller.in_flight = true;
             }
         }
         const leaf = &self.frames[self.depth - 1];
-        leaf.pc = rec.resume_pc;
-        std.debug.assert(rec.resume_pc < leaf.closure.proto.code.len);
-        std.debug.assert(rec.register_count == leaf.closure.proto.num_registers);
-        if (std.debug.runtime_safety) std.debug.assert(self.stack_top == entry_base + rec.slabExtent(code.exit_frames));
+        std.debug.assert(resume_pc < leaf.closure.proto.code.len);
+        if (std.debug.runtime_safety) {
+            const extent = entry_base + frames[frames.len - 1].base_off + leaf.closure.proto.num_registers;
+            std.debug.assert(self.stack_top == extent);
+            // Doc 89 §6.19 E3: the pushed frames have run nothing, so no
+            // open upvalue points into their windows; a side trace recorded
+            // from here keeps their slots in SSA values.
+            for (self.open_upvalues.items) |ou| std.debug.assert(ou.index < entry_base + frames[0].base_off or ou.index >= extent);
+        }
+        if (!link) {
+            ts.frame_restore_exits +|= 1;
+            ts.frame_restore_frames +|= frames.len;
+        }
+        return self.publishMotion(resume_pc);
+    }
+
+    fn publishMotion(self: *Vm, resume_pc: u32) EntryDirective {
+        const ts = &self.trace;
+        const leaf = &self.frames[self.depth - 1];
+        leaf.pc = resume_pc;
         ts.setRegionContext(self.depth, leaf.call_seq);
         self.syncRegionCallerContext();
-        ts.frame_restore_exits +|= 1;
-        ts.frame_restore_frames +|= frames.len;
-        ts.dbg("frame-restore: trace={d} exit={d} snap={d} frames={d} depth={d} resume_pc={d}", .{ t.id, exit, si, frames.len, self.depth, rec.resume_pc });
-        return .{ .resume_frame_motion = rec.resume_pc };
+        // The dispatcher will publish again when it reloads the top frame.
+        // Check here, before that reload can mask stale activation contexts.
+        if (std.debug.runtime_safety) {
+            const current = ts.region_policy.regionContext().?;
+            std.debug.assert(current.depth == self.depth and current.call_seq == leaf.call_seq);
+            if (ts.region_policy.callerContext()) |caller| {
+                std.debug.assert(self.depth > 1 and caller.depth == self.depth - 1 and caller.call_seq == self.frames[self.depth - 2].call_seq);
+            } else std.debug.assert(self.depth == 1);
+        }
+        return .{ .resume_frame_motion = resume_pc };
+    }
+
+    /// Doc 89 §6.19 E7: every child of framed anchor `pc` that a run was
+    /// offered refused its entry. Count it on the anchor, push the frames,
+    /// and at `hotexit` refusals have the path tier 0 takes from here
+    /// recorded as one more child.
+    fn refuseAtFramedAnchor(self: *Vm, pc: u32, proto: *const Proto, base: usize) EntryDirective {
+        const ts = &self.trace;
+        const anchor = ts.frame_anchors.stateOf(pc);
+        anchor.refusals +|= 1;
+        ts.framed_refusals +|= 1;
+        const asked = anchor.refusals >= ts.config.hotexit and ts.requestFramedRecording(proto, pc, base);
+        if (asked) anchor.refusals = 0;
+        const d = self.pushAnchorFrames(pc, base);
+        if (asked) ts.stampFramedRequest(self.frames[self.depth - 1].call_seq);
+        return d;
+    }
+
+    /// Doc 89 §6.19 E7: a run ended with the slab coherent at framed anchor
+    /// `pc`. When that was because `refused`, a child of it, failed its
+    /// entry, offer the state to the anchor's other children first; when
+    /// none takes it, that is one refusal (`refuseAtFramedAnchor`). A run
+    /// the ledger cap or the silent budget stopped refused nothing, and
+    /// neither did a capacity decline. `hops` as in `routeExitSide`.
+    noinline fn resumeAtFramedAnchor(
+        self: *Vm,
+        comptime mode: ExecMode,
+        comptime tier: trace.ChainTier,
+        pc: u32,
+        refused: ?*trace.Trace,
+        proto: *const Proto,
+        regs: RegWindow,
+        base: usize,
+        safe_to_arm: bool,
+        hops: u32,
+    ) EntryDirective {
+        const ts = &self.trace;
+        const child = refused orelse return self.pushAnchorFrames(pc, base);
+        std.debug.assert(child.code.anchor.pc == pc and child.code.anchor.proto == proto);
+        const declines = ts.seed_capacity_declines;
+        // `driveChain` reads the failed trace's exit only for materializations
+        // other than this one, so any exit of `child` stands for its entry.
+        const walked = if (hops + 1 < committed_route_hops)
+            ts.driveChain(child, .{ .completed = 0, .exit_instr = 0 }, proto, regs, tier, .{ .at_resume_pc = pc }, &.{child}, safe_to_arm, self.unicode_version_pinned)
+        else
+            null;
+        if (walked) |chain| {
+            const rpc = chain.resume_pc orelse @panic("resumeAtFramedAnchor: a chain left no resume pc");
+            const term = chain.committedExit();
+            if (chain.linked_trace != null or term != null or rpc != pc) {
+                ts.framed_sibling_serves +|= 1;
+                if (term) |t| {
+                    if (t.trace.code.anchor.proto == proto and committedRoutes(t.trace, t.exit)) {
+                        ts.exit_side_committed_routes +|= 1;
+                        ts.exit_side_committed_route_origins.getPtr(.routed).* +|= 1;
+                        return self.routeExitSide(mode, tier, t.trace, .{ .completed = t.completed, .exit_instr = t.exit }, proto, regs, base, safe_to_arm, false, hops + 1);
+                    }
+                    if (t.hasMotion()) return self.pushExitFrames(t.trace, t.exit, base);
+                }
+                if (trace.isFramedAnchor(rpc))
+                    return self.resumeAtFramedAnchor(mode, tier, rpc, chain.refusedChild(), proto, regs, base, safe_to_arm, hops + 1);
+                return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, rpc);
+            }
+        }
+        if (ts.seed_capacity_declines != declines) return self.pushAnchorFrames(pc, base);
+        return self.refuseAtFramedAnchor(pc, proto, base);
     }
 
     /// Safe builds: a frame `pushExitFrames` suspends at a call has no open
@@ -7939,7 +8515,7 @@ pub const Vm = struct {
     /// (`committedRoutes`) or belongs to another frame's proto; the caller
     /// then resumes as before. Never an adapter attempt; without a published
     /// adapter, `routeExitSide` charges the run itself (review round 11).
-    /// A record with frame motion (§6.18) is pushed instead, always.
+    /// A record with frame motion (§6.18) that does not route is pushed.
     /// Inline: every committed firing asks, and almost every answer is the
     /// state test's no; only a routed exit pays the call.
     inline fn resumeCommitted(
@@ -7953,8 +8529,11 @@ pub const Vm = struct {
         base: usize,
         safe_to_arm: bool,
     ) ?EntryDirective {
-        if (term.framed()) return self.pushExitFrames(term.trace, term.exit, base);
-        if (term.trace.code.anchor.proto != proto or !committedRoutes(term.trace, term.exit)) return null;
+        if (!committedRoutes(term.trace, term.exit)) {
+            if (term.hasMotion()) return self.pushExitFrames(term.trace, term.exit, base);
+            return null;
+        }
+        if (term.trace.code.anchor.proto != proto) return null;
         return self.resumeCommittedRouted(mode, tier, origin, term, proto, regs, base, safe_to_arm);
     }
 
@@ -7974,35 +8553,53 @@ pub const Vm = struct {
     ) EntryDirective {
         self.trace.exit_side_committed_routes +|= 1;
         self.trace.exit_side_committed_route_origins.getPtr(origin).* +|= 1;
-        return self.routeExitSide(mode, tier, term.trace, .{ .completed = term.completed, .exit_instr = term.exit }, proto, regs, base, safe_to_arm, false);
+        return self.routeExitSide(mode, tier, term.trace, .{ .completed = term.completed, .exit_instr = term.exit }, proto, regs, base, safe_to_arm, false, 0);
     }
 
-    /// Doc 89 §6.15 item 4: the resume action for a dispatcher chain that
-    /// ended in a committed exit (`ChainResult.committedExit`); null
-    /// otherwise, or when that exit does not take the action.
-    inline fn resumeChainCommitted(
+    /// What a dispatcher chain that ended at `pc` owes before tier 0 may
+    /// resume there: the resume action of the committed exit it ended in
+    /// (doc 89 §6.15 item 4), or the frames `pc` stands inside
+    /// (`leaveInlinedFrames`). Null when it owes neither.
+    inline fn resumeChainEnd(
         self: *Vm,
         comptime mode: ExecMode,
         comptime tier: trace.ChainTier,
         chain: trace.ChainResult,
+        pc: usize,
         proto: *const Proto,
         regs: RegWindow,
         base: usize,
         safe_to_arm: bool,
     ) ?EntryDirective {
-        const term = chain.committedExit() orelse return null;
-        return self.resumeCommitted(mode, tier, .chain, term, proto, regs, base, safe_to_arm);
+        if (chain.committedExit()) |term|
+            return self.resumeCommitted(mode, tier, .chain, term, proto, regs, base, safe_to_arm);
+        return self.leaveInlinedFrames(mode, tier, chain, pc, proto, regs, base, safe_to_arm);
     }
 
-    /// Doc 89 §6.18: push the frames of the committed exit a dispatcher
-    /// drain ended in, or null when it ended otherwise. Asked of the chain,
-    /// not of the native result: a drain can carry on from the result's
-    /// rows into a burst (`driveBurstCore`) whose own run then takes the
-    /// framed exit, whatever reason the first run left with.
-    inline fn pushChainExitFrames(self: *Vm, chain: trace.ChainResult, base: usize) ?EntryDirective {
-        const term = chain.committedExit() orelse return null;
-        if (!term.framed()) return null;
-        return self.pushExitFrames(term.trace, term.exit, base);
+    /// Doc 89 §6.18, §6.19 E7: a dispatcher drain or chain that ended inside
+    /// inlined calls, in a committed exit there or at a framed anchor
+    /// (`pc`), needs their frames, or a trace that starts in them, before
+    /// anything reads `pc` in the entry frame. Null when it ended elsewhere.
+    /// Asked of the chain, not of the native result: a drain can carry on
+    /// from the result's rows into a burst (`driveBurstCore`) whose own run
+    /// then takes the framed exit, whatever reason the first run left with.
+    inline fn leaveInlinedFrames(
+        self: *Vm,
+        comptime mode: ExecMode,
+        comptime tier: trace.ChainTier,
+        chain: trace.ChainResult,
+        pc: usize,
+        proto: *const Proto,
+        regs: RegWindow,
+        base: usize,
+        safe_to_arm: bool,
+    ) ?EntryDirective {
+        if (chain.committedExit()) |term| {
+            if (!term.hasMotion()) return null;
+            return self.resumeCommitted(mode, tier, .chain, term, proto, regs, base, safe_to_arm);
+        }
+        if (!trace.isFramedAnchor(@intCast(pc))) return null;
+        return self.resumeAtFramedAnchor(mode, tier, @intCast(pc), chain.refusedChild(), proto, regs, base, safe_to_arm, 0);
     }
 
     /// Doc 89 §6.15 item 4: how many chained committed exits one routing
@@ -8046,6 +8643,8 @@ pub const Vm = struct {
         base: usize,
         safe_to_arm: bool,
         attempt_in: bool,
+        /// Exits already served in this routing (`committed_route_hops`).
+        hops_in: u32,
     ) EntryDirective {
         const ts = &self.trace;
         var ct = ct_in;
@@ -8053,10 +8652,14 @@ pub const Vm = struct {
         // Doc 89 §6.15 item 4: the firing's origin. Only the first exit can
         // be an attempt; a chained committed exit served below never is.
         var attempt = attempt_in;
-        var hops: u32 = 0;
+        var hops: u32 = hops_in;
         while (true) : (hops += 1) {
             const ei = result.exit_instr;
-            const p = ct.code.exitResumePc(ei).?;
+            // Doc 89 §6.19 E8: a framed anchor's pc for an exit inside inlined
+            // frames. Its children are walked at it like any other; tier 0
+            // resumes behind it only through `pushAnchorFrames`.
+            const p = ct.code.exitServePc(ei).?;
+            const framed = trace.isFramedAnchor(p);
             const anchor_pc: usize = ct.code.anchor.pc;
             // The firing that gives the exit up resumes at `P` unserved:
             // nothing binds, enters or arms a `.gave_up` exit. A direct
@@ -8067,6 +8670,7 @@ pub const Vm = struct {
             // where it is offered; the `tryside`-th gives up.
             const offered = if (attempt) ct.exitSideAt(ei) != .gave_up else ts.chargeResumeAttempt(ct, ei);
             if (!offered) {
+                if (framed) return self.pushAnchorFrames(p, base);
                 if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
                 return .{ .resume_tier0 = p };
             }
@@ -8076,7 +8680,9 @@ pub const Vm = struct {
             // any continuation at `P`. Bind (and natively arm) the exit to it,
             // then resume tier-0 at `P`: the marker's entry patch enters the
             // root there, through its ordinary entry and entry checks.
-            if (ts.exitSideRootServes(ct, ei, regs)) |root| {
+            // Neither this nor the glue below for a framed exit: both are
+            // entered in a frame of their own proto.
+            if (if (framed) null else ts.exitSideRootServes(ct, ei, regs)) |root| {
                 ts.exit_side_root_routes +|= 1;
                 ts.noteExitSideChain(ct, ei, .served, attempt);
                 ts.bindExitSide(ct, ei, .root, root);
@@ -8091,6 +8697,7 @@ pub const Vm = struct {
                 if (root.code.anchor.pc == p) {
                     if (bytecode.loopExtentFor(proto, p)) |ext| {
                         ts.exit_side_root_entries +|= 1;
+                        if (std.debug.runtime_safety) ts.witness.root_entry.directed = true;
                         return .{ .enter_loop_at = .{ .header = @intCast(p), .back_edge = ext.back_edge_pc } };
                     }
                 }
@@ -8100,7 +8707,7 @@ pub const Vm = struct {
             // Doc 87 Phase 5a: a `while`/`repeat`/generic-`for` exit that has no
             // enclosing back-edge and reaches `ret` is served by a Shape A glue
             // trace anchored at `p` (bound and armed on the exit-side cell).
-            if (ct.code.isGlueSeed(ei)) {
+            if (!framed and ct.code.isGlueSeed(ei)) {
                 if (self.depth >= 2) {
                     if (self.selectRunnableGlue(proto, p, safe_to_arm, .typed)) |sel| {
                         ts.noteExitSideChain(ct, ei, .served, attempt);
@@ -8127,6 +8734,7 @@ pub const Vm = struct {
                 if (mode == .full and self.runFastPath()) return .{ .switch_mode_at = p };
                 return .{ .resume_tier0 = p };
             }
+            const declines = ts.seed_capacity_declines;
             const chained = ts.driveChain(ct, result, proto, regs, tier, .{ .at_resume_pc = p }, &.{}, safe_to_arm, self.unicode_version_pinned);
             // §4.8.3 R4: an attached exit whose chain keeps missing gives up;
             // doc 64 §10 step 2: a chain that ran into the end of an enclosing
@@ -8153,17 +8761,17 @@ pub const Vm = struct {
                     anchor_pc
                 else
                     @panic("routeExitSide: an exit-side chain that did not link left no resume pc");
-                // Doc 89 §6.18: the chain ended inside an inlined call. Push
-                // its frames before `rpc`, the innermost frame's pc, is
-                // compared with this proto's `P` or resumed at.
-                if (self.pushChainExitFrames(chain, base)) |d| return d;
+                // A chain that neither served this exit nor left `P` falls
+                // through to its recording request below. A committed exit
+                // inside inlined calls left it: its `rpc` is a pc of the
+                // innermost frame's proto, not comparable with `P`.
+                const left = served != null or rpc != p or
+                    (if (chain.committedExit()) |term| term.hasMotion() else false);
                 // Doc 89 §6.15 item 4: the chain ended in another committed
                 // exit that takes the resume action: serve it here too, up to
                 // `committed_route_hops` in a row.
-                // A chain that neither served this exit nor left `P` falls
-                // through to its recording request instead.
                 if (chain.committedExit()) |term| {
-                    if ((served != null or rpc != p) and hops + 1 < committed_route_hops and
+                    if (left and hops + 1 < committed_route_hops and
                         term.trace.code.anchor.proto == proto and committedRoutes(term.trace, term.exit))
                     {
                         ct = term.trace;
@@ -8173,6 +8781,8 @@ pub const Vm = struct {
                         ts.exit_side_committed_route_origins.getPtr(.routed).* +|= 1;
                         continue;
                     }
+                    // Doc 89 §6.18: unrouted, it needs its frames.
+                    if (term.hasMotion()) return self.pushExitFrames(term.trace, term.exit, base);
                 }
                 // No continuation ran to its `.link` but one deopted before
                 // it, resuming at `P` (its receipt charged): a wanted exit
@@ -8180,7 +8790,22 @@ pub const Vm = struct {
                 // through an armed handoff into a same-anchor sibling that
                 // carries the run on elsewhere: honour the chain's resume,
                 // and record nothing — tier-0 is no longer at `P`.
-                if (served != null or rpc != p) return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, rpc);
+                if (left) {
+                    if (trace.isFramedAnchor(@intCast(rpc)))
+                        return self.resumeAtFramedAnchor(mode, tier, @intCast(rpc), chain.refusedChild(), proto, regs, base, safe_to_arm, hops + 1);
+                    return self.finishChainGlueExit(mode, tier, chain, proto, safe_to_arm, rpc);
+                }
+            }
+            if (framed) {
+                if (ct.exitSideAt(ei) == .wanted) {
+                    const asked = ts.requestExitSideRecording(ct, ei, proto, p, base);
+                    const d = self.pushAnchorFrames(p, base);
+                    if (asked) ts.stampFramedRequest(self.frames[self.depth - 1].call_seq);
+                    return d;
+                }
+                // Attached, and no child took this state.
+                if (ts.seed_capacity_declines != declines) return self.pushAnchorFrames(p, base);
+                return self.refuseAtFramedAnchor(p, proto, base);
             }
             if (ct.exitSideAt(ei) == .wanted and ts.requestExitSideRecording(ct, ei, proto, p, base)) {
                 if (mode == .fast) return .{ .switch_mode_at = p };
@@ -8198,12 +8823,12 @@ pub const Vm = struct {
     /// Doc 84 §4.3: the kind test is inline; any other terminal (a plain
     /// `ret`, the usual one) makes no call.
     inline fn noteHostCallTerminal(self: *Vm, term: trace.IrInstr) void {
-        if (term.a != @intFromEnum(trace.trace_ir.TerminalKind.call_interp)) return;
+        if (term.a != @backingInt(trace.trace_ir.TerminalKind.call_interp)) return;
         self.fileHostCallTerminal(term);
     }
 
     noinline fn fileHostCallTerminal(self: *Vm, term: trace.IrInstr) void {
-        std.debug.assert(term.a == @intFromEnum(trace.trace_ir.TerminalKind.call_interp));
+        std.debug.assert(term.a == @backingInt(trace.trace_ir.TerminalKind.call_interp));
         const top = &self.frames[self.depth - 1];
         if (top.ctl.protect != .none) return;
         self.trace.onHostCallTerminal(top.closure.proto, @intCast(term.aux), top.base, top.call_seq, self.cachedCodeFor(top, top.closure.proto));
@@ -8236,7 +8861,7 @@ pub const Vm = struct {
         // pushed-descent ledger can be `len == 1` (round 5 change 3).
         if (result.pushed_frames > 0) {
             self.trace.last_exit_instr = result.exit_instr;
-            const d = if (trace.anchorKind(ct.code.anchor.pc) == .loop)
+            const d = if (!trace.isOneShotAnchor(ct.code.anchor.pc))
                 self.consumeGlueBurst(mode, ct, result, safe_to_arm)
             else
                 self.consumePushedDescent(ct, result, proto);
@@ -8263,7 +8888,7 @@ pub const Vm = struct {
                 wctx.dead.retire(&self.trace);
                 return d;
             }
-            if (self.pushChainExitFrames(chain, base)) |d| {
+            if (self.leaveInlinedFrames(mode, .native_only, chain, pc, proto, regs, base, safe_to_arm)) |d| {
                 wctx.dead.retire(&self.trace);
                 return d;
             }
@@ -8295,12 +8920,16 @@ pub const Vm = struct {
         // `ct` (the ENTERED trace, not the decliner) here would discard
         // that prefix.
         if (result.ledger_len <= 1 and result.exit_reason == .seed_capacity_decline) {
-            // The native twin of `seedTraceInputs` returning null (the seed
-            // slots don't fit the register slab): the candidate itself is
-            // unusable at this depth — same directive as the VM-side wall.
+            // The native twin of `seedTraceInputs` returning `.capacity`: the
+            // candidate itself is unusable at this depth.
             self.trace.dbg("seed-capacity-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
             self.trace.seed_capacity_declines +|= 1;
-            return .next_candidate;
+            return .{ .next_candidate = .capacity };
+        }
+        if (result.ledger_len <= 1 and result.exit_reason == .seed_mismatch_decline) {
+            self.trace.dbg("seed-mismatch-decline: trace={d} anchor={d}", .{ ct.id, ct.code.anchor.pc });
+            self.trace.seed_mismatch_declines +|= 1;
+            return .{ .next_candidate = .mismatch };
         }
         return null;
     }
@@ -8364,8 +8993,17 @@ pub const Vm = struct {
         var native_eligible = true;
         var trace_regs = if (native_page != null)
             regs
-        else
-            self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible) orelse return .next_candidate;
+        else switch (self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible)) {
+            .ok => |w| w,
+            .decline => |why| {
+                switch (why) {
+                    .capacity => self.trace.seed_capacity_declines +|= 1,
+                    .mismatch => self.trace.seed_mismatch_declines +|= 1,
+                    .unusable => {},
+                }
+                return .{ .next_candidate = why };
+            },
+        };
         // The entering trace's executor frame — pushed ONLY when the tier-1a
         // executor can actually run, i.e. no native page resolved
         // (`native_page == null` also covers exec-log, which forces the page
@@ -8392,7 +9030,7 @@ pub const Vm = struct {
         if (native_page == null) {
             values_mark = self.trace.valuesMark();
             buf = self.trace.valuesPush(ct.code.instrs.len) catch
-                return .next_candidate; // OOM: skip this trace, try next
+                return .{ .next_candidate = .unusable }; // OOM: skip this trace, try next
             buf_live = true;
         }
         {
@@ -8501,6 +9139,7 @@ pub const Vm = struct {
             // Doc 89 §6.18: before a drain, which hands its end up without
             // this result.
             self.trace.stageExitFrames(&result);
+            if (std.debug.runtime_safety) self.trace.glue_probe.executed(ct, self.frames[self.depth - 1], result.exit_instr, ran_native);
             if (std.debug.runtime_safety) self.trace.witness.root_entry.entered(ct, ownLaps(&self.trace, ct, result, ran_native));
             if (ran_native) {
                 if (self.consumeNativeEntryHead(mode, ct, proto, regs, base, pc, wctx, result, safe_to_arm)) |d| return d;
@@ -8519,7 +9158,17 @@ pub const Vm = struct {
                 // oracle side-exits at the same `guard_table`/`guard_hash`).
                 self.trace.dbg("seed-hash-decline: trace={d} anchor={d} -> tier-1a rerun", .{ ct.id, ct.code.anchor.pc });
                 self.trace.seed_hash_declines +|= 1;
-                trace_regs = self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible) orelse return .next_candidate;
+                trace_regs = switch (self.seedTraceInputs(&ct.code, base, closure, proto, regs, &native_eligible)) {
+                    .ok => |w| w,
+                    .decline => |why| {
+                        switch (why) {
+                            .capacity => self.trace.seed_capacity_declines +|= 1,
+                            .mismatch => self.trace.seed_mismatch_declines +|= 1,
+                            .unusable => {},
+                        }
+                        return .{ .next_candidate = why };
+                    },
+                };
                 // The downgrade is the one native road back onto the tier-1a
                 // executor, and native entries skip the entry push above — so
                 // take the frame here. The mark is fresh, not the entry's:
@@ -8529,7 +9178,7 @@ pub const Vm = struct {
                 // the stack is back at its entry state).
                 values_mark = self.trace.valuesMark();
                 buf = self.trace.valuesPush(ct.code.instrs.len) catch
-                    return .next_candidate; // OOM: same skip as the entry push
+                    return .{ .next_candidate = .unusable }; // OOM: same skip as the entry push
                 buf_live = true;
                 result = irinterp.executeCtx(ir_ctx, &ct.code, trace_regs, buf);
                 self.trace.stageExitFrames(&result);
@@ -8570,9 +9219,9 @@ pub const Vm = struct {
         std.debug.assert(ct.code.anchor.proto == proto);
         const p = self.trace.consumeCommittedExit(ct, exit_instr, snapshot_id, completed);
         const rec = &ct.code.exit_snapshots[snapshot_id - 1];
-        // Doc 89 §6.18: `p` is an inlined callee's pc. The caller pushes the
-        // record's frames; nothing is served or armed there (D6).
-        if (rec.frames_len != 0) return .{ .pc = p, .routes = false, .framed = true };
+        // Doc 89 §6.18: neither a callee's pc nor a pending top can arm a
+        // recording in the root. A top never routes to a side trace.
+        if (rec.hasMotion()) return .{ .pc = p, .routes = rec.top == 0 and committedRoutes(ct, exit_instr), .motion = true, .framed = rec.frames_len != 0 };
         std.debug.assert(rec.register_count == proto.num_registers);
         // Doc 89 §6.15 item 4: an exit that takes the exit-side resume
         // action arms nothing here; the caller runs the action
@@ -8593,9 +9242,10 @@ pub const Vm = struct {
 
     /// `consumeCommittedExit`'s answer: the record's resume pc, whether the
     /// exit takes the exit-side resume action there, and whether the record
-    /// has frames to push first (`pushExitFrames`; never both). Packed into
+    /// needs frame motion (including a top alone). Only physical frames
+    /// need their closures staged. Packed into
     /// one word, so it comes back in a register, not through a stack slot.
-    const CommittedResume = packed struct(u64) { pc: u32, routes: bool, framed: bool = false, _: u30 = 0 };
+    const CommittedResume = packed struct(u64) { pc: u32, routes: bool, framed: bool = false, motion: bool = false, _: u29 = 0 };
 
     /// Doc 89 §6.13 (Phase 4): exit `exit` of committed `owner` restored its
     /// record and the slab is coherent at the record's resume pc `p`. Arm
@@ -8763,7 +9413,7 @@ pub const Vm = struct {
         // (round 4's factual correction). Loop-anchor multi-row ledgers
         // still flow to `driveDispatcherLedger` further down.
         if (ran_native and result.ledger_len > 1 and
-            trace.anchorKind(ct.code.anchor.pc) != .loop)
+            trace.isOneShotAnchor(ct.code.anchor.pc))
         {
             const d = self.consumeHeadBurst(ct, result, self.trace.ledger_scratch[0..result.ledger_len], proto);
             wctx.dead.retire(&self.trace);
@@ -8897,7 +9547,7 @@ pub const Vm = struct {
             // `.ok` cannot reach here: the executor sets `runtime_error`
             // only on failure. Today only `tnew` and the string helpers
             // fail (`out_of_memory`); doc 63's host call adds the rest.
-            const err: Error = table_runtime.toError(@enumFromInt(result.runtime_error));
+            const err: Error = self.raisedError(result.runtime_error);
             self.trace.dbg("precise-error: trace={d} exit={d} snap={d} raise_pc={d} status={d}", .{ ct.id, result.exit_instr, result.snapshot_id, snap.resume_pc, result.runtime_error });
             self.trace.precise_errors +|= 1;
             wctx.dead.retire(&self.trace);
@@ -8952,9 +9602,9 @@ pub const Vm = struct {
                 wctx.dead.add(ct);
             }
             wctx.dead.retire(&self.trace);
-            if (trace.anchorKind(ct.code.anchor.pc) != .loop and
+            if (trace.isOneShotAnchor(ct.code.anchor.pc) and
                 snap.resume_pc == trace.entryPc(ct.code.anchor.pc))
-                return .next_candidate;
+                return .{ .next_candidate = .unusable };
             if (mode == .full and self.runFastPath()) {
                 return .{ .switch_mode_at = @intCast(snap.resume_pc) };
             }
@@ -8981,7 +9631,7 @@ pub const Vm = struct {
             // §6.16 R2: no exit of an ordinary one-shot trace restores a
             // record; a one-shot trace that does is `inline_effects`, and
             // took the arm above.
-            std.debug.assert(!ct.code.inline_effects and trace.anchorKind(ct.code.anchor.pc) == .loop);
+            std.debug.assert(!ct.code.inline_effects and !trace.isOneShotAnchor(ct.code.anchor.pc));
             if (ran_native) {
                 std.debug.assert(result.ledger_len == 1);
                 std.debug.assert(result.silent_active == 0);
@@ -8995,8 +9645,8 @@ pub const Vm = struct {
             // page's run-once iteration is counted only by `localCompleted`.
             const committed = self.consumeCommittedExit(ct, proto, result.exit_instr, result.snapshot_id, local_done);
             const resume_pc = committed.pc;
-            // Doc 89 §6.18: the exit is inside an inlined call.
-            if (committed.framed) {
+            // Restore frames and/or the pending top before retirement.
+            if (committed.motion and !committed.routes) {
                 const d = self.pushExitFrames(ct, result.exit_instr, base);
                 wctx.dead.retire(&self.trace);
                 return d;
@@ -9058,7 +9708,7 @@ pub const Vm = struct {
         // and fall to `.next_candidate`: the patch arm then runs the
         // canonical instruction (returning `.resume_tier0(entry)` here
         // would re-dispatch the patch and spin).
-        if (trace.anchorKind(final.code.anchor.pc) != .loop) {
+        if (trace.isOneShotAnchor(final.code.anchor.pc)) {
             self.trace.dbg("head zero-exit: trace={d} native={} reason={s} exit={d} completed={d}", .{ final.id, ran_native, @tagName(result.exit_reason), result.exit_instr, result.completed });
             assertOneShotReplays(final, result.exit_instr);
             // Doc 44 D10: a REAL native guard deopt records the walk-local
@@ -9086,7 +9736,7 @@ pub const Vm = struct {
                 if (result.exit_reason == .prologue_fail) .entry_refusal else .entered,
             );
             wctx.dead.retire(&self.trace);
-            return .next_candidate;
+            return .{ .next_candidate = .unusable };
         }
         // Doc 45 D6: a PRECISE loop trace's remaining `.normal` exits are
         // ENTRY failures (`IrInstr.snap == 0`: ops ahead of the first
@@ -9137,7 +9787,7 @@ pub const Vm = struct {
                 }
                 return .{ .resume_tier0 = pc };
             }
-            return .next_candidate;
+            return .{ .next_candidate = .unusable };
         }
         if (ran_native) self.trace.dbg("receipt: pc={d} t={d} link_mode={} local={d} exit={d} ledger_len={d} completed={d}", .{ ct.code.anchor.pc, ct.id, ran_native_link_mode, local_done, result.exit_instr, result.ledger_len, result.completed });
         const linked_one_trip = ran_native and ran_native_link_mode and
@@ -9203,6 +9853,8 @@ pub const Vm = struct {
         // hash rerun/downgrade happens on re-selection via the
         // direct-entry H1 path, never in-drain.
         if (ran_native and result.ledger_len > 1) {
+            // Read before the drain: a burst it runs reuses the scratch.
+            const capped = self.trace.ledger_scratch[result.ledger_len - 1].outcome == .yielded;
             const chain = self.trace.driveDispatcherLedger(ct, self.trace.ledger_scratch[0..result.ledger_len], proto, regs, safe_to_arm);
             if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
             // Doc 56 Phase 5: the span ended on an unarmed exit
@@ -9212,7 +9864,7 @@ pub const Vm = struct {
                 wctx.dead.retire(&self.trace);
                 return d;
             }
-            if (self.pushChainExitFrames(chain, base)) |d| {
+            if (self.leaveInlinedFrames(mode, .native_only, chain, pc, proto, regs, base, safe_to_arm)) |d| {
                 wctx.dead.retire(&self.trace);
                 return d;
             }
@@ -9238,6 +9890,10 @@ pub const Vm = struct {
             wctx.dead.retire(&self.trace);
             if ((armed_side or armed_cont or armed_glue) and mode == .fast) {
                 return .{ .switch_mode_at = pc }; // → .full
+            }
+            const made_progress = result.completed > 0 or chain.completed > 0;
+            if (capped and made_progress and !armed_side and !armed_cont and !armed_glue and safe_to_arm) {
+                if (self.loopToReenter(proto, @intCast(pc))) |e| return .{ .enter_loop_at = e };
             }
             return .{ .resume_tier0 = pc };
         }
@@ -9396,7 +10052,7 @@ pub const Vm = struct {
             if (ran_native and ran_native_link_mode) {
                 if (self.trace.driveChain(final, result, proto, trace_regs, .native_only, .native_numeric_for_done, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
                     if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
-                    const served = self.resumeChainCommitted(mode, .native_only, chain, proto, trace_regs, base, safe_to_arm);
+                    const served = self.resumeChainEnd(mode, .native_only, chain, pc, proto, trace_regs, base, safe_to_arm);
                     wctx.dead.retire(&self.trace);
                     return served orelse .{ .resume_tier0 = pc };
                 }
@@ -9424,7 +10080,7 @@ pub const Vm = struct {
             } else if (!ran_native) {
                 if (self.trace.driveChain(final, result, proto, trace_regs, .ir, .{ .ir_numeric_for_done = buf }, &.{}, safe_to_arm, self.unicode_version_pinned)) |chain| {
                     if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
-                    const served = self.resumeChainCommitted(mode, .ir, chain, proto, trace_regs, base, safe_to_arm);
+                    const served = self.resumeChainEnd(mode, .ir, chain, pc, proto, trace_regs, base, safe_to_arm);
                     wctx.dead.retire(&self.trace);
                     return served orelse self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
                 }
@@ -9480,14 +10136,14 @@ pub const Vm = struct {
                 if (ran_native) {
                     if (self.trace.driveChain(final, result, proto, regs, .native_only, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                         if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
-                        const served = self.resumeChainCommitted(mode, .native_only, chain, proto, regs, base, safe_to_arm);
+                        const served = self.resumeChainEnd(mode, .native_only, chain, pc, proto, regs, base, safe_to_arm);
                         wctx.dead.retire(&self.trace);
                         return served orelse .{ .resume_tier0 = pc };
                     }
                 } else {
                     if (self.trace.driveChain(final, result, proto, regs, .ir, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                         if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
-                        const served = self.resumeChainCommitted(mode, .ir, chain, proto, regs, base, safe_to_arm);
+                        const served = self.resumeChainEnd(mode, .ir, chain, pc, proto, regs, base, safe_to_arm);
                         wctx.dead.retire(&self.trace);
                         return served orelse self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
                     }
@@ -9567,19 +10223,19 @@ pub const Vm = struct {
         if (ran_native) {
             if (self.trace.driveChain(final, result, proto, regs, .native_only, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                 if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
-                const served = self.resumeChainCommitted(mode, .native_only, chain, proto, regs, base, safe_to_arm);
+                const served = self.resumeChainEnd(mode, .native_only, chain, pc, proto, regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
                 return served orelse .{ .resume_tier0 = pc };
             }
         } else {
             if (self.trace.driveChain(final, result, proto, regs, .ir, .ordinary_header, excl.slice(), safe_to_arm, self.unicode_version_pinned)) |chain| {
                 if (chain.resume_pc) |resume_pc| pc = @intCast(resume_pc);
-                const served = self.resumeChainCommitted(mode, .ir, chain, proto, regs, base, safe_to_arm);
+                const served = self.resumeChainEnd(mode, .ir, chain, pc, proto, regs, base, safe_to_arm);
                 wctx.dead.retire(&self.trace);
                 return served orelse self.finishChainGlueExit(mode, .ir, chain, proto, safe_to_arm, pc);
             }
         }
-        return .next_candidate;
+        return .{ .next_candidate = .unusable };
     }
 
     /// Doc 20 Phase 3: common patched-entry tail for `.jfor_loop` and
@@ -9610,7 +10266,7 @@ pub const Vm = struct {
         // never validate (or select siblings) against cont-anchor-B.
         const anchor_pc = ct.code.anchor.pc;
         const is_head = trace.anchorKind(anchor_pc) == .head;
-        const one_shot = trace.anchorKind(anchor_pc) != .loop;
+        const one_shot = trace.isOneShotAnchor(anchor_pc);
         var dead: WalkDead = .{};
         // The walk marks each candidate visited before entering. Seed the
         // exclusion set with the incumbent; the head sibling walk
@@ -9720,7 +10376,7 @@ pub const Vm = struct {
         var directive: EntryDirective = undefined;
         if (one_shot and native_mode and self.trace.nativeFor(ct) == null) {
             self.trace.dbg("one-shot native-unsupported decline: trace={d}", .{ct.id});
-            directive = .next_candidate;
+            directive = .{ .next_candidate = .unusable };
         } else if (one_shot) {
             all_nonnative_declines = false;
             if (std.debug.runtime_safety and quiet_refused) std.debug.assert(self.headEpisodeQuiet(ct) == null);
@@ -9769,7 +10425,7 @@ pub const Vm = struct {
         first_all_nonnative_declines: bool,
     ) EntryDirective {
         const is_head = trace.anchorKind(anchor_pc) == .head;
-        const one_shot = trace.anchorKind(anchor_pc) != .loop;
+        const one_shot = trace.isOneShotAnchor(anchor_pc);
         var directive = first;
         var all_nonnative_declines = first_all_nonnative_declines;
         var nvisited: usize = 1;
@@ -10045,7 +10701,7 @@ pub const Vm = struct {
         const ts = &self.trace;
         const ct = patch.trace;
         std.debug.assert(patch.native_decline_gen != ts.registry.cache_gen);
-        std.debug.assert(trace.anchorKind(ct.code.anchor.pc) != .loop);
+        std.debug.assert(trace.isOneShotAnchor(ct.code.anchor.pc));
         std.debug.assert(!ts.ordinaryProbeNeeded(ct.code.anchor));
         std.debug.assert(ct.native == .compiled and ts.config.native_codegen);
     }
@@ -10090,7 +10746,7 @@ pub const Vm = struct {
         if (directive == .next_candidate and self.laneDeclineSettled(patch, ct, proto, anchor_pc)) {
             self.assertLaneDeclineSettled(ct, proto, anchor_pc);
             if (std.debug.runtime_safety) ts.one_shot_lane_lean_declines +%= 1;
-            return .next_candidate;
+            return directive;
         }
         return self.finishOneShotLane(mode, patch, slot, closure, proto, regs, base, pc, ct, anchor_pc, directive);
     }
@@ -10139,7 +10795,7 @@ pub const Vm = struct {
         const visited = [_]*trace.Trace{ct};
         std.debug.assert(ts.nextTraceExcluding(proto, anchor_pc, &visited) == null);
         std.debug.assert(ts.countTracesAt(.{ .proto = proto, .pc = anchor_pc, .proto_id = proto.id }) < ts.config.max_traces_per_anchor);
-        std.debug.assert(trace.anchorKind(anchor_pc) != .loop);
+        std.debug.assert(trace.isOneShotAnchor(anchor_pc));
     }
 
     /// The lane's slow tail: the incumbent zero-exited, or its episode left
@@ -10303,7 +10959,7 @@ pub const Vm = struct {
     /// matches at the top frame, whose proto is `proto`. `blackout`: see
     /// `TraceState.findGlue`; only a run path passes it.
     inline fn findGlueHere(self: *Vm, proto: *const Proto, post_pc: u32, match: trace.GlueMatch, blackout: bool) trace.GlueLookup {
-        const live = trace.LiveCall.fromFrames(self.frames[0..self.depth], proto.num_registers, self.frameWindow(0, self.regCapacity()));
+        const live = trace.LiveCall.fromFrames(self.frames[0..self.depth], proto.num_registers, self.frameWindow(0, stack_slots));
         return self.trace.findGlue(proto, post_pc, &live, match, blackout);
     }
 
@@ -10372,7 +11028,7 @@ pub const Vm = struct {
             .frame_ctl_ok = collected.frame_ctl_ok,
             .open_upvals = collected.open_upvals,
             .exit_src = exit_src,
-            .slab = self.frameWindow(0, self.regCapacity()),
+            .slab = self.frameWindow(0, stack_slots),
             .match = match,
         });
     }
@@ -10433,7 +11089,7 @@ pub const Vm = struct {
             self.trace.glue_stats.declines.open_upval +|= 1;
             return null;
         }
-        if (gm.push_count > 0 and self.next_call_seq > std.math.maxInt(u64) - @as(u64, gm.push_count)) {
+        if (self.next_call_seq > gm.lastEntrySequence()) {
             self.trace.glue_stats.declines.call_seq +|= 1;
             return null;
         }
@@ -10454,9 +11110,12 @@ pub const Vm = struct {
         const ancestor = &self.frames[ancestor_idx];
         const glue_narrow = self.frameWindow(ancestor.base, slot_bound);
         var nat_elig = true;
-        const glue_regs = self.seedTraceInputs(&gct.code, ancestor.base, top_frame.closure, proto, glue_narrow, &nat_elig) orelse {
-            self.trace.glue_stats.declines.seed +|= 1;
-            return .{ .resume_tier0 = post_pc };
+        const glue_regs = switch (self.seedTraceInputs(&gct.code, ancestor.base, top_frame.closure, proto, glue_narrow, &nat_elig)) {
+            .ok => |w| w,
+            .decline => {
+                self.trace.glue_stats.declines.seed +|= 1;
+                return .{ .resume_tier0 = post_pc };
+            },
         };
         // Doc 89 §6.15 link contract part 3: every caller selected `gct`
         // through a typed lookup on this slab, and a seed writes no slot
@@ -10469,55 +11128,111 @@ pub const Vm = struct {
         // Doc 89 §6.12: a glue trace's room is the entry frame's (its
         // `RoomAux` counts from the callee it returns from).
         const gres = irinterp.executeCtx(.{ .heap = self.heap, .room = self.roomAt(top_frame.base) }, &gct.code, glue_regs, gbuf);
+        if (gres.exit_reason == .committed) {
+            self.trace.stageExitFrames(&gres);
+            self.trace.glue_stats.declines.guard_exit +|= 1;
+            return self.resumeGlueRecord(gct, gres, false);
+        }
         if (gres.exit_instr >= gct.code.instrs.len or gct.code.instrs[gres.exit_instr].op != .link) {
+            if (std.debug.runtime_safety) self.trace.glue_probe.replay(gct.id, gres.exit_instr, top_frame.call_seq);
             self.trace.glue_stats.declines.guard_exit +|= 1;
             return .{ .resume_tier0 = post_pc };
         }
         gct.hit_count +|= 1;
         self.trace.glue_stats.hits +|= 1;
-        const target_pc: usize = @intCast(gct.code.instrs[gres.exit_instr].aux);
-        if (self.trace.regionProfitCount() != 0) {
-            var pi: usize = 0;
-            while (pi < gm.pop_count) : (pi += 1) {
-                self.trace.dropRegionActivation(self.frames[self.depth - 1 - pi].call_seq);
-            }
+        const target_pc: u32 = @intCast(gct.code.instrs[gres.exit_instr].aux);
+        var images: [trace_exec.MAX_INLINE_DEPTH]FrameRecord = undefined;
+        for (gm.pushes[0..gm.push_count], 0..) |call, i| {
+            const cl = Closure.fromHeader(self.regGet(ancestor.base + call.callee_slot).asHeap());
+            std.debug.assert(cl.proto == call.callee_proto);
+            self.trace.exit_frames.closures[i] = @intFromPtr(cl);
+            images[i] = .{
+                .proto_id = cl.proto.id,
+                .proto = cl.proto,
+                .closure = 0,
+                .base_off = call.base_off,
+                .caller_pc = call.call_pc + 1,
+                .ret_dest = call.ret_dest,
+                .ret_count = call.ret_count,
+            };
         }
-        self.depth = self.depth - gm.pop_count + gm.push_count;
-        if (gm.push_count > 0) {
-            var j: usize = 0;
-            while (j < gm.push_count) : (j += 1) {
-                const gcall = gm.pushes[j];
-                const caller_f = &self.frames[ancestor_idx + j];
-                const new_f = &self.frames[ancestor_idx + 1 + j];
-                caller_f.pc = gcall.call_pc + 1;
-                const new_cl = Closure.fromHeader(self.regGet(ancestor.base + gcall.callee_slot).asHeap());
-                std.debug.assert(new_cl.proto == gcall.callee_proto);
-                const new_seq = self.next_call_seq;
-                self.next_call_seq = new_seq + 1;
-                const new_base = ancestor.base + gcall.base_off;
-                const new_code = self.closureCode(new_cl, gcall.callee_proto);
-                new_f.* = .{
-                    .closure = new_cl,
-                    .call_seq = new_seq,
-                    .base = new_base,
-                    .pc = if (j + 1 == gm.push_count) target_pc else 0,
-                    .ret_dest = gcall.ret_dest,
-                    .ret_count = gcall.ret_count,
-                    .varargs_base = 0,
-                    .varargs_count = 0,
-                    .code_cache = new_code,
-                    .code_cache_gen = self.trace.registry.entry_registry.image_gen,
-                };
-                self.trace.tickCallEntry();
-            }
-            const leaf = &self.frames[self.depth - 1];
-            self.stack_top = leaf.base + gm.target_proto.num_registers;
-            return .{ .resume_frame_motion = target_pc };
-        } else {
-            ancestor.pc = target_pc;
-            self.stack_top = ancestor.base + gm.ancestorProto().num_registers;
-            return .{ .resume_frame_motion = target_pc };
+        return self.moveGlueFrames(gct, gm.pop_count, images[0..gm.push_count], target_pc, true);
+    }
+
+    /// With no live profit windows dropRegionActivation only clears the
+    /// current context. Both ordinary returns and glue publish the surviving
+    /// context immediately, so that store is dead. Census still sees each pop.
+    inline fn returnNeedsRegionDrop(self: *const Vm) bool {
+        return self.trace.regionProfitCount() != 0;
+    }
+
+    /// Slot writes have already happened relative to the terminal ancestor.
+    /// Move only the real prefix named at this boundary, then install images.
+    inline fn moveGlueFrames(self: *Vm, owner: *const trace.Trace, pops: u8, frames: []const FrameRecord, pc: u32, comptime link: bool) EntryDirective {
+        const gm = &owner.code.glue.?;
+        const ts = &self.trace;
+        const origin = self.frames[self.depth - 1 - gm.pop_count].base;
+        if (std.debug.runtime_safety) {
+            std.debug.assert(pops <= gm.pop_count and self.frames[self.depth - 1].closure.proto == owner.code.anchor.proto);
+            const expected = @import("trace_snapshot.zig").Survivor.resolve(owner.code.anchor.proto, gm.total_pop_shift, gm.pops[0..pops]);
+            const survivor = self.frames[self.depth - 1 - pops];
+            std.debug.assert(survivor.base == origin + expected.base and survivor.closure.proto == expected.proto);
         }
+        // With no census and no live region window, dropping each activation
+        // only invalidates a context that publishMotion immediately replaces.
+        if (ts.glue == null and !self.returnNeedsRegionDrop()) {
+            self.depth -= pops;
+        } else for (gm.pops[0..pops]) |pop| {
+            const f = &self.frames[self.depth - 1];
+            if (ts.glue) |g| g.ret(self.glueFrame(self.depth), pop.return_pc, .{
+                .dynamic = pop.dynamic,
+                .vararg = f.closure.proto.is_vararg,
+                .land_proto = pop.parent_proto,
+                .land_pc = pop.parent_resume_pc,
+            });
+            ts.dropRegionActivation(f.call_seq);
+            self.depth -= 1;
+        }
+        const root = &self.frames[self.depth - 1];
+        self.stack_top = root.base + root.closure.proto.num_registers;
+        if (!link) ts.frame_restore_pops +|= pops;
+        if (frames.len != 0) return self.installFrameImages(frames, pc, origin, link);
+        return self.publishMotion(pc);
+    }
+
+    /// Only the restored leaf is a continuation site. Never retry an
+    /// earlier caller cursor after committing the intervening effects.
+    fn resumeGlueRecord(self: *Vm, owner: *trace.Trace, result: trace_exec.ExecResult, comptime native: bool) EntryDirective {
+        const ts = &self.trace;
+        const exit = result.exit_instr;
+        const si = result.snapshot_id;
+        // Finalization validates the record and mergeEntryExits clears the
+        // name on replay. Both executors stamp .committed only for an own
+        // restoring exit, so no runtime policy choice depends on this check.
+        ts.countCommittedRestore(owner, exit, si, native);
+        ts.glue_committed_exits +|= 1;
+        if (std.debug.runtime_safety) ts.glue_probe.receipt(result, native);
+        const rec = owner.code.exit_snapshots[si - 1];
+        const frames = owner.code.exit_frames[rec.frames_begin..][0..rec.frames_len];
+        if (std.debug.runtime_safety and frames.len != 0) std.debug.assert(ts.exit_frames.snapshot_id == si);
+        const directive = self.moveGlueFrames(owner, rec.pops, frames, rec.resume_pc, false);
+        const leaf = &self.frames[self.depth - 1];
+        if (rec.top != 0) self.setPendingTop(leaf.base + (rec.top - 1));
+        if (std.debug.runtime_safety) ts.glue_probe.restore(owner.id, exit, si, rec.pops, rec.frames_len, leaf, rec.resume_pc);
+        if (trace_exit_attach.committedExitWorked(&owner.code, exit)) self.noteGlueResume(leaf, rec.resume_pc);
+        return directive;
+    }
+
+    inline fn noteGlueResume(self: *Vm, leaf: *CallFrame, pc: u32) void {
+        const ts = &self.trace;
+        const bit = trace.TraceState.FastBit;
+        const blocked = bit.exit_anchor | bit.replay_anchor | bit.call_anchor | bit.ret_anchor |
+            bit.vm_suspend | bit.vm_safepoint_lines | bit.recording | bit.jit_suspended;
+        if (pc == 0 or leaf.in_flight or self.reg_top_pending or ts.fast_block & blocked != 0 or ts.config.record_exec_log) return;
+        const proto = leaf.closure.proto;
+        std.debug.assert(!bytecode.isMultretConsumer(proto.code[pc]));
+        const img = self.cachedCodeFor(leaf, proto);
+        ts.onRetResume(proto, pc, leaf.base, leaf.call_seq, img);
     }
 
     /// Doc 87 Phase 1: execute a committed Shape A glue trace on tier 1a from
@@ -10697,12 +11412,15 @@ pub const Vm = struct {
             if (result.ledger_len == 0) {
                 ts.drainPendingRegionRebuild();
                 ts.applyPendingDisarms();
-                return .{ .resume_frame_motion = silent_resume_pc };
+                return self.resumeTopFrameAt(mode, silent_resume_pc, null, safe_to_arm);
             }
         }
 
         if (result.ledger_len == 0) @panic("glue burst: empty ledger");
         const ledger = ts.ledger_scratch[0..result.ledger_len];
+        // The ordinary dispatcher witness never sees this dedicated drain.
+        if (std.debug.runtime_safety and ledger.len == trace_exec.LEDGER_CAP and ledger[ledger.len - 1].outcome == .yielded)
+            ts.glue_probe.routes.yielded = true;
         if (comptime @import("jitdbg.zig").enabled) if (ts.config.debug_log) {
             ts.dbg("glue-burst: ct={d} pushed={d} popped={d} rows={d} silent={} exit_reason={s}", .{
                 ct.id, result.pushed_frames, result.popped_frames, ledger.len, result.silent_active != 0, @tagName(result.exit_reason),
@@ -10764,12 +11482,21 @@ pub const Vm = struct {
                         ts.accountTraceRun(owner, 1);
                         trace.TraceState.accountCandidateCharge(owner, .entered);
                     },
-                    .deopt => {
+                    .deopt, .committed => {
+                        // The armer refuses all body transfers from a glue;
+                        // the restore tail stamps its own exit and snapshot
+                        // and returns, never yields or follows a jump slot.
+                        // These are witnesses, not release routing decisions.
+                        if (std.debug.runtime_safety and row.kind == .committed) {
+                            std.debug.assert(i + 1 == ledger.len and row.outcome == .normal and row.reason == .committed);
+                            std.debug.assert(row.id == result.final_trace_id and row.exit == result.exit_instr and result.exit_reason == .committed);
+                            std.debug.assert(result.snapshot_id != 0 and owner.code.instrs[row.exit].snap == result.snapshot_id);
+                        }
                         if (allow_region) _ = ts.accountRegionProfit(exit_key, 0, dest);
                         ts.glue_stats.runs +|= 1;
                         ts.glue_stats.declines.guard_exit +|= 1;
                     },
-                    .seed_hash_decline, .seed_capacity_decline => {
+                    .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => {
                         ts.glue_stats.declines.seed +|= 1;
                     },
                     .prologue_fail => {},
@@ -10826,6 +11553,8 @@ pub const Vm = struct {
         const last = ledger[ledger.len - 1];
         const last_owner = ts.traceById(last.id) orelse @panic("glue burst: last owner did not resolve");
         if (last_owner.code.isGlue()) {
+            if (last.kind == .committed) return self.resumeGlueRecord(last_owner, result, true);
+            if (std.debug.runtime_safety and last.kind == .deopt) ts.glue_probe.replay(last_owner.id, last.exit, self.frames[self.depth - 1].call_seq);
             if (last.kind == .link_terminal) {
                 const target_pc: usize = @intCast(last_owner.code.instrs[last.exit].aux);
                 if (last.outcome != .yielded) ts.armGlueTerminalLink(last_owner, safe_to_arm);
@@ -10904,14 +11633,8 @@ pub const Vm = struct {
                     const cur_proto = last_owner.code.anchor.proto;
                     const cur_regs = self.frameWindow(cur_frame.base, cur_proto.num_registers);
                     const term: trace.CommittedTerminal = .{ .trace = last_owner, .exit = last.exit, .completed = last_local };
-                    if (self.resumeCommitted(mode, .native_only, .glue, term, cur_proto, cur_regs, cur_frame.base, safe_to_arm)) |d| {
-                        return switch (d) {
-                            .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
-                            .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
-                            .enter_loop_at => |e| .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge, .motion = true } },
-                            else => d,
-                        };
-                    }
+                    if (self.resumeCommitted(mode, .native_only, .glue, term, cur_proto, cur_regs, cur_frame.base, safe_to_arm)) |d|
+                        return withMotion(d);
                 }
                 if (self.depth >= 2) {
                     // A numeric `for`'s loop-done, or a `while`/`repeat` test
@@ -10925,10 +11648,10 @@ pub const Vm = struct {
             },
             .exit_side => {
                 if (last.outcome == .yielded) {
-                    const p = last_owner.code.exitResumePc(last.exit) orelse
+                    const p = last_owner.code.exitServePc(last.exit) orelse
                         @panic("glue burst: exit_side without resume pc");
                     ts.exit_side_yields +|= 1;
-                    return .{ .resume_frame_motion = p };
+                    return self.resumeTopFrameAt(mode, p, null, safe_to_arm);
                 }
                 const cur_frame = &self.frames[self.depth - 1];
                 const cur_proto = last_owner.code.anchor.proto;
@@ -10938,12 +11661,7 @@ pub const Vm = struct {
                     .exit = last.exit,
                     .done = last_local + 1,
                 }, cur_proto, cur_regs, cur_frame.base, safe_to_arm);
-                return switch (d) {
-                    .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
-                    .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
-                    .enter_loop_at => |e| .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge, .motion = true } },
-                    else => d,
-                };
+                return withMotion(d);
             },
             .deopt => {
                 if (result.exit_reason == .exit_side and last.exit < last_owner.code.instrs.len and
@@ -10957,12 +11675,7 @@ pub const Vm = struct {
                         .exit = last.exit,
                         .done = last_local + 1,
                     }, cur_proto, cur_regs, cur_frame.base, safe_to_arm);
-                    return switch (d) {
-                        .resume_tier0 => |rpc| .{ .resume_frame_motion = rpc },
-                        .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
-                        .enter_loop_at => |e| .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge, .motion = true } },
-                        else => d,
-                    };
+                    return withMotion(d);
                 }
                 if (last.exit < last_owner.code.instrs.len) {
                     if (last_owner.code.isNumericForLoopDoneGuard(last.exit)) {
@@ -10972,7 +11685,7 @@ pub const Vm = struct {
                         ts.noteTakenExit(last_owner, last.exit, last_local, if (ts.exitSideNative()) .native_direct else .legacy);
                     }
                 }
-                return .{ .resume_frame_motion = trace.entryPc(last_owner.code.anchor.pc) };
+                return self.resumeAtOwnerEntry(mode, last_owner, last.outcome == .normal, safe_to_arm);
             },
             .link_terminal => {
                 const target_pc: u32 = @intCast(last_owner.code.instrs[last.exit].aux);
@@ -10985,8 +11698,36 @@ pub const Vm = struct {
                 }
                 return .{ .resume_frame_motion = target_pc };
             },
-            else => return .{ .resume_frame_motion = trace.entryPc(last_owner.code.anchor.pc) },
+            else => return self.resumeAtOwnerEntry(mode, last_owner, last.kind == .prologue_fail, safe_to_arm),
         }
+    }
+
+    /// The glue burst's own end on the frame it left on top: resume there at
+    /// `pc`, which a framed anchor's needs more than a dispatch
+    /// (`resumeAtFramedAnchor`, doc 89 §6.19 E7).
+    fn resumeTopFrameAt(self: *Vm, comptime mode: ExecMode, pc: u32, refused: ?*trace.Trace, safe_to_arm: bool) EntryDirective {
+        if (!trace.isFramedAnchor(pc)) return .{ .resume_frame_motion = pc };
+        const top = &self.frames[self.depth - 1];
+        const proto = top.closure.proto;
+        return withMotion(self.resumeAtFramedAnchor(mode, .native_only, pc, refused, proto, self.frameWindow(top.base, proto.num_registers), top.base, safe_to_arm, 0));
+    }
+
+    /// `resumeTopFrameAt` the entry of `owner`, the last trace of a glue
+    /// burst; `refused`: a guard of its own failed there.
+    fn resumeAtOwnerEntry(self: *Vm, comptime mode: ExecMode, owner: *trace.Trace, refused: bool, safe_to_arm: bool) EntryDirective {
+        const pc = owner.code.anchor.pc;
+        if (trace.isFramedAnchor(pc)) return self.resumeTopFrameAt(mode, pc, if (refused) owner else null, safe_to_arm);
+        return .{ .resume_frame_motion = trace.entryPc(pc) };
+    }
+
+    /// `d` for a dispatch site whose native run moved frames: reload the top
+    /// frame first.
+    fn withMotion(d: EntryDirective) EntryDirective {
+        return switch (d) {
+            .resume_tier0, .switch_mode_at => |rpc| .{ .resume_frame_motion = rpc },
+            .enter_loop_at => |e| .{ .enter_loop_at = .{ .header = e.header, .back_edge = e.back_edge, .motion = true } },
+            else => d,
+        };
     }
 
     /// Doc 87 Phase 3/4: cold-path attribution of an inline glue entry-wall
@@ -11059,11 +11800,11 @@ pub const Vm = struct {
             return false;
         }
         const slot_bound: usize = gm.entrySlotBound(gct.code.anchor.proto.num_registers);
-        if (ancestor.base + slot_bound > self.regCapacity()) {
+        if (ancestor.base + slot_bound > stack_slots) {
             gd.capacity +|= 1;
             return false;
         }
-        if (gm.push_count > 0 and self.next_call_seq > std.math.maxInt(u64) - @as(u64, gm.push_count)) {
+        if (self.next_call_seq > gm.lastEntrySequence()) {
             gd.call_seq +|= 1;
             return false;
         }
@@ -11210,7 +11951,7 @@ pub const Vm = struct {
         if (nr.pushed_frames != 0 or nr.silent_active != 0 or nr.ledger_len > 1) return null;
         // An ordinary exit: no seed decline, no precise reason, no exit
         // adapter, no prologue failure.
-        if (nr.exit_reason != @intFromEnum(trace_exec.ExitReason.normal)) return null;
+        if (nr.exit_reason != @backingInt(trace_exec.ExitReason.normal)) return null;
         // A linked run's loop-done chains into its continuation.
         if (link_mode) return null;
         // The final trace is the entered one, still published.
@@ -11242,7 +11983,7 @@ pub const Vm = struct {
         // the exit's own row only (a fused span ending in a committed root
         // replays its prefix through `driveDispatcherLedger`).
         if (nr.pushed_frames != 0 or nr.silent_active != 0 or nr.ledger_len != 1) return false;
-        if (nr.exit_reason != @intFromEnum(trace_exec.ExitReason.committed)) return false;
+        if (nr.exit_reason != @backingInt(trace_exec.ExitReason.committed)) return false;
         // Doc 89 §6.17 P2: an `inline_effects` trace's committed exit takes
         // `consumeEntryResult`'s arm for it (a record of its may have zero
         // work, which `consumeCommittedExit` asserts against).
@@ -11293,10 +12034,11 @@ pub const Vm = struct {
         const committed = self.consumeCommittedExit(ct, proto, nr.exit_instr, nr.snapshot_id, local);
         const resume_pc = committed.pc;
         // Doc 89 §6.18: the exit is inside an inlined call. Its closures are
-        // still only in the raw result, which this lane never decodes. The
-        // frames go up while the lease holds the record they are read from.
-        if (committed.framed) {
-            ts.stageExitClosures(nr.snapshot_id, &nr.exit_closures);
+        // still only in the raw result, which this lane never decodes, and
+        // the resume action below needs them as the push does. The frames
+        // go up while the lease holds the record they are read from.
+        if (committed.framed) ts.stageExitClosures(nr.snapshot_id, &nr.exit_closures);
+        if (committed.motion and !committed.routes) {
             const d = self.pushExitFrames(ct, nr.exit_instr, base);
             self.leaveLoopLane(patch, outer);
             return d;
@@ -12119,7 +12861,7 @@ pub const Vm = struct {
         slow = 2,
 
         inline fn of(b: bool) Lane {
-            return @enumFromInt(@intFromBool(b));
+            return @fromBackingInt(@intCast(@intFromBool(b)));
         }
     };
 
@@ -12158,10 +12900,10 @@ pub const Vm = struct {
     /// tag and truth (`asBool`).
     inline fn eqPrimLane(regs: RegWindow, b: u16, c: u16) bool {
         const t = regs.tagAt(b);
-        return switch (@as(bytecode.Prim, @enumFromInt(c))) {
+        return switch (@as(bytecode.Prim, @fromBackingInt(@intCast(c)))) {
             .nil => t == .nil,
-            .@"false" => t == .boolean and regs.bitsAt(b) == 0,
-            .@"true" => t == .boolean and regs.bitsAt(b) != 0,
+            .false => t == .boolean and regs.bitsAt(b) == 0,
+            .true => t == .boolean and regs.bitsAt(b) != 0,
         };
     }
 
@@ -12513,10 +13255,7 @@ pub const Vm = struct {
         // The loop lane, the walk's entry, or the §R1-5 bypass.
         const directive = self.enterLoopPatch(mode, patch, slot, st.closure, st.proto, regs, st.base, npc) orelse
             return @call(.always_tail, backEdgeHandler(mode), .{ st, npc, instr, vm, tags, payloads });
-        if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-            st.code = self.cachedCodeFor(st.frame, st.proto);
-            st.code_gen = self.trace.registry.entry_registry.image_gen;
-        }
+        self.refreshCodeAfter(st, &directive);
         switch (directive) {
             .next_candidate => {
                 // Fall through to the tier-0 body. Mirror the walk's
@@ -12611,10 +13350,7 @@ pub const Vm = struct {
                 if (!live or suspended) return @call(.always_tail, backEdgeHandler(mode), .{ st, npc, instr, vm, tags, payloads }); // restored virgin cascade
                 const directive = self.enterLoopPatch(mode, patch, slot, st.closure, st.proto, regs, st.base, npc) orelse
                     return @call(.always_tail, backEdgeHandler(mode), .{ st, npc, instr, vm, tags, payloads });
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, st.proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCodeAfter(st, &directive);
                 switch (directive) {
                     .next_candidate => {
                         if (mode == .fast and self.trace.isRecording()) {
@@ -12684,19 +13420,16 @@ pub const Vm = struct {
                     // at `cur_pc` re-runs the body on tier-0 from the same state —
                     // the function-entry deopt snapshot IS pc 0's register state.
                     .walk => |quiet_refused| self.enterPatchedTrace(mode, patch, slot, st.closure, st.proto, regs, st.base, cur_pc, quiet_refused),
-                    .canonical => return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
+                    .canonical => return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
                     .unpatch => {
                         // §R6-1 deferred-unpatch recovery, exactly the loop arms'
                         // discipline: complete the transaction, then run the
                         // canonical instruction.
                         self.trace.unpatchSlot(slot);
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                 };
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, st.proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCodeAfter(st, &directive);
                 switch (directive) {
                     .next_candidate => {
                         // Tier-0 owns the body. T3 invariant: a recording must
@@ -12707,7 +13440,7 @@ pub const Vm = struct {
                             st.frame.pc = cur_pc;
                             return .switch_mode;
                         }
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                     // A `.terminal` completion resumes AT the unexecuted
                     // ret/self-call; a guard-fail zero exit resumes at pc 0 —
@@ -12785,17 +13518,14 @@ pub const Vm = struct {
                     // the same state — the entry deopt snapshot IS this pc's
                     // register state.
                     .walk => |quiet_refused| self.enterPatchedTrace(mode, patch, slot, st.closure, st.proto, regs, st.base, cur_pc, quiet_refused),
-                    .canonical => return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
+                    .canonical => return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads }),
                     .unpatch => {
                         // §R6-1 deferred-unpatch recovery.
                         self.trace.unpatchSlot(slot);
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                 };
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, st.proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCodeAfter(st, &directive);
                 switch (directive) {
                     .next_candidate => {
                         // T3: a recording must never run under `.fast`.
@@ -12803,7 +13533,7 @@ pub const Vm = struct {
                             st.frame.pc = cur_pc;
                             return .switch_mode;
                         }
-                        return @call(.always_tail, handlerTable(mode)[@intFromEnum(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
+                        return @call(.always_tail, handlerTable(mode)[@backingInt(st.proto.code[cur_pc].op)], .{ st, pc, &st.proto.code[cur_pc], vm, tags, payloads });
                     },
                     .resume_tier0 => |rpc| return resumeTier0(mode, st, rpc, vm),
                     .switch_mode_at => |rpc| {
@@ -13306,7 +14036,7 @@ pub const Vm = struct {
                 // dispatch just made (`dispatchPostGc` did not index it).
                 vm.safepoint_seq -= 1;
                 const regs: RegWindow = .{ .tags = tags, .payloads = payloads, .n = st.regs.n };
-                const next = switch (@as(native_act.Kind, @enumFromInt(instr.b))) {
+                const next = switch (@as(native_act.Kind, @fromBackingInt(@intCast(instr.b)))) {
                     .sort => stdtable.sortStep(vm, regs),
                     .gsub => stdstring.gsubStep(vm, regs),
                     .dofile => stdload.dofileStep(vm, regs),
@@ -13663,7 +14393,7 @@ pub const Vm = struct {
                 _ = payloads;
                 // `return f()`: the values wait in the multret span, which
                 // `closeStep` keeps covered and pending again for `ret`.
-                const span: u16 = if (instr.b == bytecode.all_results) blk: {
+                const span: u32 = if (instr.b == bytecode.all_results) blk: {
                     vm.reg_top_pending = false;
                     break :blk @intCast(vm.reg_top - (st.base + instr.a));
                 } else 0;
@@ -13682,13 +14412,14 @@ pub const Vm = struct {
     /// `cursor`, highest first. A Lua `__close` runs as a `.finish_op`
     /// frame carrying the variable's register as the cursor, and its return
     /// comes back here (`finishOp`); a native or callable one runs in place,
-    /// protected, and its error goes to the rest (`closeRaised`). With none
+    /// protected, and its error goes to the rest (`closeRaised`), as does the
+    /// stack overflow of a Lua one whose frame does not fit. With none
     /// left, `close` goes on to the next instruction and `ret_close` is the
     /// `ret` it fuses. `span` is how many values a `return f()` returns:
     /// they may reach past the window, so `stack_top` covers them while the
     /// closes run, and they are pending again for the `ret`. An error
     /// leaves `stack_top` raised for the catcher, as a fault does.
-    inline fn closeStep(comptime mode: ExecMode, st: *ExecState, vm: *Vm, ins: *const Instr, cursor: u16, span: u16) HandlerResult {
+    inline fn closeStep(comptime mode: ExecMode, st: *ExecState, vm: *Vm, ins: *const Instr, cursor: u16, span: u32) HandlerResult {
         const self = vm;
         const p = st.frame.pc;
         const proto = st.proto;
@@ -13706,9 +14437,12 @@ pub const Vm = struct {
             if (!v.isTruthy()) continue;
             const handler = self.metamethod(v, self.mm.close);
             if (handler.isHeap() and handler.heapType() == .function) {
-                self.pushMetaFrame(Closure.fromHeader(handler.asHeap()), &.{ v, Value.nil() }, 0, tv.reg, span) catch |e|
-                    return parkErr(st, e);
-                return enterMetaFrame(mode, st, vm);
+                if (self.pushMetaFrame(Closure.fromHeader(handler.asHeap()), &.{ v, Value.nil() }, 0, tv.reg, span))
+                    return enterMetaFrame(mode, st, vm)
+                else |e| if (!catchable(e)) return parkErr(st, e);
+                // No room for its frame, which is that `__close`'s own error:
+                // `callClose` meets the same overflow and returns it, for
+                // the rest.
             }
             if (self.callClose(v, Value.nil()) catch |e| return parkErr(st, e)) |err|
                 return parkErr(st, self.closeRaised(p, from, tv.reg, err));
@@ -13798,7 +14532,7 @@ pub const Vm = struct {
         // A fixed span always fits, so this is the window end.
         const callee_base = @max(base + st.proto.num_registers, base + a + 1 + nargs);
         const depth = self.depth;
-        if (depth >= max_call_depth) return parkErr(st, Error.StackOverflow);
+        if (depth >= self.depthLimit()) return parkErr(st, Error.StackOverflow);
         if (callee_base + cp.num_registers > self.regCapacity()) return parkErr(st, Error.StackOverflow);
         // Lay out the callee window: bind fixed params
         // (nil-fill any not supplied), nil the rest.
@@ -13818,7 +14552,7 @@ pub const Vm = struct {
         var i: usize = 0;
         while (i < cp.num_registers) : (i += 1) {
             const fixed = i < nfix;
-            tags[callee_base + i] = if (fixed) tags[src + i] else @intFromEnum(nil.tag);
+            tags[callee_base + i] = if (fixed) tags[src + i] else @backingInt(nil.tag);
             payloads[callee_base + i] = if (fixed) payloads[src + i] else nil.payload.bits;
         }
         // Varargs cursor: a vararg callee handed more args
@@ -14378,7 +15112,7 @@ pub const Vm = struct {
                 // `return unpack(t)`) returns everything the
                 // immediately-preceding multret call left, from `a` up to
                 // `reg_top`.
-                const ret_count: u16 = if (instr.op != .halt and instr.b == bytecode.all_results) blk: {
+                const ret_count: u32 = if (instr.op != .halt and instr.b == bytecode.all_results) blk: {
                     self.reg_top_pending = false;
                     break :blk @intCast(self.reg_top - (base + a));
                 } else if (instr.op != .halt) instr.b else 0;
@@ -14446,7 +15180,7 @@ pub const Vm = struct {
                 // invalidates a matching region context, and `loadFrame`
                 // republishes the context for the parent right after: skip
                 // the dead store (doc 69 P3).
-                if (self.trace.regionProfitCount() != 0)
+                if (self.returnNeedsRegionDrop())
                     self.trace.dropRegionActivation(st.frame.call_seq);
                 self.depth = depth - 1;
                 const parent_cl = parent.closure;
@@ -14472,6 +15206,7 @@ pub const Vm = struct {
                 // its tag here, not before the pop, keeps nothing live
                 // across the calls above (a spill cost every return ~4
                 // instructions).
+                if (std.debug.runtime_safety) self.trace.glue_probe.returned(self.frames[depth - 1].call_seq, parent);
                 if (self.trace.config.enabled and self.frames[depth - 1].ctl.protect == .none and !st.proto.system)
                     self.trace.onRetResume(st.proto, @intCast(st.frame.pc), st.base, st.frame.call_seq, st.code);
                 if (mode == .fast and self.trace.pending_ret_anchor != null)
@@ -14522,8 +15257,8 @@ pub const Vm = struct {
                 const result = if (count >= 1) self.regGet(base + a) else Value.nil();
                 const phase = st.frame.ctl.phase;
                 const cursor = st.frame.ret_dest;
-                const span = st.frame.ret_count;
-                if (self.trace.regionProfitCount() != 0)
+                const span = st.frame.close_span;
+                if (self.returnNeedsRegionDrop())
                     self.trace.dropRegionActivation(st.frame.call_seq);
                 const depth = self.depth;
                 self.depth = depth - 1;
@@ -14533,6 +15268,7 @@ pub const Vm = struct {
                 const regs = loadFrame(st, vm, depth - 1, parent, parent_cl, parent.base, code);
                 self.stack_top = parent.base + regs.n;
                 parent.in_flight = false;
+                if (std.debug.runtime_safety) self.trace.glue_probe.finished(self.frames[depth - 1].call_seq);
                 return finishOp(mode, st, vm, regs, result, phase, cursor, span);
             }
         }.h;
@@ -14556,7 +15292,7 @@ pub const Vm = struct {
         };
     }
 
-    inline fn finishOp(comptime mode: ExecMode, st: *ExecState, vm: *Vm, regs: RegWindow, result: Value, phase: u1, cursor: u16, span: u16) HandlerResult {
+    inline fn finishOp(comptime mode: ExecMode, st: *ExecState, vm: *Vm, regs: RegWindow, result: Value, phase: u1, cursor: u16, span: u32) HandlerResult {
         const p = st.frame.pc;
         const ins = &st.proto.code[p];
         const next = p + 1;
@@ -14689,7 +15425,10 @@ pub const Vm = struct {
         // there is no double count.
         if (self.trace.config.coverage) {
             const now = trace.readCycles();
-            self.trace.noteInterpIter(proto, anchor_pc, trace.cycleDelta(now, self.trace.last_event_tsc));
+            // `tailEnterLoop` presents the back-edge with no lap behind it.
+            if (!self.trace.coverage_no_lap)
+                self.trace.noteInterpIter(proto, anchor_pc, trace.cycleDelta(now, self.trace.last_event_tsc));
+            self.trace.coverage_no_lap = false;
             self.trace.last_event_tsc = now;
         }
         // Cheap direct-mapped hot-count pre-filter. A gated/dead loop (the
@@ -14825,9 +15564,12 @@ pub const Vm = struct {
                     // window's duration. Ordered after the fingerprint so a
                     // blacked-out candidate still counts as matched (no
                     // spurious side-trace pressure).
-                    any_fingerprint_matched = true;
                     if (ct.code.alloc_bound > 0 and
-                        (self.suspend_ctl != null or self.record_safepoint_lines)) continue;
+                        (self.suspend_ctl != null or self.record_safepoint_lines))
+                    {
+                        any_fingerprint_matched = true;
+                        continue;
+                    }
                     // Native safety net: under `--jit-native`, a trace that
                     // records but can't compile to native (unsupported op /
                     // type) would otherwise run on the tier-1a
@@ -14858,6 +15600,7 @@ pub const Vm = struct {
                         // no native restore: 5.3x tier 0's instructions
                         // on a loop whose trace bails in `proveKinds`.)
                         if (!ct.code.inline_effects) {
+                            any_fingerprint_matched = true;
                             saw_native_unsupported = true;
                             continue;
                         }
@@ -14878,12 +15621,11 @@ pub const Vm = struct {
                     // Phase-1 install, or the first clone of this proto's
                     // image).
                     self.trace.drainEntryPatchWork();
-                    if (directive != .resume_frame_motion and self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                        st.code = self.cachedCodeFor(st.frame, proto);
-                        st.code_gen = self.trace.registry.entry_registry.image_gen;
-                    }
+                    self.refreshCodeAfter(st, &directive);
                     switch (directive) {
-                        .next_candidate => {},
+                        .next_candidate => |why| {
+                            if (why != .mismatch) any_fingerprint_matched = true;
+                        },
                         .resume_tier0 => |npc| {
                             // A `call_interp` terminal filed a continuation
                             // anchor: only a `.full` prologue can arm it.
@@ -14940,10 +15682,7 @@ pub const Vm = struct {
                 // one, but same-turn is the cheap, prompt path), and
                 // re-resolve the fetch image if a drain moved the generation.
                 self.trace.drainEntryPatchWork();
-                if (self.trace.registry.entry_registry.image_gen != st.code_gen) {
-                    st.code = self.cachedCodeFor(st.frame, proto);
-                    st.code_gen = self.trace.registry.entry_registry.image_gen;
-                }
+                self.refreshCode(st);
                 // Coherent-state chaining (doc 16, Phase 2) diagnostic: tier-0
                 // is about to run this *traced* anchor's body because no trace
                 // or chain took over this back-edge — the design's REQUIRED
@@ -15036,9 +15775,7 @@ pub const Vm = struct {
             return try self.tostringAnswer(r);
         }
         var buf: [128]u8 = undefined;
-        var w = io.Writer.fixed(&buf);
-        io.writeValue(&w, v) catch unreachable; // a scalar or "kind: 0x<id>" always fits
-        return try self.heap.internValue(w.buffered());
+        return try self.heap.internValue(try io.programValueText(&buf, self.heap, v));
     }
 
     /// The concatenation of the `c` strings in `regs[b ..]` (`interp`): the
@@ -15121,7 +15858,7 @@ pub const Vm = struct {
     /// frame's return wiring, which a `.finish_op` frame does not use
     /// (`CallFrame.ret_dest`). Fails on the depth or register limit with
     /// nothing changed.
-    fn pushMetaFrame(self: *Vm, cl: *const Closure, args: []const Value, phase: u1, cursor: u16, span: u16) Error!void {
+    fn pushMetaFrame(self: *Vm, cl: *const Closure, args: []const Value, phase: u1, cursor: u16, span: u32) Error!void {
         // Doc 63 §5.6: guest code run on an instruction's behalf can change
         // anything a trace relies on, as it did through `callValue`.
         self.heap.bumpHostEpoch();
@@ -15132,7 +15869,7 @@ pub const Vm = struct {
         const f = &self.frames[self.depth - 1];
         f.ctl = .{ .cont = .finish_op, .phase = phase };
         f.ret_dest = cursor;
-        f.ret_count = span;
+        f.close_span = span;
     }
 
     /// Binary metamethod dispatch for an operator that faulted on its raw
@@ -15395,8 +16132,6 @@ pub const Vm = struct {
         }
         return self.raiseLocatedError("'__tostring' must return a string", 1);
     }
-
-
 
     /// Upper bound on `__index`/`__newindex` table-chain hops before we declare a
     /// loop. Deterministic and generous — real inheritance chains are a handful
@@ -15868,7 +16603,7 @@ pub inline fn fastResult(vm: *const Vm, fast: function.FastBuiltin, regs: RegWin
     switch (fast) {
         .type => {
             // Nil only in a bare VM, which interns on the slow path.
-            const tv = vm.type_names[@intFromEnum(x.typeNameId())];
+            const tv = vm.type_names[@backingInt(x.typeNameId())];
             return if (tv.isNil()) null else tv;
         },
         .floor => return if (x.isNumber()) stdmath.floorOf(x) else null,
@@ -16301,7 +17036,7 @@ pub fn noteUnicodeVersion(self: *Vm) Error!void {
 /// other, so a replay under the other mode refuses (`IoErrorModeMismatch`).
 /// Called by the `io`/`os` natives before their own effect.
 pub fn noteIoErrorMode(self: *Vm) Error!void {
-    return pinSessionConstant(self, .io_error_mode, @intFromEnum(self.io_errors), &self.io_errors_pinned, Error.IoErrorModeMismatch);
+    return pinSessionConstant(self, .io_error_mode, @backingInt(self.io_errors), &self.io_errors_pinned, Error.IoErrorModeMismatch);
 }
 
 /// Log one `io`/`os` host operation's outcome (doc 65 §4.2) and commit it.
@@ -16569,7 +17304,7 @@ fn printLoop(vm: *Vm, args: anytype, i: *usize, answer: ?Value) anyerror!?Value 
         // (no interning on the common path).
         const h = vm.tostringHandler(arg);
         if (h.isNil()) {
-            try io.writeValue(w, arg);
+            try io.writeProgramValue(w, vm.heap, arg);
         } else if (isLuaFunction(h)) {
             return h;
         } else {
@@ -16839,6 +17574,7 @@ test {
     _ = @import("interp_dispatch_test.zig");
     _ = @import("interp_gc_test.zig");
     _ = @import("interp_coroutine_test.zig");
+    _ = @import("interp_uncaught_test.zig");
     _ = @import("interp_task_test.zig");
     _ = @import("interp_aio_test.zig");
     _ = @import("interp_phaseq_test.zig");
@@ -16850,9 +17586,21 @@ test {
     _ = @import("interp_fastcall_test.zig");
     _ = @import("interp_lanes_test.zig");
     _ = @import("interp_exit_side_test.zig");
+    _ = @import("interp_framed_side_test.zig");
     _ = @import("interp_committed_test.zig");
     _ = @import("interp_nest_test.zig");
     _ = @import("interp_bool_test.zig");
     _ = @import("interp_template_test.zig");
     _ = @import("interp_glue_test.zig");
+    _ = @import("interp_glue_cont_test.zig");
+    _ = @import("interp_glue_motion_test.zig");
+    _ = @import("interp_glue_boundary_test.zig");
 }
+/// Exercise the VM's private motion boundary without exposing a runtime API.
+pub const GlueTest = if (builtin.is_test) struct {
+    pub const noteGlueResume = Vm.noteGlueResume;
+    pub const cachedCodeFor = Vm.cachedCodeFor;
+    pub const selectRunnableGlue = Vm.selectRunnableGlue;
+    pub const syncRegionCallerContext = Vm.syncRegionCallerContext;
+    pub const moveGlueFrames = Vm.moveGlueFrames;
+} else void;

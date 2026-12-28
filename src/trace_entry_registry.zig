@@ -229,6 +229,8 @@ pub const EntryRegistry = struct {
                 const pc = trace_code.entryPc(anchor_pc);
                 return if (pc < proto.code.len) pc else null;
             },
+            // Doc 89 §6.19 E1: entered from its exit only.
+            .framed => return null,
             .loop => {},
         }
         var found: ?u32 = null;
@@ -257,6 +259,7 @@ pub const EntryRegistry = struct {
             .head => .jfunc_head,
             .cont => .jcont,
             .loop => patchedEntryOp(orig.op) orelse unreachable,
+            .framed => unreachable, // `resolvePatchPc` named no pc
         };
         if (img[patch_pc].op == .jfor_loop or img[patch_pc].op == .jloop or
             img[patch_pc].op == .jfunc_head or img[patch_pc].op == .jcont)

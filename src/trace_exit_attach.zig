@@ -39,8 +39,8 @@
 //!      the loop-done continuation's own gate);
 //!   9. `P` is not the CONSUMER half of a multret pair
 //!      (`bytecode.isMultretConsumer`): tier-0 reads its count from the
-//!      transient `Vm.reg_top` its producer stamped, which no snapshot
-//!      carries.
+//!      transient `Vm.reg_top` its producer stamped, which no side-trace
+//!      entry carries (even when the exit record restores it).
 
 const std = @import("std");
 const bytecode = @import("bytecode.zig");
@@ -219,14 +219,13 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .guard_room,
         .guard_sid,
         .guard_absent,
-        .guard_tostring,
         => .neutral,
         .aref, .href, .garow, .gcell, .uref => .neutral,
         .aload, .hload, .gload, .uload, .load_meta, .tis_frozen, .uvload, .tnext, .kvload => .neutral,
         .smatch, .sgmatch => .neutral,
         .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .sconcat, .sdecode, .tconcat, .sgsub, .sfmt_arg, .sfmt => .neutral,
         .astore, .hstore, .gstore, .ustore => .flush_store,
-        .astore_append, .sgm_setpos, .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => .effect,
+        .astore_append, .sgm_setpos, .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => .effect,
         // Doc 63 §5.1: the host call is an effect. The checks around it
         // change nothing themselves; the call before them is what makes its
         // bytecode unsafe to re-run.
@@ -298,12 +297,10 @@ fn recordIsPost(snapshots: []const trace_snapshot.Snapshot, si: trace_ir.SnapIdx
 /// allocator need not keep them live. The exit snapshot's refs are the
 /// other half of what the exit reads; callers walk those themselves.
 ///
-/// `stores` is `flushStoreIndices(code)`: walking only those keeps a
-/// whole-trace pass at O(exits × stores) instead of O(exits × n).
-pub fn forEachStoreRead(code: *const TraceCode, gi: usize, si: trace_ir.SnapIdx, stores: []const u32, sink: anytype) void {
-    for (stores) |e32| {
-        const e: usize = e32;
-        if (!appliesAtExit(code, gi, si, e)) continue;
+/// `stores` is `flushStores(code)`.
+pub fn forEachStoreRead(code: *const TraceCode, gi: usize, si: trace_ir.SnapIdx, stores: OrdIndex, sink: anytype) void {
+    var it = stores.applied(code, gi, si);
+    while (it.next()) |e| {
         const ins = code.instrs[e];
         sink.need(ins.a);
         sink.need(ins.b);
@@ -323,20 +320,131 @@ pub fn forEachStoreRead(code: *const TraceCode, gi: usize, si: trace_ir.SnapIdx,
     }
 }
 
-/// Ascending indices of every `.flush_store` instruction of `code` (the only
-/// ones `appliesAtExit` can admit). Caller owns the slice.
-pub fn flushStoreIndices(gpa: std.mem.Allocator, code: *const TraceCode) std.mem.Allocator.Error![]u32 {
-    var count: usize = 0;
-    for (code.instrs) |ins| count += @intFromBool(resumeClass(ins.op) == .flush_store);
-    const out = try gpa.alloc(u32, count);
-    var k: usize = 0;
-    for (code.instrs, 0..) |ins, i| {
-        if (resumeClass(ins.op) != .flush_store) continue;
-        out[k] = @intCast(i);
-        k += 1;
+/// The instructions of one trace an exit has to look at because they come
+/// after it but may belong to an earlier bytecode. Every exit asks, and on a
+/// trace whose stores were not sunk the answer is always none, so the index
+/// also holds the smallest ordinal from each position on: a walk stops at
+/// the first position no later member can matter from. A whole-trace pass
+/// then costs O(n + exits × (log members + members walked)) instead of
+/// O(exits × members).
+pub const OrdIndex = struct {
+    /// Ascending instruction indices.
+    members: []const u32 = &.{},
+    /// `floor[k]`: the smallest `key` of `members[k..]`.
+    floor: []const u32 = &.{},
+
+    /// The key of a member no walk ever has to stop for.
+    const NEVER: u32 = std.math.maxInt(u32);
+
+    /// The index of the instructions `keyOf` gives a key; null leaves one out.
+    fn build(gpa: std.mem.Allocator, instrs: []const trace_ir.IrInstr, comptime keyOf: fn (trace_ir.IrInstr) ?u32) std.mem.Allocator.Error!OrdIndex {
+        var count: usize = 0;
+        for (instrs) |ins| count += @intFromBool(keyOf(ins) != null);
+        if (count == 0) return .{};
+        const members = try gpa.alloc(u32, count);
+        errdefer gpa.free(members);
+        const floor = try gpa.alloc(u32, count);
+        var low: u32 = NEVER;
+        var k = count;
+        var i = instrs.len;
+        while (i > 0) {
+            i -= 1;
+            const key = keyOf(instrs[i]) orelse continue;
+            low = @min(low, key);
+            k -= 1;
+            members[k] = @intCast(i);
+            floor[k] = low;
+        }
+        return .{ .members = members, .floor = floor };
     }
-    return out;
+
+    pub fn deinit(self: OrdIndex, gpa: std.mem.Allocator) void {
+        if (self.members.len == 0) return;
+        gpa.free(self.members);
+        gpa.free(self.floor);
+    }
+
+    /// The position of the first member after instruction `gi`.
+    fn after(self: OrdIndex, gi: usize) usize {
+        var lo: usize = 0;
+        var hi = self.members.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.members[mid] <= gi) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// The stores `appliesAtExit` admits at exit `gi` restoring record `si`,
+    /// in stream order. `self` is `flushStores(code)`.
+    pub fn applied(self: OrdIndex, code: *const TraceCode, gi: usize, si: trace_ir.SnapIdx) Applied {
+        return .{ .index = self, .instrs = code.instrs, .k = self.after(gi), .bound = storeBound(code, gi, si) };
+    }
+
+    pub const Applied = struct {
+        index: OrdIndex,
+        instrs: []const trace_ir.IrInstr,
+        k: usize,
+        bound: u32,
+
+        pub fn next(self: *Applied) ?usize {
+            while (self.k < self.index.members.len and self.index.floor[self.k] < self.bound) {
+                const e: usize = self.index.members[self.k];
+                self.k += 1;
+                const ord = self.instrs[e].ord;
+                if (ord != 0 and ord < self.bound) return e;
+            }
+            return null;
+        }
+    };
+};
+
+/// Every `.flush_store` instruction of `code` (the only ones `appliesAtExit`
+/// can admit), for `OrdIndex.applied`. Caller `deinit`s it.
+pub fn flushStores(gpa: std.mem.Allocator, code: *const TraceCode) std.mem.Allocator.Error!OrdIndex {
+    return OrdIndex.build(gpa, code.instrs, struct {
+        fn key(ins: trace_ir.IrInstr) ?u32 {
+            if (resumeClass(ins.op) != .flush_store) return null;
+            // `appliesAtExit` admits no store without an ordinal.
+            return if (ins.ord == 0) OrdIndex.NEVER else ins.ord;
+        }
+    }.key);
 }
+
+/// What the per-exit rules ask about a trace's effects, once per trace
+/// instead of one scan per exit.
+const Effects = struct {
+    /// The instructions `storeRule` can refuse at. One without an ordinal
+    /// keeps the key 0, so no walk stops before it (`.store_unordered`).
+    late: OrdIndex,
+    /// By ordinal: the first guest effect of that bytecode, else `NEVER`.
+    first: []const u32,
+
+    fn build(gpa: std.mem.Allocator, instrs: []const trace_ir.IrInstr) std.mem.Allocator.Error!Effects {
+        const late = try OrdIndex.build(gpa, instrs, struct {
+            fn key(ins: trace_ir.IrInstr) ?u32 {
+                return switch (resumeClass(ins.op)) {
+                    .neutral, .structural => null,
+                    .flush_store, .effect => ins.ord,
+                };
+            }
+        }.key);
+        errdefer late.deinit(gpa);
+        var max_ord: usize = 0;
+        for (instrs) |ins| max_ord = @max(max_ord, ins.ord);
+        const first = try gpa.alloc(u32, max_ord + 1);
+        @memset(first, OrdIndex.NEVER);
+        for (instrs, 0..) |ins, i| {
+            if (isGuestEffect(ins.op) and first[ins.ord] == OrdIndex.NEVER) first[ins.ord] = @intCast(i);
+        }
+        return .{ .late = late, .first = first };
+    }
+
+    fn deinit(self: Effects, gpa: std.mem.Allocator) void {
+        self.late.deinit(gpa);
+        gpa.free(self.first);
+    }
+};
 
 /// `P` for an exit whose provenance resolves (rules 3–5), or the verdict
 /// that stopped it.
@@ -349,11 +457,49 @@ pub const Resolved = union(enum) {
 /// oracle (`classify`) passes none and scans instead; the verdicts are
 /// identical (pinned by a test).
 const Ctx = struct {
-    /// Ascending indices of every non-`.neutral` instruction.
-    effects: ?[]const u32 = null,
+    effects: ?*const Effects = null,
     /// One bit per anchor-proto pc: the target of some backward jump.
     headers: ?[]const u8 = null,
+    /// The same for the leaf protos of framed exits met so far.
+    leaves: ?*LeafHeaders = null,
+    /// `innermostLoopAt` the place of a framed trace; the outer null means
+    /// not computed.
+    place_loop: ??bytecode.LoopExtent = null,
 };
+
+/// The loop-header bitmaps of the protos inlined exits leave in (doc 89
+/// §6.19 E5), one per proto, built when first met. An OOM leaves a proto to
+/// the scan, whose answer is the same.
+const LeafHeaders = struct {
+    gpa: std.mem.Allocator,
+    maps: std.ArrayListUnmanaged(struct { proto: *const Proto, bits: []const u8 }) = .empty,
+
+    fn deinit(self: *LeafHeaders) void {
+        for (self.maps.items) |m| self.gpa.free(m.bits);
+        self.maps.deinit(self.gpa);
+    }
+
+    fn of(self: *LeafHeaders, proto: *const Proto) ?[]const u8 {
+        for (self.maps.items) |m| if (m.proto == proto) return m.bits;
+        const bits = headerBits(self.gpa, proto) catch return null;
+        self.maps.append(self.gpa, .{ .proto = proto, .bits = bits }) catch {
+            self.gpa.free(bits);
+            return null;
+        };
+        return bits;
+    }
+};
+
+/// One bit per pc of `proto`: the target of some loop's back-edge. O(code).
+fn headerBits(gpa: std.mem.Allocator, proto: *const Proto) std.mem.Allocator.Error![]const u8 {
+    const bits = try gpa.alloc(u8, (proto.code.len + 7) / 8);
+    @memset(bits, 0);
+    for (proto.code, 0..) |ins, pc| {
+        const t = bytecode.loopHeaderOf(ins, pc) orelse continue;
+        bits[t >> 3] |= @as(u8, 1) << @intCast(t & 7);
+    }
+    return bits;
+}
 
 /// The attachability of instruction `idx` of `code`.
 pub fn classify(code: *const TraceCode, idx: usize) Verdict {
@@ -388,6 +534,20 @@ pub fn usesOwnRecord(code: *const TraceCode, idx: usize) bool {
     return exitRestoresRecord(code, idx);
 }
 
+/// Doc 89 §6.19: the one-based boundary record of exit `idx` of `code`, when
+/// the exit is a merged one (§6.6) whose bytecode sits in inlined frames.
+/// Without its adapter such an exit replays the trace's entry; with it, the
+/// slab and the frames are made coherent at the bytecode itself, so its child
+/// starts inside the frames, past the prefix the parent already ran, as every
+/// other merged exit's child does in the anchor's own frame. (A branch keeps
+/// its `post` record and never merges.) Null for every other exit. O(1).
+fn mergedFramedRecord(code: *const TraceCode, idx: usize) ?trace_ir.SnapIdx {
+    if (code.deopt_mode != .committed or code.inline_effects or idx >= code.instrs.len) return null;
+    if (code.instrs[idx].snap != 0) return null;
+    const si = code.exitSnapIdx(idx) orelse return null;
+    return if (code.exit_snapshots[si - 1].frames_len != 0) si else null;
+}
+
 fn classifyWith(code: *const TraceCode, idx: usize, ctx: Ctx) Verdict {
     return switch (attachWith(code, idx, ctx)) {
         .pc => .attachable,
@@ -398,9 +558,10 @@ fn classifyWith(code: *const TraceCode, idx: usize, ctx: Ctx) Verdict {
 /// The verdict and the resume pc in one pass: `.pc` exactly when the exit
 /// is attachable, its refusal otherwise.
 fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
-    if (code.inline_effects or code.peeled or trace_code.anchorKind(code.anchor.pc) != .loop)
+    if (code.isGlue() or code.inline_effects or code.peeled or trace_code.isOneShotAnchor(code.anchor.pc))
         return .{ .refused = .trace_shape };
     if (usesOwnRecord(code, idx)) return attachOwnRecord(code, idx, ctx);
+    if (mergedFramedRecord(code, idx)) |si| return attachMergedFramed(code, idx, si, ctx);
     const si = code.exitSnapIdx(idx) orelse return .{ .refused = .no_snapshot };
     const p = switch (resumeOf(code, idx)) {
         .pc => |p| p,
@@ -411,8 +572,7 @@ fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     const proto = code.anchor.proto;
     if (isMultretConsumer(proto.code[p])) return .{ .refused = .multret_consumer };
     if (isLoopHeader(proto, p, ctx.headers)) return .{ .refused = .resume_header };
-    if (!continuationReachesEnclosingBackEdge(proto, p, code.anchor.pc) and
-        !isGlueAttachableLoopExit(code, idx, p))
+    if (!reachesEnclosingWith(code, p, ctx) and !isGlueAttachableLoopExit(code, idx, p))
         return .{ .refused = .no_back_edge };
     return .{ .pc = p };
 }
@@ -432,6 +592,9 @@ fn attachWith(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
 /// anchor (a root is never its own parent's child). A branch's `post` record
 /// at a header stays refused: narrowing rule 8 for those cost nsieve-bit-fp
 /// +16% instructions.
+///
+/// Doc 89 §6.19 E5: a record with inlined frames attaches under rules of its
+/// own (`attachFramed`).
 fn attachOwnRecord(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
     if (!code.exit_prov_complete) return .{ .refused = .no_provenance };
     const gp = switch (code.provAt(@intCast(idx)) orelse return .{ .refused = .no_provenance }) {
@@ -439,10 +602,10 @@ fn attachOwnRecord(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
         .link_terminal => return .{ .refused = .no_provenance },
     };
     const proto = code.anchor.proto;
+    const rec = code.exit_snapshots[code.instrs[idx].snap - 1];
+    if (rec.frames_len != 0) return attachFramed(code, gp.role, rec, ctx);
     if (gp.inline_depth != 0 or gp.source_proto_id != proto.id) return .{ .refused = .inlined };
     if (gp.role == .loop_test_copy) return .{ .refused = .loop_test_copy };
-    const rec = code.exit_snapshots[code.instrs[idx].snap - 1];
-    if (rec.frames_len != 0) return .{ .refused = .inlined };
     const p = rec.resume_pc;
     if (p >= proto.code.len or gp.source_pc >= proto.code.len) return .{ .refused = .resume_mismatch };
     const src = proto.code[gp.source_pc];
@@ -456,10 +619,62 @@ fn attachOwnRecord(code: *const TraceCode, idx: usize, ctx: Ctx) Resolved {
         // reached by construction.
         return .{ .pc = p };
     }
-    if (!continuationReachesEnclosingBackEdge(proto, p, code.anchor.pc) and
-        !isGlueAttachableLoopExit(code, idx, p))
+    if (!reachesEnclosingWith(code, p, ctx) and !isGlueAttachableLoopExit(code, idx, p))
         return .{ .refused = .no_back_edge };
     return .{ .pc = p };
+}
+
+/// Doc 89 §6.19: attachability of merged exit `idx` from its framed boundary
+/// record `si` (`mergedFramedRecord`): the rules of a boundary record (rules
+/// 6 and 7, which commit eligibility settles only for an exit that restores
+/// its own record), then those of a framed one.
+fn attachMergedFramed(code: *const TraceCode, idx: usize, si: trace_ir.SnapIdx, ctx: Ctx) Resolved {
+    if (!code.exit_prov_complete) return .{ .refused = .no_provenance };
+    const gp = switch (code.provAt(@intCast(idx)) orelse return .{ .refused = .no_provenance }) {
+        .guard => |g| g,
+        .link_terminal => return .{ .refused = .no_provenance },
+    };
+    if (ownEffect(code, idx, si, ctx)) return .{ .refused = .own_effect };
+    if (storeVerdict(code, idx, si, ctx)) |v| return .{ .refused = v };
+    return attachFramed(code, gp.role, code.exit_snapshots[si - 1], ctx);
+}
+
+/// Doc 89 §6.19 E5: attachability of an exit whose own record `rec` leaves
+/// inside inlined frames. Its child starts in those frames, returns through
+/// them on trace and goes on in the root's frame past the outermost call, so
+/// the back-edge must be reached from there. (That `P` and every suspended
+/// caller reach a return needs no test: the compiler ends every function with
+/// one.) A role that belongs to a loop's own test stays refused, as does a
+/// header `P`: a loop root of the leaf proto runs in its own frame, whose
+/// base is not this one's.
+/// The scan starts at the outermost pending instruction: the one after a
+/// call, or the instruction itself that a metamethod's frame finishes, whose
+/// edges it follows (a compare-and-branch that closes the loop reaches it; a
+/// `ret_close` reaches nothing).
+fn attachFramed(code: *const TraceCode, role: trace_types.GuardRole, rec: trace_snapshot.Snapshot, ctx: Ctx) Resolved {
+    if (role == .loop_test_copy) return .{ .refused = .loop_test_copy };
+    if (role == .loop_done) return .{ .refused = .loop_done };
+    const frames = code.exit_frames[rec.frames_begin..][0..rec.frames_len];
+    for (frames) |f| if (f.proto == null) return .{ .refused = .inlined };
+    const leaf = frames[frames.len - 1].proto.?;
+    // A trace's window is a `u16` (`Recorder.anchor_num_registers`).
+    if (@as(u32, frames[frames.len - 1].base_off) + leaf.num_registers > std.math.maxInt(u16)) return .{ .refused = .inlined };
+    const p = rec.resume_pc;
+    if (p >= leaf.code.len or frames[0].caller_pc >= code.anchor.proto.code.len) return .{ .refused = .resume_mismatch };
+    if (isMultretConsumer(leaf.code[p])) return .{ .refused = .multret_consumer };
+    if (isLoopHeader(leaf, p, if (ctx.leaves) |l| l.of(leaf) else null)) return .{ .refused = .resume_header };
+    if (!reachesEnclosingWith(code, frames[0].caller_pc, ctx)) return .{ .refused = .no_back_edge };
+    return .{ .pc = p };
+}
+
+/// The inlined frames an attachable exit `idx`'s child starts in, outermost
+/// first; empty for an exit in the root's frame or one that restores no
+/// record.
+pub fn exitFrames(code: *const TraceCode, idx: usize) []const trace_snapshot.FrameRecord {
+    const si = if (usesOwnRecord(code, idx)) code.instrs[idx].snap else mergedFramedRecord(code, idx) orelse return &.{};
+    const rec = code.exit_snapshots[si - 1];
+    if (rec.frames_len == 0) return &.{};
+    return code.exit_frames[rec.frames_begin..][0..rec.frames_len];
 }
 
 /// Doc 87 Phase 5a: whether a loop exit whose resume pc `p` has no enclosing
@@ -585,7 +800,7 @@ pub fn isGuestEffect(op: IrOp) bool {
 /// resuming exit follows an own effect.
 pub fn raisesOnly(op: IrOp) bool {
     return switch (op) {
-        .tnew, .tclone, .tset, .call_host => true,
+        .tnew, .tclone, .tset, .tset_run, .call_host => true,
         else => false,
     };
 }
@@ -633,13 +848,7 @@ pub fn firstOwnEffectBreach(instrs: []const trace_ir.IrInstr, snapshots: []const
 fn ownEffect(code: *const TraceCode, idx: usize, si: trace_ir.SnapIdx, ctx: Ctx) bool {
     if (raisesOnly(code.instrs[idx].op) or recordIsPost(code.exit_snapshots, si)) return false;
     const o = code.instrs[idx].ord;
-    if (ctx.effects) |effects| {
-        for (effects) |e| {
-            if (e >= idx) break;
-            if (code.instrs[e].ord == o and isGuestEffect(code.instrs[e].op)) return true;
-        }
-        return false;
-    }
+    if (ctx.effects) |effects| return effects.first[o] < idx;
     for (code.instrs[0..idx]) |ins| {
         if (ins.ord == o and isGuestEffect(ins.op)) return true;
     }
@@ -653,9 +862,10 @@ fn ownEffect(code: *const TraceCode, idx: usize, si: trace_ir.SnapIdx, ctx: Ctx)
 fn storeVerdict(code: *const TraceCode, idx: usize, si: trace_ir.SnapIdx, ctx: Ctx) ?Verdict {
     const o = storeBound(code, idx, si);
     if (ctx.effects) |effects| {
-        for (effects) |e| {
-            if (e <= idx) continue;
-            if (storeRule(code, idx, o, e)) |v| return v;
+        const late = effects.late;
+        var k = late.after(idx);
+        while (k < late.members.len and late.floor[k] < o) : (k += 1) {
+            if (storeRule(code, idx, o, late.members[k])) |v| return v;
         }
         return null;
     }
@@ -723,8 +933,41 @@ fn isLoopHeader(proto: *const Proto, p: u32, headers: ?[]const u8) bool {
 /// (doc 89 Phase 4b: exit_pressure's first 50 of 64 branch exits). The
 /// extent lookup is O(1), and the scan stays bounded by the loop's length.
 pub fn continuationReachesEnclosingBackEdge(proto: *const Proto, start_pc: u32, inner_anchor: u32) bool {
+    return reachesBackEdge(proto, start_pc, inner_anchor, bytecode.loopExtentFor(proto, inner_anchor));
+}
+
+/// Doc 89 §6.19 E1: `continuationReachesEnclosingBackEdge` from `start_pc`
+/// for the place `code`'s anchor has in its root proto. A framed anchor's
+/// place (`rootPc`) heads no loop, so the scan runs to the end of the
+/// innermost loop that holds it instead.
+pub fn reachesEnclosing(code: *const TraceCode, start_pc: u32) bool {
+    return reachesEnclosingWith(code, start_pc, .{});
+}
+
+fn reachesEnclosingWith(code: *const TraceCode, start_pc: u32, ctx: Ctx) bool {
+    const proto = code.anchor.proto;
+    if (code.entry_frames.isEmpty()) return continuationReachesEnclosingBackEdge(proto, start_pc, code.anchor.pc);
+    const place = code.rootPc();
+    return reachesBackEdge(proto, start_pc, place, if (ctx.place_loop) |l| l else innermostLoopAt(proto, place));
+}
+
+/// The innermost loop of `proto` whose extent holds `pc`, or null. O(code).
+fn innermostLoopAt(proto: *const Proto, pc: u32) ?bytecode.LoopExtent {
+    var best: ?bytecode.LoopExtent = null;
+    for (proto.code, 0..) |ins, i| {
+        const header = bytecode.loopHeaderOf(ins, i) orelse continue;
+        const ext = bytecode.loopExtentFor(proto, header) orelse continue;
+        if (pc < ext.start or pc > ext.end) continue;
+        if (best == null or ext.end - ext.start < best.?.end - best.?.start) best = ext;
+    }
+    return best;
+}
+
+/// The scan both of the above run: `extent` is the loop whose closer the
+/// scan may go on to, past its 128 bytecodes.
+fn reachesBackEdge(proto: *const Proto, start_pc: u32, inner_anchor: u32, extent: ?bytecode.LoopExtent) bool {
     var scan_limit: usize = @min(proto.code.len, @as(usize, @intCast(start_pc)) + 128);
-    if (bytecode.loopExtentFor(proto, inner_anchor)) |ext| {
+    if (extent) |ext| {
         if (start_pc >= ext.start and start_pc <= ext.end)
             scan_limit = @max(scan_limit, @as(usize, ext.end) + 1);
     }
@@ -845,7 +1088,7 @@ pub fn ancestorChainReachesGlueTarget(pops: []const trace_code.GluePop) bool {
 /// contract. Reported by `--jit-stats` ("committed:") and pinned by tests.
 pub const CommitRefusal = enum(u8) {
     /// The trace shape (`commitShapeRefusal`), in the order it is checked.
-    /// A glue trace (until Phase 9).
+    /// Malformed Shape A link.
     glue,
     /// A function-head trace not closed by a `.terminal` (§6.16 R1; none
     /// is recorded, so this fails closed).
@@ -866,7 +1109,7 @@ pub const CommitRefusal = enum(u8) {
     store_kind,
     store_unordered,
     store_operand,
-    /// The exit resumes at a multret consumer (until Phase 9).
+    /// The exit has a missing, stale or malformed multret top.
     multret_consumer,
     /// §6.16 R3: a one-shot trace with an exit after an effect that replay
     /// from the entry would repeat (`oneShotVerdict`). Recorded today only
@@ -894,15 +1137,18 @@ pub fn commitShapeRefusal(code: *const TraceCode) ?CommitRefusal {
 /// before the candidate's `TraceCode` exists (commit is mandatory for a
 /// recording with inline effects, doc 89 §6.17 P2).
 pub fn shapeRefusal(anchor_pc: u32, instrs: []const trace_ir.IrInstr, is_glue: bool) ?CommitRefusal {
-    if (is_glue) return .glue;
     const n = instrs.len;
+    if (is_glue) {
+        if (n == 0 or trace_code.anchorKind(anchor_pc) != .loop) return .glue;
+        const last = instrs[n - 1];
+        if (last.op != .link or (last.a != @intFromEnum(trace_ir.LinkKind.glue_call) and last.a != @intFromEnum(trace_ir.LinkKind.glue_pop))) return .glue;
+    }
     // Doc 89 §6.16 R1: a one-shot trace (doc 44: head or continuation
     // anchor, closed by a `.terminal`) commits with every exit merged to
     // its entry (`mergeEntryExits`). The terminal is not an exit.
-    const kind = trace_code.anchorKind(anchor_pc);
-    if (kind != .loop) {
+    if (trace_code.isOneShotAnchor(anchor_pc)) {
         if (n != 0 and instrs[n - 1].op == .terminal) return null;
-        return if (kind == .head) .head else .cont;
+        return if (trace_code.isHeadAnchorPc(anchor_pc)) .head else .cont;
     }
     // Doc 89 Phase 8 (§6.15 item 8): a `.link` continuation commits; its
     // exits that resume at its own anchor or at an enclosing loop's header
@@ -947,29 +1193,21 @@ fn commitEligibleWith(code: *const TraceCode, gi: usize, ctx: Ctx) ?CommitRefusa
         else => unreachable, // storeRule returns only the three store verdicts
     };
     const rec = code.exit_snapshots[ins.snap - 1];
-    const proto = if (rec.frames_len == 0) code.anchor.proto else code.exit_frames[rec.frames_begin + rec.frames_len - 1].proto.?;
-    if (isMultretConsumer(proto.code[rec.resume_pc])) return .multret_consumer;
+    const proto = rec.leaf(code).proto;
+    if (!rec.validTop(proto.code[rec.resume_pc])) return .multret_consumer;
     return null;
 }
 
 /// Doc 89 §6.1: the first refusal over the whole trace, or null when every
 /// exit site of it commits (finalize then gives it `DeoptMode.committed`).
-/// O(n + exits × deferred effects), like `fillFacts`. An OOM refuses
+/// O(n + exits × deferred effects that precede them), like `fillFacts`. An OOM refuses
 /// (`no_snapshot`): conversion is an optimization, never required.
 pub fn commitVerdict(gpa: std.mem.Allocator, code: *const TraceCode) ?CommitRefusal {
     if (commitShapeRefusal(code)) |why| return why;
     if (code.endsInTerminal()) return oneShotVerdict(code);
-    var n_eff: usize = 0;
-    for (code.instrs) |ins| n_eff += @intFromBool(resumeClass(ins.op) != .neutral);
-    const effects = gpa.alloc(u32, n_eff) catch return .no_snapshot;
-    defer gpa.free(effects);
-    var k: usize = 0;
-    for (code.instrs, 0..) |ins, i| {
-        if (resumeClass(ins.op) == .neutral) continue;
-        effects[k] = @intCast(i);
-        k += 1;
-    }
-    const ctx: Ctx = .{ .effects = effects };
+    const effects = Effects.build(gpa, code.instrs) catch return .no_snapshot;
+    defer effects.deinit(gpa);
+    const ctx: Ctx = .{ .effects = &effects };
     for (0..code.instrs.len) |i| {
         if (commitEligibleWith(code, i, ctx)) |r| return r;
     }
@@ -1079,7 +1317,7 @@ pub fn exitRestoresRecord(code: *const TraceCode, gi: usize) bool {
 /// and no string allocation before it: `regs[]` is untouched there (a
 /// one-shot writes its registers at the terminal).
 fn isPreEffectBranch(code: *const TraceCode, ei: usize) bool {
-    if (!code.inline_effects or trace_code.anchorKind(code.anchor.pc) == .loop) return false;
+    if (!code.inline_effects or !trace_code.isOneShotAnchor(code.anchor.pc)) return false;
     if (ei >= code.instrs.len) return false;
     const op = code.instrs[ei].op;
     if (op != .guard_true and op != .guard_false) return false;
@@ -1113,7 +1351,7 @@ pub fn isMergedInlineExit(code: *const TraceCode, ei: usize) bool {
 /// first effect, after which no guard merges.
 pub fn mergeInlineEntryExits(code: *TraceCode) u32 {
     std.debug.assert(code.inline_effects and code.deopt_mode == .committed);
-    if (trace_code.anchorKind(code.anchor.pc) == .loop) return 0;
+    if (!trace_code.isOneShotAnchor(code.anchor.pc)) return 0;
     const entry_pc = trace_code.entryPc(code.anchor.pc);
     var merged: u32 = 0;
     for (code.instrs) |*ins| {
@@ -1238,8 +1476,8 @@ pub fn mergeEntryExits(code: *TraceCode) u32 {
 
 /// Fill every exit's verdict and resume pc into `facts` (one entry per
 /// instruction), once, at commit, for `TraceCode.buildExitFacts`. Cost:
-/// O(n + proto code + g·s) for n instructions, g side-exit guards and s
-/// non-neutral instructions (the stores, a handful per trace), against
+/// O(n + proto code + g·(log s + d)) for n instructions, g side-exit guards,
+/// s stores and effects and d of them walked per exit (`OrdIndex`), against
 /// O(n·g) for the scanning oracle.
 ///
 /// FAIL-SOFT, like `buildBridgeCandMemo`: false on OOM, and the caller then
@@ -1249,30 +1487,25 @@ pub fn mergeEntryExits(code: *TraceCode) u32 {
 pub fn fillFacts(gpa: std.mem.Allocator, code: *const TraceCode, facts: []trace_code.ExitFacts) bool {
     std.debug.assert(facts.len == code.instrs.len);
     // An `inline_effects` trace attaches nothing (`attachWith`'s first test).
-    if (code.exit_snapshots.len == 0 or code.inline_effects) return true;
-    var n_eff: usize = 0;
-    for (code.instrs) |ins| n_eff += @intFromBool(resumeClass(ins.op) != .neutral);
-    const effects = gpa.alloc(u32, n_eff) catch return false;
-    defer gpa.free(effects);
-    var k: usize = 0;
-    for (code.instrs, 0..) |ins, i| {
-        if (resumeClass(ins.op) == .neutral) continue;
-        effects[k] = @intCast(i);
-        k += 1;
-    }
+    if (code.exit_snapshots.len == 0 or code.inline_effects or code.isGlue()) return true;
+    const effects = Effects.build(gpa, code.instrs) catch return false;
+    defer effects.deinit(gpa);
     const proto = code.anchor.proto;
-    const headers = gpa.alloc(u8, (proto.code.len + 7) / 8) catch return false;
+    const headers = headerBits(gpa, proto) catch return false;
     defer gpa.free(headers);
-    @memset(headers, 0);
-    for (proto.code, 0..) |ins, pc| {
-        const t = bytecode.loopHeaderOf(ins, pc) orelse continue;
-        headers[t >> 3] |= @as(u8, 1) << @intCast(t & 7);
-    }
-    const ctx: Ctx = .{ .effects = effects, .headers = headers };
+    var leaves: LeafHeaders = .{ .gpa = gpa };
+    defer leaves.deinit();
+    const ctx: Ctx = .{
+        .effects = &effects,
+        .headers = headers,
+        .leaves = &leaves,
+        .place_loop = if (code.entry_frames.isEmpty()) null else @as(?bytecode.LoopExtent, innermostLoopAt(proto, code.rootPc())),
+    };
     for (facts, 0..) |*f, i| switch (attachWith(code, i, ctx)) {
         .pc => |p| {
             f.attachable = true;
             f.resume_pc = p;
+            f.framed = exitFrames(code, i).len != 0;
         },
         .refused => {},
     };

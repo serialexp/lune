@@ -61,6 +61,13 @@ fn toSchemaCounters(ts: *const trace.TraceState) schema.JitCounters {
     };
 }
 
+/// The bytecode of the anchor's own proto a reader finds the anchor at. A
+/// framed anchor (doc 89 §6.19) runs the rest of a lap of its root's loop, so
+/// its place is the outermost call it starts inside.
+fn placeOf(ts: *const trace.TraceState, pc: u32) u32 {
+    return if (trace.isFramedAnchor(pc)) ts.frame_anchors.framesOf(pc).rootPc() else pc;
+}
+
 /// Serialize a `TraceState`'s coverage accounting to bytes (binschema wire
 /// format). The result is owned by the caller (`gpa.free`). The per-anchor list is
 /// sorted `(proto_id, pc)` so the artifact is reproducible (a hashmap has no stable
@@ -76,7 +83,7 @@ pub fn encodeState(gpa: std.mem.Allocator, ts: *const trace.TraceState) ![]u8 {
     while (it.next()) |e| : (n += 1) {
         anchors[n] = .{
             .proto_id = e.key_ptr.proto.id,
-            .pc = e.key_ptr.pc,
+            .pc = placeOf(ts, e.key_ptr.pc),
             .traced_iters = e.value_ptr.traced,
             .interp_iters = e.value_ptr.interp,
             .fallback_iters = e.value_ptr.fallback,
@@ -88,7 +95,9 @@ pub fn encodeState(gpa: std.mem.Allocator, ts: *const trace.TraceState) ![]u8 {
     std.mem.sort(schema.CoverageAnchor, anchors[0..n], {}, struct {
         fn lt(_: void, x: schema.CoverageAnchor, y: schema.CoverageAnchor) bool {
             if (x.proto_id != y.proto_id) return x.proto_id < y.proto_id;
-            return x.pc < y.pc;
+            if (x.pc != y.pc) return x.pc < y.pc;
+            // Two framed anchors can share one place.
+            return x.traced_iters < y.traced_iters;
         }
     }.lt);
 

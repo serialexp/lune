@@ -98,7 +98,7 @@ pub const Skippable = struct {
         if (t.isGlue()) return .{ .t = t, .plan = plan, .seeded_limit = 0, .none = true };
         if (!plan.nonEmpty()) return .{ .t = t, .plan = plan, .seeded_limit = 0, .none = false };
         if (!production) return .{ .t = t, .plan = plan, .seeded_limit = 0, .none = true };
-        return .{ .t = t, .plan = plan, .seeded_limit = t.anchor.proto.num_registers, .none = false };
+        return .{ .t = t, .plan = plan, .seeded_limit = t.entryWindow(), .none = false };
     }
 
     pub fn slot(self: Skippable, s: u16) bool {

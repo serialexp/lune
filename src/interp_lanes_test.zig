@@ -736,6 +736,33 @@ test "doc 20 Phase 3: a recording crossing a jloop pc mirrors the canonical jump
     try testing.expect(std.meta.eql(code[0], interp.recordingMirrorInstr(&proto, 0, code[0])));
 }
 
+test "doc 20: dispatch reads the opcode after a recording unpatches its back-edge" {
+    // A recording closes on the patched for_loop and restores it. Dispatch
+    // used the old jfor_loop handler with the new operands, treating b=0
+    // as the first loop's patch slot. Keep the two loops' registers distinct.
+    try expectProgramTuned(
+        \\local u = { 1, 2.5, 3, 4.25, 5 }
+        \\local g1 = {}
+        \\for i = 1, 64 do g1[i] = i end
+        \\local keep = 0
+        \\local function f0(i, a)
+        \\  if u[i % 5 + 1] > 2.7 then
+        \\    if i % 3 == 0 then g1[i % 64 + 1] = g1[i % 64 + 1] end
+        \\    do return 3 end
+        \\  end
+        \\  return a * 0.5
+        \\end
+        \\local s, w = 0, 1.5
+        \\for i = 1, 500 do
+        \\  if i % 2 == 1 then s = f0(i, i) end
+        \\  if i % 5 > 1 then end
+        \\  s = s + f0(i, 1)
+        \\  w = f0(i, w)
+        \\end
+        \\print(s, w)
+    , "6.5\t1.5\n", .{ .hotloop = (trace.TraceConfig{}).hotloop });
+}
+
 test "doc 20 Phase 3: jloop prologue strike exhaustion unpatches same-turn" {
     if (comptime !@import("nativegen.zig").is_x64_linux) return error.SkipZigTest;
     const parser = @import("parser.zig");

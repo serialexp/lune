@@ -1,8 +1,8 @@
 # mahina — Snapshot & Replay Schema
 
-Status: partial — trace artifact + keyframe capture/restore/resume (F2a+F2b+F2c) + effect log (F2d: clock, F2e: random seed) + in-browser replay-to-k driver (Phase 7 v8) landed; keyframe now **v10** (v5 = H-2 `next_obj_id`; v7 = doc 18 slot-0 array part; v8 = doc 19 loaded-chunk constants in the `.snapshot` walk + zero-allocation recompile check; v9 = doc 21 canonical final-state capture — dead slots outside the top-level result span nil'd in walk + stack; v10 = doc 61 Phase K — every unswept object instead of the `.snapshot` walk, `next_gc`, `DeadSlot` register tombstones, and each table's physical array part and rehash trigger; v11–v15 since, listed in `keyframeser.zig`'s version notes — v15 = `gc_target`; `schema/trace.json` is the field-level source of truth); restore recompiles the program (F2b follow-up); guard-snapshots outstanding
+Status: partial — trace artifacts, keyframe capture/restore/resume, effect logs and browser replay landed. Keyframe **v29** carries display numbers. Guard snapshots are outstanding. `schema/trace.json` defines the fields and `keyframeser.zig` records the version history.
 Owner: Bart
-Last updated: 2026-10-26
+Last updated: 2026-12-28
 
 Prerequisite for **Phase 5b** (trace serialization format) and **Phase 7** (the
 visualiser). This doc owns the *concrete wire format* — the binschema schema that
@@ -14,6 +14,15 @@ schema follows; this is that schema's home.
 ## Implementation status
 
 ### Done
+
+- [x] **Display numbers (v29).** A keyframe stores `next_display_number`
+      (`uint64`) and a sparse `display_numbers` array of `(object_id: uint32,
+      number: uint64)` records in ascending display-number order. Capture
+      includes all numbered unswept objects. Restore resolves each reference
+      after allocating the heap shells and rejects missing objects, strings,
+      duplicate objects or numbers, and numbers outside `[1, next_display_number)`.
+      The counter survives even if every object that used it has been swept.
+      Debugger and visualiser readers use it without assigning new numbers.
 
 - [x] **Trace artifact wire format (Phase 5b — Zig round-trip).** The committed
       trace cache serializes to a versioned, on-disk binary form. The format is
@@ -427,10 +436,9 @@ Discriminated union over record kinds (binschema's core feature):
 
 Values serialise straight from the self-describing tagged slot. Heap objects in a
 keyframe / `HeapWrite` / `Alloc` reference each other by the stable, deterministic
-`GcHeader.id` (assigned at allocation, `src/gc.zig`) — **never** an address — so a
-keyframe's object graph is reproducible and replay-stable. (That identity is
-already live: it is what `print` of a heap object renders, see
-`02-determinism.md`.)
+`GcHeader.id` (assigned at allocation, `src/gc.zig`), so a keyframe's object
+graph is reproducible and replay-stable. The independent display number used
+by `print` is stored only when assigned (see `02-determinism.md`).
 
 ## Open questions
 

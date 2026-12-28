@@ -102,6 +102,7 @@ pub const interp = @import("interp.zig");
 /// here so `zig build test` analyses and runs each library's unit tests.
 pub const stdlib_math = @import("stdlib/math.zig");
 pub const stdlib_table = @import("stdlib/table.zig");
+pub const stdlib_json = @import("stdlib/json.zig");
 pub const stdlib_base = @import("stdlib/base.zig");
 pub const stdlib_basic = @import("stdlib/basic.zig");
 pub const stdlib_string = @import("stdlib/string.zig");

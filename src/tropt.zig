@@ -156,7 +156,7 @@ fn kindOf(op: IrOp) OpKind {
         .aref, .href, .uref => .aref,
         // Two-operand memory guard: effect root, never CSE/hoisted. Reuse
         // the ordered two-operand effect class, not unary guard dedup.
-        .guard_absent, .guard_gcol, .guard_tostring => .astore,
+        .guard_absent, .guard_gcol => .astore,
         // Grid-cell address chain (doc 14, Phase 8): `garow` (table+row → row base)
         // and `gcell` (row base+col → cell) are memory-address producers, same
         // canonical-to-self memory-op treatment as `aref` so a later `gstore` can't
@@ -220,7 +220,7 @@ fn kindOf(op: IrOp) OpKind {
         // contract (ordered effect roots, no CSE/DCE/hoist/sink) is "the
         // optimizer must not touch me". Doc 63's host-call ops are
         // precise-only for the same reason.
-        .tnew, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => unreachable,
+        .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => unreachable,
         .guard_native, .call_host, .guard_host_epoch, .host_result => unreachable,
         // Doc 24 D4: allocating interned-string producers. `.alloc` is a
         // side-effecting VALUE-PRODUCING root class: allocation events are
@@ -277,7 +277,8 @@ fn kindOf(op: IrOp) OpKind {
         // is a `RoomAux`, never a ref), but it reads only the entry depth and
         // base, which no trace op moves inside an iteration, so it is always
         // invariant and LICM hoists it to once per entry. A side-exiting
-        // root, never folded or deduped.
+        // root, never folded. All of a trace's meet in the preheader, so
+        // they fold into the first (`room_first`).
         .guard_room => .roomguard,
         // Doc 30: the pattern/str2num callout ops. Policies (each pinned by a
         // test; op doc comments in trace.zig carry the full contracts):
@@ -323,6 +324,15 @@ const TableWrites = struct {
     fn deinit(self: *TableWrites, gpa: std.mem.Allocator) void {
         self.hash_keys.deinit(gpa);
     }
+
+    /// May a hash store in the trace write the cell of canonical ref `key`,
+    /// in some table? Two refs prove two keys different only when both are
+    /// konsts: a key held in a slot can equal any key a store names.
+    fn mayWriteHashKey(self: *const TableWrites, instrs: []const IrInstr, key: Ref) bool {
+        if (self.hash_any) return true;
+        if (instrs[key].op != .konst) return self.hash_keys.count() != 0;
+        return self.hash_keys.contains(key);
+    }
 };
 
 const TableWrite = enum { none, hash, array, upvalue };
@@ -336,7 +346,7 @@ fn tableWriteOf(op: IrOp) TableWrite {
             .astore, .astore_append, .gstore => .array,
             .ustore => .upvalue,
             // Three read-only memory guards.
-            .guard_absent, .guard_gcol, .guard_tostring => .none,
+            .guard_absent, .guard_gcol => .none,
             else => unreachable,
         },
         else => .none,
@@ -379,10 +389,11 @@ fn readsTableOperand(op: IrOp) bool {
 /// - an unseeded `href` (table, constant key) and its `guard_hash`: no
 ///   trace store changes a hash part's layout or population (`TableWrites`).
 ///   A seeded `href` is already resolved once per entry by the prologue.
-/// - `hload` through a hoisted `href`: unless a store in the trace names
-///   the same key. Keys are compared, not tables, so a store to any other
-///   key, in any table, leaves the read invariant (LuaJIT's `aa_ahref`
-///   rule for constant keys).
+/// - `hload` through a hoisted `href`: unless a store in the trace may name
+///   the same key (`TableWrites.mayWriteHashKey`). Keys are compared, not
+///   tables, so for a constant key a store to any other constant key, in any
+///   table, leaves the read invariant (LuaJIT's `aa_ahref` rule for constant
+///   keys). A key that is not a constant may equal every stored one.
 /// - `guard_absent` of an invariant table and key: a string key always (no
 ///   store inserts or deletes); another key only when the trace stores to
 ///   no array part.
@@ -413,8 +424,7 @@ fn hoistableRead(
         .hload => blk: {
             const ha = canon[ins.a];
             if (!hoist[ha] or instrs[ha].op != .href) break :blk false;
-            if (writes.hash_any) break :blk false;
-            break :blk !writes.hash_keys.contains(canon[instrs[ha].b]);
+            break :blk !writes.mayWriteHashKey(instrs, canon[instrs[ha].b]);
         },
         .guard_absent => blk: {
             if (!inv[canon[ins.a]] or !inv[canon[ins.b]]) break :blk false;
@@ -550,12 +560,14 @@ fn guardKeyAux(op: IrOp, aux: i32) i32 {
 /// unfrozen if either wanted it (`GUARD_TABLE_WRITABLE`, OR), and a
 /// metatable allowed only if both allowed one (`GUARD_TABLE_ANY_META`,
 /// AND), so a trace with any access that relies on "no metatable" still
-/// checks for one (doc 77 §4.1, Q4), and marked `no_grid` if either wanted
-/// it (`GUARD_TABLE_NO_GRID`, OR).
+/// checks for one (doc 77 §4.1, Q4), marked `no_grid` if either wanted
+/// it (`GUARD_TABLE_NO_GRID`, OR), and a `.grid` table allowed only if both
+/// allowed one (`GUARD_TABLE_ALLOW_GRID`, AND), so any op requiring deflation
+/// still rejects `.grid` after deduplication.
 pub fn mergeTableGuardAux(kept: i32, folded: i32) i32 {
-    const or_bits = (kept | folded) & (trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_NO_GRID | trace.GUARD_TABLE_NOT_GRID);
-    const any_meta = kept & folded & trace.GUARD_TABLE_ANY_META;
-    return or_bits | any_meta;
+    const or_bits = (kept | folded) & (trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_NO_GRID);
+    const and_bits = kept & folded & (trace.GUARD_TABLE_ANY_META | trace.GUARD_TABLE_ALLOW_GRID);
+    return or_bits | and_bits;
 }
 
 /// The unoptimized path: dupe the recorder's arrays verbatim into owned slices
@@ -678,6 +690,13 @@ pub fn optimize(
     const table_guard_aux = try gpa.alloc(i32, n);
     defer gpa.free(table_guard_aux);
     @memset(table_guard_aux, -1);
+
+    // Doc 89 §6.12: the first `guard_room`, which the later ones fold into.
+    // LICM puts each of them in the preheader, where any one failing is the
+    // same entry exit, so one check of the deepest push and the furthest
+    // window end stands for all of them.
+    var room_first: ?usize = null;
+    var room: trace.RoomAux = .{ .frames = 0, .extent = 0 };
 
     // Doc 51 Fix B (F3): value-keyed konst canonicalization state. `pool_map`
     // interns fold results against the pool (first occurrence of each value
@@ -814,7 +833,12 @@ pub fn optimize(
             // `.alloc` ops are effectful roots: canonical to themselves, never
             // folded, never CSE'd (see kindOf). `.gcguard` likewise — and its
             // `a` is NOT an operand, so it must not touch the guard tables.
-            .alloc, .gcguard, .roomguard => {},
+            .alloc, .gcguard => {},
+            .roomguard => {
+                const r = trace.RoomAux.decode(ins.aux);
+                room = .{ .frames = @max(room.frames, r.frames), .extent = @max(room.extent, r.extent) };
+                if (room_first != null) dead[i] = true else room_first = i;
+            },
             // `.pure3` (scp): canonical to itself; CSE deliberately excluded
             // (kindOf's contract note) and no fold arm exists for it.
             .pure3 => {},
@@ -970,7 +994,7 @@ pub fn optimize(
         // it is the loop carry / the deopt writeback, never dead.
         // `.cvt` (int_of_float) is a side-effecting root: it can side-exit, so it must
         // never be DCE'd even if its value looked dead — exactly like a kept guard.
-        if ((k == .guard and !dead[i]) or k == .astore or k == .phi or k == .cvt or k == .alloc or k == .gcguard or k == .roomguard) live[i] = true;
+        if ((k == .guard and !dead[i]) or k == .astore or k == .phi or k == .cvt or k == .alloc or k == .gcguard or (k == .roomguard and !dead[i])) live[i] = true;
         // Doc 30 roots: the scratch producers (the projections' data source,
         // and their status side-exit), scap_str (an ALLOC root — a dead
         // capture is still executed, the id stream is the observable, B02),
@@ -1239,7 +1263,7 @@ pub fn optimize(
                 out.b = new_index[canon[ins.b]];
             },
             .gcguard => {}, // operand-free; aux (the bound A) rides verbatim
-            .roomguard => {}, // operand-free; aux (the RoomAux) rides verbatim
+            .roomguard => out.aux = room.encode(), // operand-free; one stands for all
             .aref, .astore => {
                 out.a = new_index[canon[ins.a]];
                 out.b = new_index[canon[ins.b]];
@@ -1297,6 +1321,261 @@ pub fn optimize(
         trace_snapshot.remapRefs(vec, canon, new_index);
     }
     return .{ .instrs = final_instrs, .consts = final_consts, .entry_slots = final_entry, .old_to_new = old_to_new };
+}
+
+/// Facts known about a table SSA ref at the current program point.
+///
+/// Single rule shared across fresh (`tnew`/`tclone`/`sencode`) and non-fresh
+/// tables: birth facts hold only until an op that can mutate the property
+/// directly or through an alias (`tfreeze`, `tsetmt`, `call_host`). A table
+/// carried across a back-edge enters via `slot_load`, which starts empty and
+/// escaped (never fresh).
+pub const TableFacts = packed struct(u8) {
+    is_table: bool = false,
+    writable: bool = false,
+    no_meta: bool = false,
+    not_grid: bool = false,
+    no_grid: bool = false,
+    _pad: u3 = 0,
+
+    pub fn ofGuardAux(aux: i32) TableFacts {
+        const no_grid = (aux & trace.GUARD_TABLE_NO_GRID) != 0;
+        return .{
+            .is_table = true,
+            .writable = (aux & trace.GUARD_TABLE_WRITABLE) != 0,
+            .no_meta = (aux & trace.GUARD_TABLE_ANY_META) == 0,
+            .not_grid = no_grid or (aux & trace.GUARD_TABLE_ALLOW_GRID) == 0,
+            .no_grid = no_grid,
+        };
+    }
+
+    pub fn covers(self: TableFacts, req: TableFacts) bool {
+        const s: u8 = @bitCast(self);
+        const r: u8 = @bitCast(req);
+        return (s & r) == r;
+    }
+
+    pub fn merge(self: TableFacts, other: TableFacts) TableFacts {
+        const s: u8 = @bitCast(self);
+        const o: u8 = @bitCast(other);
+        return @bitCast(s | o);
+    }
+};
+
+/// Remap every SSA ref operand of `ins` through `new_index`. Exhaustive over
+/// `IrOp` so any new ref-bearing op is caught at compile time.
+fn remapInstrRefs(ins: IrInstr, new_index: []const Ref) IrInstr {
+    var out = ins;
+    switch (ins.op) {
+        .slot_load, .konst, .uref, .loop, .link, .terminal, .preheader,
+        .guard_gc, .guard_room, .tnew, .call_host, .guard_host_epoch, .host_result,
+        => {},
+
+        .neg, .not, .bnot, .iabs, .fabs, .int_of_float,
+        .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac,
+        .alen, .tlen, .slen,
+        .tostr_int, .tostr_num, .srev, .schar1, .supper, .slower, .sdecode, .str2num_i, .str2num_f,
+        .guard_int, .guard_float, .guard_number, .guard_true, .guard_false,
+        .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool,
+        .guard_step_up, .guard_step_down, .guard_func, .guard_builtin, .guard_string, .guard_sid,
+        .guard_table, .guard_lane, .guard_bounds, .guard_present, .guard_fits, .guard_append,
+        .guard_hash, .guard_grid, .guard_stride, .guard_gpresent, .guard_uvslot, .guard_native,
+        .aload, .hload, .uload, .gload, .load_meta, .tis_frozen, .uvload, .kvload,
+        .sgmatch, .scap_int, .scap_str, .sfmt_arg, .tset_run, .tclone, .tfreeze, .tsort, .sencode,
+        => {
+            out.a = new_index[ins.a];
+        },
+
+        .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2,
+        .band, .bor, .bxor, .shl, .shr, .sar,
+        .eq, .ne, .lt, .le, .ult, .imin, .imax, .fmin, .fmax,
+        .guard_for_nov, .guard_absent, .guard_gcol,
+        .aref, .astore, .astore_append, .href, .hstore, .ustore,
+        .garow, .gcell, .gstore, .sgm_setpos,
+        .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scodes_step, .tbounds, .tnext, .tremove, .tsetmt,
+        => {
+            out.a = new_index[ins.a];
+            out.b = new_index[ins.b];
+        },
+
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => {
+            out.a = new_index[ins.a];
+            out.b = new_index[ins.b];
+            out.aux = @intCast(new_index[@intCast(ins.aux)]);
+        },
+
+        .phi => {
+            if (ins.aux == trace.PHI_INTERNAL or ins.a != 0) out.a = new_index[ins.a];
+            out.b = new_index[ins.b];
+        },
+    }
+    return out;
+}
+
+/// Remove redundant `guard_table` ops on a precise trace using forward
+/// `TableFacts` and alias/escape tracking, preserving every effect, snapshot,
+/// and non-redundant guard in exact order.
+///
+/// A fresh table (`tnew`, `sencode`, `tclone`) starts unescaped with its birth
+/// facts (`tclone` inherits `no_meta`/`no_grid` from its source). Any store
+/// into a table/upvalue/host/stage buffer marks the stored ref escaped; a
+/// `slot_load` (including loop-carried back-edge values) and any loaded heap
+/// ref start escaped with empty facts. `tfreeze` clears `.writable` on its
+/// target and, if the target is escaped, on all escaped refs; `tsetmt` does the
+/// same for `.no_meta`; `call_host` conservatively marks all prior refs escaped
+/// and clears all mutable facts.
+pub fn elideTableGuards(
+    gpa: std.mem.Allocator,
+    instrs: []const IrInstr,
+    consts: []const Value,
+    entry: []const u16,
+    exit: ExitSnaps,
+) !Optimized {
+    const n = instrs.len;
+    const facts = try gpa.alloc(TableFacts, n);
+    defer gpa.free(facts);
+    @memset(facts, .{});
+
+    const escaped = try gpa.alloc(bool, n);
+    defer gpa.free(escaped);
+    @memset(escaped, true);
+
+    const dead = try gpa.alloc(bool, n);
+    defer gpa.free(dead);
+    @memset(dead, false);
+
+    var dropped: usize = 0;
+    for (instrs, 0..) |ins, i| {
+        switch (ins.op) {
+            .tnew, .sencode => {
+                facts[i] = .{ .is_table = true, .writable = true, .no_meta = true, .not_grid = true };
+                escaped[i] = false;
+            },
+            .tclone => {
+                facts[i] = .{
+                    .is_table = true,
+                    .writable = true,
+                    .no_meta = facts[ins.a].no_meta,
+                    .not_grid = true,
+                    .no_grid = facts[ins.a].no_grid,
+                };
+                escaped[i] = false;
+            },
+            .load_meta => {
+                facts[i] = .{ .is_table = true };
+            },
+
+            // Escape points: any op that stores a ref where another ref can load it.
+            .astore, .astore_append, .hstore, .gstore, .ustore => {
+                escaped[ins.b] = true;
+            },
+            .tset => {
+                escaped[ins.b] = true;
+                escaped[@intCast(ins.aux)] = true;
+            },
+            .sfmt_arg => {
+                escaped[ins.a] = true;
+            },
+            .tinsert => {
+                escaped[@intCast(ins.aux)] = true;
+            },
+
+            // Property invalidators (direct target always; aliased escaped refs if target escaped).
+            .tfreeze => {
+                facts[ins.a].writable = false;
+                if (escaped[ins.a]) {
+                    for (0..i) |r| {
+                        if (escaped[r]) facts[r].writable = false;
+                    }
+                }
+            },
+            .tsetmt => {
+                escaped[ins.b] = true;
+                facts[ins.a].no_meta = false;
+                if (escaped[ins.a]) {
+                    for (0..i) |r| {
+                        if (escaped[r]) facts[r].no_meta = false;
+                    }
+                }
+            },
+            .call_host => {
+                for (0..i) |r| {
+                    escaped[r] = true;
+                    facts[r].writable = false;
+                    facts[r].no_meta = false;
+                    facts[r].not_grid = false;
+                    facts[r].no_grid = false;
+                }
+            },
+
+            .guard_table => {
+                const req = TableFacts.ofGuardAux(ins.aux);
+                if (facts[ins.a].covers(req)) {
+                    dead[i] = true;
+                    dropped += 1;
+                } else {
+                    facts[ins.a] = facts[ins.a].merge(req);
+                }
+            },
+
+            else => {},
+        }
+    }
+
+    if (dropped == 0) return dupe(gpa, instrs, consts, entry);
+
+    const kept_n = n - dropped;
+    const old_to_new = try gpa.alloc(?Ref, n);
+    errdefer gpa.free(old_to_new);
+    const new_index = try gpa.alloc(Ref, n);
+    defer gpa.free(new_index);
+
+    var next_ref: Ref = 0;
+    for (0..n) |i| {
+        if (dead[i]) {
+            old_to_new[i] = null;
+            new_index[i] = 0;
+        } else {
+            old_to_new[i] = next_ref;
+            new_index[i] = next_ref;
+            next_ref += 1;
+        }
+    }
+    std.debug.assert(next_ref == kept_n);
+
+    const out_instrs = try gpa.alloc(IrInstr, kept_n);
+    errdefer gpa.free(out_instrs);
+    const out_consts = try gpa.dupe(Value, consts);
+    errdefer gpa.free(out_consts);
+    const out_entry = try gpa.dupe(u16, entry);
+    errdefer gpa.free(out_entry);
+
+    var w: usize = 0;
+    for (instrs, 0..) |ins, i| {
+        if (dead[i]) continue;
+        out_instrs[w] = remapInstrRefs(ins, new_index);
+        w += 1;
+    }
+    std.debug.assert(w == kept_n);
+
+    // After the last fallible allocation: every value-producing ref survived
+    // compaction (only `guard_table` was dropped), so every snapshot slot ref
+    // and frame closure ref remaps cleanly in-place.
+    for (exit.slots) |*s| {
+        std.debug.assert(old_to_new[s.ref] != null);
+        s.ref = new_index[s.ref];
+    }
+    for (exit.frames) |*f| {
+        std.debug.assert(old_to_new[f.closure] != null);
+        f.closure = new_index[f.closure];
+    }
+
+    return .{
+        .instrs = out_instrs,
+        .consts = out_consts,
+        .entry_slots = out_entry,
+        .old_to_new = old_to_new,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1469,6 +1748,45 @@ test "tropt: an exact-duplicate guard is dropped (the earlier copy dominates)" {
     // Survivors: slot_load r0, guard_int, add, φ(r0), loop.
     try testing.expectEqual(@as(usize, 5), opt.instrs.len);
     try testing.expectEqual(@as(usize, 1), countOp(opt.instrs, .guard_int));
+}
+
+test "tropt: the guard_rooms of a trace fold into the first, which holds every one's deepest push and furthest window" {
+    const gpa = testing.allocator;
+    // The deepest push and the furthest window end belong to different
+    // guards, neither of them the first.
+    const aux = [_]trace.RoomAux{ .{ .frames = 1, .extent = 20 }, .{ .frames = 3, .extent = 30 }, .{ .frames = 2, .extent = 90 } };
+    const instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_room, .aux = aux[0].encode() },
+        .{ .op = .guard_int, .a = 0 },
+        .{ .op = .guard_room, .aux = aux[1].encode() },
+        .{ .op = .add, .a = 0, .b = 0 },
+        .{ .op = .guard_room, .aux = aux[2].encode() },
+        .{ .op = .phi, .a = 0, .b = 4, .aux = 0 },
+        .{ .op = .loop },
+    };
+    var opt = try optimize(gpa, &instrs, &.{}, .{});
+    defer freeOpt(gpa, &opt);
+    try testing.expectEqual(@as(usize, 1), countOp(opt.instrs, .guard_room));
+    for (opt.instrs) |ins| {
+        if (ins.op != .guard_room) continue;
+        try testing.expectEqual(trace.RoomAux{ .frames = 3, .extent = 90 }, trace.RoomAux.decode(ins.aux));
+    }
+
+    // One alone keeps what it asks for.
+    const single = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_room, .aux = aux[0].encode() },
+        .{ .op = .add, .a = 0, .b = 0 },
+        .{ .op = .phi, .a = 0, .b = 2, .aux = 0 },
+        .{ .op = .loop },
+    };
+    var one = try optimize(gpa, &single, &.{}, .{});
+    defer freeOpt(gpa, &one);
+    try testing.expectEqual(@as(usize, 1), countOp(one.instrs, .guard_room));
+    for (one.instrs) |ins| {
+        if (ins.op == .guard_room) try testing.expectEqual(aux[0].encode(), ins.aux);
+    }
 }
 
 test "tropt: guard_gcol keeps and remaps its explicit column operand" {
@@ -2036,6 +2354,13 @@ test "doc 77 Q4: guard_table auxes merge writable by OR and any-metatable by AND
     try testing.expectEqual(@as(i32, W), mergeTableGuardAux(M, W));
     try testing.expectEqual(@as(i32, W), mergeTableGuardAux(W | M, 0));
     try testing.expectEqual(@as(i32, W | M), mergeTableGuardAux(W | M, M));
+    const G = trace.GUARD_TABLE_ALLOW_GRID;
+    try testing.expectEqual(@as(i32, G), mergeTableGuardAux(G, G));
+    try testing.expectEqual(@as(i32, 0), mergeTableGuardAux(G, 0));
+    try testing.expectEqual(@as(i32, 0), mergeTableGuardAux(0, G));
+    try testing.expectEqual(@as(i32, W), mergeTableGuardAux(G, W));
+    try testing.expectEqual(@as(i32, W | M | G), mergeTableGuardAux(W | M | G, M | G));
+    try testing.expectEqual(@as(i32, W | M), mergeTableGuardAux(W | M | G, M));
 }
 
 /// Doc 77 Q4: the one guard left on a table after tropt merges `first`
@@ -2182,4 +2507,214 @@ test "doc 56: a vector shared by two kept snapshots is remapped exactly once" {
     try testing.expectEqual(@as(trace.SnapIdx, 1), by_ord[2]);
     try testing.expectEqual(@as(trace.SnapIdx, 2), by_ord[3]);
     try testing.expectEqual(IrOp.mul, opt.instrs[slots[0].ref].op);
+}
+
+/// The doc 77 §5.5 loop `u[stored] = v; x = t[read]` over hash fields: is its
+/// `hload` hoisted? A key is a konst-pool index, or null for a loop-invariant
+/// slot. A null `stored` leaves the store out.
+fn hashReadHoisted(read: ?i32, stored: ?struct { key: ?i32 }) !bool {
+    const gpa = testing.allocator;
+    const keyInstr = struct {
+        fn of(key: ?i32, slot: i32) IrInstr {
+            return if (key) |k| .{ .op = .konst, .aux = k, .ty = .heap } else .{ .op = .slot_load, .aux = slot };
+        }
+    }.of;
+    var headers = [_]@import("object.zig").GcHeader{ .init(.string), .init(.string) };
+    const consts = [_]Value{ Value.heap(&headers[0]), Value.heap(&headers[1]) };
+    const store: IrInstr = if (stored != null) .{ .op = .hstore, .a = 8, .b = 4 } else .{ .op = .guard_hash, .a = 8 };
+    const instrs = trace.withPhis(&[_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 }, // %0 t
+        .{ .op = .slot_load, .aux = 1 }, // %1 u, which may be t
+        keyInstr(read, 2), // %2
+        keyInstr(if (stored) |s| s.key else null, 3), // %3
+        .{ .op = .slot_load, .aux = 4 }, // %4 v, carried
+        .{ .op = .guard_int, .a = 4 }, // %5
+        .{ .op = .guard_table, .a = 0 }, // %6
+        .{ .op = .guard_table, .a = 1 }, // %7
+        .{ .op = .href, .a = 1, .b = 3, .aux = -1 }, // %8
+        .{ .op = .guard_hash, .a = 8 }, // %9
+        store, // %10
+        .{ .op = .href, .a = 0, .b = 2, .aux = -1 }, // %11
+        .{ .op = .guard_hash, .a = 11 }, // %12
+        .{ .op = .hload, .a = 11, .ty = .int }, // %13
+        .{ .op = .loop }, // %14
+    }, &[_]SlotStore{.{ .slot = 4, .ref = 13 }});
+    var opt = try optimize(gpa, &instrs, &consts, .{});
+    defer freeOpt(gpa, &opt);
+    const marker = indexOfOp(opt.instrs, .preheader) orelse return false;
+    return indexOfOp(opt.instrs, .hload).? < marker;
+}
+
+test "doc 77 §5.5: a hash read is hoisted only over stores that cannot name its key" {
+    // Two constant keys are the same key or they are not.
+    try testing.expect(try hashReadHoisted(0, .{ .key = 1 }));
+    try testing.expect(!try hashReadHoisted(0, .{ .key = 0 }));
+    // A key in a slot may equal any stored key, constant or not.
+    try testing.expect(!try hashReadHoisted(null, .{ .key = 1 }));
+    try testing.expect(!try hashReadHoisted(null, .{ .key = null }));
+    try testing.expect(!try hashReadHoisted(0, .{ .key = null }));
+    // With no hash store in the trace, either kind of key hoists.
+    try testing.expect(try hashReadHoisted(0, null));
+    try testing.expect(try hashReadHoisted(null, null));
+}
+
+test "elideTableGuards: fresh tnew/sencode drop redundant guards, even across unaliased tfreeze/tsetmt" {
+    const gpa = testing.allocator;
+    const consts = [_]Value{ Value.int(1), Value.int(99) };
+    // %0 = slot_load 0 (other), %1 = tnew (unescaped), %2 = guard_table %1 (WRITABLE),
+    // %3 = guard_table %0 (ANY_META), %4 = tfreeze %0, %5 = guard_table %1 (WRITABLE),
+    // %6 = konst 1, %7 = konst 99, %8 = tset %1, %6, %7, %9 = loop
+    const instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .tnew, .ty = .heap },
+        .{ .op = .guard_table, .a = 1, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .guard_table, .a = 0, .aux = trace.GUARD_TABLE_ANY_META },
+        .{ .op = .tfreeze, .a = 0 },
+        .{ .op = .guard_table, .a = 1, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .konst, .aux = 0, .ty = .int },
+        .{ .op = .konst, .aux = 1, .ty = .int },
+        .{ .op = .tset, .a = 1, .b = 6, .aux = 7 },
+        .{ .op = .loop },
+    };
+    const entry = [_]u16{0};
+    var opt = try elideTableGuards(gpa, &instrs, &consts, &entry, .{});
+    defer freeOpt(gpa, &opt);
+    // Both guards on unescaped %1 dropped; guard on %0 kept.
+    try testing.expectEqual(@as(usize, instrs.len - 2), opt.instrs.len);
+    var gt_count: usize = 0;
+    for (opt.instrs) |ins| if (ins.op == .guard_table) {
+        gt_count += 1;
+        try testing.expectEqual(@as(Ref, 0), ins.a);
+    };
+    try testing.expectEqual(@as(usize, 1), gt_count);
+    // Check ternary tset operands were remapped cleanly.
+    const tset_idx = indexOfOp(opt.instrs, .tset).?;
+    try testing.expectEqual(@as(Ref, 1), opt.instrs[tset_idx].a);
+    try testing.expectEqual(@as(Ref, 4), opt.instrs[tset_idx].b);
+    try testing.expectEqual(@as(i32, 5), opt.instrs[tset_idx].aux);
+}
+
+test "elideTableGuards: direct tfreeze/tsetmt invalidates unescaped fresh table" {
+    const gpa = testing.allocator;
+    const consts = [_]Value{ Value.int(1), Value.int(99) };
+    // %0 = tnew, %1 = tfreeze %0, %2 = guard_table %0 (WRITABLE) -> MUST BE KEPT
+    // %3 = slot_load 0 (mt), %4 = tsetmt %0, %3, %5 = guard_table %0 (no_meta) -> MUST BE KEPT
+    const instrs = [_]IrInstr{
+        .{ .op = .tnew, .ty = .heap },
+        .{ .op = .tfreeze, .a = 0 },
+        .{ .op = .guard_table, .a = 0, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .tsetmt, .a = 0, .b = 3 },
+        .{ .op = .guard_table, .a = 0, .aux = 0 },
+        .{ .op = .loop },
+    };
+    const entry = [_]u16{0};
+    var opt = try elideTableGuards(gpa, &instrs, &consts, &entry, .{});
+    defer freeOpt(gpa, &opt);
+    try testing.expectEqual(instrs.len, opt.instrs.len);
+}
+
+test "elideTableGuards: escaped fresh table is invalidated by aliased tfreeze and tsetmt" {
+    const gpa = testing.allocator;
+    const consts = [_]Value{ Value.int(2) };
+    const instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .konst, .aux = 0, .ty = .int },
+        .{ .op = .tnew, .ty = .heap },
+        .{ .op = .guard_table, .a = 3, .aux = trace.GUARD_TABLE_ANY_META | trace.GUARD_TABLE_ALLOW_GRID },
+        .{ .op = .guard_table, .a = 0, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .tset, .a = 0, .b = 2, .aux = 3 },
+        .{ .op = .guard_table, .a = 1, .aux = trace.GUARD_TABLE_ANY_META },
+        .{ .op = .tfreeze, .a = 1 },
+        .{ .op = .guard_table, .a = 3, .aux = trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_ANY_META },
+        .{ .op = .tsetmt, .a = 1, .b = 0 },
+        .{ .op = .guard_table, .a = 3, .aux = 0 },
+        .{ .op = .loop },
+    };
+    const entry = [_]u16{ 0, 1 };
+    var opt = try elideTableGuards(gpa, &instrs, &consts, &entry, .{});
+    defer freeOpt(gpa, &opt);
+    // Only %4 (pre-escape is_table guard) is dropped; %5, %7, %9, %11 all survive!
+    try testing.expectEqual(@as(usize, instrs.len - 1), opt.instrs.len);
+    var gt_on_tnew: usize = 0;
+    for (opt.instrs) |ins| {
+        if (ins.op == .guard_table and ins.a == 3) gt_on_tnew += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), gt_on_tnew);
+}
+
+test "elideTableGuards: sfmt_arg escapes fresh table for tset_run and tclone inherits no_meta" {
+    const gpa = testing.allocator;
+    const consts = [_]Value{};
+    const instrs = [_]IrInstr{
+        .{ .op = .tnew, .ty = .heap },
+        .{ .op = .tnew, .ty = .heap },
+        .{ .op = .sfmt_arg, .a = 0, .b = 0 },
+        .{ .op = .tset_run, .a = 1, .b = 1, .aux = 1 },
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .tfreeze, .a = 4 },
+        .{ .op = .guard_table, .a = 0, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .guard_table, .a = 1, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .loop },
+    };
+    const entry = [_]u16{0};
+    var opt = try elideTableGuards(gpa, &instrs, &consts, &entry, .{});
+    defer freeOpt(gpa, &opt);
+    try testing.expectEqual(@as(usize, instrs.len - 1), opt.instrs.len);
+    var gt_a: ?Ref = null;
+    for (opt.instrs) |ins| if (ins.op == .guard_table) {
+        try testing.expect(gt_a == null);
+        gt_a = ins.a;
+    };
+    try testing.expectEqual(@as(?Ref, 0), gt_a);
+
+    // tclone of a table with only ANY_META does NOT inherit no_meta.
+    const instrs_clone = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_table, .a = 0, .aux = trace.GUARD_TABLE_ANY_META },
+        .{ .op = .tclone, .a = 0, .ty = .heap },
+        .{ .op = .guard_table, .a = 2, .aux = trace.GUARD_TABLE_WRITABLE | trace.GUARD_TABLE_ANY_META },
+        .{ .op = .guard_table, .a = 2, .aux = 0 },
+        .{ .op = .loop },
+    };
+    var opt_c = try elideTableGuards(gpa, &instrs_clone, &consts, &entry, .{});
+    defer freeOpt(gpa, &opt_c);
+    try testing.expectEqual(@as(usize, instrs_clone.len - 1), opt_c.instrs.len);
+    var kept_no_meta = false;
+    for (opt_c.instrs) |ins| {
+        if (ins.op == .guard_table and ins.a == 2 and ins.aux == 0) kept_no_meta = true;
+    }
+    try testing.expect(kept_no_meta);
+}
+
+test "elideTableGuards: back-edge carried slot_load is never fresh and exit snapshots remap" {
+    const gpa = testing.allocator;
+    const consts = [_]Value{};
+    const instrs = [_]IrInstr{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_table, .a = 0, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .tnew, .ty = .heap },
+        .{ .op = .guard_table, .a = 2, .aux = trace.GUARD_TABLE_WRITABLE },
+        .{ .op = .phi, .a = 0, .b = 2, .aux = 0 },
+        .{ .op = .loop },
+    };
+    const entry = [_]u16{0};
+    var slots = [_]trace_snapshot.SnapshotSlot{.{ .slot = 0, .ref = 2 }};
+    var frames = [_]trace_snapshot.FrameRecord{.{ .proto_id = 0, .base_off = 0, .caller_pc = 0, .closure = 0, .ret_dest = 0, .ret_count = 0 }};
+    var snaps = [_]trace_snapshot.Snapshot{.{ .resume_pc = 0, .register_count = 1, .slots_begin = 0, .slots_len = 1, .frames_begin = 0, .frames_len = 1 }};
+    var by_ord = [_]trace.SnapIdx{ 0, 1 };
+    var opt = try elideTableGuards(gpa, &instrs, &consts, &entry, .{
+        .snapshots = &snaps,
+        .slots = &slots,
+        .frames = &frames,
+        .by_ord = &by_ord,
+    });
+    defer freeOpt(gpa, &opt);
+    try testing.expectEqual(@as(usize, 5), opt.instrs.len);
+    try testing.expectEqual(IrOp.guard_table, opt.instrs[1].op);
+    try testing.expectEqual(IrOp.phi, opt.instrs[3].op);
+    try testing.expectEqual(@as(Ref, 2), opt.instrs[3].b);
+    try testing.expectEqual(@as(Ref, 2), slots[0].ref);
+    try testing.expectEqual(@as(Ref, 0), frames[0].closure);
 }

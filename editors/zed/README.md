@@ -106,7 +106,10 @@ until you disconnect or stop it.
 - **`stopOnEntry`** stops at the next function entry, whichever of the
   host's calls runs it. Breakpoints set after the host's code has passed
   them are missed, as with any attach debugger.
-- **No stepping back.** An attach session keeps no history yet.
+- **Stepping back** works from the attach on, or from the end of the
+  host's current call when the attach is served inside one. It cannot go
+  back past a call of a host function registered as neither pure nor
+  effect (`MH_FN_PURE`, `MH_FN_EFFECT`; `FnKind` in Rust).
 - **Security.** Any local process can connect to the port, as with any
   localhost debug port. Only a connection that speaks DAP's framing from
   its first byte is served; anything else (a browser's request) is

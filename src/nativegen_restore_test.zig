@@ -67,9 +67,11 @@ test "restoreExit writes every place kind and stamps the record" {
 
     var result = std.mem.zeroes(NativeResult);
     result.exit_instr = 9;
+    result.snapshot_id = 1; // second descriptor entry
     result.runtime_error = 0xdead;
     restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
 
+    try testing.expectEqual(@as(u32, 9), result.exit_instr);
     try testing.expectEqual(@as(u32, 4), result.snapshot_id);
     try testing.expectEqualSlices(u64, &.{ 0, 1 }, &fired);
     // `runtime_error` is a raising exit's status, stored by its stub
@@ -119,6 +121,7 @@ test "doc 89 §6.17 P1: preflushRecord writes one entry by index, and a coherent
     // The coherent entry restores as an exit too, and writes nothing.
     var result = std.mem.zeroes(NativeResult);
     result.exit_instr = 5;
+    result.snapshot_id = 1; // second descriptor entry
     restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
     try testing.expectEqual(@as(u32, 2), result.snapshot_id);
     try testing.expectEqualSlices(u64, &.{ 41, 1, 8 }, &payloads);
@@ -267,6 +270,7 @@ test "doc 89 D3a: restoreExit reads the frame closures before a parallel move or
 
     var result = std.mem.zeroes(NativeResult);
     result.exit_instr = 4;
+    result.snapshot_id = 1;
     restore.restoreExit(&tags, &payloads, &result, &desc, &regs, &spill);
     for ([_]u64{ 0x1000, 0x3000, 0x2000 }, result.exit_closures) |want, got| {
         try testing.expectEqual(want, got);
@@ -414,18 +418,18 @@ test "doc 89 D3a: a frame closure is live to its exit, and one no source can nam
         try testing.expectError(error.Unrestorable, restore.build(gpa, &t, &kinds, &alloc));
     }
 
-    // Nor does a frame exit get an adapter (§6.18 D6).
+    // Nor does its adapter store an int as the frame's closure (§6.19 E6).
     var arena = nativegen.McodeArena.init(gpa);
     defer arena.deinit();
     const map: artifact.ExitLocMap = .{ .built = true };
     const target: usize = 0;
     const adapter = @import("nativegen_adapter.zig");
     switch (try adapter.build(gpa, &arena, &t, 0, &map, 8, &target, null)) {
-        .refused => |r| try testing.expectEqual(adapter.Refusal.no_stub, r.why),
+        .refused => |r| try testing.expectEqual(adapter.Refusal.not_held, r.why),
         .adapter => |ad| {
             var owned = ad;
             owned.deinit();
-            return error.AdapterForFrameExit;
+            return error.AdapterForIntClosure;
         },
     }
 }

@@ -226,6 +226,6 @@ fn setPlace(out: *ExitLoc, l: Loc) void {
         },
         // No snapshot names a flags compare (`isFlagsCompare`), and a
         // konst's row is `.konst` before it gets here.
-        .flags, .imm, .fk => unreachable,
+        .none, .flags, .imm, .fk => unreachable,
     }
 }

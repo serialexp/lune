@@ -554,12 +554,12 @@ const Compiler = struct {
 
     fn emit(self: *Compiler, instr: Instr) Error!usize {
         // Doc 44 D12b identity CONTRACT: every executable pc must stay below
-        // `trace_code.CONT_PC_BIT` (1 << 31) so a continuation anchor's
+        // `trace_code.FRAMED_PC_BIT` (1 << 30) so a framed anchor's or a continuation anchor's
         // tagged pc (`CONT_PC_BIT | resume_pc`) can never collide with an
         // executable pc — and so no resume pc can reach `0x7fffffff`, whose
         // encoding would alias `FUNC_HEAD_PC`. Hard-fail, not clamp: a
-        // 2-billion-instruction proto is corrupt input, not a program.
-        if (self.code.items.len >= 1 << 31)
+        // billion-instruction proto is corrupt input, not a program.
+        if (self.code.items.len >= 1 << 30)
             return self.fail(self.cur_span, .function_too_large);
         try self.code.append(self.arena, instr);
         if (self.cur_span.start != self.line_memo_start) {

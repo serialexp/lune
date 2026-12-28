@@ -4,7 +4,7 @@
 tests), E3/E4 (the Rust crates + `just embed-test` gate) and E5 (boundary
 benchmark) landed; E6–E9 deferred by design.
 **Owner:** claude (fable)
-**Last updated:** 2026-10-29
+**Last updated:** 2026-12-24
 
 ## Implementation status
 
@@ -543,6 +543,27 @@ message goes to the per-VM last-error buffer; `mh_last_error(vm) -> mh_str`
 borrows it until the next failing call. Diagnostic-allocation failure
 degrades to a static message, never to a dirty VM. Structured diagnostics
 (spans/backtraces) are additive later — new functions, no ABI change.
+
+**Follow-up (2026-12-24): the error's own guest code runs first.** Before it
+renders, an entry runs the pending `__close` handlers of the frames it is
+about to discard (doc 76 §6.2) and then an error object's `__tostring`, both
+in `Vm.escapeHostEntry`, which the unrecorded entries (`capi.guestFault`)
+and the recorded ones (`hostops.settle`) share. The message is the one of the
+error the handlers end with. Rendering after that runs no guest code. An
+`os.exit` or a fatal error inside a handler or the `__tostring` is what the
+entry returns. A fatal error in an entry nested in a host callback ends the
+callback's caller too, as `MH_EXIT` does: before, the callback's failure
+reached the guest as an error `pcall` could catch.
+
+**Follow-up (2026-12-24): a fatal error restores the boundary too.** It used
+to leave the faulting frames in place, so the VM never looked idle again and
+`mh_vm_free` refused it: the VM leaked, from the Rust crate as well. Every
+entry now unwinds to its own boundary whatever the error; a fatal one also
+sets `block.fatal`, which refuses every later entry. So the VM is idle once
+the outermost entry has returned, and is freed like any other, with
+suspended coroutines, waiting tasks, host refs and records in it, and
+without running guest code. Inside a callback, before or after a nested
+entry's fatal error, the free is still refused.
 
 ### 3.7 Host sources, output, and modes
 

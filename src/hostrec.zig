@@ -111,6 +111,8 @@ pub const HostOutcome = enum(u8) {
     failed,
     /// `MH_OK`, but a result is not a valid value (`TypeError`).
     bad_result,
+    /// A nested entry met an error nothing may catch.
+    fatal,
 };
 
 /// The registration `host_call` names for the host's wait function.
@@ -377,7 +379,7 @@ pub const Writer = struct {
                 switch (r.outcome) {
                     .ok => try self.list_(r.results),
                     .failed => try self.str(r.message),
-                    .exit, .terminated, .bad_result => {},
+                    .exit, .terminated, .bad_result, .fatal => {},
                 }
             },
         }
@@ -492,7 +494,7 @@ pub fn decode(bytes: []const u8) DecodeError!Record {
             break :blk .{ .host_return = switch (outcome) {
                 .ok => .{ .outcome = .ok, .results = try r.list(), .message = "" },
                 .failed => .{ .outcome = .failed, .results = .{}, .message = try r.str() },
-                .exit, .terminated, .bad_result => .{ .outcome = outcome, .results = .{}, .message = "" },
+                .exit, .terminated, .bad_result, .fatal => .{ .outcome = outcome, .results = .{}, .message = "" },
             } };
         },
     };

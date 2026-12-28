@@ -33,6 +33,7 @@
 const std = @import("std");
 const trace_ir = @import("trace_ir.zig");
 const bytecode = @import("bytecode.zig");
+const code = @import("trace_code.zig");
 
 pub const Ref = trace_ir.Ref;
 pub const SnapIdx = trace_ir.SnapIdx;
@@ -73,8 +74,113 @@ pub const FrameRecord = struct {
 
 pub const max_frames = @import("trace_types.zig").MAX_INLINE_DEPTH;
 
-/// One exit record. Two PCs may SHARE a slot vector while remaining distinct
-/// records.
+/// Doc 89 §6.19 E1: the state a side trace that starts inside inlined frames
+/// is entered in: the leaf resume pc and the frames open there, outermost
+/// first. Everything that tells two entry states apart, and nothing else: a
+/// frame's `closure` belongs to one run and is 0 here. Empty for a trace that
+/// starts in its root's own frame.
+pub const EntryFrames = struct {
+    /// The pc of the innermost frame's proto the trace starts at.
+    leaf_pc: u32 = 0,
+    len: u8 = 0,
+    buf: [max_frames]FrameRecord = undefined,
+
+    /// The entry state of an exit that restores record `rec`.
+    pub fn ofRecord(rec: Snapshot, frames: []const FrameRecord) EntryFrames {
+        std.debug.assert(rec.frames_len != 0 and rec.frames_len <= max_frames);
+        var out: EntryFrames = .{ .leaf_pc = rec.resume_pc, .len = rec.frames_len };
+        for (frames[rec.frames_begin..][0..rec.frames_len], out.buf[0..rec.frames_len]) |f, *o| {
+            o.* = f;
+            o.closure = 0;
+        }
+        return out;
+    }
+
+    pub inline fn items(self: *const EntryFrames) []const FrameRecord {
+        return self.buf[0..self.len];
+    }
+
+    pub inline fn isEmpty(self: *const EntryFrames) bool {
+        return self.len == 0;
+    }
+
+    pub inline fn leaf(self: *const EntryFrames) *const FrameRecord {
+        std.debug.assert(self.len != 0);
+        return &self.buf[self.len - 1];
+    }
+
+    /// The place of the entry in the ROOT proto: where the root's frame goes
+    /// on once every inlined frame has returned.
+    pub inline fn rootPc(self: *const EntryFrames) u32 {
+        std.debug.assert(self.len != 0);
+        return self.buf[0].caller_pc;
+    }
+
+    /// Slots from the root's base to the end of the leaf's window: the part
+    /// of the slab that is coherent at the entry.
+    pub inline fn window(self: *const EntryFrames) u32 {
+        const l = self.leaf();
+        return l.base_off + l.proto.?.num_registers;
+    }
+
+    /// Whether a recording can start in these frames: it gives each one's
+    /// closure an input slot above the window
+    /// (`RecordingSession.openEntryFrames`), and slots are `u16`.
+    pub fn fitsSlots(self: *const EntryFrames) bool {
+        return self.window() + self.len <= std.math.maxInt(u16);
+    }
+
+    pub fn eql(a: *const EntryFrames, b: *const EntryFrames) bool {
+        if (a.leaf_pc != b.leaf_pc or a.len != b.len) return false;
+        for (a.items(), b.items()) |x, y| {
+            if (x.proto_id != y.proto_id or x.base_off != y.base_off or x.caller_pc != y.caller_pc or
+                x.ret_dest != y.ret_dest or x.ret_count != y.ret_count or
+                x.protect != y.protect or x.cont != y.cont or x.phase != y.phase) return false;
+        }
+        return true;
+    }
+
+    /// Field-wise, over the same fields as `eql`: a pure function of stable
+    /// ids, never of an address or of padding.
+    pub fn hashInto(self: *const EntryFrames, h: *std.hash.Wyhash) void {
+        h.update(std.mem.asBytes(&self.leaf_pc));
+        for (self.items()) |f| {
+            const words = [_]u32{
+                f.proto_id,
+                f.base_off,
+                f.caller_pc,
+                @as(u32, f.ret_dest) << 16 | f.ret_count,
+                @as(u32, @intFromEnum(f.protect)) << 16 | @as(u32, @intFromEnum(f.cont)) << 8 | f.phase,
+            };
+            h.update(std.mem.asBytes(&words));
+        }
+    }
+};
+
+/// The real frame surviving a prefix of glue returns.
+pub const Survivor = struct {
+    proto: *const bytecode.Proto,
+    base: u32,
+
+    /// The window origin stays fixed. Only real returns advance the prefix;
+    /// pushed callees are described by the separate captured image stack.
+    pub fn resolve(anchor: *const bytecode.Proto, shift: u16, prefix: []const code.GluePop) Survivor {
+        var root = Survivor{ .proto = anchor, .base = shift };
+        for (prefix) |pop| {
+            root.base -= pop.shift;
+            root.proto = pop.parent_proto;
+        }
+        return root;
+    }
+
+    pub fn leaf(self: Survivor, stack: []const FrameRecord) Survivor {
+        if (stack.len == 0) return self;
+        const f = stack[stack.len - 1];
+        return .{ .proto = f.proto.?, .base = f.base_off };
+    }
+};
+
+/// One exit record. Two PCs may share a slot vector while remaining distinct.
 pub const Snapshot = struct {
     /// Guest PC to resume at: the CURRENT instruction for a failing
     /// precondition (never a branch target, no sub-bytecode resume).
@@ -86,8 +192,13 @@ pub const Snapshot = struct {
     slots_len: u32,
     /// Innermost window width. Slots remain relative to the anchor.
     register_count: u16,
+    /// One plus the exclusive end of a pending multret span, relative to
+    /// the innermost frame. Zero means absent (not an empty result set).
+    top: u16 = 0,
     frames_begin: u32 = 0,
     frames_len: u8 = 0,
+    /// Returns from frames real at glue entry, before the inlined stack.
+    pops: u8 = 0,
     /// Doc 63 §5.2: the slab already holds the state to resume with, so the
     /// record has no vector (`slots_len == 0`) and executors write nothing.
     /// `register_count` is still the window width.
@@ -99,20 +210,53 @@ pub const Snapshot = struct {
     /// call's `C_B+1` (coherent, resuming past the call) has it set.
     post: bool = false,
 
-    /// A fixed-width frame ends at base + nreg. Derive this rather than
-    /// storing a second, potentially inconsistent, bound in each record.
-    pub fn slabExtent(self: Snapshot, frames: []const FrameRecord) u32 {
-        if (self.frames_len == 0) return self.register_count;
-        return frames[self.frames_begin + self.frames_len - 1].base_off + self.register_count;
+    pub inline fn hasMotion(self: Snapshot) bool {
+        return self.pops != 0 or self.frames_len != 0 or self.top != 0;
+    }
+
+    pub fn survivor(self: Snapshot, t: *const code.TraceCode) Survivor {
+        const gm = &(t.glue orelse return .{ .proto = t.anchor.proto, .base = 0 });
+        return .resolve(t.anchor.proto, gm.total_pop_shift, gm.pops[0..self.pops]);
+    }
+
+    pub fn leaf(self: Snapshot, t: *const code.TraceCode) Survivor {
+        return self.survivor(t).leaf(t.exit_frames[self.frames_begin..][0..self.frames_len]);
+    }
+
+    pub fn validTop(self: Snapshot, ins: bytecode.Instr) bool {
+        if (!bytecode.isMultretConsumer(ins)) return self.top == 0;
+        const start = @as(u32, ins.a) + @intFromBool(ins.op == .call);
+        return !self.coherent and !self.post and self.top > start;
+    }
+
+    /// Slab writes may extend past the fixed frame; the VM's stack_top may not.
+    pub fn slabExtent(self: Snapshot, t: *const code.TraceCode) u32 {
+        // A pushed leaf's base is already relative to the slab origin.
+        // validateFramed checked register_count against its proto, and the
+        // push's guard_room proved base + that width fits before entering
+        // the callee. The glue entry wall also covers any top extension.
+        // Only a pop-only exit needs to derive the survivor's base.
+        const base = if (self.frames_len != 0)
+            t.exit_frames[self.frames_begin + self.frames_len - 1].base_off
+        else if (t.glue != null)
+            self.survivor(t).base
+        else
+            0;
+        return self.extentFrom(base);
+    }
+
+    fn extentFrom(self: Snapshot, base: u32) u32 {
+        return base + @max(self.register_count, self.top -| 1);
     }
 };
 
 /// Collector-equivalent liveness for an anchor-relative slot. A protected
 /// call keeps its prefix even above the suspended caller's mask. A shifted
 /// __call argument can land in the gap between two windows.
-pub fn recordSlotLive(anchor: *const bytecode.Proto, stack: []const FrameRecord, pc: u32, slot: u16) bool {
-    var proto = anchor;
-    var base: u32 = 0;
+pub fn recordSlotLive(root: Survivor, stack: []const FrameRecord, pc: u32, slot: u16) bool {
+    if (slot < root.base) return false;
+    var proto = root.proto;
+    var base = root.base;
     for (stack) |child| {
         if (slot < child.base_off) {
             const local: u16 = @intCast(slot - base);
@@ -253,8 +397,15 @@ pub const Builder = struct {
     /// Depth is bounded independently of the number of guest calls. Share
     /// consecutive equal stacks, even when the slot vector changed.
     pub fn addFramed(self: *Builder, pc: u32, nreg: u16, vec: []const SnapshotSlot, post: bool, stack: []const FrameRecord) Error!SnapIdx {
+        return self.addBoundary(pc, nreg, vec, post, stack, 0);
+    }
+
+    /// The dynamic end belongs to the boundary, not to the interned vector
+    /// or frame stack: either can be shared by records with different tops.
+    pub fn addBoundary(self: *Builder, pc: u32, nreg: u16, vec: []const SnapshotSlot, post: bool, stack: []const FrameRecord, top: u16) Error!SnapIdx {
         if (stack.len > max_frames or stack.len > self.budget.max_depth) return error.SnapshotLimit;
         const si = try self.addSparseExt(pc, nreg, vec, post);
+        self.records.items[si - 1].top = top;
         if (stack.len == 0) return si;
         const rec = &self.records.items[si - 1];
         rec.frames_len = @intCast(stack.len);
@@ -283,6 +434,7 @@ pub const Builder = struct {
         std.debug.assert(si != 0 and si <= self.records.items.len);
         if (self.records.items.len >= self.budget.max_records) return error.SnapshotLimit;
         var r = self.records.items[si - 1];
+        if (r.top != 0) return error.SnapshotLimit;
         r.resume_pc = resume_pc;
         r.post = post;
         try self.records.append(self.gpa, r);
@@ -323,7 +475,7 @@ pub const Builder = struct {
 
 /// Doc 56 §4.2: structural validation of exit snapshots. Each record's
 /// vector lies inside the flat array, names strictly ascending slots below
-/// `register_count` (each at most once), and resumes inside the anchor
+/// the slab extent (each at most once), and resumes inside the leaf
 /// proto's code; a coherent record (doc 63 §5.2) has no vector at all, and
 /// where one may be used is finalize's placement rule. Returns false rather
 /// than an error: the finalizer drops an ordinary trace's exit snapshots
@@ -335,25 +487,40 @@ pub fn validateSparse(
     snapshot_slots: []const SnapshotSlot,
     code_len: u32,
 ) bool {
-    return validateFramed(snapshots, snapshot_slots, &.{}, code_len);
+    return validateFramed(snapshots, snapshot_slots, &.{}, code_len, null);
 }
 
-pub fn validateFramed(snapshots: []const Snapshot, snapshot_slots: []const SnapshotSlot, frames: []const FrameRecord, code_len: u32) bool {
+pub fn validateFramed(snapshots: []const Snapshot, snapshot_slots: []const SnapshotSlot, frames: []const FrameRecord, code_len: u32, glue: ?*const code.GlueMeta) bool {
     for (snapshots) |s| {
         if (s.frames_begin > frames.len or s.frames_len > frames.len - s.frames_begin or s.frames_len > max_frames) return false;
         var limit = code_len;
-        var base: u32 = 0;
+        var start: u32 = 0;
+        if (glue) |gm| {
+            if (s.coherent or s.pops > gm.pop_count or gm.pop_count > gm.pops.len) return false;
+            start = gm.total_pop_shift;
+            for (gm.pops[0..s.pops]) |pop| {
+                if (pop.shift > start) return false;
+                start -= pop.shift;
+                limit = @intCast(pop.parent_proto.code.len);
+            }
+        } else if (s.pops != 0) return false;
+        var base = start;
+        var width: u32 = if (s.pops == 0) 0 else glue.?.pops[s.pops - 1].parent_proto.num_registers;
         for (frames[s.frames_begin..][0..s.frames_len]) |f| {
+            if (f.base_off < base + width) return false;
             const proto = f.proto orelse return false;
             if (s.coherent or f.proto_id != proto.id or f.caller_pc >= limit) return false;
             if (f.base_off <= base or f.base_off +| @as(u32, proto.num_registers) > 65535) return false;
             if (f.protect != .none and (f.ret_dest == 0 or f.cont != .none)) return false;
             if (f.cont == .none and (f.phase != 0 or f.caller_pc == 0)) return false;
             base = f.base_off;
+            width = proto.num_registers;
             limit = @intCast(proto.code.len);
         }
         if (s.frames_len != 0 and frames[s.frames_begin + s.frames_len - 1].proto.?.num_registers != s.register_count) return false;
         if (s.resume_pc >= limit) return false;
+        const extent = s.extentFrom(base);
+        if (extent > 65535 or (s.top != 0 and (s.coherent or s.post))) return false;
         // A coherent record's offset is bounded too: its (empty) vector is
         // sliced like any other.
         if (s.slots_begin > snapshot_slots.len) return false;
@@ -363,10 +530,15 @@ pub fn validateFramed(snapshots: []const Snapshot, snapshot_slots: []const Snaps
         }
         if (snapshot_slots.len - s.slots_begin < s.slots_len) return false;
         const vec = snapshot_slots[s.slots_begin..][0..s.slots_len];
+        // The producer wrote every result outside the fixed window. None
+        // of that transient scratch can be inherited from an earlier lap.
+        var next = base + s.register_count;
         for (vec, 0..) |slot, k| {
-            if (slot.slot >= s.slabExtent(frames)) return false;
+            if (slot.slot == next) next += 1;
+            if (slot.slot < start or slot.slot >= extent) return false;
             if (k != 0 and vec[k - 1].slot >= slot.slot) return false;
         }
+        if (next != extent) return false;
     }
     return true;
 }
@@ -576,6 +748,19 @@ test "refsDefinedAt rejects forward refs and out-of-range snap indexes" {
     try testing.expect(!refsDefinedAt(2, 100, &snaps, &slots)); // no such record
 }
 
+test "doc 89 §6.19: entry frames need a slot for each closure above their window" {
+    const proto: bytecode.Proto = .{ .code = &.{}, .name = "f", .num_registers = 10 };
+    var frames: EntryFrames = .{ .len = 2 };
+    const frame: FrameRecord = .{ .proto_id = 1, .proto = &proto, .base_off = 0, .caller_pc = 1, .closure = 0, .ret_dest = 0, .ret_count = 1 };
+    frames.buf[0] = frame;
+    frames.buf[1] = frame;
+    // Two closures: the window may end at 65,533 at most.
+    frames.buf[1].base_off = 65_523;
+    try testing.expect(frames.fitsSlots());
+    frames.buf[1].base_off = 65_524;
+    try testing.expect(!frames.fitsSlots());
+}
+
 test "remapRefs rewrites through canon + new_index, structure untouched" {
     var slots = [_]SnapshotSlot{
         .{ .slot = 0, .ref = 2 },
@@ -725,6 +910,7 @@ test "addShared reuses a record's vector at another resume pc" {
     try testing.expectError(error.SnapshotLimit, b.addShared(s1, 5, false));
 }
 test "F1 frame stacks share independently of slots and survive compaction" {
+    try std.testing.expect(@sizeOf(Snapshot) <= 24);
     const a = std.testing.allocator;
     var b = Builder.init(a, .{});
     defer b.deinit();
@@ -742,6 +928,25 @@ test "F1 frame stacks share independently of slots and survive compaction" {
     const c = (try compactKept(a, o.snapshots, o.snapshot_slots, o.frames, &.{ false, true, true, true }, &remap)).?;
     defer c.deinit(a);
     try std.testing.expect(c.frames.len == 1 and c.frames[0].closure == 5);
-    for (c.snapshots) |s| try std.testing.expect(s.frames_begin == 0 and s.slabExtent(c.frames) == 13);
+    for (c.snapshots) |s| try std.testing.expect(s.frames_begin == 0 and s.extentFrom(c.frames[s.frames_begin].base_off) == 13);
     try std.testing.expectError(error.SnapshotLimit, b.addFramed(0, 3, &.{}, false, &.{ stack[0], stack[0], stack[0], stack[0] }));
+}
+
+test "F3 top: the extension is dense and the fixed frame stays fixed" {
+    var s = Snapshot{ .resume_pc = 0, .slots_begin = 0, .slots_len = 2, .register_count = 3, .top = 6 };
+    const slots = [_]SnapshotSlot{ .{ .slot = 3, .ref = 0 }, .{ .slot = 4, .ref = 1 } };
+    try testing.expect(validateSparse(&.{s}, &slots, 1));
+    s.post = true;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
+    s.post = false;
+    s.slots_len = 1;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
+    s.slots_begin = 1;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
+    s.slots_len = 0;
+    s.top = 1;
+    try testing.expect(s.extentFrom(0) == 3 and s.hasMotion());
+    try testing.expect(validateSparse(&.{s}, &slots, 1));
+    s.coherent = true;
+    try testing.expect(!validateSparse(&.{s}, &slots, 1));
 }

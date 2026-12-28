@@ -711,7 +711,7 @@ export class SourcePointDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame.
+ * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots are relative to the anchor's base, or for glue to the terminal common ancestor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is local to the restored leaf. Wire v12: `top` is zero when absent, otherwise one plus the exclusive end of a pending multret span relative to the leaf. Wire v13 (doc 89 §6.18 F2): `pops` counts the prefix of `Trace.glue_pops` executed at this exit. If `frames_len` is zero, the leaf is the surviving real frame: the anchor if `pops` is zero, otherwise the last popped frame's parent.
  */
 export interface SnapRecordInput {
   /**
@@ -735,6 +735,11 @@ export interface SnapRecordInput {
    */
   register_count: number;
   /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  top: number;
+  /**
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
    */
@@ -749,10 +754,15 @@ export interface SnapRecordInput {
    * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
    */
   flags: number;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  pops: number;
 }
 
 /**
- * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots stay relative to the anchor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is a pc of the innermost one's proto. `frames_len` 0 means the exit is in the anchor frame.
+ * One snapshot record (src/trace_snapshot.zig `Snapshot`, wire v7): resume at guest pc `resume_pc` with the slot vector `slots[slots_begin .. slots_begin + slots_len]` in `Trace.exit_snapshot_slots`. `register_count` is the innermost frame's window width; slots are relative to the anchor's base, or for glue to the terminal common ancestor's base. `flags` bit 0 is `coherent` (doc 63 §5.2: the slab already holds the resume state, no vector), bit 1 is `post` (doc 89 §6.7: the record resumes PAST the bytecode whose exit carries it). Wire v10 (doc 89 §6.18): the inlined frames live at the exit are `frames[frames_begin .. frames_begin + frames_len]` in `Trace.exit_frames`, outermost first, and `resume_pc` is local to the restored leaf. Wire v12: `top` is zero when absent, otherwise one plus the exclusive end of a pending multret span relative to the leaf. Wire v13 (doc 89 §6.18 F2): `pops` counts the prefix of `Trace.glue_pops` executed at this exit. If `frames_len` is zero, the leaf is the surviving real frame: the anchor if `pops` is zero, otherwise the last popped frame's parent.
  */
 export interface SnapRecordOutput {
   /**
@@ -776,6 +786,11 @@ export interface SnapRecordOutput {
    */
   register_count: number;
   /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  top: number;
+  /**
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
    */
@@ -790,6 +805,11 @@ export interface SnapRecordOutput {
    * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
    */
   flags: number;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  pops: number;
 }
 
 export type SnapRecord = SnapRecordOutput;
@@ -809,9 +829,11 @@ export class SnapRecordEncoder extends BitStreamEncoder {
     this.writeUint32(value.slots_begin, "little_endian");
     this.writeUint32(value.slots_len, "little_endian");
     this.writeUint16(value.register_count, "little_endian");
+    this.writeUint16(value.top, "little_endian");
     this.writeUint32(value.frames_begin, "little_endian");
     this.writeUint8(value.frames_len);
     this.writeUint8(value.flags);
+    this.writeUint8(value.pops);
     return this.finish();
   }
 
@@ -820,7 +842,7 @@ export class SnapRecordEncoder extends BitStreamEncoder {
    * Used for from_after_field computed lengths and buffer pre-allocation.
    */
   calculateSize(value: SnapRecord): number {
-    return 20; // resume_pc + slots_begin + slots_len + register_count + frames_begin + frames_len + flags
+    return 23; // resume_pc + slots_begin + slots_len + register_count + top + frames_begin + frames_len + flags + pops
   }
 }
 
@@ -837,15 +859,17 @@ export class SnapRecordDecoder extends SeekableBitStreamDecoder {
     value.slots_begin = this.readUint32("little_endian");
     value.slots_len = this.readUint32("little_endian");
     value.register_count = this.readUint16("little_endian");
+    value.top = this.readUint16("little_endian");
     value.frames_begin = this.readUint32("little_endian");
     value.frames_len = this.readUint8();
     value.flags = this.readUint8();
+    value.pops = this.readUint8();
     return value;
   }
 }
 
 /**
- * One inlined call frame a snapshot record pushes (src/trace_snapshot.zig `FrameRecord`, doc 89 §6.18, wire v10), as tier 0's own push for that call site stores it. `proto_id` is the stable id of the frame's proto, `base_off` its base above the anchor's base, `caller_pc` the caller's frozen pc, and `closure` the SSA instruction holding the frame's closure. `ret_dest`/`ret_count` are tier 0's return wiring, or the continuation's cursor and span on a finish_op frame. `protect`: none=0, pcall=1, xpcall=2. `cont`: none=0, finish_op=1 (a metamethod handler's frame), whose `phase` is 0 or 1.
+ * One inlined call frame a snapshot record pushes (src/trace_snapshot.zig `FrameRecord`, doc 89 §6.18, wire v10), as tier 0's own push for that call site stores it. `proto_id` is the stable id of the frame's proto, `base_off` its base above the anchor's base (for glue, above the terminal common ancestor's base), `caller_pc` the caller's frozen pc, and `closure` the SSA instruction holding the frame's closure. `ret_dest`/`ret_count` are tier 0's return wiring, or the continuation's cursor and span on a finish_op frame. `protect`: none=0, pcall=1, xpcall=2. `cont`: none=0, finish_op=1 (a metamethod handler's frame), whose `phase` is 0 or 1.
  */
 export interface SnapFrameInput {
   /**
@@ -896,7 +920,7 @@ export interface SnapFrameInput {
 }
 
 /**
- * One inlined call frame a snapshot record pushes (src/trace_snapshot.zig `FrameRecord`, doc 89 §6.18, wire v10), as tier 0's own push for that call site stores it. `proto_id` is the stable id of the frame's proto, `base_off` its base above the anchor's base, `caller_pc` the caller's frozen pc, and `closure` the SSA instruction holding the frame's closure. `ret_dest`/`ret_count` are tier 0's return wiring, or the continuation's cursor and span on a finish_op frame. `protect`: none=0, pcall=1, xpcall=2. `cont`: none=0, finish_op=1 (a metamethod handler's frame), whose `phase` is 0 or 1.
+ * One inlined call frame a snapshot record pushes (src/trace_snapshot.zig `FrameRecord`, doc 89 §6.18, wire v10), as tier 0's own push for that call site stores it. `proto_id` is the stable id of the frame's proto, `base_off` its base above the anchor's base (for glue, above the terminal common ancestor's base), `caller_pc` the caller's frozen pc, and `closure` the SSA instruction holding the frame's closure. `ret_dest`/`ret_count` are tier 0's return wiring, or the continuation's cursor and span on a finish_op frame. `protect`: none=0, pcall=1, xpcall=2. `cont`: none=0, finish_op=1 (a metamethod handler's frame), whose `phase` is 0 or 1.
  */
 export interface SnapFrameOutput {
   /**
@@ -1003,6 +1027,116 @@ export class SnapFrameDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
+ * One return from a frame real at glue entry (wire v13, doc 89 §6.18 F2). `parent_proto_id` names the surviving caller, `parent_resume_pc` is where the return resumes that caller, `shift` is the distance from its base to the departing frame's base, and `ret_dest`/`ret_count` are the return destination and fixed count in the caller.
+ */
+export interface GluePopInput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  parent_proto_id: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  parent_resume_pc: number;
+  /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  shift: number;
+  /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  ret_dest: number;
+  /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  ret_count: number;
+}
+
+/**
+ * One return from a frame real at glue entry (wire v13, doc 89 §6.18 F2). `parent_proto_id` names the surviving caller, `parent_resume_pc` is where the return resumes that caller, `shift` is the distance from its base to the departing frame's base, and `ret_dest`/`ret_count` are the return destination and fixed count in the caller.
+ */
+export interface GluePopOutput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  parent_proto_id: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  parent_resume_pc: number;
+  /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  shift: number;
+  /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  ret_dest: number;
+  /**
+   * 16-bit Unsigned Integer
+   * Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).
+   */
+  ret_count: number;
+}
+
+export type GluePop = GluePopOutput;
+
+export class GluePopEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: GluePopInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint32(value.parent_proto_id, "little_endian");
+    this.writeUint32(value.parent_resume_pc, "little_endian");
+    this.writeUint16(value.shift, "little_endian");
+    this.writeUint16(value.ret_dest, "little_endian");
+    this.writeUint16(value.ret_count, "little_endian");
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a GluePop value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: GluePop): number {
+    return 14; // parent_proto_id + parent_resume_pc + shift + ret_dest + ret_count
+  }
+}
+
+export class GluePopDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): GluePopOutput {
+    const value: any = {};
+
+    value.parent_proto_id = this.readUint32("little_endian");
+    value.parent_resume_pc = this.readUint32("little_endian");
+    value.shift = this.readUint16("little_endian");
+    value.ret_dest = this.readUint16("little_endian");
+    value.ret_count = this.readUint16("little_endian");
+    return value;
+  }
+}
+
+/**
  * One captured register in a snapshot vector (src/trace_snapshot.zig `SnapshotSlot`): activation-relative `slot` takes the value of SSA instruction `ref` at the exit.
  */
 export interface SnapSlotInput {
@@ -1077,7 +1211,7 @@ export class SnapSlotDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack.
+ * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack. Wire v11 (doc 89 §6.19): `entry_frames` holds the inlined frames, outermost first, that are open where the trace starts (each `closure` is 0: it belongs to one run), and `entry_pc` the pc of the innermost one's proto the trace starts at. When `entry_frames` is not empty, `anchor_pc` is only an identity (bit 30 and a per-VM index); `anchor_proto_id` is still the root frame's proto. Otherwise `entry_pc` is 0. Wire v13 (doc 89 §6.18 F2): `glue_pops` is the terminal pop sequence, from the initial callee down to the common ancestor, and is empty on non-glue traces. An exit that executed `pops` returns has a surviving frame base offset B equal to the sum of the remaining shifts in `glue_pops[pops..]`; if it pushes frames, the leaf base is the last pushed frame's `base_off` instead.
  */
 export interface TraceInput {
   /**
@@ -1190,10 +1324,35 @@ export interface TraceInput {
    * Length prefix type: uint32
    */
   exit_snap_by_ord: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  entry_pc: number;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  entry_frames: SnapFrameInput[];
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  glue_pops: GluePopInput[];
 }
 
 /**
- * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack.
+ * A committed, cached trace. The anchor is a stable proto id (assigned at compile time) plus the loop-header pc; the in-memory *const Proto pointer is never serialized. `peeled` (doc 39, wire v3): 1 when the trace was committed from a type-stabilizing peel — its preheader run-once region is a REAL tier-0 iteration, so the first back-edge completes two iterations and a zero-completion deopt replays from the entry state. Semantic, not inferable from the marker (an LICM preheader completes zero iterations). `id` (doc 61 §7.1, wire v5): the trace's stable `Trace.id`, never reused; execution logs join to their trace by it. `src_by_ord` (wire v6): ordinal → the bytecode it stands for (entry 0 unused), so `instrs[i].ord` maps an instruction to its source; empty when the recording kept no map. Wire v7 (doc 89 §6.10) carries the exit contract: `deopt_mode` (src/trace_snapshot.zig `DeoptMode`: entry_replay=0, committed=2; 1 was `precise`, retired at v9) says how an exit resumes. An instruction's one-based `snap` indexes `exit_snapshots`, the record its exit restores, on a committed trace; on an entry_replay trace every exit re-enters at the anchor and `snap` is 0. `exit_snap_by_ord[ord]` is the one-based exit snapshot of the bytecode with ordinal `ord` (0 = none). Wire v8 (doc 89 §6.17): one record store; v7's separate precise `snapshots`/`snapshot_slots` are gone. Wire v9 (doc 89 §6.17 P2): one mode. `inline_effects` is 1 on a committed trace recorded with its effects in guest order (table allocations, general stores, host calls: what `deopt_mode` 1 was); every exit of it that names a record restores it. Wire v10 (doc 89 §6.18): `exit_frames` holds the inlined frame stacks the records of `exit_snapshots` name; records may share a stack. Wire v11 (doc 89 §6.19): `entry_frames` holds the inlined frames, outermost first, that are open where the trace starts (each `closure` is 0: it belongs to one run), and `entry_pc` the pc of the innermost one's proto the trace starts at. When `entry_frames` is not empty, `anchor_pc` is only an identity (bit 30 and a per-VM index); `anchor_proto_id` is still the root frame's proto. Otherwise `entry_pc` is 0. Wire v13 (doc 89 §6.18 F2): `glue_pops` is the terminal pop sequence, from the initial callee down to the common ancestor, and is empty on non-glue traces. An exit that executed `pops` returns has a surviving frame base offset B equal to the sum of the remaining shifts in `glue_pops[pops..]`; if it pushes frames, the leaf base is the last pushed frame's `base_off` instead.
  */
 export interface TraceOutput {
   /**
@@ -1306,6 +1465,31 @@ export interface TraceOutput {
    * Length prefix type: uint32
    */
   exit_snap_by_ord: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  entry_pc: number;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  entry_frames: SnapFrameOutput[];
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint8
+   */
+  glue_pops: GluePopOutput[];
 }
 
 export type Trace = TraceOutput;
@@ -1391,6 +1575,25 @@ export class TraceEncoder extends BitStreamEncoder {
       const value_exit_snap_by_ord__iter = value.exit_snap_by_ord[value_exit_snap_by_ord__iter_index];
       this.writeUint32(value_exit_snap_by_ord__iter, "little_endian");
     }
+    this.writeUint32(value.entry_pc, "little_endian");
+    this.writeUint8(value.entry_frames.length);
+    for (let value_entry_frames__iter_index = 0; value_entry_frames__iter_index < value.entry_frames.length; value_entry_frames__iter_index++) {
+      const value_entry_frames__iter = value.entry_frames[value_entry_frames__iter_index];
+      const encoder_value_entry_frames__iter = new SnapFrameEncoder();
+      const encoded_value_entry_frames__iter = encoder_value_entry_frames__iter.encode(value_entry_frames__iter);
+      for (const byte of encoded_value_entry_frames__iter) {
+        this.writeUint8(byte);
+      }
+    }
+    this.writeUint8(value.glue_pops.length);
+    for (let value_glue_pops__iter_index = 0; value_glue_pops__iter_index < value.glue_pops.length; value_glue_pops__iter_index++) {
+      const value_glue_pops__iter = value.glue_pops[value_glue_pops__iter_index];
+      const encoder_value_glue_pops__iter = new GluePopEncoder();
+      const encoded_value_glue_pops__iter = encoder_value_glue_pops__iter.encode(value_glue_pops__iter);
+      for (const byte of encoded_value_glue_pops__iter) {
+        this.writeUint8(byte);
+      }
+    }
     return this.finish();
   }
 
@@ -1446,7 +1649,19 @@ export class TraceEncoder extends BitStreamEncoder {
     for (const item of value.exit_snap_by_ord) {
       size += 4;
     }
-    size += 4; // length prefix (uint32)
+    size += 8; // length prefix (uint32) + entry_pc
+    // entry_frames: array (kind: length_prefixed)
+    for (const item of value.entry_frames) {
+      const entry_frames_itemEncoder = new SnapFrameEncoder();
+      size += entry_frames_itemEncoder.calculateSize(item);
+    }
+    size += 1; // length prefix (uint8)
+    // glue_pops: array (kind: length_prefixed)
+    for (const item of value.glue_pops) {
+      const glue_pops_itemEncoder = new GluePopEncoder();
+      size += glue_pops_itemEncoder.calculateSize(item);
+    }
+    size += 1; // length prefix (uint8)
     return size;
   }
 }
@@ -1545,9 +1760,11 @@ export class TraceDecoder extends SeekableBitStreamDecoder {
       exit_snapshots__iter.slots_begin = this.readUint32("little_endian");
       exit_snapshots__iter.slots_len = this.readUint32("little_endian");
       exit_snapshots__iter.register_count = this.readUint16("little_endian");
+      exit_snapshots__iter.top = this.readUint16("little_endian");
       exit_snapshots__iter.frames_begin = this.readUint32("little_endian");
       exit_snapshots__iter.frames_len = this.readUint8();
       exit_snapshots__iter.flags = this.readUint8();
+      exit_snapshots__iter.pops = this.readUint8();
       value.exit_snapshots.push(exit_snapshots__iter);
     }
     value.exit_snapshot_slots = [];
@@ -1581,6 +1798,35 @@ export class TraceDecoder extends SeekableBitStreamDecoder {
       let exit_snap_by_ord__iter: any;
       exit_snap_by_ord__iter = this.readUint32("little_endian");
       value.exit_snap_by_ord.push(exit_snap_by_ord__iter);
+    }
+    value.entry_pc = this.readUint32("little_endian");
+    value.entry_frames = [];
+    const entry_frames_length = this.readUint8();
+    for (let i = 0; i < entry_frames_length; i++) {
+      let entry_frames__iter: any;
+      entry_frames__iter = {};
+      entry_frames__iter.proto_id = this.readUint32("little_endian");
+      entry_frames__iter.base_off = this.readUint32("little_endian");
+      entry_frames__iter.caller_pc = this.readUint32("little_endian");
+      entry_frames__iter.closure = this.readUint16("little_endian");
+      entry_frames__iter.ret_dest = this.readUint16("little_endian");
+      entry_frames__iter.ret_count = this.readUint16("little_endian");
+      entry_frames__iter.protect = this.readUint8();
+      entry_frames__iter.cont = this.readUint8();
+      entry_frames__iter.phase = this.readUint8();
+      value.entry_frames.push(entry_frames__iter);
+    }
+    value.glue_pops = [];
+    const glue_pops_length = this.readUint8();
+    for (let i = 0; i < glue_pops_length; i++) {
+      let glue_pops__iter: any;
+      glue_pops__iter = {};
+      glue_pops__iter.parent_proto_id = this.readUint32("little_endian");
+      glue_pops__iter.parent_resume_pc = this.readUint32("little_endian");
+      glue_pops__iter.shift = this.readUint16("little_endian");
+      glue_pops__iter.ret_dest = this.readUint16("little_endian");
+      glue_pops__iter.ret_count = this.readUint16("little_endian");
+      value.glue_pops.push(glue_pops__iter);
     }
     return value;
   }
@@ -1771,9 +2017,11 @@ export class TraceFileDecoder extends SeekableBitStreamDecoder {
         traces__iter_exit_snapshots__iter.slots_begin = this.readUint32("little_endian");
         traces__iter_exit_snapshots__iter.slots_len = this.readUint32("little_endian");
         traces__iter_exit_snapshots__iter.register_count = this.readUint16("little_endian");
+        traces__iter_exit_snapshots__iter.top = this.readUint16("little_endian");
         traces__iter_exit_snapshots__iter.frames_begin = this.readUint32("little_endian");
         traces__iter_exit_snapshots__iter.frames_len = this.readUint8();
         traces__iter_exit_snapshots__iter.flags = this.readUint8();
+        traces__iter_exit_snapshots__iter.pops = this.readUint8();
         traces__iter.exit_snapshots.push(traces__iter_exit_snapshots__iter);
       }
       traces__iter.exit_snapshot_slots = [];
@@ -1807,6 +2055,35 @@ export class TraceFileDecoder extends SeekableBitStreamDecoder {
         let traces__iter_exit_snap_by_ord__iter: any;
         traces__iter_exit_snap_by_ord__iter = this.readUint32("little_endian");
         traces__iter.exit_snap_by_ord.push(traces__iter_exit_snap_by_ord__iter);
+      }
+      traces__iter.entry_pc = this.readUint32("little_endian");
+      traces__iter.entry_frames = [];
+      const traces__iter_entry_frames_length = this.readUint8();
+      for (let i = 0; i < traces__iter_entry_frames_length; i++) {
+        let traces__iter_entry_frames__iter: any;
+        traces__iter_entry_frames__iter = {};
+        traces__iter_entry_frames__iter.proto_id = this.readUint32("little_endian");
+        traces__iter_entry_frames__iter.base_off = this.readUint32("little_endian");
+        traces__iter_entry_frames__iter.caller_pc = this.readUint32("little_endian");
+        traces__iter_entry_frames__iter.closure = this.readUint16("little_endian");
+        traces__iter_entry_frames__iter.ret_dest = this.readUint16("little_endian");
+        traces__iter_entry_frames__iter.ret_count = this.readUint16("little_endian");
+        traces__iter_entry_frames__iter.protect = this.readUint8();
+        traces__iter_entry_frames__iter.cont = this.readUint8();
+        traces__iter_entry_frames__iter.phase = this.readUint8();
+        traces__iter.entry_frames.push(traces__iter_entry_frames__iter);
+      }
+      traces__iter.glue_pops = [];
+      const traces__iter_glue_pops_length = this.readUint8();
+      for (let i = 0; i < traces__iter_glue_pops_length; i++) {
+        let traces__iter_glue_pops__iter: any;
+        traces__iter_glue_pops__iter = {};
+        traces__iter_glue_pops__iter.parent_proto_id = this.readUint32("little_endian");
+        traces__iter_glue_pops__iter.parent_resume_pc = this.readUint32("little_endian");
+        traces__iter_glue_pops__iter.shift = this.readUint16("little_endian");
+        traces__iter_glue_pops__iter.ret_dest = this.readUint16("little_endian");
+        traces__iter_glue_pops__iter.ret_count = this.readUint16("little_endian");
+        traces__iter.glue_pops.push(traces__iter_glue_pops__iter);
       }
       value.traces.push(traces__iter);
     }
@@ -5304,6 +5581,21 @@ export interface KeyframeInput {
    * Length prefix type: uint8
    */
   host_entry: HostEntryInput[];
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  next_display_number: bigint;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  display_numbers: DisplayNumberInput[];
 }
 
 /**
@@ -5448,6 +5740,21 @@ export interface KeyframeOutput {
    * Length prefix type: uint8
    */
   host_entry: HostEntryOutput[];
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  next_display_number: bigint;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  display_numbers: DisplayNumberOutput[];
 }
 
 export type Keyframe = KeyframeOutput;
@@ -5548,6 +5855,16 @@ export class KeyframeEncoder extends BitStreamEncoder {
         this.writeUint8(byte);
       }
     }
+    this.writeUint64(value.next_display_number, "little_endian");
+    this.writeUint32(value.display_numbers.length, "little_endian");
+    for (let value_display_numbers__iter_index = 0; value_display_numbers__iter_index < value.display_numbers.length; value_display_numbers__iter_index++) {
+      const value_display_numbers__iter = value.display_numbers[value_display_numbers__iter_index];
+      const encoder_value_display_numbers__iter = new DisplayNumberEncoder();
+      const encoded_value_display_numbers__iter = encoder_value_display_numbers__iter.encode(value_display_numbers__iter);
+      for (const byte of encoded_value_display_numbers__iter) {
+        this.writeUint8(byte);
+      }
+    }
     return this.finish();
   }
 
@@ -5605,7 +5922,13 @@ export class KeyframeEncoder extends BitStreamEncoder {
       const host_entry_itemEncoder = new HostEntryEncoder();
       size += host_entry_itemEncoder.calculateSize(item);
     }
-    size += 1; // length prefix (uint8)
+    size += 9; // length prefix (uint8) + next_display_number
+    // display_numbers: array (kind: length_prefixed)
+    for (const item of value.display_numbers) {
+      const display_numbers_itemEncoder = new DisplayNumberEncoder();
+      size += display_numbers_itemEncoder.calculateSize(item);
+    }
+    size += 4; // length prefix (uint32)
     return size;
   }
 }
@@ -5985,6 +6308,90 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
       host_entry__iter.begin = this.readUint64("little_endian");
       value.host_entry.push(host_entry__iter);
     }
+    value.next_display_number = this.readUint64("little_endian");
+    value.display_numbers = [];
+    const display_numbers_length = this.readUint32("little_endian");
+    for (let i = 0; i < display_numbers_length; i++) {
+      let display_numbers__iter: any;
+      display_numbers__iter = {};
+      display_numbers__iter.object_id = this.readUint32("little_endian");
+      display_numbers__iter.number = this.readUint64("little_endian");
+      value.display_numbers.push(display_numbers__iter);
+    }
+    return value;
+  }
+}
+
+/**
+ * A non-string heap object's program-visible display number. Keyframes carry only assigned entries, ordered by number. The next display number is stored separately and starts at 1.
+ */
+export interface DisplayNumberInput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  object_id: number;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  number: bigint;
+}
+
+/**
+ * A non-string heap object's program-visible display number. Keyframes carry only assigned entries, ordered by number. The next display number is stored separately and starts at 1.
+ */
+export interface DisplayNumberOutput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  object_id: number;
+  /**
+   * 64-bit Unsigned Integer
+   * Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.
+   */
+  number: bigint;
+}
+
+export type DisplayNumber = DisplayNumberOutput;
+
+export class DisplayNumberEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: DisplayNumberInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint32(value.object_id, "little_endian");
+    this.writeUint64(value.number, "little_endian");
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a DisplayNumber value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: DisplayNumber): number {
+    return 12; // object_id + number
+  }
+}
+
+export class DisplayNumberDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): DisplayNumberOutput {
+    const value: any = {};
+
+    value.object_id = this.readUint32("little_endian");
+    value.number = this.readUint64("little_endian");
     return value;
   }
 }
@@ -7091,6 +7498,16 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
       keyframe_host_entry__iter.want = this.readUint64("little_endian");
       keyframe_host_entry__iter.begin = this.readUint64("little_endian");
       value.keyframe.host_entry.push(keyframe_host_entry__iter);
+    }
+    value.keyframe.next_display_number = this.readUint64("little_endian");
+    value.keyframe.display_numbers = [];
+    const keyframe_display_numbers_length = this.readUint32("little_endian");
+    for (let i = 0; i < keyframe_display_numbers_length; i++) {
+      let keyframe_display_numbers__iter: any;
+      keyframe_display_numbers__iter = {};
+      keyframe_display_numbers__iter.object_id = this.readUint32("little_endian");
+      keyframe_display_numbers__iter.number = this.readUint64("little_endian");
+      value.keyframe.display_numbers.push(keyframe_display_numbers__iter);
     }
     return value;
   }

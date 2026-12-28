@@ -68,8 +68,8 @@ const isInnerLoopRoot = TraceState.isInnerLoopRoot;
 ///   seeded fast pointer is unusable; tier-1a re-derives cells from `href`
 ///   operands and side-exits at the same `guard_table`/`guard_hash` — this
 ///   is exactly the dispatcher's old `native_eligible=false` downgrade.
-/// - SEED_CAPACITY_DECLINE → decline, same directive as the VM-side wall
-///   (`seedTraceInputs` returning null).
+/// - SEED_CAPACITY_DECLINE / SEED_MISMATCH_DECLINE → decline, matching
+///   `seedTraceInputs`'s explicit decline reason.
 /// - No ctx / no twin installed (hand-built test TraceStates) → decline,
 ///   fail closed — byte-identical to the pre-B-iii skip.
 ///
@@ -87,7 +87,17 @@ pub fn seedForTier1a(self: *TraceState, t: *const Trace, proto: *const Proto) bo
     std.debug.assert(ctx.proto == @as(*const anyopaque, @ptrCast(proto)));
     const rc = f(ctx, &t.code);
     self.dbg("chain-seed: trace={d} inputs={d} rc={d}", .{ t.id, t.code.inputs.len, rc });
-    return rc != NativeSeedCtx.SEED_CAPACITY_DECLINE;
+    switch (rc) {
+        NativeSeedCtx.SEED_OK, NativeSeedCtx.SEED_HASH_DECLINE => return true,
+        NativeSeedCtx.SEED_MISMATCH_DECLINE => {
+            self.seed_mismatch_declines +|= 1;
+            return false;
+        },
+        else => {
+            self.seed_capacity_declines +|= 1;
+            return false;
+        },
+    }
 }
 
 /// Doc 22 §B.4/§B.5: which secondary entry stub an arm/link site wants to
@@ -256,7 +266,7 @@ pub fn driveChain(
     // (`.ordinary_header => anchor.pc`) would hand the SENTINEL / tagged pc
     // out as a walk pc — explicit kind check, fail-closed, so a future
     // caller can't reintroduce that by accident.
-    if (trace_mod.anchorKind(failed.code.anchor.pc) != .loop) return null;
+    if (trace_mod.isOneShotAnchor(failed.code.anchor.pc)) return null;
     // The native loop-done materialization claims the final iteration is
     // already committed. That holds only at a guard whose linked flush the
     // page emits; tier-1a's twin is `flushNumericForLoopDone`'s refusal. Any
@@ -296,6 +306,12 @@ pub fn driveChain(
             break :blk wp;
         },
     };
+
+    // Doc 89 §6.19 E2: the candidates at a framed anchor are entered inside
+    // the inlined frames the exit left in, whose closures the run that
+    // brought us here staged.
+    const entry_closures: ?*const trace_exec.ExitClosures =
+        if (trace_mod.isFramedAnchor(walk_pc)) &self.exit_frames.closures else null;
 
     const loop_done_values: ?[]Value = switch (materialization) {
         .ir_numeric_for_done => |vals| vals,
@@ -413,7 +429,9 @@ pub fn driveChain(
             // ordinary source-branch guard, so a MULTI-entry ledger here starts
             // at `sct`'s own exit and describes the whole fused span.
             self.prepareNativeEntry(); // B-3a global sweep hook: driveChain seed
-            sresult = snt.runCapturingLedger(regs, &self.ledger_scratch, self.silentStaging());
+            var staging = self.silentStaging();
+            staging.entry_closures = entry_closures;
+            sresult = snt.runCapturingLedger(regs, &self.ledger_scratch, staging);
             self.stageExitFrames(&sresult);
             self.dbg("chain-candidate: failed={d} ei={d} walk_pc={d} mat={s} cand={d} exit={d} completed={d} ledger_len={d} final={d} reason={s}", .{
                 failed.id,
@@ -541,10 +559,15 @@ pub fn driveChain(
             // the carried decline coherently.
             if (sresult.final_trace_id == sct.id and
                 (sresult.exit_reason == .seed_hash_decline or
-                    sresult.exit_reason == .seed_capacity_decline))
+                    sresult.exit_reason == .seed_capacity_decline or
+                    sresult.exit_reason == .seed_mismatch_decline))
             {
                 if (sresult.exit_reason == .seed_capacity_decline) {
                     self.seed_capacity_declines +|= 1;
+                    continue;
+                }
+                if (sresult.exit_reason == .seed_mismatch_decline) {
+                    self.seed_mismatch_declines +|= 1;
                     continue;
                 }
                 self.seed_hash_declines +|= 1;
@@ -586,7 +609,7 @@ pub fn driveChain(
                 self.onSideExitReceipt(sct, 0, std.math.maxInt(u32), 0, .deferred, .entry_refusal);
                 continue;
             }
-            sresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room }, &sct.code, regs, sbuf);
+            sresult = irinterp.executeCtx(.{ .heap = self.exec_heap, .room = self.exec_room, .entry_closures = entry_closures }, &sct.code, regs, sbuf);
             self.stageExitFrames(&sresult);
         }
 
@@ -943,7 +966,7 @@ pub const BurstCursor = struct {
 
 pub const FrozenFast = struct { key: RegionKey, accum: *RegionAccum };
 
-pub const OrdinaryGuardEntry = struct { parent: *Trace, source_local: usize };
+pub const OrdinaryGuardEntry = struct { parent: *Trace };
 
 /// Doc 56 Phase 5: the armed exit whose adapter entered the successor.
 pub const ExitSideEntry = struct { parent: *Trace, exit: u32 };
@@ -992,7 +1015,6 @@ pub fn applyEdgeCursorTransition(
     child: *Trace,
     edge_exit: u32,
     edge_resume_pc: u32,
-    edge_local: usize,
     resume_pc: *u32,
 ) void {
     switch (kind) {
@@ -1010,7 +1032,6 @@ pub fn applyEdgeCursorTransition(
         .sibling_handoff => cursor.next_entry = .via_handoff,
         .ordinary_guard => cursor.next_entry = .{ .via_ordinary_guard = .{
             .parent = parent,
-            .source_local = edge_local,
         } },
         // Doc 56 Phase 5: `cont`/`link_pc` stay as they are — the child's
         // own `.link` sets them when it closes the iteration.
@@ -1189,9 +1210,16 @@ pub fn driveSilentBurst(
     }
     if (result.ledger_len > trace_exec.LEDGER_CAP)
         @panic("driveSilentBurst: suffix ledger exceeds cap");
-    const last_edge_local = last_set.summary[last_phase].last_local;
-    if (last_edge_local > std.math.maxInt(usize))
-        @panic("driveSilentBurst: last edge local exceeds usize");
+    const last_edge = last_set.edges[last_phase];
+    // Doc 87: under same-frame `driveBurstCore` (`glue_ok == 0`), an armed
+    // silent jump into a glue trace declines immediately at the glue prologue
+    // with a single-row `.prologue_fail` suffix. Mirror the non-silent
+    // `.exit_side` / `.loop_done_linked` lookahead by excluding that declined
+    // terminal jump from `followed`.
+    const glue_terminal_declined = result.ledger_len == 1 and
+        last_edge.child.code.isGlue() and
+        self.ledger_scratch[0].id == last_edge.child.id and
+        self.ledger_scratch[0].kind == .prologue_fail;
     self.silent_provenance.clearRetainingCapacity();
 
     // The ordinal space is call-global and monotonic across every live cycle, so
@@ -1270,7 +1298,7 @@ pub fn driveSilentBurst(
             // its successor. Its materialization/work still happened, but replay
             // would not charge a fused/follow counter for that terminal row.
             const is_terminal = c == last_set and phase == last_phase;
-            const followed = fires - @intFromBool(result.ledger_len == 0 and is_terminal);
+            const followed = fires - @intFromBool(is_terminal and (result.ledger_len == 0 or glue_terminal_declined));
             region_work +|= cell.region_work;
             if (cell.selection_work > std.math.maxInt(usize))
                 @panic("driveSilentBurst: selection summary exceeds usize");
@@ -1351,7 +1379,7 @@ pub fn driveSilentBurst(
         // mixed firing double-counts or misattributes no matter which set is
         // the entry.
         if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| {
-            if (rd.fallback_owner) rd.transitions_credit +|= set_firings;
+            rd.transitions_credit +|= set_firings;
         }
         // Doc 52 P1: a resident fired set is activation-blind — no active-key
         // proof, no accumulator, no window credit. Its payoff is the
@@ -1448,7 +1476,6 @@ pub fn driveSilentBurst(
     // expansion loop above (doc 52 P1) — the entry-set-attributed global
     // credit that used to live here misattributed under mixed firing.
 
-    const last_edge = last_set.edges[last_phase];
     if (last_edge.arm_kind == .exit_side) self.silent_exit_side_ends +|= 1;
     if (result.silent_cum > std.math.maxInt(usize))
         @panic("driveSilentBurst: silent cumulative count exceeds usize");
@@ -1477,7 +1504,6 @@ pub fn driveSilentBurst(
             last_edge.child,
             last_edge.exit,
             last_edge.resume_pc,
-            @intCast(last_edge_local),
             resume_pc,
         );
         return self.replayLedgerSuffix(
@@ -1545,13 +1571,20 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
         @panic("drainGlueSilentPrefix: malformed silent result");
     if (result.silent_last_cell == 0)
         @panic("drainGlueSilentPrefix: missing silent terminal cell");
+    const phys = &self.registry.native_physical;
+    // Mirror `driveSilentBurst`: `last_set` and `touched.sets` point into
+    // promotion storage across `noteBarrenConsumed`, which may demote the
+    // region's set; defer demotions until `consumeGlueBurst`'s post-drain
+    // settlement barrier (`settleNativeCallProvenance` / `applyPendingDisarms`).
+    phys.enterReplayWalk();
+    defer phys.exitReplayWalk();
+
     const last_owner = self.silentCellOwner(result.silent_last_cell) orelse
         @panic("drainGlueSilentPrefix: silent terminal cell has no live promotion");
     const last_set = last_owner.set;
     const last_phase = last_owner.phase;
     const last_edge = last_set.edges[last_phase];
     if (last_edge.arm_kind == .exit_side) self.silent_exit_side_ends +|= 1;
-    const phys = &self.registry.native_physical;
     const touched = phys.collectTouched(result.silent_touched);
     for (touched.sets) |si| {
         const c = &phys.promotedSets()[si];
@@ -1642,7 +1675,7 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
             }
         }
         if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| {
-            if (rd.fallback_owner) rd.transitions_credit +|= set_firings;
+            rd.transitions_credit +|= set_firings;
         }
         if (c.isResident()) {
             phys.noteResidentFired(set_idx);
@@ -1930,17 +1963,13 @@ pub fn consumeCommittedRow(
     const worked = local == 0 and trace_exit_attach.committedExitWorked(&owner.code, e.exit);
     const p: u32 = @intCast(owner.code.exit_snapshots[snap - 1].resume_pc);
     self.dbg("committed-exit (fused): trace={d} exit={d} snap={d} resume_pc={d} local={d} worked={} forward={}", .{ owner.id, e.exit, snap, p, local, worked, forward });
-    self.committed_exits +|= 1;
-    self.committed_exits_fused +|= 1;
-    if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(e.exit));
+    self.countCommittedRestore(owner, e.exit, snap, true);
     self.accountCommittedLedgerRow(owner, local, e.exit, worked, forward, region_consumed);
     // Doc 89 §6.15 item 4: a committed row never took an adapter (that
     // firing writes an `.exit_side` row), so it is never an attempt. Item
     // 8: a numeric `for`'s loop-done heats like any other exit, so it can
-    // become wanted and bind its post-loop continuation. An exit inside an
-    // inlined frame does not heat (§6.18 D6, `consumeCommittedExit`).
-    if (owner.code.exit_snapshots[snap - 1].frames_len == 0)
-        self.noteTakenExit(owner, e.exit, local, .legacy);
+    // become wanted and bind its post-loop continuation.
+    if (heatsWhenCommitted(owner, e.exit)) self.noteTakenExit(owner, e.exit, local, .legacy);
     return p;
 }
 
@@ -2002,6 +2031,23 @@ pub fn consumeCommittedExit(
     snapshot_id: u32,
     completed: usize,
 ) u32 {
+    self.countCommittedRestore(owner, exit_instr, snapshot_id, false);
+    const rec = &owner.code.exit_snapshots[snapshot_id - 1];
+    // The progress bit decides only a lap-less receipt; asked only then.
+    const worked = completed == 0 and trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
+    // §6.15 item 5: the charge rule, read before `noteTakenExit` can make
+    // the exit wanted (review round 10).
+    const forward = TraceState.committedRoutes(owner, exit_instr);
+    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
+    if (heatsWhenCommitted(owner, exit_instr)) self.noteTakenExit(owner, exit_instr, completed, .legacy);
+    self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
+    if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
+    return @intCast(rec.resume_pc);
+}
+
+/// One restore receipt, independent of loop versus glue tiering policy.
+/// The native ledger contract is checked by its driver before dispatch.
+pub inline fn countCommittedRestore(self: *TraceState, owner: *const Trace, exit_instr: u32, snapshot_id: u32, comptime fused: bool) void {
     std.debug.assert(owner.code.deopt_mode == .committed);
     std.debug.assert(exit_instr < owner.code.instrs.len);
     // Safe-only: every committed exit passes here, and ReleaseFast still
@@ -2012,40 +2058,32 @@ pub fn consumeCommittedExit(
         std.debug.assert(snapshot_id >= 1 and snapshot_id <= owner.code.exit_snapshots.len);
         // Doc 89 §6.18: `P` is a pc of the innermost inlined frame's proto.
         const r = &owner.code.exit_snapshots[snapshot_id - 1];
-        const leaf: ?*const Proto = if (r.frames_len == 0)
-            owner.code.anchor.proto
-        else
-            owner.code.exit_frames[r.frames_begin + r.frames_len - 1].proto;
-        if (leaf) |lp| std.debug.assert(r.resume_pc < lp.code.len);
+        std.debug.assert(r.resume_pc < r.leaf(&owner.code).proto.code.len);
         std.debug.assert(trace_exit_attach.exitRestoresRecord(&owner.code, exit_instr));
     }
-    const rec = &owner.code.exit_snapshots[snapshot_id - 1];
-    // The progress bit decides only a lap-less receipt; asked only then.
-    const worked = completed == 0 and trace_exit_attach.committedExitWorked(&owner.code, exit_instr);
-    // §6.15 item 5: the charge rule, read before `noteTakenExit` can make
-    // the exit wanted (review round 10).
-    const forward = TraceState.committedRoutes(owner, exit_instr);
-    self.dbg("committed-exit: trace={d} exit={d} snap={d} resume_pc={d} completed={d} worked={} forward={}", .{ owner.id, exit_instr, snapshot_id, rec.resume_pc, completed, worked, forward });
     self.committed_exits +|= 1;
+    if (fused) self.committed_exits_fused +|= 1;
     if (std.debug.runtime_safety) self.committed_budget_exits +|= @intFromBool(owner.code.isBudgetExit(exit_instr));
-    // §6.18 D6: an exit inside an inlined frame raises no want. A child at
-    // `P` would be anchored in the callee, and no binding or arm can enter
-    // one from the caller's window yet, so heating it would only record
-    // continuations nothing can reach.
-    if (rec.frames_len == 0) self.noteTakenExit(owner, exit_instr, completed, .legacy);
-    self.onCommittedExitReceipt(owner, completed, exit_instr, worked, forward);
-    if (std.debug.runtime_safety) self.notePeeledFirstSteadyExit(owner, exit_instr, completed);
-    return @intCast(rec.resume_pc);
 }
 
-/// Doc 89 §6.18 D3: keep the frame closures of a run that ended in a
-/// committed exit for `Vm.pushExitFrames`. Called right after the run, by
-/// everything that hands its exit on as a `CommittedTerminal` or a ledger
-/// row, neither of which carries the result. Any other exit costs one
-/// compare; entries past the record's `frames_len` are copied undefined and
-/// never read. Allocation-free.
+/// Whether committed exit `exit_instr` of `owner` counts towards hotness.
+/// One inside inlined frames does only when it is attachable (doc 89 §6.19
+/// E5): the legacy routes past the exit side record at the anchor, in the
+/// root's frame, where such an exit never stands.
+inline fn heatsWhenCommitted(owner: *const Trace, exit_instr: u32) bool {
+    return !owner.code.exit_snapshots[owner.code.instrs[exit_instr].snap - 1].hasMotion() or
+        owner.code.exitIsFramed(exit_instr);
+}
+
+/// Doc 89 §6.18 D3, §6.19 E2: keep the frame closures of a run for the push
+/// of its frames, or for a side trace that starts inside them. Called right
+/// after the run, by everything that hands its exit on as a
+/// `CommittedTerminal`, a resume pc or a ledger row, none of which carries
+/// the result. Whatever the exit reason: a run can end at the entry of a
+/// framed trace. A run without any costs one compare; entries past the
+/// frame count are copied undefined and never read. Allocation-free.
 pub inline fn stageExitFrames(self: *TraceState, r: *const trace_exec.ExecResult) void {
-    if (r.exit_reason == .committed) self.stageExitClosures(r.snapshot_id, &r.exit_closures);
+    if (r.closures_set) self.stageExitClosures(r.snapshot_id, &r.exit_closures);
 }
 
 /// `stageExitFrames` for a consumer that holds the raw native result (the
@@ -2262,6 +2300,7 @@ pub fn replayLedgerFrom(
         const entered_via_exit_side = exit_side_entry != null;
         const owner = self.traceById(e.id) orelse
             @panic("replayLedger: entry owner id did not resolve");
+        if (std.debug.runtime_safety and owner.code.isGlue()) std.debug.assert(e.kind == .prologue_fail);
         self.dbgNoteReplayRow(owner, e.exit);
         self.dbg("  row k={d} id={d} kind={s} exit={d} cum={d} outcome={s}", .{
             k, e.id, @tagName(e.kind), e.exit, e.cum, @tagName(e.outcome),
@@ -2309,8 +2348,8 @@ pub fn replayLedgerFrom(
 
         // A suppressed M1 source row and its ramp successor form one replay
         // production. Terminal ramp failures have no independent region row;
-        // a ramp sibling handoff does, but reporting deliberately carries the
-        // source row's local delta into it by not advancing `prev_cum`.
+        // a ramp sibling handoff does, with `local == 0` because the source
+        // row already billed its own committed iterations.
         if (ordinary_guard_entry) |m1| switch (e.kind) {
             .deopt => {
                 if (!ends_link or e.reason != .normal or e.outcome != .normal or row_local != 0)
@@ -2345,18 +2384,22 @@ pub fn replayLedgerFrom(
             // anchor exactly like the prologue-fail replay; a re-selection
             // of the decliner takes the dispatcher's direct-entry decline
             // handlers (H1 downgrade / next-candidate).
-            .seed_hash_decline, .seed_capacity_decline => {
+            .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => {
                 const reason_matches = (e.kind == .seed_hash_decline and
                     e.reason == .seed_hash_decline) or
                     (e.kind == .seed_capacity_decline and
-                        e.reason == .seed_capacity_decline);
+                        e.reason == .seed_capacity_decline) or
+                    (e.kind == .seed_mismatch_decline and
+                        e.reason == .seed_mismatch_decline);
                 if (!(is_last and ends_link and reason_matches and
                     e.exit == std.math.maxInt(u32) and e.outcome == .normal and row_local == 0))
                     @panic("replayLedger: silent M1 ramp seed-decline violates terminal contract");
-                if (e.kind == .seed_hash_decline)
-                    self.seed_hash_declines +|= 1
-                else
-                    self.seed_capacity_declines +|= 1;
+                switch (e.kind) {
+                    .seed_hash_decline => self.seed_hash_declines +|= 1,
+                    .seed_capacity_decline => self.seed_capacity_declines +|= 1,
+                    .seed_mismatch_decline => self.seed_mismatch_declines +|= 1,
+                    else => unreachable,
+                }
                 resume_pc.* = m1.parent.code.anchor.pc;
                 return .{ .return_result = .{
                     .completed = linked_completed.*,
@@ -2369,12 +2412,20 @@ pub fn replayLedgerFrom(
             // the generic `.exit_side` arm below applies unchanged.
             .exit_side => if (row_local != 0)
                 @panic("replayLedger: silent M1 ramp exit_side committed iterations"),
+            // Doc 89 Phase 8: the ramp exited at one of its own body guards
+            // via `.committed`, committing zero loop laps of its own; the
+            // generic `.committed` arm below consumes and returns it.
+            .committed => if (row_local != 0)
+                @panic("replayLedger: silent M1 ramp committed iterations"),
+            // Sub-case (g): the ramp exited through an armed `.region_bridge`
+            // to its cross-anchor successor without committing loop laps of
+            // its own; the generic `.region_bridge` arm below validates and
+            // follows it.
+            .region_bridge => if (row_local != 0)
+                @panic("replayLedger: silent M1 ramp region_bridge committed iterations"),
             else => @panic("replayLedger: silent M1 successor has an invalid row kind"),
         };
-        const local = if (ordinary_guard_entry != null and sibling_succ != null)
-            ordinary_guard_entry.?.source_local
-        else
-            row_local;
+        const local = row_local;
         // Doc 89 §6.15 item 5: a committed row's charge rule, read once
         // before its arm below consumes it (review round 10).
         const committed_forward = e.kind == .committed and TraceState.committedRoutes(owner, e.exit);
@@ -2383,7 +2434,7 @@ pub fn replayLedgerFrom(
             .deopt => local,
             .link_terminal, .prologue_fail, .region_bridge => 0,
             // Doc 22 §B.2: declines happen before the body runs — zero work.
-            .seed_hash_decline, .seed_capacity_decline => 0,
+            .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => 0,
             // Doc 44 P0: head traces exit via shared_exit with a null slot
             // address — they are never armed, never fused, never chain members,
             // so a `.head_terminal` row can never reach the silent replay.
@@ -2526,7 +2577,9 @@ pub fn replayLedgerFrom(
                     .wanted, .attached => {},
                     .none, .gave_up => @panic("replayLedger: exit_side row on an exit that takes no adapter"),
                 }
-                const p = owner.code.exitResumePc(e.exit) orelse
+                // The pc its children are anchored at: a framed anchor's for
+                // an exit inside inlined frames (§6.19 E7).
+                const p = owner.code.exitServePc(e.exit) orelse
                     @panic("replayLedger: exit_side row has no resume pc");
                 self.exit_side_hops +|= 1;
                 self.exit_side_native_hops +|= 1;
@@ -2568,7 +2621,7 @@ pub fn replayLedgerFrom(
                     @panic("replayLedger: exit_side successor does not serve the exit");
                 self.exit_side_fused +|= 1;
                 if (std.debug.runtime_safety) self.witness.fusions.note(owner.id, e.exit, 1);
-                applyEdgeCursorTransition(cursor, .exit_side, owner, succ, e.exit, target.entry_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .exit_side, owner, succ, e.exit, target.entry_pc, resume_pc);
             },
             .region_bridge => {
                 // A bridge commits its distinct cross-anchor snapshot before
@@ -2626,7 +2679,7 @@ pub fn replayLedgerFrom(
                 self.accountTraceRun(owner, @max(local, 1));
                 accountCandidateCharge(owner, .entered);
                 self.native_region_bridge_fused +|= 1;
-                applyEdgeCursorTransition(cursor, .region_bridge, owner, succ, e.exit, edge.succ_anchor_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .region_bridge, owner, succ, e.exit, edge.succ_anchor_pc, resume_pc);
             },
             .link_terminal => {
                 // A continuation reached its single-contract `.link` terminal.
@@ -2706,7 +2759,7 @@ pub fn replayLedgerFrom(
                 if (std.debug.runtime_safety) self.witness.fusions.note(owner.id, e.exit, 1);
                 // Advance the link cursor; the `.link` marker itself takes no
                 // `onSideExit` (only the bodies that commit iterations do).
-                applyEdgeCursorTransition(cursor, .link_terminal, owner, succ, e.exit, owner_inner_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .link_terminal, owner, succ, e.exit, owner_inner_pc, resume_pc);
             },
             .loop_done_linked => {
                 // An inner root reached its numeric-`for` loop-done in LINKED
@@ -2823,7 +2876,7 @@ pub fn replayLedgerFrom(
                 // 2c-E: the armed `I.loopdone → C.ordinary_entry` edge actually
                 // fired in native code — the consumer-side proof of the arm.
                 self.native_loopdone_link_fused +|= 1;
-                applyEdgeCursorTransition(cursor, .loop_done_linked, owner, succ, e.exit, post_pc, local, resume_pc);
+                applyEdgeCursorTransition(cursor, .loop_done_linked, owner, succ, e.exit, post_pc, resume_pc);
             },
             .deopt => {
                 // The shared `deopt_exit` flush: an ordinary per-guard side exit.
@@ -2887,7 +2940,7 @@ pub fn replayLedgerFrom(
                         // successor row anchor-entered, so a terminal deopt or
                         // prologue-fail on it resumes THERE — never at a `link_pc`
                         // left behind by earlier linked rows in the same burst.
-                        applyEdgeCursorTransition(cursor, .sibling_handoff, owner, sibling_succ.?, e.exit, owner.code.anchor.pc, local, resume_pc);
+                        applyEdgeCursorTransition(cursor, .sibling_handoff, owner, sibling_succ.?, e.exit, owner.code.anchor.pc, resume_pc);
                         continue;
                     }
                     if (e.outcome != .normal)
@@ -2935,8 +2988,10 @@ pub fn replayLedgerFrom(
                         // treating it as this M1's terminal.
                         if (k + 2 < entries.len) {
                             if (self.traceById(entries[k + 2].id)) |nxt| {
-                                if (self.hasArmedSiblingHandoff(succ, entries[k + 1].exit, nxt))
+                                if (self.hasArmedSiblingHandoff(succ, entries[k + 1].exit, nxt)) {
+                                    cursor.prev_cum = e.cum;
                                     continue;
+                                }
                             }
                         }
                         if (k + 2 != entries.len)
@@ -2984,7 +3039,8 @@ pub fn replayLedgerFrom(
                     // selection at the source's anchor; re-selecting the
                     // decliner takes the dispatcher's direct decline path.
                     if (entries[k + 1].kind == .seed_hash_decline or
-                        entries[k + 1].kind == .seed_capacity_decline)
+                        entries[k + 1].kind == .seed_capacity_decline or
+                        entries[k + 1].kind == .seed_mismatch_decline)
                     {
                         if (k + 2 != entries.len)
                             @panic("replayLedger: fused M1 sub-case (d) ramp seed-decline is not the last entry");
@@ -2992,7 +3048,9 @@ pub fn replayLedgerFrom(
                         const reason_matches = (se.kind == .seed_hash_decline and
                             se.reason == .seed_hash_decline) or
                             (se.kind == .seed_capacity_decline and
-                                se.reason == .seed_capacity_decline);
+                                se.reason == .seed_capacity_decline) or
+                            (se.kind == .seed_mismatch_decline and
+                                se.reason == .seed_mismatch_decline);
                         if (!(reason_matches and se.exit == std.math.maxInt(u32) and
                             se.outcome == .normal))
                             @panic("replayLedger: fused M1 sub-case (d) entry violates the seed-decline contract");
@@ -3017,6 +3075,23 @@ pub fn replayLedgerFrom(
                         cursor.prev_cum = e.cum;
                         continue;
                     }
+                    // Sub-case (f) (doc 89 Phase 8): the ramp exited at one of its
+                    // own body guards via `.committed` after advancing past the
+                    // shared anchor and left coherent at that guard's record. Zero
+                    // ramp laps ran (`cum` checked above), so advance `prev_cum`
+                    // here and let the generic `.committed` arm consume and return it.
+                    if (entries[k + 1].kind == .committed) {
+                        cursor.prev_cum = e.cum;
+                        continue;
+                    }
+                    // Sub-case (g): the ramp exited through an armed `.region_bridge`
+                    // to its cross-anchor successor. Zero ramp laps ran (`cum`
+                    // checked above), so advance `prev_cum` here and let the generic
+                    // `.region_bridge` arm validate and follow the bridge.
+                    if (entries[k + 1].kind == .region_bridge) {
+                        cursor.prev_cum = e.cum;
+                        continue;
+                    }
                     // Sub-case (a): the ramp reached its `.link` terminal. This is a
                     // coherent-anchor (prime-side) burst entry — charge the firing
                     // signal HERE, tied to confirmed M1 source-guard provenance (the
@@ -3027,7 +3102,7 @@ pub fn replayLedgerFrom(
                     // PC, and returns `run_inner_from(ramp)`. Any other successor kind
                     // is an unmodeled grammar → hard-stop.
                     if (entries[k + 1].kind != .link_terminal)
-                        @panic("replayLedger: fused M1 successor is not .link_terminal (a), .deopt (b), .prologue_fail (c), seed-decline (d), or .exit_side (e)");
+                        @panic("replayLedger: fused M1 successor is not .link_terminal (a), .deopt (b), .prologue_fail (c), seed-decline (d), .exit_side (e), .committed (f), or .region_bridge (g)");
                     self.prime_side_chain_follows +|= 1;
                     cursor.prev_cum = e.cum;
                     continue;
@@ -3099,7 +3174,8 @@ pub fn replayLedgerFrom(
                     // does not fit. A loop-root child is dispatchable and
                     // keeps its strike (exempting it too took `str_gmatch`
                     // +10.5% instructions).
-                    if ((entered_via_exit_side or entered_via_handoff) and !entered_via_bridge and ends_link) {
+                    const productive_cap_yield = e.outcome == .yielded and local == 0 and (e.cum > 0 or linked_completed.* > 0);
+                    if (productive_cap_yield or ((entered_via_exit_side or entered_via_handoff) and !entered_via_bridge and ends_link)) {
                         self.accountTraceRun(owner, local);
                     } else {
                         self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
@@ -3107,6 +3183,7 @@ pub fn replayLedgerFrom(
                     return .{ .return_result = .{
                         .completed = linked_completed.* + local,
                         .resume_pc = resume_pc.*,
+                        .end_exit = if (e.outcome == .normal) ChainResult.refusalOf(owner) else .none,
                     } };
                 }
                 if (ends_link) {
@@ -3131,7 +3208,11 @@ pub fn replayLedgerFrom(
                 // whole inner loop).
                 if (isLoopDoneGuardIndex(owner, e.exit))
                     @panic("replayLedger: ordinary-mode inner loop-done in a linked fusion is unmodeled");
-                self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
+                if (e.outcome == .yielded and local == 0 and (e.cum > 0 or linked_completed.* > 0)) {
+                    self.accountTraceRun(owner, 0);
+                } else {
+                    self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
+                }
                 return .{ .return_result = .{
                     .completed = if (linked_completed.* > 0) linked_completed.* else local,
                     .resume_pc = cursor.link_pc,
@@ -3175,6 +3256,18 @@ pub fn replayLedgerFrom(
                     @panic("replayLedger: prologue_fail entry violates its static contract");
                 if (!is_last)
                     @panic("replayLedger: prologue_fail is terminal but not last");
+                // Doc 87: inside same-frame `driveBurstCore`, `glue_ok == 0`
+                // forces any armed glue target (`.exit_side` or legacy
+                // `.loop_done_linked`) to decline pre-commit with
+                // `.prologue_fail`. When the jump into the glue was the last
+                // edge of a silent prefix, the non-silent lookahead in
+                // `.exit_side` / `.loop_done_linked` never ran; mirror it here
+                // without charging a refusal strike or disarming the exit.
+                if (owner.code.isGlue()) {
+                    if (resume_pc.* != owner.code.anchor.pc)
+                        @panic("replayLedger: glue prologue-fail resume mismatches its anchor");
+                    return .{ .break_burst = .entered };
+                }
                 // A-vii-d.1: bridged successor prologue-fail — checked
                 // BEFORE the `ends_link` split (codex post-landing
                 // blocker; same reasoning as the bridged `.deopt` arm: a
@@ -3203,6 +3296,7 @@ pub fn replayLedgerFrom(
                     return .{ .return_result = .{
                         .completed = linked_completed.*,
                         .resume_pc = resume_pc.*,
+                        .end_exit = ChainResult.refusalOf(owner),
                     } };
                 }
                 if (ends_link) {
@@ -3235,20 +3329,24 @@ pub fn replayLedgerFrom(
             // and if selection re-picks the decliner the dispatcher's
             // direct-entry handlers apply the H1 downgrade (hash) or
             // next-candidate (capacity) there.
-            .seed_hash_decline, .seed_capacity_decline => {
+            .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline => {
                 const reason_matches = (e.kind == .seed_hash_decline and
                     e.reason == .seed_hash_decline) or
                     (e.kind == .seed_capacity_decline and
-                        e.reason == .seed_capacity_decline);
+                        e.reason == .seed_capacity_decline) or
+                    (e.kind == .seed_mismatch_decline and
+                        e.reason == .seed_mismatch_decline);
                 if (!(reason_matches and e.exit == std.math.maxInt(u32) and
                     e.outcome == .normal and local == 0))
                     @panic("replayLedger: seed-decline entry violates its static contract");
                 if (!is_last)
                     @panic("replayLedger: seed-decline is terminal but not last");
-                if (e.kind == .seed_hash_decline)
-                    self.seed_hash_declines +|= 1
-                else
-                    self.seed_capacity_declines +|= 1;
+                switch (e.kind) {
+                    .seed_hash_decline => self.seed_hash_declines +|= 1,
+                    .seed_capacity_decline => self.seed_capacity_declines +|= 1,
+                    .seed_mismatch_decline => self.seed_mismatch_declines +|= 1,
+                    else => unreachable,
+                }
                 // Bridged/handoff successor decline: the bridge/handoff row
                 // published the successor's validated anchor into
                 // `resume_pc` and regs are still coherent there (the
@@ -3668,7 +3766,8 @@ pub fn driveBurstCore(
             // (Tier-1a never takes this: its seeding happens at the hop-top
             // `seedForTier1a`, and its hash guards side-exit in-body.)
             if (iresult.exit_reason == .seed_hash_decline or
-                iresult.exit_reason == .seed_capacity_decline)
+                iresult.exit_reason == .seed_capacity_decline or
+                iresult.exit_reason == .seed_mismatch_decline)
             {
                 return .{ .completed = linked_completed, .resume_pc = inner_pc };
             }
@@ -3869,6 +3968,10 @@ pub fn driveBurstCore(
         // in 2.3c-2b: ≤2-entry ledgers whose terminal == the scalar result); it
         // generalizes to the closed `C→I→C→…` cycle 2.3c-2c arms. Panics on an
         // unresolvable/mis-shaped fused id — the SAME hard invariant as before.
+        // A driver re-entered here sits at an inner loop's post-loop pc in
+        // the root's frame. A framed trace, entered inside inlined frames,
+        // is only ever the burst's seed (doc 89 §6.19 E2).
+        std.debug.assert(!trace_mod.isFramedAnchor(current_link.code.anchor.pc));
         if (tier == .native_only) {
             // The page is the current driver's, resolved here and nowhere
             // upstream: a `.run_inner_from` handover replaces the driver
@@ -4083,7 +4186,7 @@ pub fn driveBurstCore(
 fn committedRecordResumesPast(t: *const Trace, r: trace_exec.ExecResult) bool {
     std.debug.assert(r.exit_reason == .committed);
     const rec = &t.code.exit_snapshots[r.snapshot_id - 1];
-    if (rec.frames_len != 0) return false;
+    if (rec.hasMotion()) return false;
     const exit_pc = guardExitPc(t.code.instrs[r.exit_instr]) orelse return false;
     return rec.resume_pc == exit_pc;
 }

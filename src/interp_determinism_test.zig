@@ -118,20 +118,55 @@ fn snapshotRun(gpa: std.mem.Allocator, source: [:0]const u8) ![]u8 {
     return keyframeser.encodeSnapshot(gpa, &vm);
 }
 
-test "determinism: print of a heap object renders a stable id, not its address" {
-    // The address-leak canary. A real pointer on a 64-bit target is enormous
-    // (≥ ~0x550000000000); the heap-assigned identity is tiny and monotonic. We
-    // assert the rendered hex is small, which distinguishes an id from an address
-    // without coupling the test to the VM's exact init allocation order.
-    var buf: [64]u8 = undefined;
-    var sink = io.Writer.fixed(&buf);
-    try runCaptured(testing.allocator, "print({})", &sink, false, .off);
-    const out = sink.buffered();
-    try testing.expect(std.mem.startsWith(u8, out, "table: 0x"));
-    var hex = out["table: 0x".len..];
-    if (hex.len > 0 and hex[hex.len - 1] == '\n') hex = hex[0 .. hex.len - 1];
-    const id = try std.fmt.parseInt(u64, hex, 16);
-    try testing.expect(id < 0x1000); // an id, never an ASLR address
+test "display numbers follow conversions through aliases, protected calls, and coroutines" {
+    const source =
+        \\local t = {}
+        \\local alias = t
+        \\local function f() end
+        \\print(string.format("%p %p", "text", nil))
+        \\print(string.format("%s", t), f)
+        \\print(string.format("%p", alias), `{f}`)
+        \\tostring({})
+        \\local raised = {}
+        \\local ok, caught = pcall(function() print({}) error(raised) end)
+        \\print(ok, caught == raised, {})
+        \\print(caught)
+        \\local co = coroutine.create(function() print({}) end)
+        \\print(co)
+        \\assert(coroutine.resume(co))
+    ;
+    const expected = "(null) (null)\ntable: 0x1\tfunction: 0x2\n0x1\tfunction: 0x2\n" ++
+        "table: 0x4\nfalse\ttrue\ttable: 0x5\ntable: 0x6\nthread: 0x7\ntable: 0x8\n";
+    try util.expectProgram(source, expected);
+    try util.expectProgram("for i = 1, 5000 do local junk = {tostring(i)} end\n" ++ source, expected);
+}
+
+test "display numbers commit once when hot numeric conversions deopt to objects" {
+    const Witness = struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            try testing.expectEqual(@as(u64, 4), vm.heap.next_display_number);
+            if (vm.heap.gc_stress) return;
+            if (vm.trace.config.execute) try testing.expect(vm.trace.entries > 0);
+            if (mode == .record_execute_native and @import("nativegen.zig").is_x64_linux)
+                try testing.expect(vm.trace.native_entries > 0);
+        }
+    };
+    for ([_]bool{ false, true }) |committed| {
+        try util.expectProgramTuned(
+            \\local a, b = {}, {}
+            \\local format = string.format
+            \\local n = 0
+            \\for i = 1, 300 do
+            \\  local x, y = i, i
+            \\  if i == 200 then x, y = a, b end
+            \\  n = n + #tostring(x) + #format("%s", y)
+            \\end
+            \\print(n, {}, b, a)
+        , "1598\ttable: 0x3\ttable: 0x2\ttable: 0x1\n", .{
+            .inspect = Witness.inspect,
+            .committed_exits = committed,
+        });
+    }
 }
 
 test "determinism: two independent runs agree on output, traces, and snapshots" {

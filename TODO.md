@@ -8,6 +8,99 @@ Review historical SmallArray, Pi and grid-proof timing distributions against
 [the full-range rule](aot/blind/README.md). Preserve old evidence and separate
 any new protocol. No new provider authorization for those workloads.
 
+## Wide hexadecimal float rounding in `tonumber` (2026-12-25)
+
+`tonumber('0x10000000000000801p0') - 2.0^64` returns 0 instead of 4096.
+The literal is one unit above the halfway point; `src/numeral.zig:parseFloat`
+delegates to Zig's float parser. Check lexer parity and carry discarded bits
+through rounding. `json.decode('0x10000000000000801')` handles this correctly.
+
+## `canPromotePrecise` allows only loop anchors (noted 2026-12-24)
+
+In `src/trace_recorder.zig:9240–9243`, `recPreciseTset`'s `canPromotePrecise()`
+returns true only when `trace_code.anchorKind(self.anchor.pc) == .loop`. So a
+standalone dynamic table store (e.g. `st["k" .. x] = x`) in a one-shot head
+aborts with `.bad_type` instead of promoting the recording to precise mode,
+whereas `new_table` (`src/trace_recorder.zig:2342`) promotes one-shot heads
+directly. Found while writing the doc 89 §7.4 `10a` `tset` test.
+
+## A host function's `destroy` may call `mh_vm_free` (noted 2026-12-24)
+
+Read in the code, not tried. A `destroy` callback runs from the collector's
+sweep, or from `destroyVm` itself. When no guest code is running at that
+moment (a collection the host asked for, or `mh_vm_free`), `vmIdle` is true,
+so an `mh_vm_free` made there is not refused and frees the VM under the
+sweep, or a second time. Not new. Wanted: a "collecting or freeing" mark on
+the box that `mh_vm_free` (and the other entries) refuse, a test for both
+moments, and a sentence in `include/mahina.h` that `destroy` must not use the
+VM, which it does not say today.
+
+## A glue that keeps a dead load never compiles natively (noted 2026-12-24)
+
+`trace_finalize` runs `tropt` only on traces without a link target, so a
+glue keeps every `slot_load` its recording made, used or not. One that no
+guard types is `.unknown` to `proveKinds`, which refuses the page. Seen
+with an argument the callee never reads: between two joined loops,
+`h(obj)` with `local function h()` and `obj` a captured table used nowhere
+else records one glue that runs on tier 1a (389 hits, 0 arms, 1 native
+bail; `[jit] proveKinds fail-at: ... op=slot_load ty=unknown`), and with
+`committed_exits` off the native leg never runs it. The same program with
+`h()`, or an `h` that reads its argument, compiles and arms. The output is
+right either way. Wanted: drop dead loads (at least) from glue and other
+linked traces, which skip all of `tropt` today, rather than teach
+`proveKinds` to accept them. Found making doc 87's glue-push tests assert
+that the glue ran.
+
+## Avoid repeated motion checks on a committed exit (noted 2026-12-23)
+
+Doc 89 §12 Round 32: F3 adds 14 instructions a trip on `euler14-bit`'s
+299,966 committed exits, none with motion. Measure passing one decision
+(no motion, top only, frames with or without top) from receipt to resume
+instead of rereading the record in `heatsWhenCommitted` and the VM. Keep
+physical closure staging distinct from publishing a pending top, and check
+both the loop lane and the ordinary entry path.
+
+## Pass a trace run's result by pointer (noted 2026-12-23)
+
+`enterSelectedTrace` (interp.zig) gets an `ExecResult` by value from
+`decodeResult` and hands it by value to `consumeNativeEntryHead`,
+`consumeEntryResult` and the lane consumers, so every field added to it is
+paid on every trace entry: F4a's cost spectral-norm 19 instructions on each
+of 59,679 entries (+0.83%, doc 89 §12 Round 31). perf also shows stalls
+there on wide loads of stack structs written just before. Keep one result
+on the VM or the caller's frame and pass `*const`. An entry costs about
+2,300 instructions in all, so measure with the entry-heavy rows.
+
+## Retire a root whose attached child takes every lap (noted 2026-12-22)
+
+Doc 89 §6.19, array3d at size 300: once the grid's lane widens, every lap
+enters the root, runs its prologue and prefix, leaves through one framed
+exit and links back from the child. The root's own loop never closes again,
+so the loop pays 678 instructions a lap where one trace of the new path
+paid about 150. LuaJIT has the same shape. The general step beyond it:
+count laps a root closes itself against laps an attached child closes for
+it, and when the root's stay at zero over a long window, retire the root
+and record the header afresh, the old path becoming the side exit. The
+counts are deterministic, so replay is safe. It must not oscillate on a
+loop that alternates phases.
+
+## Upgrading binschema needs its consumers migrated (noted 2026-12-22)
+
+`src/gen/trace_schema.zig` is generated with the pinned binschema 9778a47.
+At its HEAD (dfa368b) `decode` returns a `Decoded(T)` that owns its memory
+(`decodeLeaky` is the old form), so regenerating with it breaks every
+caller. Migrate `traceser.zig` and the other schema users together with
+the pin. F3 (wire v12) still uses 9778a47: run both source CLI generators
+from that revision and retain the vendored runtimes; changing the schema
+does not require the API migration.
+
+## A Ctrl-C before a child takes the terminal may be lost (noted 2026-12-22)
+
+`src/proc_host.zig`: `Foreground.take` hands the terminal to the child after
+the spawn. A Ctrl-C typed between the two goes to mahina's process group, not
+the child's. Seen as a pty test race (fixed in the test, 7efb2bc); what the
+CLI should do with such a signal is not decided or checked.
+
 ## A recorded builtin that declines aborts where it could stitch (noted 2026-12-21)
 
 Doc 89 round 28's second confirmation (Claude reviewer): `recBuiltin`
@@ -866,6 +959,42 @@ more than tier 0. Four causes, by pass:
       priced on the board. `pcall_faults` leaves its loop by an error
       299,982 times, which is a different path. Needs Bart: whether a
       row in that idiom is wanted.
+- [ ] **A `pcall` near two joined loops turns their glue off** (measured
+      2026-12-23 at 1f9e3d8d; doc 87's "Defer" bullet). Probes: 40,000
+      rounds of two helpers that each loop over 16 elements, instructions
+      under `--trace --jit-native`. Without `pcall` they take 46-49 M, and
+      tier 0 takes 312-343 M. Three gates, independent of each other:
+      - [ ] **The helpers' caller itself runs under `pcall`**, as in
+            `pcall(main)`: 170.9 M. With one more function between the
+            `pcall` and that caller: 48.7 M. Probably the most common of
+            the three, since a program or an event handler is often started
+            that way. Every place that checks frames refuses a parent with
+            `ctl.protect` set: `collectGluePops`, the check before a glue
+            runs (`gd.frame_ctl` in `interp.zig`) and the frame-control wall
+            in `nativegen_emit.zig`. A glue neither pops the last parent nor
+            changes its `ctl`, so allowing `protect` (not `cont`) there
+            looks enough. Not tried. Test an error raised in the loop after
+            the glue: the `pcall` must still catch it.
+      - [ ] **A helper without a loop is called through `pcall` between
+            the two loops**: 219.5 M, against 47.4 M for a plain call.
+            `recBProtectedCall` aborts when `self.kind == .glue`. With only
+            that test removed (a probe build): 48.7 M, and 4,000 programs of
+            `tools/fuzz_jit.py` ran without a difference.
+            `buildGlueMeta` already refuses a protected frame that is still
+            open at the glue's end. Needs its own tests, an error inside the
+            helper included.
+      - [ ] **The looping helper is called through `pcall` or `xpcall`**:
+            189.0 M and 191.4 M. Lifting the gate above doesn't help. The
+            glue has to push and pop protected frames, on both executors.
+            Push: `GlueCall` carries `protect`, the frame gets it in `ctl`,
+            `R[a]` gets `true`, and for `xpcall` the handler moves to
+            `a + 1`, over the closure, so the closure must be read first.
+            Pop: `GluePop` carries `protect`, the three frame checks compare
+            it, and `recGlueReturn` writes `true` below the results.
+      No board row has any of these shapes (the entry above): the census
+      reads 0 for `ret_protected`, `land_protected` and `call_protected` on
+      every row, so the board can't show the gain. A committed glue (doc 89
+      §6.18, F2) changes the same code; do these after it.
 - [ ] **The loop lane's lean arm covers a numeric `for` only** (doc 87
       §5.6). A `while`, `repeat` or generic-`for` visit goes through the
       lane's native call and then the shared consumer

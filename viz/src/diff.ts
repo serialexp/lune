@@ -86,6 +86,8 @@ export function keyframeSansArg(bytes: Uint8Array): string {
   }
   const byId = new Map<number, any>();
   for (const o of kf.objects) byId.set(Number(o.id), o);
+  const displayNumbers = new Map<number, string>();
+  for (const entry of kf.display_numbers) displayNumbers.set(entry.object_id, entry.number.toString());
 
   // Neutralize the single host-injected slot globals["arg"][0]. The native CLI
   // sets arg[0] = the script path (a nondeterministic temp path); the wasm
@@ -161,6 +163,7 @@ export function keyframeSansArg(bytes: Uint8Array): string {
     io_input: Number(kf.io_input_id) > 0 ? visit(Number(kf.io_input_id) - 1) : -1,
     io_output: Number(kf.io_output_id) > 0 ? visit(Number(kf.io_output_id) - 1) : -1,
     next_file_id: kf.next_file_id,
+    next_display_number: kf.next_display_number.toString(),
     stack: kf.stack.map(canonSv),
     frames: kf.frames.map(canonFrame),
     open_upvalues: kf.open_upvalues.map(canonOpen),
@@ -245,7 +248,7 @@ export function keyframeSansArg(bytes: Uint8Array): string {
       default:
         body = { unknown: o.obj_type };
     }
-    objects.push({ obj_type: o.obj_type, body });
+    objects.push({ obj_type: o.obj_type, display_number: displayNumbers.get(o.id), body });
   }
 
   // Runtime-`load`ed chunks are order-significant metadata with no object ids to

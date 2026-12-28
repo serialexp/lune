@@ -281,6 +281,9 @@ pub const VmBox = struct {
     /// Doc 65 §7: a nested entry (inside a host callback) returned `MH_EXIT`;
     /// when the callback returns, the exit continues outward (`cHostCall`).
     exit_pending: bool = false,
+    /// The non-catchable error that set `block.fatal`. A nested entry's goes
+    /// on outward when its callback returns, as `exit_pending` does.
+    fatal_error: interp.Error = error.OutOfMemory,
     /// Doc 86 §9.4: the `mh_debug` handle attached to this VM, if any.
     debug_handle: ?*DebugHandle = null,
     /// The real OS behind the enabled `mh_config.system` groups (doc 65 §5.2).
@@ -582,14 +585,18 @@ fn settled(box: *VmBox, out: hostops.Outcome) mh_status {
             box.block.terminate = true;
             break :blk .terminated;
         },
-        .fatal => blk: {
-            box.block.fatal = true;
-            break :blk if (out.err.? == error.OutOfMemory) .err_oom else .err_runtime;
-        },
+        .fatal => markFatal(box, out.err.?),
         .oom => oom(box),
         .readonly, .compile_error => unreachable,
     };
     return leave(box, st);
+}
+
+/// The VM is unusable after `err`, which nothing may catch.
+fn markFatal(box: *VmBox, err: interp.Error) mh_status {
+    box.block.fatal = true;
+    box.fatal_error = err;
+    return if (err == error.OutOfMemory) .err_oom else .err_runtime;
 }
 
 /// Call `target(args...)` protected, as an entry does: unrecorded through
@@ -598,9 +605,11 @@ fn settled(box: *VmBox, out: hostops.Outcome) mh_status {
 fn callOp(box: *VmBox, comptime mode: hostops.Mode, target: hostops.Target, args: []const Value, results: []Value, nresults: *usize) mh_status {
     const vm = &box.vm;
     if (mode == .plain) {
+        const entry_depth = vm.depth;
+        const entry_top = vm.stack_top;
         const callee = switch (target) {
             .value => |v| v,
-            .task => |f| vm.taskFn(f) catch |e| return leave(box, guestFault(box, vm.depth, vm.stack_top, e)),
+            .task => |f| vm.taskFn(f) catch |e| return leave(box, guestFault(box, entry_depth, entry_top, e)),
         };
         return runProtected(box, callee, args, results, nresults);
     }
@@ -628,9 +637,6 @@ inline fn parkOp(box: *VmBox, comptime mode: hostops.Mode, v: Value) mh_status {
     return park(box, v);
 }
 
-/// Handle a fault from guest execution: render the located message while the
-/// faulting frames are live, then either restore the boundary (catchable —
-/// the `pcall` recipe, doc 59 §3.6) or mark the VM fatal (non-catchable).
 /// A host write into a table `table.freeze` froze (doc 76 §5): refused with
 /// the guest's message, as Luau's API raises; nothing ran, so nothing unwinds.
 fn readonlyRefused(box: *VmBox) mh_status {
@@ -638,8 +644,17 @@ fn readonlyRefused(box: *VmBox) mh_status {
     return .err_runtime;
 }
 
-fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, err: interp.Error) mh_status {
+/// Handle a fault from guest execution: run the guest code it has left to
+/// run (`Vm.escapeHostEntry`: the pending `__close` handlers), render the
+/// located message while the faulting frames are live, then restore the
+/// boundary (the `pcall` recipe, doc 59 §3.6). A non-catchable fault also
+/// marks the VM fatal: it runs nothing more, but its boundary is restored
+/// too, so once the outermost entry returns it is idle and can be freed.
+fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, raised: interp.Error) mh_status {
     const vm = &box.vm;
+    const prev_fault = vm.swapUncaughtFault(null);
+    defer vm.restoreUncaughtFault(prev_fault);
+    const err = vm.escapeHostEntry(entry_depth, raised);
     if (err == error.Exit) {
         // Doc 65 §7 (Q6): `os.exit` ends the program, never the host. The
         // boundary is restored as for a catchable fault, so the VM stays
@@ -674,17 +689,13 @@ fn guestFault(box: *VmBox, entry_depth: u32, entry_top: usize, err: interp.Error
         return .terminated;
     }
     renderFault(box, err);
-    if (!interp.catchable(err)) {
-        box.block.fatal = true;
-        return if (err == error.OutOfMemory) .err_oom else .err_runtime;
-    }
     vm.pending_error = null;
     // Doc 61 §4.2: nothing to restore. A capi entry at depth > 0 runs inside
     // a host fn, so the surviving frame was in flight at entry, and an error
     // only ever leaves flags set.
     std.debug.assert(entry_depth == 0 or vm.frames[entry_depth - 1].in_flight);
     vm.unwindTo(entry_depth, entry_top);
-    return .err_runtime;
+    return if (interp.catchable(err)) .err_runtime else markFatal(box, err);
 }
 
 /// Render a runtime fault into `last_error`, Lua-style (`chunk:line: msg`)
@@ -915,7 +926,9 @@ pub export fn mh_vm_new(config: ?*const mh_config, out: ?**VmBox) mh_status {
 }
 
 /// Doc 63 §5.6 exempt: refuses while the VM is executing, so no trace can be
-/// suspended across it; otherwise the VM is gone.
+/// suspended across it; otherwise the VM is gone. A VM a fatal error ended
+/// is idle once its outermost entry returned (`guestFault`), and is freed
+/// like any other. Runs no guest code: nothing left to close is closed.
 pub export fn mh_vm_free(vm: ?*VmBox) mh_status {
     const box = vm orelse return .ok;
     // Freeing mid-callback (or with guest frames live) would free the stack
@@ -1379,11 +1392,11 @@ inline fn callClosure(box: *VmBox, cl: *const function.Closure, args: []const Va
     return .ok;
 }
 
-/// Doc 60 §4.2: what `mahina_hostcall_chain` returns to the `.S` entry, whole
-/// in `rax`. `status` comes first, so it is already in `eax`; on `MH_OK`
-/// `frame_result` (the upper half) is the packed `FrameResult`. Both offsets
-/// and the size are in the offsets file.
-pub const ChainResult = extern struct { status: u32, frame_result: u32 };
+/// Doc 60 §4.2: what `mahina_hostcall_chain` returns to the `.S` entry in
+/// `rax`/`rdx`. `status` comes first, so it is already in `eax`; on `MH_OK`
+/// `frame_result` (`rdx`) is the packed `FrameResult`. Both offsets and the
+/// size are in the offsets file.
+pub const ChainResult = extern struct { status: u64, frame_result: u64 };
 
 /// Doc 60 §4.1 layer 3: run the frame the `.S` entry just pushed at
 /// `frames[entry_depth]` (callee window at `base`). On an error, the fault
@@ -1470,6 +1483,8 @@ fn cWait(ctx: *anyopaque, vm: *Vm) anyerror!void {
         .{ .outcome = .exit }
     else if (box.block.terminate)
         .{ .outcome = .terminated }
+    else if (box.block.fatal)
+        .{ .outcome = .fatal }
     else if (st != .ok)
         .{ .outcome = .failed }
     else
@@ -1954,6 +1969,9 @@ inline fn runHostFn(box: *VmBox, h: *Registration, args: []const Value, out: []V
     if (box.exit_pending) return .{ .outcome = .exit };
     // Doc 86 §9.4: likewise a debugger's terminate a nested entry met.
     if (box.block.terminate) return .{ .outcome = .terminated };
+    // Likewise a nested entry's fatal error: no `pcall` may catch it, and no
+    // `__close` may run after it.
+    if (box.block.fatal) return .{ .outcome = .fatal };
     if (st != .ok) return .{ .outcome = .failed };
     // Validate what the C side wrote before it becomes guest state.
     const n = @min(nres, out.len);
@@ -1977,6 +1995,7 @@ inline fn hostResult(box: *VmBox, r: HostResult, comptime default: []const u8) a
         .ok => return r.n,
         .exit => return error.Exit,
         .terminated => return error.DebugTerminated,
+        .fatal => return box.fatal_error,
         .bad_result => return error.TypeError,
         .failed => {
             const e = box.vm.raiseLocatedError(hostMessage(box, r, default), 1);
@@ -2161,6 +2180,8 @@ fn replayedResult(vm: *Vm, outcome: hostrec.HostOutcome, n: usize, message: []co
         .ok => n,
         .exit => error.Exit,
         .terminated => error.DebugTerminated,
+        // Any error nothing may catch ends the replay as the live run ended.
+        .fatal => error.OutOfMemory,
         .bad_result => error.TypeError,
         .failed => vm.raiseLocatedError(message, 1),
     };
@@ -2777,6 +2798,8 @@ pub export fn mh_debug_detach(d: ?*DebugHandle) mh_status {
 
 test {
     _ = @import("capi_test.zig");
+    _ = @import("capi_close_test.zig");
+    _ = @import("capi_fatal_test.zig");
     _ = @import("capi_hostcall_test.zig");
     _ = @import("capi_epoch_test.zig");
     _ = @import("capi_suspend_test.zig");

@@ -2,7 +2,7 @@
 
 Status: partial — P0 to P5, P6a and P6b landed; P6c landed but for a decision on the Rust epoch's cost; P7 and the P4 leftovers outstanding
 Owner: Bart
-Last updated: 2026-11-14
+Last updated: 2026-12-24
 
 ## Implementation status
 
@@ -2332,6 +2332,13 @@ P6b's tests:
     uses. It never calls `exec`, whose task drain and `closeUncaught` the
     live entry never ran (S2). It returns the `FrameResult` that
     `call_end` reads.
+    *Follow-up (2026-12-24):* a live entry now runs the pending `__close`
+    handlers of an error that leaves it, and an error object's
+    `__tostring` (which it ran before too, but a replay did not, and so
+    diverged). Both are in `hostops.settle` (`Vm.escapeHostEntry`), which a
+    replay goes through for a resumed entry as for a whole one, so
+    `resumeHostEntry` itself still closes nothing. No keyframe is taken
+    inside them: the entry has ended by then.
 - **What is logged: host operations, not C calls.** A replay can now
   begin halfway through an `mh_eval`: after the compile, inside the guest
   call, and before the task tick and the park of the results. A record of

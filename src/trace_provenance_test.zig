@@ -387,7 +387,7 @@ test "B-2b region low-yield condemnation deletes only the owner provenance" {
     try state.addProvenanceEdge(.{ .parent_id = p1.id, .exit_instr = 0, .child_id = 91 });
     try state.addProvenanceEdge(.{ .parent_id = p2.id, .exit_instr = 0, .child_id = 92 });
 
-    const rid: RegionId = @enumFromInt(700);
+    const rid: RegionId = @fromBackingInt(@intCast(700));
     try state.region_policy.region_defs.put(gpa, rid, .{
         .members = try gpa.alloc(StructuralEdgeId, 0),
         .member_points = try gpa.alloc(ProgramPoint, 0),
@@ -1202,7 +1202,7 @@ test "A-viii (doc 17 ยงA8 step 8): one disarm tears down the whole OUTER cycle โ
     // arming (`armNativeLink` deliberately clears it); mirror that here so the
     // teardown walks a record shaped exactly like the production one.
     for (state.registry.native_physical.armed_links.items) |*l| {
-        if (l.kind == .region_bridge) l.region_id = @enumFromInt(4);
+        if (l.kind == .region_bridge) l.region_id = @fromBackingInt(@intCast(4));
     }
 
     // The cycle stands closed: every slot points at its successor's entry.
@@ -1341,7 +1341,7 @@ test "LedgerKind.commitsGuestWork: committing kinds vs no-commit kinds" {
     const K = trace_exec.LedgerKind;
     for ([_]K{ .link_terminal, .loop_done_linked, .region_bridge, .head_terminal, .ret_pop, .call_push }) |k|
         try testing.expect(k.commitsGuestWork());
-    for ([_]K{ .deopt, .prologue_fail, .seed_hash_decline, .seed_capacity_decline, .raise }) |k|
+    for ([_]K{ .deopt, .prologue_fail, .seed_hash_decline, .seed_capacity_decline, .seed_mismatch_decline, .raise }) |k|
         try testing.expect(!k.commitsGuestWork());
 }
 
@@ -1495,7 +1495,7 @@ test "settlement: each deferred state ends the idle settlement, and the settleme
     try testing.expect(!phys.provenance_invalidated);
     try testing.expect(state.provenance_arms_pending);
     state.provenance_arms_pending = false;
-    try phys.resident_demotion_notices.append(gpa, @enumFromInt(7));
+    try phys.resident_demotion_notices.append(gpa, @fromBackingInt(@intCast(7)));
     try testing.expect(!state.settlementHeadIdle());
     state.settleNativeCallProvenance(&empty, true);
     try testing.expectEqual(@as(usize, 0), phys.resident_demotion_notices.items.len);

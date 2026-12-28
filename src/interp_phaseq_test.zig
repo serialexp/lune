@@ -28,13 +28,12 @@ const expectProgramTuned = util.expectProgramTuned;
 const TraceMode = util.TraceMode;
 
 // ---------------------------------------------------------------------------
-// Program differentials: identical printed ids in all ten legs. Each prints a
-// fresh table after the pooled string has become garbage; a pool that still
-// rooted it would skip a re-intern in the JIT legs and print a lower id.
+// Program differentials: a pool that still roots a dead string skips an intern
+// allocation. Assert the internal counter independently of printed numbers.
 // ---------------------------------------------------------------------------
 
 test "phase Q: a runtime-built find pattern only a trace pins is swept as in tier-0" {
-    try expectProgram(
+    try expectProgramTuned(
         \\local find = string.find
         \\local function f(p)
         \\  local n = 0
@@ -45,14 +44,14 @@ test "phase Q: a runtime-built find pattern only a trace pins is swept as in tie
         \\for k = 1, 5000 do local junk = {} end
         \\local again = "%d" .. "+"
         \\print({})
-    , "2000\ntable: 0x149f\n");
+    , "2000\ntable: 0x1\n", .{ .next_heap_id = .{ 0x14a8, 0x14a8 } });
 }
 
 test "phase Q: a runtime-built gmatch pattern only a trace pins is swept as in tier-0" {
     // `hold` keeps the match results interned for the whole run, so the
     // stress legs (which sweep sooner) don't re-intern them; only the
     // pattern's liveness is under test.
-    try expectProgram(
+    try expectProgramTuned(
         \\local hold = { "1", "22", "333" }
         \\local function g(p)
         \\  local n = 0
@@ -63,7 +62,7 @@ test "phase Q: a runtime-built gmatch pattern only a trace pins is swept as in t
         \\for k = 1, 5000 do local junk = {} end
         \\local again = "%d" .. "+"
         \\print({})
-    , "1800\ntable: 0x15ce\n");
+    , "1800\ntable: 0x1\n", .{ .next_heap_id = .{ 0x15d7, 0x15d7 } });
 }
 
 const installCollect = util.installCollect;
@@ -93,7 +92,7 @@ test "phase Q: a collection from a host call retires a patched trace and re-entr
         \\pcall(function() collect() end)
         \\print(f("%d" .. "+"))
         \\print({})
-    , "2000\n2000\n2000\ntable: 0x11c\n", .{ .setup = installCollect, .inspect = expectRetiredInJitLegs });
+    , "2000\n2000\n2000\ntable: 0x1\n", .{ .setup = installCollect, .inspect = expectRetiredInJitLegs, .next_heap_id = .{ 0x125, 0x125 } });
 }
 
 /// How many armed links the checking collector has seen survive a teardown,
@@ -632,6 +631,9 @@ test "phase Q: a side recording over a retired parent finalizes for real (progra
     // The read of `hold` after the loop keeps it live until then: a local
     // that is only ever written is dead, and doc 61's collector would free
     // its table, and "%d+" with it, as soon as `p` moves at i == 150.
+    // Entry-replay traces only: their sibling closes its own loop. An exit
+    // of a committed trace records a child that links back to a root, and
+    // here the retired parent is the only one, so that child never commits.
     // The stress legs collect at every safepoint, so the parent retires while
     // the recording is in flight, and the recording then commits through the
     // real finalize with a source naming a retired trace. All ten legs must
@@ -653,7 +655,7 @@ test "phase Q: a side recording over a retired parent finalizes for real (progra
         \\end
         \\print(f("%d"))
         \\print(f("%a"))
-    , "300\n300\n", .{ .inspect = sumOrphanedSideCommits, .hotguard = 1, .hotexit = 1 });
+    , "300\n300\n", .{ .inspect = sumOrphanedSideCommits, .hotguard = 1, .hotexit = 1, .committed_exits = false });
     try testing.expect(orphaned_side_commits >= 1);
 }
 

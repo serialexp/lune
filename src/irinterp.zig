@@ -202,10 +202,12 @@ fn applySunkStore(t: *const Trace, p: trace_ir.IrInstr, refs: anytype) void {
 /// own at a `post` record, `appliesAtExit`), then write the
 /// exit snapshot's slots (every captured ref precedes the guard — finalize's
 /// `refsDefinedAt` — so `values[ref]` is this iteration's value).
-fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize) void {
-    // Attachable implies a snapshot, and one in the anchor frame: an exit in an
-    // inlined frame never attaches (doc 89 §6.18 D6).
-    materializeExitRecord(t, regs, values, gi, t.exitSideSnapIdx(gi).?, null);
+fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, gi: usize, out: *ExecResult) void {
+    // Attachable implies a snapshot. One in an inlined frame hands its
+    // frames' closures to the child or the push (doc 89 §6.19 E2).
+    const si = t.exitSideSnapIdx(gi).?;
+    std.debug.assert(t.exit_snapshots[si - 1].top == 0);
+    materializeExitRecord(t, regs, values, gi, si, out);
 }
 
 /// Doc 56 §4.1 / doc 89 D3, tier-1a: apply exit `gi`'s deferred stores, then
@@ -223,10 +225,10 @@ fn materializeExitSide(t: *const Trace, regs: RegWindow, values: []const Value, 
 /// the scan for them is skipped in every build, so a preflush costs its
 /// record's slots, not the body's length per call.
 ///
-/// Doc 89 §6.18 D3a: `closures` receives the closure of each inlined frame
-/// the record names, outermost first, for the consumer's frame push; entries
-/// past the record's `frames_len` are left as they were. Only a committed
-/// exit can carry frames, so the other callers pass null, which asserts the
+/// Doc 89 §6.18 D3a: `result.exit_closures` receives the closure of each
+/// inlined frame the record names, outermost first, for the consumer's frame
+/// push; entries past the record's `frames_len` are left as they were. A
+/// preflush never carries frames, so it passes null, which asserts the
 /// record has none. The order is fixed: the stores read the slab
 /// (`ExitRefs`' seed slots), so they precede every slot write, and the
 /// closures precede it too, as native's restore must have it (a callee row
@@ -241,7 +243,7 @@ fn materializeExitRecord(
     values: []const Value,
     gi: usize,
     si: trace_ir.SnapIdx,
-    closures: ?*trace_exec.ExitClosures,
+    result: ?*ExecResult,
 ) void {
     if (!t.no_sunk_stores) {
         const refs: ExitRefs = .{ .t = t, .regs = regs, .values = values, .gi = gi };
@@ -250,13 +252,14 @@ fn materializeExitRecord(
         }
     }
     const s = t.exit_snapshots[si - 1];
-    if (closures) |out| {
-        for (t.exit_frames[s.frames_begin..][0..s.frames_len], out[0..s.frames_len]) |f, *c| {
+    if (result) |out| {
+        for (t.exit_frames[s.frames_begin..][0..s.frames_len], out.exit_closures[0..s.frames_len]) |f, *c| {
             std.debug.assert(@as(usize, f.closure) < gi);
             c.* = @intFromPtr(values[f.closure].asHeap());
         }
+        if (s.frames_len != 0) out.closures_set = true;
     } else std.debug.assert(s.frames_len == 0);
-    const extent: u32 = if (std.debug.runtime_safety) s.slabExtent(t.exit_frames) else 0;
+    const extent: u32 = if (std.debug.runtime_safety) s.slabExtent(t) else 0;
     for (t.exit_snapshot_slots[s.slots_begin..][0..s.slots_len]) |ss| {
         std.debug.assert(@as(usize, ss.ref) < gi);
         if (std.debug.runtime_safety) std.debug.assert(ss.slot < extent);
@@ -334,6 +337,10 @@ pub const ExecCtx = struct {
     /// other exit (and every run with the default empty slice, e.g. a
     /// `driveChain` hop) keeps today's anchor-coherent deopt.
     exit_side: []const exit_attach.ExitSide = &.{},
+    /// Doc 89 §6.19 E2: the staged closures of the inlined frames a framed
+    /// trace is entered in. A run that ends back at its entry hands them on;
+    /// null for every other trace.
+    entry_closures: ?*const trace_exec.ExitClosures = null,
     /// Doc 89 §6.12: room left at the entry for `guard_room` — frames below
     /// `max_call_depth` (`max_call_depth - vm.depth`) and register slots
     /// above the entry base (`regCapacity() - base`). The default (no VM
@@ -351,7 +358,12 @@ pub const ExecCtx = struct {
 /// budget predicate and the interning bodies. The production dispatcher and
 /// the chain driver pass the real heap; `execute` above is the bare twin.
 pub fn executeCtx(ctx: ExecCtx, t: *const Trace, regs: RegWindow, values: []Value) ExecResult {
-    return executeImpl(false, {}, ctx, t, regs, values);
+    var out = executeImpl(false, {}, ctx, t, regs, values);
+    if (ctx.entry_closures) |c| if (!out.closures_set) {
+        out.exit_closures = c.*;
+        out.closures_set = true;
+    };
+    return out;
 }
 
 /// Instrumented twin of `executeCtx` (see `executeTraced`).
@@ -464,6 +476,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // ---- inputs ----
                 .slot_load => {
                     values[i] = regs.get(@intCast(ins.aux));
+                    if (std.debug.runtime_safety) std.debug.assert(!values[i].isRowView());
                     if (record) rec.value(i, values[i]);
                 },
                 .konst => {
@@ -472,12 +485,11 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 },
 
                 // ---- loop-carried value (φ) ----
-                // A slot-bound φ reads its register every iteration — identical to
-                // the `slot_load` it replaces, because the carry round-trips through
-                // `regs[slot]` (tier-0 seeds it on entry; the `.loop` flush updates it
-                // thereafter). An *internal* φ (no backing register) takes its init on
-                // the first iteration and keeps the value the back-edge carried into it
-                // on every subsequent one.
+                // A slot-bound φ's carry round-trips through `regs[slot]`: tier-0
+                // seeds it on entry, the `.loop` flush updates it thereafter, and
+                // the body's `slot_load` reads it. An *internal* φ (no backing
+                // register) takes its init on the first iteration and keeps the value
+                // the back-edge carried into it on every subsequent one.
                 .phi => {
                     if (ins.aux == trace_ir.PHI_INTERNAL) {
                         if (completed == 0) values[i] = values[@intCast(ins.a)];
@@ -485,14 +497,14 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                         // An internal φ is a real computed scalar the body consumes
                         // (e.g. SR's `denom`); log it like any other value.
                         if (record) rec.value(i, values[i]);
-                    } else {
-                        // A slot-bound φ is loop-carry bookkeeping — exactly what the
-                        // old `exit_stores` list was. The body reads the register via
-                        // its `slot_load`, never this φ node, so the φ value is dead
-                        // except as the back-edge writeback. Emit NO exec-log value
-                        // event (the old exit_store produced none).
-                        values[i] = regs.get(@intCast(ins.aux));
                     }
+                    // A slot-bound φ is loop-carry bookkeeping — exactly what the
+                    // old `exit_stores` list was. The body reads the register via
+                    // its `slot_load`, never this φ node, and the back-edge writes
+                    // back the φ's update: the node has no value. Its register may
+                    // hold none either: a slot of an inlined window is unwritten
+                    // until the first lap ends. Emit NO exec-log value event (the
+                    // old exit_store produced none).
                 },
 
                 // ---- arithmetic / bitwise / comparisons → the shared evaluator
@@ -650,7 +662,16 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .aload => {
                     const ar = t.instrs[ins.a];
                     const tbl = table.Table.fromHeader(values[ar.a].asHeap());
+                    if (ins.aux == @intFromEnum(arr.Lane.grid) or tbl.array.isGrid()) {
+                        if (record) rec.exit(i, .guard, values[ar.a]);
+                        break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                    }
                     const ev = tbl.getInt(values[ar.b].asInt());
+                    std.debug.assert(!ev.isRowView());
+                    if (ev.isRowView()) {
+                        if (record) rec.exit(i, .guard, values[ar.a]);
+                        break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                    }
                     if (ins.aux == @intFromEnum(arr.Lane.value)) {
                         const type_ok = switch (ins.ty) {
                             .int => ev.isInt(),
@@ -772,6 +793,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     const hr = t.instrs[ins.a];
                     const tbl = table.Table.fromHeader(values[hr.a].asHeap());
                     const fv = tbl.get(values[hr.b]);
+                    std.debug.assert(!fv.isRowView());
                     const type_ok = switch (ins.ty) {
                         .int => fv.isInt(),
                         .float => fv.isFloat(),
@@ -926,24 +948,12 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     (ins.aux & trace_ir.GUARD_TABLE_ANY_META != 0 or table.Table.fromHeader(values[ins.a].asHeap()).metatable == null) and
                     (ins.aux & trace_ir.GUARD_TABLE_WRITABLE == 0 or !table.Table.fromHeader(values[ins.a].asHeap()).isReadonly()) and
                     (ins.aux & trace_ir.GUARD_TABLE_NO_GRID == 0 or table.Table.fromHeader(values[ins.a].asHeap()).no_grid) and
-                    (ins.aux & trace_ir.GUARD_TABLE_NOT_GRID == 0 or !table.Table.fromHeader(values[ins.a].asHeap()).array.isGrid()))
+                    (ins.aux & trace_ir.GUARD_TABLE_ALLOW_GRID != 0 or !table.Table.fromHeader(values[ins.a].asHeap()).array.isGrid()))
                 {
                     if (record) rec.guardPass(i, values[ins.a]);
                 } else {
                     if (record) rec.exit(i, .guard, values[ins.a]);
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
-                },
-                // Doc 82 §5: the table's metatable still has the recorded
-                // `__tostring` closure. The predicate native calls out to.
-                .guard_tostring => {
-                    const tab = values[ins.a];
-                    const key = values[ins.b];
-                    if (tab.isHeap() and key.isHeap() and stralloc.tostringHandlerIs(tab.asHeap(), key.asHeap(), @bitCast(ins.aux))) {
-                        if (record) rec.guardPass(i, tab);
-                    } else {
-                        if (record) rec.exit(i, .guard, tab);
-                        break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
-                    }
                 },
                 // Doc 77 §5.1: the table's metatable, or a fused exit when it
                 // has none — so the result is always a table. Logged like
@@ -1264,7 +1274,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // calls, so every tier joins through `Heap.internJoin`.
                 .sfmt_arg => {
                     if (ctx.heap) |heap| {
-                        if (ins.b < gc.fmt_max) {
+                        if (ins.b < gc.stage_max) {
                             heap.fmt_args[ins.b] = values[ins.a];
                             continue;
                         }
@@ -1600,7 +1610,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // monotonic widen would have moved it past `aux`).
                 .guard_lane => {
                     const tbl = table.Table.fromHeader(values[ins.a].asHeap());
-                    if (@intFromEnum(tbl.array.lane) == ins.aux) {
+                    if (ins.aux != @intFromEnum(arr.Lane.grid) and !tbl.array.isGrid() and @intFromEnum(tbl.array.lane) == ins.aux) {
                         if (record) rec.guardPass(i, values[ins.a]);
                     } else {
                         if (record) rec.exit(i, .guard, values[ins.a]);
@@ -1638,7 +1648,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .guard_present => {
                     const ar = t.instrs[ins.a];
                     const tbl = table.Table.fromHeader(values[ar.a].asHeap());
-                    if (!tbl.getInt(values[ar.b].asInt()).isNil()) {
+                    if (!tbl.array.isGrid() and !tbl.getInt(values[ar.b].asInt()).isNil()) {
                         if (record) rec.guardPass(i, values[ar.a]);
                     } else {
                         if (record) rec.exit(i, .guard, values[ar.a]);
@@ -1753,7 +1763,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 .tnew => {
                     if (ctx.heap) |heap| {
                         var out_tbl: *table.Table = undefined;
-                        switch (table_runtime.tnew(heap, &out_tbl, @bitCast(ins.aux))) {
+                        switch (table_runtime.tnew(heap, &out_tbl)) {
                             .ok => {
                                 values[i] = Value.heap(&out_tbl.header);
                                 if (record) rec.value(i, values[i]);
@@ -1775,6 +1785,25 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                             const kv = values[ins.b];
                             const vv = values[@intCast(ins.aux)];
                             switch (table_runtime.tset(heap, tv.asHeap(), @intFromEnum(kv.tag), kv.payload.bits, @intFromEnum(vv.tag), vv.payload.bits)) {
+                                .ok => {
+                                    values[i] = Value.nil();
+                                    if (record) rec.value(i, Value.nil());
+                                    continue;
+                                },
+                                else => |status| {
+                                    runtime_error = @intFromEnum(status);
+                                },
+                            }
+                        }
+                    }
+                    if (record) rec.exit(i, .guard, Value.nil());
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
+                },
+                .tset_run => {
+                    if (ctx.heap) |heap| {
+                        const tv = values[ins.a];
+                        if (tv.isHeap() and tv.heapType() == .table and ins.b >= 1 and ins.b <= gc.stage_max and ins.aux >= 1) {
+                            switch (table_runtime.tsetRun(heap, tv.asHeap(), @as(i64, ins.aux), ins.b)) {
                                 .ok => {
                                     values[i] = Value.nil();
                                     if (record) rec.value(i, Value.nil());
@@ -2056,7 +2085,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
     if (out.exit_instr < ctx.exit_side.len and ctx.exit_side[out.exit_instr].materializes()) {
         std.debug.assert(out.exit_reason == .normal and runtime_error == 0 and !t.inline_effects);
         std.debug.assert(t.exitAttachable(out.exit_instr));
-        materializeExitSide(t, regs, values, out.exit_instr);
+        materializeExitSide(t, regs, values, out.exit_instr, &out);
         out.exit_reason = .exit_side;
         // Doc 89: a committed trace's own record for this exit resumes at
         // the same pc (the branch retarget and doc 56's fix-up agree).
@@ -2113,7 +2142,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     // come only from precise traces, which inline no call).
                     if (std.debug.runtime_safety and runtime_error != 0)
                         std.debug.assert(t.exit_snapshots[ins.snap - 1].frames_len == 0);
-                    materializeExitRecord(t, regs, values, gi, ins.snap, &out.exit_closures);
+                    materializeExitRecord(t, regs, values, gi, ins.snap, &out);
                     // §6.14: a peeled body exit before the first back-edge
                     // commits iteration 1 with its record.
                     if (out.completed == 0 and t.isPeelBodyExit(gi)) out.completed = 1;

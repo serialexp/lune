@@ -440,3 +440,87 @@ test "doc 86 §9.6: a replay runs the host's tasks, settles its operations and r
     try testing.expectEqual(@as(usize, 2), ops.waits);
     for (ops.refs[0..ops.n]) |r| try ok(capi.mh_ref_free(box, r));
 }
+
+test "doc 86 §9.6: a replay runs the __close handlers of an entry that failed, and the host calls they make" {
+    const box = try recordingVm();
+    defer freeVm(box);
+    var fx: Effect = .{ .live = box };
+    try ok(capi.mh_register_fn(box, s("fetch"), capi.MH_FN_EFFECT, &fetchFn, &fx, &Effect.destroy));
+    const snap = try snapshot(box);
+    defer testing.allocator.free(snap);
+
+    var out: [2]mh_value = undefined;
+    _ = try eval(box,
+        \\log = {}
+        \\function shape(str, i) return str .. "#" .. i end
+        \\function closer(n, raise)
+        \\  return setmetatable({}, { __close = function(_, e)
+        \\    local name, count = fetch(n)
+        \\    log[#log + 1] = name .. "@" .. count .. " " .. tostring(e)
+        \\    if raise then error("close " .. n, 0) end
+        \\  end })
+        \\end
+        \\function fail()
+        \\  local a <close> = closer(1)
+        \\  local b <close> = closer(2, true)
+        \\  error("first", 0)
+        \\end
+        \\meta = setmetatable({}, { __index = fail, __newindex = fail })
+        \\return 1
+    , &out);
+    var n: usize = 0;
+    var f: mh_value = undefined;
+    try ok(capi.mh_global_get(box, s("fail"), &f));
+    try testing.expectEqual(Status.err_runtime, capi.mh_call(box, f, null, 0, null, 0, &n));
+    try testing.expectEqual(Status.err_runtime, capi.mh_eval(box, s("local c <close> = closer(3) fail()"), s("main"), null, 0, &n));
+    try ok(capi.mh_global_get(box, s("meta"), &f));
+    var got: mh_value = undefined;
+    try testing.expectEqual(Status.err_runtime, capi.mh_table_get(box, f, capi.mh_int(1), &got));
+    try ok(capi.mh_global_get(box, s("meta"), &f));
+    try testing.expectEqual(Status.err_runtime, capi.mh_table_set(box, f, capi.mh_int(1), capi.mh_int(1)));
+    // What the entry's error left behind is what the next one reads.
+    _ = try eval(box, "result = table.concat(log, ',') return result", &out);
+    var text: mh_str = undefined;
+    try ok(capi.mh_value_str(box, out[0], &text));
+    try testing.expectEqualStrings("item#2@100 first,item#1@200 close 2," ++
+        "item#2@300 first,item#1@400 close 2,item#3@500 close 2," ++
+        "item#2@600 first,item#1@700 close 2," ++
+        "item#2@800 first,item#1@900 close 2", text.ptr.?[0..text.len]);
+    try testing.expectEqual(@as(usize, 9), fx.calls);
+
+    var rp = try Replay.init(box, snap);
+    defer rp.deinit();
+    try rp.expectSame();
+    try testing.expectEqual(@as(usize, 9), fx.calls);
+    try testing.expectEqual(@as(usize, 0), fx.in_scratch);
+}
+
+test "doc 86 §9.6: a replay runs the __tostring of an error object an entry failed with" {
+    const box = try recordingVm();
+    defer freeVm(box);
+    var fx: Effect = .{ .live = box };
+    try ok(capi.mh_register_fn(box, s("fetch"), capi.MH_FN_EFFECT, &fetchFn, &fx, &Effect.destroy));
+    const snap = try snapshot(box);
+    defer testing.allocator.free(snap);
+
+    var out: [2]mh_value = undefined;
+    var n: usize = 0;
+    try testing.expectEqual(Status.err_runtime, capi.mh_eval(box, s(
+        \\seen = 0
+        \\function shape(str, i) return str .. "#" .. i end
+        \\error(setmetatable({}, { __tostring = function()
+        \\  seen = seen + 1
+        \\  local name, count = fetch(seen)
+        \\  return name .. "@" .. count
+        \\end }))
+    ), s("main"), &out, out.len, &n));
+    const e = capi.mh_last_error(box);
+    try testing.expectEqualStrings("item#1@100", e.ptr.?[0..e.len]);
+    _ = try eval(box, "return seen", &out);
+
+    var rp = try Replay.init(box, snap);
+    defer rp.deinit();
+    try rp.expectSame();
+    try testing.expectEqual(@as(usize, 1), fx.calls);
+    try testing.expectEqual(@as(usize, 0), fx.in_scratch);
+}

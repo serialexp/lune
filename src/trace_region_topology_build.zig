@@ -75,6 +75,20 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     }
     const nnodes = nodes.items.len;
 
+    // Doc 89 §6.19 E9: where each node sits in its proto's code. A framed
+    // anchor's pc is no bytecode pc; its trace runs under the call the
+    // outermost inlined frame returns to, so that is its place. Several nodes
+    // may share one. Only loop extents and dominance are asked about places;
+    // the anchor pc stays the identity.
+    const places = try gpa.alloc(u32, nnodes);
+    defer gpa.free(places);
+    for (nodes.items, places) |a, *place| place.* = a.pc;
+    for (view.traces) |t| {
+        if (t.code.entry_frames.isEmpty()) continue;
+        const ni = node_index.get(.{ .proto_id = t.code.anchor.proto.id, .pc = t.code.anchor.pc }) orelse continue;
+        places[ni] = t.code.rootPc();
+    }
+
     // Doc 87 Phase 4 (R-b): if any glue-bearing SCC has more internal edges
     // than a promoted silent set can hold (`PROMOTION_SIG_CAP`), strip the
     // glue `.link_terminal` edges inside that oversized SCC before finalizing
@@ -638,7 +652,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
         comp_pcs.clearRetainingCapacity();
         for (c_nodes) |n| {
             const a = nodes.items[n];
-            try comp_pcs.append(gpa, a.pc);
+            try comp_pcs.append(gpa, places[n]);
             if (single_proto) |p| {
                 if (p != a.proto_id) multi_proto = true;
             } else single_proto = a.proto_id;
@@ -670,15 +684,14 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             // than ordering against the anchor (review r2 finding 8).
             //
             // Every OTHER member must share the proto and lie in
-            // [ext.start, ext.end]. Same-proto members are distinct anchors,
-            // so their pcs differ from `a.pc`; count the members in range and
+            // [ext.start, ext.end]. Count the members placed in range and
             // discount `a` itself.
             const enclosing = !is_ext and !has_glue and blk: {
                 const ext = bytecode.loopExtentFor(proto, a.pc) orelse break :blk false;
                 if (multi_proto) break :blk false;
                 const pcs = comp_pcs.items;
                 const in_range = lowerBound(pcs, ext.end +| 1) - lowerBound(pcs, ext.start);
-                const self_in = @intFromBool(a.pc >= ext.start and a.pc <= ext.end);
+                const self_in = @intFromBool(places[n] >= ext.start and places[n] <= ext.end);
                 break :blk in_range - self_in == pcs.len - 1;
             };
             if ((is_ext or enclosing) and has_root) {
@@ -704,7 +717,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                     for (edges.items) |e| {
                         if (comp[e.to] != c or comp[e.from] == c) continue;
                         const src_a = nodes.items[e.from];
-                        if (src_a.proto_id != enc_a.proto_id or src_a.pc < enc_ext.start or src_a.pc > enc_ext.end) {
+                        const src_pc = places[e.from];
+                        if (src_a.proto_id != enc_a.proto_id or src_pc < enc_ext.start or src_pc > enc_ext.end) {
                             all_in_extent = false;
                             break;
                         }
@@ -827,11 +841,11 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
                 // extremes per side give the envelope without any one member
                 // in O(1), so this is O(members + qualifiers).
                 var env: DomEnvelope = .{};
-                for (c_nodes) |m| env.add(dom, nodes.items[m].pc, m);
+                for (c_nodes) |m| env.add(dom, places[m], m);
                 var dominant: usize = 0;
                 for (qualifiers) |q| {
                     const gate = bytecode.loopGateOf(proto, nodes.items[q].pc) orelse continue;
-                    if (!env.gatesAllBut(dom, gate, q, nodes.items[q].pc)) continue;
+                    if (!env.gatesAllBut(dom, gate, q, places[q])) continue;
                     dominant += 1;
                     owner_node = q;
                 }
@@ -980,7 +994,9 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             // ALL fallback learning: dormancy re-arms (a re-fallback region
             // needs fresh admission evidence) and publish zeroes the counters.
             const tier_changed = stored.fallback_owner != cand.fallback_owner or stored.caller_keyed != cand.caller_keyed;
-            const eff_dormant = cand.fallback_owner and (tier_changed or stored.dormant);
+            // A primary region sleeps too (`sleepRegion`), and a flip to the
+            // primary tier wakes it.
+            const eff_dormant = if (tier_changed) cand.fallback_owner else stored.dormant;
             staged_armable_updates.appendAssumeCapacity(.{
                 .id = existing_id,
                 .armable = eff_armable,
@@ -1240,8 +1256,8 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
 
 /// The DFS-interval envelope of a set of pcs in one proto's dominator tree,
 /// keeping the two most extreme values per side so the envelope without any
-/// single member is O(1). Pre values are distinct per pc, so the extremes
-/// have one owner each.
+/// single member is O(1). Members may share a pc (doc 89 §6.19 E9): the tie
+/// then fills the second value, so leaving either one out changes nothing.
 const DomEnvelope = struct {
     const none = bytecode.DomTree.none;
     unreachable_count: u32 = 0,

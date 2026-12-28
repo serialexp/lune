@@ -283,6 +283,14 @@ pub const Assembler = struct {
         try self.modrmReg(src.lo(), dst.lo());
     }
 
+    /// 89 /r without REX.W (MOV r/m32, r32): reg = src, rm = dst.
+    /// Zero-extends the low 32 bits of `src` into the full 64-bit `dst`.
+    pub fn movRegReg32(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.rex(false, src.hi(), false, dst.hi());
+        try self.b(0x89);
+        try self.modrmReg(src.lo(), dst.lo());
+    }
+
     /// `mov dst, [base + disp]` — 8B /r (MOV r64, r/m64): reg = dst, rm = mem.
     pub fn movRegMem(self: *Assembler, dst: Reg, base: Reg, disp: i32) !void {
         try self.rex(true, dst.hi(), false, base.hi());
@@ -377,6 +385,38 @@ pub const Assembler = struct {
         try self.rex(true, dst.hi(), false, src.hi());
         try self.b(0x0F);
         try self.b(0xB6);
+        try self.modrmReg(dst.lo(), src.lo());
+    }
+
+    /// REX.W 0F B7 /r: zero-extend the low 16 bits of `src` into the full 64-bit `dst`.
+    pub fn movzxRegReg16(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.rex(true, dst.hi(), false, src.hi());
+        try self.b(0x0F);
+        try self.b(0xB7);
+        try self.modrmReg(dst.lo(), src.lo());
+    }
+
+    /// REX.W 0F BE /r: sign-extend the low byte of `src` into the full 64-bit `dst`.
+    pub fn movsxRegReg8(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.rex(true, dst.hi(), false, src.hi());
+        try self.b(0x0F);
+        try self.b(0xBE);
+        try self.modrmReg(dst.lo(), src.lo());
+    }
+
+    /// REX.W 0F BF /r: sign-extend the low 16 bits of `src` into the full 64-bit `dst`.
+    pub fn movsxRegReg16(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.rex(true, dst.hi(), false, src.hi());
+        try self.b(0x0F);
+        try self.b(0xBF);
+        try self.modrmReg(dst.lo(), src.lo());
+    }
+
+    /// REX.W 63 /r (MOVSXD r64, r/m32): sign-extend the low 32 bits of `src`
+    /// into the full 64-bit `dst`.
+    pub fn movsxdRegReg(self: *Assembler, dst: Reg, src: Reg) !void {
+        try self.rex(true, dst.hi(), false, src.hi());
+        try self.b(0x63);
         try self.modrmReg(dst.lo(), src.lo());
     }
 
@@ -2355,6 +2395,51 @@ test "enc: cmovccRegReg, minsdRegReg, maxsdRegReg" {
     try expectEnc(&.{ 0xF2, 0x45, 0x0F, 0x5F, 0xF7 }, struct {
         fn f(a: *Assembler) !void {
             try a.maxsdRegReg(xmm14, xmm15);
+        }
+    }.f);
+}
+
+test "enc: movRegReg32, movzxRegReg16, movsxRegReg8/16, movsxdRegReg" {
+    // mov ecx, eax => 89 C1
+    try expectEnc(&.{ 0x89, 0xC1 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movRegReg32(.rcx, .rax);
+        }
+    }.f);
+    // mov r8d, eax => 41 89 C0
+    try expectEnc(&.{ 0x41, 0x89, 0xC0 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movRegReg32(.r8, .rax);
+        }
+    }.f);
+    // mov eax, r9d => 44 89 C8
+    try expectEnc(&.{ 0x44, 0x89, 0xC8 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movRegReg32(.rax, .r9);
+        }
+    }.f);
+    // movzx rcx, ax => 48 0F B7 C8
+    try expectEnc(&.{ 0x48, 0x0F, 0xB7, 0xC8 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movzxRegReg16(.rcx, .rax);
+        }
+    }.f);
+    // movsx rcx, al => 48 0F BE C8
+    try expectEnc(&.{ 0x48, 0x0F, 0xBE, 0xC8 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movsxRegReg8(.rcx, .rax);
+        }
+    }.f);
+    // movsx rcx, ax => 48 0F BF C8
+    try expectEnc(&.{ 0x48, 0x0F, 0xBF, 0xC8 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movsxRegReg16(.rcx, .rax);
+        }
+    }.f);
+    // movsxd rcx, eax => 48 63 C8
+    try expectEnc(&.{ 0x48, 0x63, 0xC8 }, struct {
+        fn f(a: *Assembler) !void {
+            try a.movsxdRegReg(.rcx, .rax);
         }
     }.f);
 }

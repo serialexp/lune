@@ -33,7 +33,7 @@ const PHI_INTERNAL = @import("trace_ir.zig").PHI_INTERNAL;
 const GUARD_TABLE_WRITABLE = @import("trace_ir.zig").GUARD_TABLE_WRITABLE;
 const GUARD_TABLE_ANY_META = @import("trace_ir.zig").GUARD_TABLE_ANY_META;
 const GUARD_TABLE_NO_GRID = @import("trace_ir.zig").GUARD_TABLE_NO_GRID;
-const GUARD_TABLE_NOT_GRID = @import("trace_ir.zig").GUARD_TABLE_NOT_GRID;
+const GUARD_TABLE_ALLOW_GRID = @import("trace_ir.zig").GUARD_TABLE_ALLOW_GRID;
 const guardExitPc = @import("trace_ir.zig").guardExitPc;
 const guardSourcePc = @import("trace_ir.zig").guardSourcePc;
 const isSideExitGuardOp = @import("trace_ir.zig").isSideExitGuardOp;
@@ -162,6 +162,16 @@ pub const AbortReason = enum {
     /// `route_global_reads`, so scalar global reads load from the globals
     /// table per iteration from the start, and the store then records.
     global_mutable,
+    /// A `.loop` close found a per-entry seed (`.callee_upvalue`,
+    /// `.upvalue_slot_alias`, or non-anchor `.upvalue_cell`) whose `callee_slot`
+    /// is transitively loop-carried (written after the call by a back-edge φ).
+    /// Memoizes the carried callee slot(s) for this anchor
+    /// (`TraceState.carried_callee_memo`) and retries without penalty so
+    /// read-only and slot-alias upvalues of those callees route through
+    /// per-iteration `uvload` / `guard_uvslot` (and mutable closed cells refuse
+    /// cleanly via `.cross_frame`), while invariant callees at the same anchor
+    /// keep their entry seeds.
+    carried_callee,
     /// Doc 44 D12b: a `.cont` (continuation-anchor) recording met a loop
     /// back-edge — at the tier-0 back-edge funnel (`onBackEdge`), or at the
     /// recorder's own link sites (`recForPrepLink` running-loop path,
@@ -247,7 +257,7 @@ pub fn isPlainWhileAnchor(proto: *const Proto, pc: u32) bool {
 /// `arith.zig`: `/` and `^` are always float; otherwise int iff both operands are
 /// int (matching tier-0's int/float promotion).
 pub fn arithResultType(op: IrOp, vb: Value, vc: Value) ObsType {
-    if (op == .div or op == .pow) return .float;
+    if (trace_ir.opSpec(op).result == .float) return .float;
     return if (vb.isInt() and vc.isInt()) .int else .float;
 }
 
@@ -258,9 +268,9 @@ pub fn obsTypeOf(v: Value) ObsType {
         .int => .int,
         .float => .float,
         .heap_ref => .heap,
-        // TODO(Phase 8, doc 14): the fused grid-index path observes grid rows
-        // directly; until it lands the recorder never sees a `row_view` operand
-        // (grids are disabled), so this is unreachable.
+        // A raw `row_view` must never enter a trace value or register: every
+        // array/table read path rejects `.grid` before calling `Table.getInt`
+        // or `Table.get` (grids are read on-trace only by fused `gload`).
         .row_view => unreachable,
     };
 }
@@ -567,6 +577,7 @@ pub const InlineFrame = struct {
     /// `.result` is the `ret_dest`/`ret_count` landing every other frame
     /// uses. One byte, so the frame keeps its size (the recorder's frames
     /// sit inside `Vm`, whose offsets `src/asm/offsets_x64.inc` pins).
+    /// With `ret_dest`, `ret_count` and `tostr_answer`, `returnWiring`'s.
     finish: MetaFinish = .result,
 };
 
@@ -574,30 +585,18 @@ pub const InlineFrame = struct {
 /// that called it (`InlineFrame.call_pc`), as `finishOp` does. `.result`
 /// stores the results like a call's (`ret_dest`/`ret_count`). `.truthy`
 /// stores the first result's truthiness in the calling frame's `ret_dest`
-/// (`ret_count` is 0), negated for `~=` (`.truthy_not`). `.branch_true`
-/// and `.branch_false` take a compare-and-branch's branch on it
-/// (`cmpBranchTail`), for a branch that jumps when the relation holds or
-/// when it fails. `.index2_mid` is the first lookup of a fused `get_index2`
-/// (tier 0's phase 0): the result is the table the second lookup reads,
-/// with the key `RecordingSession.meta_keys` saved for this frame.
+/// (`ret_count` is 0), negated for `~=` (`.truthy_not`). `.branch` takes a
+/// compare-and-branch's branch on it (`cmpBranchTail`).
+/// `.index2_mid` is the first lookup of a fused `get_index2` (tier 0's
+/// phase 0): the result is the table the second lookup reads.
 /// `.index2_set_mid` is the first lookup of a fused `set_index2` (tier 0's
 /// phase 0): the result is the table the store writes, by the second key.
 /// `.close` is one `__close` of a `close` or `ret_close` (doc 77 §8,
 /// `closeStep`): the result is dropped, and the variables below
-/// `ret_dest` are closed next, then a `ret_close` returns.
-pub const MetaFinish = enum(u8) { result, truthy, truthy_not, branch_true, branch_false, index2_mid, index2_set_mid, close, protect_ok };
-
-/// Doc 77 §6.3: what a pending instruction keeps while a handler it called
-/// runs, besides the frame's own fields: the proto of the frame running the
-/// instruction, and a register. For a fused `get_index2`, the second key's
-/// register and observed value: the handler's frame cannot read the
-/// caller's registers, and the key's value is fixed for the instruction (a
-/// handler writes no register of its caller). For a fused `set_index2`,
-/// nothing else (`value` and `reg` unused): its operands are read in the
-/// caller's window once the handler returns, as tier 0's `finishOp` reads
-/// them. For a `close` (§8), the lowest register it closes (`value`
-/// unused).
-pub const MetaKey = struct { value: Value, reg: u16, proto: *const Proto };
+/// `ret_dest` are closed next, then a `ret_close` returns. `.protect_ok`
+/// is a `pcall`'s or `xpcall`'s callee: its results land like a call's, and
+/// `true` one register below them.
+pub const MetaFinish = enum(u8) { result, truthy, truthy_not, branch, index2_mid, index2_set_mid, close, protect_ok };
 
 pub const FrameRecord = trace_snapshot.FrameRecord;
 pub const FrameProtect = @FieldType(FrameRecord, "protect");
@@ -668,6 +667,71 @@ pub fn frameImage(push: FramePush, pending_pc: u32, cp: *const Proto, closure: R
             .cont = .finish_op,
             .phase = m.phase,
         },
+    };
+}
+
+/// The instruction frame `image` is waited for by, in its caller's code.
+/// Tier 0 leaves a call's caller one past the call, and a `.finish_op`
+/// frame's at the pending instruction itself (`frameImage`).
+pub fn pendingPc(image: FrameImage) u32 {
+    return if (image.cont == .none) image.caller_pc - 1 else image.caller_pc;
+}
+
+/// What the recording does at the `ret` of a frame (`InlineFrame`'s fields
+/// of these names).
+pub const ReturnWiring = struct {
+    ret_dest: u16,
+    ret_count: u16,
+    finish: MetaFinish = .result,
+    tostr_answer: bool = false,
+};
+
+/// Doc 89 §6.19 F4b: how the frame with push image `image`, called from a
+/// frame of `caller`, returns. The one source for it: a frame the recording
+/// pushes and a frame it starts in (`openEntryFrames`) both come here, and
+/// like tier 0 (`doReturn`, `finishOp`) it has only the image and the pending
+/// instruction to go on. Pure, O(1).
+pub fn returnWiring(caller: *const Proto, image: FrameImage) ReturnWiring {
+    if (image.cont == .none) return .{
+        .ret_dest = image.ret_dest,
+        .ret_count = image.ret_count,
+        .finish = if (image.protect == .none) .result else .protect_ok,
+    };
+    const ins = caller.code[pendingPc(image)];
+    const value_result: ReturnWiring = .{ .ret_dest = ins.a, .ret_count = 1 };
+    const dropped: ReturnWiring = .{ .ret_dest = 0, .ret_count = 0 };
+    return switch (ins.op) {
+        .neg, .bnot, .len, .concat, .get_index, .get_field => value_result,
+        .tostr => .{ .ret_dest = ins.a, .ret_count = 1, .tostr_answer = true },
+        .eq, .lt, .le, .gt, .ge => .{ .ret_dest = ins.a, .ret_count = 0, .finish = .truthy },
+        .ne => .{ .ret_dest = ins.a, .ret_count = 0, .finish = .truthy_not },
+        .set_index, .set_field => dropped,
+        .get_index2 => if (image.phase == 1) value_result else .{ .ret_dest = ins.a, .ret_count = 0, .finish = .index2_mid },
+        .set_index2 => if (image.phase == 1) dropped else .{ .ret_dest = ins.a, .ret_count = 0, .finish = .index2_set_mid },
+        // The image's cursor: the variable this handler closes.
+        .close, .ret_close => .{ .ret_dest = image.ret_dest, .ret_count = 0, .finish = .close },
+        else => if (bytecode.arithFormOf(ins.op) != null)
+            value_result
+        else if (bytecode.cmpBranchOf(ins.op) != null)
+            .{ .ret_dest = 0, .ret_count = 0, .finish = .branch }
+        else
+            unreachable, // `Vm.finishesOp`
+    };
+}
+
+/// The recorder's frame for push image `image`, called from a frame of
+/// `caller` whose window starts at `caller_off`.
+fn inlineFrameOf(caller: *const Proto, caller_off: u32, image: FrameImage) InlineFrame {
+    const w = returnWiring(caller, image);
+    return .{
+        .base_off = caller_off,
+        .ret_dest = w.ret_dest,
+        .ret_count = w.ret_count,
+        .caller_proto_id = caller.id,
+        .call_pc = pendingPc(image),
+        .tostr_answer = w.tostr_answer,
+        .callee = image.closure,
+        .finish = w.finish,
     };
 }
 
@@ -876,6 +940,44 @@ pub const RecordingSession = struct {
     /// More is no error: the rest are the least-hit ones, and a link they
     /// alone would fit falls back to unrolling, as with no root.
     pub const max_inner_roots = 8;
+
+    /// Per-anchor set of register slots whose inlined callee closures are
+    /// loop-carried (written after the call by a back-edge φ). Slots 0..63 are
+    /// tracked individually so invariant callees at the same anchor keep fast
+    /// entry seeds; any slot >= 64 sets `overflow` and routes all depth->0
+    /// `slot_load` callees at that anchor.
+    pub const CarriedCalleeSet = struct {
+        low: u64 = 0,
+        overflow: bool = false,
+
+        pub fn isEmpty(self: CarriedCalleeSet) bool {
+            return self.low == 0 and !self.overflow;
+        }
+
+        pub fn contains(self: CarriedCalleeSet, slot: u16) bool {
+            if (self.overflow) return true;
+            if (slot >= 64) return false;
+            return (self.low & (@as(u64, 1) << @intCast(slot))) != 0;
+        }
+
+        pub fn add(self: *CarriedCalleeSet, slot: u16) void {
+            if (slot < 64) {
+                self.low |= @as(u64, 1) << @intCast(slot);
+            } else {
+                self.overflow = true;
+            }
+        }
+
+        pub fn merge(self: *CarriedCalleeSet, other: CarriedCalleeSet) void {
+            self.low |= other.low;
+            self.overflow = self.overflow or other.overflow;
+        }
+
+        pub fn hasNewBitsOver(self: CarriedCalleeSet, prev: CarriedCalleeSet) bool {
+            return (self.low & ~prev.low) != 0 or (self.overflow and !prev.overflow);
+        }
+    };
+
     pub const AbortNotice = struct {
         reason: AbortReason,
         anchor: AnchorKey,
@@ -890,6 +992,8 @@ pub const RecordingSession = struct {
         /// (`trace_link.maybeArmExitSide`): the exit a continuation names
         /// as its source.
         exit_src: ?ExitKey = null,
+        /// Carried callee slot(s) discovered at loop close when `reason == .carried_callee`.
+        carried_callees: CarriedCalleeSet = .{},
     };
 
     /// The notice for aborting the recording in flight with `reason`. Reads
@@ -906,6 +1010,7 @@ pub const RecordingSession = struct {
             .force_ordinary = self.force_ordinary,
             .glue_waiting_target = self.glue_untraced_for,
             .exit_src = if (self.kind == .continuation) self.side_src else null,
+            .carried_callees = if (reason == .carried_callee) self.pending_carried_callees else .{},
         };
     }
     pub const PeelNotice = union(enum) { enter: struct { anchor_pc: u32, marker: usize }, close: struct { anchor_pc: u32, begin: usize, end: usize } };
@@ -1018,7 +1123,6 @@ pub const RecordingSession = struct {
     glue_reserved_shift: u16 = 0,
     glue_pops_used: u8 = 0,
     glue_unused_shift: u16 = 0,
-    glue_callee_protos: [MAX_INLINE_DEPTH]?*const Proto = @splat(null),
     glue_meta: ?trace_code.GlueMeta = null,
     glue_untraced_for: ?AnchorKey = null,
     /// Doc 87 Phase 5b: highest open-upvalue slab index snapshotted while
@@ -1172,6 +1276,15 @@ pub const RecordingSession = struct {
     /// writeback to it (S2): callee slots are pure internal SSA temporaries, dead
     /// at the loop boundary, never loop-carried.
     anchor_num_registers: u16 = 0,
+    /// Doc 89 §6.19 E3: the anchor proto's own register count. A framed
+    /// recording is entered with whole callee windows coherent above the
+    /// root's, so its entry window (`anchor_num_registers`) is wider; for
+    /// every other recording the two are equal. What the ROOT frame holds
+    /// (its records, its φ writebacks) stops here.
+    root_num_registers: u16 = 0,
+    /// Doc 89 §6.19 E1: the frames this recording was started in
+    /// (`openEntryFrames`); empty for any but a framed one.
+    entry_frames: trace_snapshot.EntryFrames = .{},
     /// Doc 43 §3.1 (P0a): the anchor frame's ABSOLUTE slab base index at record
     /// time, captured when the recording is armed (`arm` ← the back-edge's
     /// `st.base`). The trace's writable region is `[anchor_abs_base, …)` — the
@@ -1203,10 +1316,6 @@ pub const RecordingSession = struct {
     /// Saved caller contexts for the currently-open inlined calls, indexed by
     /// `inline_depth - 1`. Pushed at an inlined `.call`, popped at the `.ret`.
     frames: [MAX_INLINE_DEPTH]InlineFrame = undefined,
-    /// Doc 77 §6.3: for each open frame whose finish is `.index2_mid` or
-    /// `.close`, what its pending instruction keeps, at the frame's index in
-    /// `frames`.
-    meta_keys: [MAX_INLINE_DEPTH]MetaKey = undefined,
     /// Doc 89 §6.18 D1: tier 0's push image (`frameImage`) of each open
     /// inlined frame, at the frame's index in `frames`, filled at the push
     /// (`pushInlineFrame`). Live entries are `[0, inline_depth)`
@@ -1288,6 +1397,11 @@ pub const RecordingSession = struct {
     /// (they cannot be stored — v1 is scalar-only — and the callee-loading
     /// machinery depends on their `slot_load` shape).
     route_upvalue_reads: bool = false,
+    /// Carried callee slots memoized for this anchor (`TraceState.carried_callee_memo`).
+    /// Seeded at arm time; `recCalleeUpval` and `upvalAccessPathSlot` treat
+    /// these slots as computed callees so upvalues read per iteration.
+    carried_callee_slots: CarriedCalleeSet = .{},
+    pending_carried_callees: CarriedCalleeSet = .{},
     /// Doc 81 §7: the names (interned strings) whose global value this
     /// recording baked into a per-entry snapshot. A later `set_global` to one
     /// aborts `.global_mutable`. A store to any other name leaves every
@@ -1390,6 +1504,8 @@ pub const RecordingSession = struct {
     exit_resume_pc: u32 = 0,
     // A return may pop or replace a frame before its first failing op.
     exit_depth: u8 = 0,
+    exit_pops: u8 = 0,
+    exit_top: u16 = 0,
     exit_frames: [MAX_INLINE_DEPTH]FrameImage = undefined,
     /// Lazy capture's undo state, one entry per anchor-window slot: when
     /// `exit_undo_stamp[slot] == exit_seq`, the CURRENT bytecode rebound the
@@ -1544,7 +1660,71 @@ pub const RecordingSession = struct {
                 },
             }
         }
+        // Post-body carried-callee seed check (once the loop body is complete):
+        // a per-entry seed keyed on `callee_slot` assumes the closure in that
+        // slot is invariant across iterations, which is false once a back-edge
+        // φ overwrites it (or a transitive parent callee slot).
+        if (self.link_target == null) {
+            const carried_callees = self.findCarriedCalleeSeeds();
+            if (!carried_callees.isEmpty()) {
+                if (carried_callees.hasNewBitsOver(self.carried_callee_slots)) {
+                    self.pending_carried_callees = carried_callees;
+                    self.abort(.carried_callee);
+                } else {
+                    self.abort(.cross_frame);
+                }
+                return false;
+            }
+        }
         return true;
+    }
+
+    /// Inspect the completed `.loop` body and return the set of carried anchor
+    /// callee slots that any `.callee_upvalue`, `.upvalue_slot_alias`, or
+    /// non-anchor `.upvalue_cell` seed transitively depends on. Zero heap
+    /// allocation.
+    fn findCarriedCalleeSeeds(self: *const RecordingSession) CarriedCalleeSet {
+        if (self.input_seeds.items.len == 0) return .{};
+        const finalizer = @import("trace_finalize.zig");
+        var live_buf: [finalizer.PHI_LIVE_WORDS]u64 = undefined;
+        const live = finalizer.phiLiveRow(self, &live_buf);
+        const instrs = self.instrs.items;
+
+        var hit: CarriedCalleeSet = .{};
+        var tainted_syn: [MAX_TRACE_INPUTS]u16 = undefined;
+        var tainted_root: [MAX_TRACE_INPUTS]u16 = undefined;
+        var tainted_len: usize = 0;
+
+        for (self.input_seeds.items) |seed| {
+            const dep_slot: ?u16 = switch (seed.kind) {
+                .callee_upvalue, .upvalue_slot_alias => seed.callee_slot,
+                .upvalue_cell => if (seed.callee_slot != UPVALUE_CELL_ANCHOR) seed.callee_slot else null,
+                else => null,
+            };
+            const dep = dep_slot orelse continue;
+            const root_slot: ?u16 = blk: {
+                if (dep < self.root_num_registers) {
+                    const reg = self.reg_map[dep];
+                    if (reg.state != .def) break :blk null;
+                    if (!finalizer.phiWritebackKept(self, dep, live)) break :blk null;
+                    const wb = instrs[reg.ref];
+                    if (wb.op == .slot_load and wb.aux == @as(i32, dep)) break :blk null;
+                    break :blk dep;
+                }
+                for (tainted_syn[0..tainted_len], 0..) |syn, k| {
+                    if (syn == dep) break :blk tainted_root[k];
+                }
+                break :blk null;
+            };
+            const rslot = root_slot orelse continue;
+            hit.add(rslot);
+            if (seed.kind == .callee_upvalue and tainted_len < MAX_TRACE_INPUTS) {
+                tainted_syn[tainted_len] = seed.slot;
+                tainted_root[tainted_len] = rslot;
+                tainted_len += 1;
+            }
+        }
+        return hit;
     }
 
     /// Doc 89 §6.8: the guards a loop close emits (the carried loads' types,
@@ -1722,10 +1902,8 @@ pub const RecordingSession = struct {
     /// snapshot pending. O(1): nothing is copied here. The snapshot is built
     /// only if the bytecode reaches a side-exit guard (`commitExitSnap`),
     /// from `reg_map` read through the undo log that `noteSlotWrite` fills
-    /// if the bytecode rebinds a slot first. A boundary is eligible only in
-    /// the anchor proto's own frame (exits inside an inlined frame are
-    /// deferred until frame reconstruction exists, doc 56 "Defer") and with
-    /// a liveness table (unknown liveness must never pin every slot).
+    /// if the bytecode rebinds a slot first. Check the real survivor and
+    /// every pushed window for liveness before freezing the boundary.
     fn exitBoundary(self: *RecordingSession, proto: *const Proto, pc: u32) std.mem.Allocator.Error!void {
         self.exit_snap_pending = false;
         if (self.exit_ord_overflow) return;
@@ -1753,17 +1931,18 @@ pub const RecordingSession = struct {
             std.debug.assert(proto == self.anchor.proto and self.base_off == 0);
             std.debug.assert(self.anchor_num_registers == proto.num_registers and pc - 1 < proto.code.len);
         } else {
-            if (self.kind == .glue) return;
+            if (self.kind == .glue and !self.options.committed_exits) return;
             // `pc` is post-increment; 0 names no bytecode (synthetic recorder
             // drives in unit tests), so there is no resume point to snapshot —
             // the bytecode's exits simply stay non-attachable.
             if (pc == 0) return;
-            if (self.anchor_num_registers != self.anchor.proto.num_registers) return;
+            if (self.root_num_registers != @as(u32, self.anchor.proto.num_registers) + self.glue_reserved_shift) return;
+            const root = self.exitRoot(self.glue_pops_used);
             if (self.inline_depth == 0) {
-                if (proto != self.anchor.proto or self.base_off != 0) return;
+                if (proto != root.proto or self.base_off != root.base) return;
             } else {
                 if (!self.options.committed_exits or self.base_off == 0 or self.base_off + proto.num_registers > 65535) return;
-                var caller = self.anchor.proto;
+                var caller = root.proto;
                 for (self.liveFrameImages()) |image| {
                     if (!caller.reg_live.available() or image.caller_pc >= caller.code.len) return;
                     caller = image.proto orelse return;
@@ -1772,6 +1951,14 @@ pub const RecordingSession = struct {
             }
             if (!proto.reg_live.available() or pc - 1 >= proto.code.len) return;
         }
+        // Freeze the producer's shadow NOW: recordOne consumes it, and
+        // the same bytecode may publish a different shadow for its caller.
+        self.exit_top = 0;
+        if (self.multret_top) |end| {
+            if (end >= 65535 or self.base_off + end > 65535 or self.base_off + end > self.reg_map.len) return;
+            self.exit_top = @intCast(end + 1);
+        }
+        self.exit_pops = self.glue_pops_used;
         self.exit_depth = self.inline_depth;
         @memcpy(self.exit_frames[0..self.exit_depth], self.liveFrameImages());
         self.exit_resume_pc = pc - 1; // resume at the CURRENT bytecode
@@ -1846,11 +2033,11 @@ pub const RecordingSession = struct {
         if (!self.exit_snap_pending) return;
         self.exit_snap_pending = false;
         const rpc = self.exit_resume_pc;
-        if (self.exit_depth != 0) {
+        if (self.kind == .glue or self.exit_depth != 0 or self.exit_top != 0) {
             self.exit_snap_by_ord.items[self.cur_ord] = try self.captureFrameRecord(rpc, false, null);
             return;
         }
-        const n = self.anchor_num_registers;
+        const n = self.root_num_registers;
         // Doc 61 §5 (site 3): only a maskable proto may leave dead slots
         // stale, since only its frames are masked by the collector. Any
         // other proto records every `.def` slot.
@@ -1882,27 +2069,36 @@ pub const RecordingSession = struct {
         self.exit_snap_by_ord.items[self.cur_ord] = idx;
     }
 
+    fn exitRoot(self: *const RecordingSession, pops: u8) trace_snapshot.Survivor {
+        return .resolve(self.anchor.proto, self.glue_reserved_shift, self.glue_avail_pops[0..pops]);
+    }
+
     /// F1: sparse writes across the frozen stack. Iterate the definition
     /// bitmap, not every register; only the innermost numeric-for can have
     /// a post-state override, relative to that frame's window.
     fn captureFrameRecord(self: *RecordingSession, pc: u32, post: bool, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
         const stack = self.exit_frames[0..self.exit_depth];
-        const top = stack[stack.len - 1];
-        const nreg = top.proto.?.num_registers;
-        const end = top.base_off + nreg;
+        const root = self.exitRoot(self.exit_pops);
+        const leaf = root.leaf(stack);
+        const base = leaf.base;
+        const nreg = leaf.proto.num_registers;
+        if (pc >= leaf.proto.code.len) return 0;
+        const top = if (post) 0 else self.exit_top;
+        const end = base + @max(nreg, top -| 1);
         var len: usize = 0;
-        for (self.exit_def_bits[0..(end + 63) / 64], 0..) |bits, wi| {
+        const first = root.base / 64;
+        for (self.exit_def_bits[first..(end + 63) / 64], first..) |bits, wi| {
             var mask = bits;
             if (extra) |x| {
-                const abs = top.base_off + x.slot;
+                const abs = base + x.slot;
                 if (abs / 64 == wi) mask |= @as(u64, 1) << @intCast(abs % 64);
             }
             while (mask != 0) : (mask &= mask - 1) {
                 const abs = wi * 64 + @ctz(mask);
                 if (abs >= end) break;
                 const slot: u16 = @intCast(abs);
-                if (!trace_snapshot.recordSlotLive(self.anchor.proto, stack, pc, slot)) continue;
-                const ref = if (extra != null and abs == top.base_off + extra.?.slot) extra.?.ref else blk: {
+                if (!trace_snapshot.recordSlotLive(root, stack, pc, slot)) continue;
+                const ref = if (extra != null and abs == base + extra.?.slot) extra.?.ref else blk: {
                     const binding = if (!post and self.exit_undo_stamp[abs] == self.exit_seq) self.exit_undo_prev[abs] else self.reg_map[abs];
                     if (binding.state != .def) continue;
                     break :blk try self.peelRecordRef(abs, binding.ref, !post);
@@ -1911,13 +2107,15 @@ pub const RecordingSession = struct {
                 len += 1;
             }
         }
-        return self.snap_builder.addFramed(pc, nreg, self.snap_scratch[0..len], post, stack) catch |e| switch (e) {
+        const si = self.snap_builder.addBoundary(pc, nreg, self.snap_scratch[0..len], post, stack, top) catch |e| switch (e) {
             error.SnapshotLimit => {
                 self.exit_snap_exhausted = true;
                 return 0;
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
+        self.snap_builder.records.items[si - 1].pops = self.exit_pops;
+        return si;
     }
 
     /// Doc 89 §6.6: commit a POST record for the exit just emitted — the state
@@ -1929,8 +2127,8 @@ pub const RecordingSession = struct {
     /// record, or 0 when the budget refuses it (the exit then has no record
     /// and the trace is not commit-eligible). O(words + captured slots).
     fn addPostExitSnap(self: *RecordingSession, rpc: u32, extra: ?trace_snapshot.SnapshotSlot) std.mem.Allocator.Error!trace_ir.SnapIdx {
-        if (self.exit_depth != 0) return self.captureFrameRecord(rpc, true, extra);
-        const n = self.anchor_num_registers;
+        if (self.kind == .glue or self.exit_depth != 0) return self.captureFrameRecord(rpc, true, extra);
+        const n = self.root_num_registers;
         const proto = self.anchor.proto;
         const live_row: ?[]const u64 = if (proto.maskable) proto.reg_live.row(rpc) else null;
         const extra_live = if (extra) |x| live_row == null or (live_row.?[x.slot / 64] >> @intCast(x.slot % 64)) & 1 != 0 else false;
@@ -2287,8 +2485,12 @@ pub const RecordingSession = struct {
     fn recTostr(self: *RecordingSession, instr: Instr, regs: RegWindow, proto: *const Proto) !void {
         const slot: u16 = instr.a;
         const v = regs.get(slot);
-        if (v.isHeap() and v.heapType() == .string) return;
-        if (v.isHeap() and v.heapType() == .table) return self.recTostrHandler(instr, regs, proto, v);
+        if (v.isHeap()) return switch (v.heapType()) {
+            .string => {},
+            .table => self.recTostrHandler(instr, regs, proto, v),
+            else => self.abort(.host_barrier),
+        };
+        if (v.isRowView()) return self.abort(.host_barrier);
         try self.recTostrScalar(slot, v);
     }
 
@@ -2300,7 +2502,7 @@ pub const RecordingSession = struct {
     /// handler is loaded from the metatable (`loadMetaField`) and pinned by
     /// `guard_func`, and the frame is pushed with that closure ref as its
     /// callee (`recMetaCall`), so the handler's upvalue reads go through the
-    /// closure it really is. The frame is flagged `tostr_answer`, so
+    /// closure it really is. The frame is a `tostr_answer` one, so
     /// `recRet` converts its answer the way `tostringAnswer` does. A deopt
     /// anywhere inside re-runs the iteration in tier-0 (the coarse model), so
     /// the handler never runs twice: nothing it does is on the trace until
@@ -2312,13 +2514,7 @@ pub const RecordingSession = struct {
         if (self.pending_link_close != null or self.precise) return self.abort(.nyi_opcode);
         const tref = try self.refOf(instr.a);
         const mt = (try self.metaReceiver(tref, v, "__tostring", .a, instr.a)) orelse return self.abort(.bad_type);
-        const depth = self.inline_depth;
-        try self.recMetaCall(proto, tref, mt, "__tostring", &.{tref}, instr.a, 1, .a, .result, .{});
-        // `recMetaCall` pushed the handler's frame unless it stopped the recording.
-        if (self.inline_depth != depth) {
-            std.debug.assert(self.inline_depth == depth + 1);
-            self.frames[depth].tostr_answer = true;
-        }
+        return self.recMetaCall(proto, tref, mt, "__tostring", &.{tref}, .a, .{});
     }
 
     /// The `ret` of a `tostr_answer` frame: `tostringAnswer` on the returned
@@ -2339,7 +2535,7 @@ pub const RecordingSession = struct {
         const raw = try self.refOf(slot);
         const ref = (try self.pinPrim(raw, v, .a)) orelse raw;
         if (self.konstValueOf(ref)) |kv| {
-            if (kv.isHeap()) return self.abort(.bad_type);
+            if (kv.isHeap() or kv.isRowView()) return self.abort(.bad_type);
             var buf: [128]u8 = undefined;
             var w = io.Writer.fixed(&buf);
             io.writeValue(&w, kv) catch unreachable; // scalars render in <32 bytes
@@ -2415,7 +2611,7 @@ pub const RecordingSession = struct {
         if (isTableValue(vb)) {
             if (try self.metaReceiver(rb, vb, "__concat", .b, instr.a)) |mt| {
                 const args = [_]Ref{ rb, rc };
-                return self.recMetaCall(proto, rb, mt, "__concat", &args, instr.a, 1, .b, .result, .{});
+                return self.recMetaCall(proto, rb, mt, "__concat", &args, .b, .{});
             }
             if (!self.active) return;
         } else if (vb.isNumber()) {
@@ -2434,7 +2630,7 @@ pub const RecordingSession = struct {
             const key_ref = (try self.foldInternedStr("__concat")) orelse return self.abort(.has_metatable);
             if (!smt.get(self.konstValueOf(key_ref).?).isNil()) return self.abort(.has_metatable);
             const rsmt = (try self.stringMetatableRef()) orelse return;
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rsmt, .aux = metaAux(smt) }), .metamethod, .b, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rsmt, .aux = metaAux(smt) | GUARD_TABLE_ALLOW_GRID }), .metamethod, .b, .neutral);
             if (try self.forwardPendingHashLoad(instr.a, rsmt, key_ref, smt_hdr)) return;
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rsmt, .b = key_ref }), .metamethod, .b, .neutral);
         } else {
@@ -2444,7 +2640,7 @@ pub const RecordingSession = struct {
         if (isTableValue(vc)) {
             if (try self.metaReceiver(rc, vc, "__concat", .c, instr.a)) |mt| {
                 const args = [_]Ref{ rb, rc };
-                return self.recMetaCall(proto, rc, mt, "__concat", &args, instr.a, 1, .c, .result, .{});
+                return self.recMetaCall(proto, rc, mt, "__concat", &args, .c, .{});
             }
             if (!self.active) return;
         }
@@ -2776,11 +2972,11 @@ pub const RecordingSession = struct {
     fn boolTyped(self: *const RecordingSession, ref: Ref) bool {
         if (self.konstValueOf(ref)) |kv| return kv.isBool();
         const ins = self.instrs.items[@intCast(ref)];
+        if (trace_ir.opSpec(ins.op).result == .boolean) return true;
         return switch (ins.op) {
-            .eq, .ne, .lt, .le, .not => true,
             .aload => ins.aux == @intFromEnum(arr.Lane.boolean) or
                 (ins.aux == @intFromEnum(arr.Lane.value) and ins.ty == .boolean),
-            .hload, .uload, .kvload => ins.ty == .boolean,
+            .hload, .uload, .uvload, .kvload => ins.ty == .boolean,
             else => false,
         };
     }
@@ -2979,7 +3175,7 @@ pub const RecordingSession = struct {
         const fp = f.frame_proto orelse return self.abort(.bad_type);
         const a: MetaOperand = .{ .ref = try self.operandRef(f.lhs), .v = vb, .od = f.lhs_od };
         const b: MetaOperand = .{ .ref = try self.operandRef(f.rhs), .v = vc, .od = f.rhs_od };
-        return self.recBinaryMetaCall(fp, name, a, b, f.dst, .result);
+        return self.recBinaryMetaCall(fp, name, a, b, f.dst);
     }
 
     /// One operand of a binary metamethod call, in the handler's argument
@@ -2989,20 +3185,19 @@ pub const RecordingSession = struct {
     /// Doc 77 Phase 4: `binMeta` for operands `a` and `b`, already in the
     /// order tier 0 passes them (source order for arithmetic, relation
     /// order for `<`/`<=`): `a`'s handler `name`, else `b`'s, called as
-    /// `h(a, b)` and finished as `finish` says (`.result` lands in `dst`).
+    /// `h(a, b)`. `dst` is the instruction's result register, which the
+    /// absence proofs name.
     /// Each operand is a number or a table; anything else stays with tier 0.
     /// `a`'s choice is proved either way: a table's handler is loaded and
     /// pinned or its absence proved (`metaReceiver`), and a number is
     /// pinned a number, since a table there would be asked first.
-    fn recBinaryMetaCall(self: *RecordingSession, fp: *const Proto, name: []const u8, a: MetaOperand, b: MetaOperand, dst: u16, finish: MetaFinish) !void {
+    fn recBinaryMetaCall(self: *RecordingSession, fp: *const Proto, name: []const u8, a: MetaOperand, b: MetaOperand, dst: u16) !void {
         if (!(a.v.isNumber() or isTableValue(a.v)) or !(b.v.isNumber() or isTableValue(b.v))) return self.abort(.bad_type);
         const args = [_]Ref{ a.ref, b.ref };
-        // A compare's finish writes `dst` itself (`finishMetaCompare`).
-        const ret_count: u16 = if (finish == .result) 1 else 0;
         for ([_]MetaOperand{ a, b }, 0..) |o, i| {
             if (isTableValue(o.v)) {
                 if (try self.metaReceiver(o.ref, o.v, name, o.od, dst)) |mt|
-                    return self.recMetaCall(fp, o.ref, mt, name, &args, dst, ret_count, o.od, finish, .{});
+                    return self.recMetaCall(fp, o.ref, mt, name, &args, o.od, .{});
                 if (!self.active) return;
             } else if (i == 0) try self.guardNum(o.ref, o.v, .operand_type, o.od);
         }
@@ -3021,7 +3216,7 @@ pub const RecordingSession = struct {
     /// when it has one (`metaAux`). Its table.
     fn guardMetaTable(self: *RecordingSession, r: Ref, v: Value, od: OperandDesig) !*table_mod.Table {
         const tbl = table_mod.Table.fromHeader(v.asHeap());
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = metaAux(tbl) }), .container_type, od, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = metaAux(tbl) | GUARD_TABLE_ALLOW_GRID }), .container_type, od, .neutral);
         return tbl;
     }
 
@@ -3047,7 +3242,7 @@ pub const RecordingSession = struct {
         const r = try self.refOf(src);
         // No handler: tier 0 raises (`abort` keeps an earlier reason).
         const mt = (try self.metaReceiver(r, v, name, .b, dst)) orelse return self.abort(.bad_type);
-        return self.recMetaCall(frame_proto, r, mt, name, &.{ r, r }, dst, 1, .b, .result, .{});
+        return self.recMetaCall(frame_proto, r, mt, name, &.{ r, r }, .b, .{});
     }
 
     /// Doc 77 Phase 4: `==`/`~=` over two tables (refs `rb`, `rc`), as
@@ -3055,10 +3250,10 @@ pub const RecordingSession = struct {
     /// identity (the IR `eq`/`ne` compares `GcHeader.id`), with the
     /// absences proved. Otherwise the identity is pinned to what it is now:
     /// the same table is equal without a call, and two tables call the
-    /// first one's `__eq`, else the second's (`h(a, b)`, finished as
-    /// `finish` says; null is returned). A handler that is not a Lua
+    /// first one's `__eq`, else the second's (`h(a, b)`; null is
+    /// returned). A handler that is not a Lua
     /// function stays with tier 0.
-    fn eqTables(self: *RecordingSession, op: IrOp, f: BinaryFrame, vb: Value, vc: Value, rb: Ref, rc: Ref, finish: MetaFinish) !?Ref {
+    fn eqTables(self: *RecordingSession, op: IrOp, f: BinaryFrame, vb: Value, vc: Value, rb: Ref, rc: Ref) !?Ref {
         const tb = try self.guardMetaTable(rb, vb, f.lhs_od);
         const tc = try self.guardMetaTable(rc, vc, f.rhs_od);
         const a: MetaOperand = .{ .ref = rb, .v = vb, .od = f.lhs_od };
@@ -3082,7 +3277,7 @@ pub const RecordingSession = struct {
         const args = [_]Ref{ rb, rc };
         for ([_]MetaOperand{ a, b }, tables) |o, t| {
             if (try self.metaHandlerOf(o.ref, t, "__eq", o.od, f.dst)) |mt| {
-                try self.recMetaCall(fp, o.ref, mt, "__eq", &args, f.dst, 0, o.od, finish, .{});
+                try self.recMetaCall(fp, o.ref, mt, "__eq", &args, o.od, .{});
                 return null;
             }
             if (!self.active) return null;
@@ -3128,14 +3323,12 @@ pub const RecordingSession = struct {
                 try self.konst(Value.boolean(!kv.isTruthy()))
             else
                 try self.emit(.{ .op = .not, .a = t, .ty = .boolean })),
-            .branch_true, .branch_false => {
-                const on_true = fr.finish == .branch_true;
+            .branch => {
                 const pc = fr.call_pc + 1;
                 // recReturn popped the handler. Its ret boundary cannot
                 // carry a successor pc belonging to the caller's branch.
-                const proto = if (self.inline_depth == 0) self.anchor.proto else self.frame_images[self.inline_depth - 1].proto.?;
+                const proto = self.frameProto();
                 const cb = bytecode.condBranchOf(proto.code[fr.call_pc], fr.call_pc).?;
-                std.debug.assert(cb.on_true == on_true);
                 try self.exitBoundary(proto, pc);
                 try self.branchOn(t, v.isTruthy(), cb, proto, pc);
             },
@@ -3200,15 +3393,14 @@ pub const RecordingSession = struct {
     /// `lt`/`le`/`gt`/`ge` into `R[a]`.
     pub fn recCompare(self: *RecordingSession, op: IrOp, swap: bool, instr: Instr, regs: RegWindow, proto: *const Proto) !void {
         const f: BinaryFrame = .{ .dst = instr.a, .lhs = .{ .reg = instr.b }, .rhs = .{ .reg = instr.c }, .lhs_od = .b, .rhs_od = .c, .frame_proto = proto };
-        if (try self.compareRef(op, swap, f, regs, .truthy)) |r| self.setReg(instr.a, r);
+        if (try self.compareRef(op, swap, f, regs)) |r| self.setReg(instr.a, r);
     }
 
     /// The IR value of `lt`/`le` over `f`'s operands, swapped for `gt`/`ge`
     /// (`f.dst` unused), or null after an abort or when a metamethod
     /// handler was inlined (doc 77 Phase 4: a table operand, `__lt`/`__le`
-    /// called in relation order as `compareMeta` does, its result finished
-    /// as `finish` says). Numbers otherwise.
-    fn compareRef(self: *RecordingSession, op: IrOp, swap: bool, f: BinaryFrame, regs: RegWindow, finish: MetaFinish) !?Ref {
+    /// called in relation order as `compareMeta` does). Numbers otherwise.
+    fn compareRef(self: *RecordingSession, op: IrOp, swap: bool, f: BinaryFrame, regs: RegWindow) !?Ref {
         const vb = operandValue(regs, f.lhs);
         const vc = operandValue(regs, f.rhs);
         if (!vb.isNumber() or !vc.isNumber()) {
@@ -3223,7 +3415,7 @@ pub const RecordingSession = struct {
             const l: MetaOperand = .{ .ref = try self.operandRef(f.lhs), .v = vb, .od = f.lhs_od };
             const r: MetaOperand = .{ .ref = try self.operandRef(f.rhs), .v = vc, .od = f.rhs_od };
             const name: []const u8 = if (op == .lt) "__lt" else "__le";
-            try self.recBinaryMetaCall(fp, name, if (swap) r else l, if (swap) l else r, f.dst, finish);
+            try self.recBinaryMetaCall(fp, name, if (swap) r else l, if (swap) l else r, f.dst);
             return null;
         }
         var rb = try self.operandRef(f.lhs);
@@ -3264,14 +3456,13 @@ pub const RecordingSession = struct {
         // Doc 77 Phase 4: a metamethod handler the comparison inlines takes
         // the branch when it returns (`finishMetaCompare`); `ref_or_abort`
         // is then null, as after an abort.
-        const finish: MetaFinish = if (cb.on_true) .branch_true else .branch_false;
         const holds: bool, const ref_or_abort: ?Ref = switch (form.rel) {
-            .eq => .{ vb.eql(vc), try self.eqRef(.eq, f, regs, finish) },
+            .eq => .{ vb.eql(vc), try self.eqRef(.eq, f, regs) },
             // Numbers only past `compareRef`, which `arith` orders exactly.
-            .lt => .{ arith.lt(vb, vc) catch false, try self.compareRef(.lt, false, f, regs, finish) },
-            .le => .{ arith.le(vb, vc) catch false, try self.compareRef(.le, false, f, regs, finish) },
-            .gt => .{ arith.lt(vc, vb) catch false, try self.compareRef(.lt, true, f, regs, finish) },
-            .ge => .{ arith.le(vc, vb) catch false, try self.compareRef(.le, true, f, regs, finish) },
+            .lt => .{ arith.lt(vb, vc) catch false, try self.compareRef(.lt, false, f, regs) },
+            .le => .{ arith.le(vb, vc) catch false, try self.compareRef(.le, false, f, regs) },
+            .gt => .{ arith.lt(vc, vb) catch false, try self.compareRef(.lt, true, f, regs) },
+            .ge => .{ arith.le(vc, vb) catch false, try self.compareRef(.le, true, f, regs) },
         };
         const r = ref_or_abort orelse return;
         try self.branchOn(r, holds, cb, proto, pc);
@@ -3344,18 +3535,12 @@ pub const RecordingSession = struct {
         /// in place and a function handler stops the recording.
         frame_proto: ?*const Proto = null,
         /// The key's observed value when no register of the running frame
-        /// holds it now: the second lookup of a fused read, made after its
-        /// first lookup's handler returned (doc 77 §6.3). `key` still names
-        /// the register its ref comes from.
+        /// holds it now (a library loop's index, with `key_ref`).
         key_in: ?Value = null,
         /// Pre-computed SSA key ref when no register holds the key (e.g.
         /// `@ipairs_iter`'s `i + 1`). When set, `arrayGetShape` uses it directly
         /// instead of reading `f.key.reg`.
         key_ref: ?Ref = null,
-        /// How a function `__index` handler's return finishes the
-        /// instruction: `.result` lands in `dst`; `.index2_mid` feeds the
-        /// second lookup of a fused read.
-        finish: MetaFinish = .result,
         /// Where the value lands instead of `R[dst]`: the first lookup of a
         /// fused store, whose row no register holds (`recIndex2Set`). Such a
         /// read takes no function `__index` and no absent key (tier 0 would
@@ -3555,9 +3740,10 @@ pub const RecordingSession = struct {
     /// coarse (§7): tier 0 re-runs the whole iteration and calls the
     /// handler once.
     /// `cont` is what tier 0's `pushMetaFrame` stores for this site (doc 89
-    /// §6.18 D1, `MetaCont`).
-    fn recMetaCall(self: *RecordingSession, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish, cont: MetaCont) !void {
-        return self.recMetaCallAt(frame_proto.num_registers, .{ .finish_op = cont }, frame_proto, rtab, mt, name, args, ret_dest, ret_count, od, finish);
+    /// §6.18 D1, `MetaCont`); what the return does follows from it and the
+    /// instruction (`returnWiring`).
+    fn recMetaCall(self: *RecordingSession, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, od: OperandDesig, cont: MetaCont) !void {
+        return self.recMetaCallAt(frame_proto.num_registers, .{ .finish_op = cont }, frame_proto, rtab, mt, name, args, od);
     }
 
     /// `recMetaCall` with the handler's window `callee_off` registers above
@@ -3565,7 +3751,7 @@ pub const RecordingSession = struct {
     /// `.finish_op` frame (`pushMetaFrame`), and above the argument span
     /// when a `__call`'s span reaches past it (`enterCallee`, doc 61 P1).
     /// `push` is which of the two tier 0 makes (doc 89 §6.18 D1).
-    fn recMetaCallAt(self: *RecordingSession, callee_off: u32, push: FramePush, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, ret_dest: u16, ret_count: u16, od: OperandDesig, finish: MetaFinish) !void {
+    fn recMetaCallAt(self: *RecordingSession, callee_off: u32, push: FramePush, frame_proto: *const Proto, rtab: Ref, mt: *table_mod.Table, name: []const u8, args: []const Ref, od: OperandDesig) !void {
         std.debug.assert(callee_off >= frame_proto.num_registers);
         if (self.pending_link_close != null or self.precise) return self.abort(.nyi_opcode);
         const key_ref = (try self.foldInternedStr(name)) orelse return self.abort(.has_metatable);
@@ -3585,32 +3771,33 @@ pub const RecordingSession = struct {
             self.defineSlotAbs(callee_base_off + i, seed);
         }
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.pushInlineFrame(.{
-            .base_off = self.base_off,
-            .ret_dest = ret_dest,
-            .ret_count = ret_count,
-            .caller_proto_id = frame_proto.id,
-            .call_pc = self.cur_pc - 1,
-            .callee = href,
-            .finish = finish,
-        }, push, cp, href, callee_base_off);
+        self.pushInlineFrame(push, cp, href, callee_base_off);
     }
 
-    /// Open inlined frame `fr` for a callee of proto `cp` running closure
+    /// Open an inlined frame for a callee of proto `cp` running closure
     /// `closure`, whose window is `callee_base_off` slots above the anchor
-    /// base, and descend into it. Every recorder push goes through here, so
-    /// each fills tier 0's image of its push (doc 89 §6.18 D1, `frameImage`)
-    /// next to its frame. `push` is that push's own description, taken at
-    /// the site; `fr.call_pc` is the pending instruction both share. O(1),
-    /// no allocation.
-    fn pushInlineFrame(self: *RecordingSession, fr: InlineFrame, push: FramePush, cp: *const Proto, closure: Ref, callee_base_off: u32) void {
+    /// base, called by the current instruction (at `cur_pc - 1`), and
+    /// descend into it. Every recorder push goes through here: `push` is the
+    /// site's description of tier 0's push, which gives the frame's image
+    /// (doc 89 §6.18 D1, `frameImage`), and the image gives how it returns
+    /// (`returnWiring`). O(1), no allocation.
+    fn pushInlineFrame(self: *RecordingSession, push: FramePush, cp: *const Proto, closure: Ref, callee_base_off: u32) void {
         const d = self.inline_depth;
         std.debug.assert(d < MAX_INLINE_DEPTH);
-        std.debug.assert(fr.call_pc + 1 == self.cur_pc);
-        self.frames[d] = fr;
-        self.frame_images[d] = frameImage(push, fr.call_pc, cp, closure, callee_base_off);
+        const caller = self.frameProto();
+        const image = frameImage(push, self.cur_pc - 1, cp, closure, callee_base_off);
+        self.frames[d] = inlineFrameOf(caller, self.base_off, image);
+        self.frame_images[d] = image;
         self.inline_depth = d + 1;
         self.base_off = callee_base_off;
+    }
+
+    /// The proto of the innermost frame open now: an inlined callee's, else
+    /// the one a glue recording has returned to, else the anchor's.
+    fn frameProto(self: *const RecordingSession) *const Proto {
+        if (self.inline_depth != 0) return self.frame_images[self.inline_depth - 1].proto.?;
+        if (self.glue_pops_used != 0) return self.glue_avail_pops[self.glue_pops_used - 1].parent_proto;
+        return self.anchor.proto;
     }
 
     /// Doc 89 §6.18 D1: tier 0's push images of the frames open now,
@@ -3688,6 +3875,7 @@ pub const RecordingSession = struct {
         // `recordAbsentGet`'s, which proves "no `__index`".
         const meta_aux = metaAux(tbl);
         const lane = tbl.array.lane;
+        if (lane == .grid) return self.abort(.bad_type);
         const loaded = tbl.getInt(idx);
         if (loaded.isNil()) return self.recordAbsentGet(regs, f);
         if (!arr.ArrayPart.inArray(idx, tbl.array.asize)) {
@@ -3723,7 +3911,7 @@ pub const RecordingSession = struct {
 
             const lane_ord: i32 = @intFromEnum(lane); // 0 for .value
             const rtab = try self.frameTabRef(f.tab, f.tab_in);
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = meta_aux }), .container_type, f.tab_od, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = meta_aux | GUARD_TABLE_ALLOW_GRID }), .container_type, f.tab_od, .neutral);
             try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
             const rkey = f.key_ref orelse try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
             if (self.landForward(f, try self.forwardArrayLoadRef(rtab, rkey, idx, vtab.asHeap()))) return;
@@ -3743,7 +3931,7 @@ pub const RecordingSession = struct {
             self.stampProv(rload, .element_type, .loaded, .neutral);
             // Pin the element's subtype so a later iteration changing it side-exits.
             if (elem_is_table) {
-                self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = elem_aux }), .element_type, .loaded, .neutral);
+                self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = elem_aux | GUARD_TABLE_ALLOW_GRID }), .element_type, .loaded, .neutral);
             } else if (elem_is_str) {
                 self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .element_type, .loaded, .neutral);
             } else if (elem_is_fn) {
@@ -3761,7 +3949,7 @@ pub const RecordingSession = struct {
 
         const lane_ord: i32 = @intFromEnum(lane);
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = meta_aux }), .container_type, f.tab_od, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = meta_aux | GUARD_TABLE_ALLOW_GRID }), .container_type, f.tab_od, .neutral);
         try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
         const rkey = f.key_ref orelse try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
         if (self.landForward(f, try self.forwardArrayLoadRef(rtab, rkey, idx, vtab.asHeap()))) return;
@@ -4063,6 +4251,7 @@ pub const RecordingSession = struct {
         // nothing and records as on a metatable-free table.
         const meta_guarded = tbl.metatable != null and !f.raw;
         const lane = tbl.array.lane;
+        if (lane == .grid) return self.abort(.bad_type);
         // An absent key on a table whose `__newindex` is a table stores into
         // that table instead (doc 77 §6.2), and a function one takes the
         // value as an argument, whatever it is (Phase 4).
@@ -4123,7 +4312,7 @@ pub const RecordingSession = struct {
             // P0d: `t[#t+1] = v` (length-dependent append) is non-idempotent under
             // coarse deopt-replay — bar it fail-closed. See `traceHasAlenOf`.
             if (self.traceHasAlenOf(rtab)) return self.recPreciseTset(regs, f, .aliased_input);
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = table_aux }), .container_type, f.tab_od, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = table_aux | GUARD_TABLE_ALLOW_GRID }), .container_type, f.tab_od, .neutral);
             try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
             const rkey = try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
             const ref = try self.emit(.{ .op = .aref, .a = rtab, .b = rkey, .aux = lane_ord });
@@ -4194,7 +4383,7 @@ pub const RecordingSession = struct {
 
         const lane_ord: i32 = @intFromEnum(lane);
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = table_aux }), .container_type, f.tab_od, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = table_aux | GUARD_TABLE_ALLOW_GRID }), .container_type, f.tab_od, .neutral);
         try self.emitLaneGuardPinned(rtab, lane_ord, f.tab_od, vtab.asHeap());
         const rkey = try self.keyRefNarrowed(f.key.reg, f.key_od, vkey);
         if (lane == .value and !try self.storeClearOfGmatchStates(rtab, rkey, vtab.asHeap())) return;
@@ -4326,15 +4515,15 @@ pub const RecordingSession = struct {
         const key2: u16 = @intCast(instr.aux);
         // The first read lands in `R[a]`; the second reads its key after.
         if (instr.a == key2) return self.abort(.nyi_opcode);
-        const first: GetFrame = .{ .dst = instr.a, .tab = instr.b, .key = .{ .reg = instr.c }, .tab_od = .b, .key_od = .c, .frame_proto = proto, .finish = .index2_mid };
+        const first: GetFrame = .{ .dst = instr.a, .tab = instr.b, .key = .{ .reg = instr.c }, .tab_od = .b, .key_od = .c, .frame_proto = proto };
         const mid = (try self.observedIndex(vtab, regs.get(instr.c))) orelse {
             // A handler answers the first lookup (tier 0's phase 0): it is
             // inlined, and its return makes the second (`finishIndex2Mid`).
             const depth = self.inline_depth;
             try self.getShape(regs, first);
             if (!self.active) return;
-            if (self.inline_depth != depth + 1 or self.frames[depth].finish != .index2_mid) return self.abort(.has_metatable);
-            self.meta_keys[depth] = .{ .value = regs.get(key2), .reg = key2, .proto = proto };
+            if (self.inline_depth != depth + 1) return self.abort(.has_metatable);
+            std.debug.assert(self.frames[depth].finish == .index2_mid);
             return;
         };
         // A grid row read by one key is a row view, which no shape models.
@@ -4342,21 +4531,21 @@ pub const RecordingSession = struct {
         try self.getShape(regs, first);
         if (!self.active) return;
         const rmid = try self.refOf(instr.a);
-        return self.index2Second(regs, proto, instr.a, key2, .{ .ref = rmid, .value = mid }, null);
+        return self.index2Second(regs, proto, instr.a, key2, .{ .ref = rmid, .value = mid });
     }
 
     /// The second lookup of a fused read: the table `mid` indexed by the
-    /// key in register `key2` (observed `key_in`, when no register of the
-    /// running window holds it), into `R[dst]` of the frame of `proto`. A
+    /// key in register `key2` of the window `regs`, into `R[dst]` of the frame of `proto`. A
     /// function `__index` here is tier 0's phase 1, a `.finish_op` frame
     /// whose first result lands in `R[dst]` as a plain read's does.
-    fn index2Second(self: *RecordingSession, regs: RegWindow, proto: *const Proto, dst: u16, key2: u16, mid: TabIn, key_in: ?Value) !void {
-        return self.getShape(regs, .{ .dst = dst, .tab_in = mid, .key = .{ .reg = key2 }, .key_in = key_in, .tab_od = .loaded, .key_od = .aux, .frame_proto = proto, .phase = 1 });
+    fn index2Second(self: *RecordingSession, regs: RegWindow, proto: *const Proto, dst: u16, key2: u16, mid: TabIn) !void {
+        return self.getShape(regs, .{ .dst = dst, .tab_in = mid, .key = .{ .reg = key2 }, .tab_od = .loaded, .key_od = .aux, .frame_proto = proto, .phase = 1 });
     }
 
     /// Doc 77 §6.3: the first lookup's handler of a fused read returned `v`
-    /// (ref `r`), the table the second lookup reads, with the key saved for
-    /// its frame (`meta_keys`). As `finishMetaCompare`, the second lookup's
+    /// (ref `r`), the table the second lookup reads, in the frame running
+    /// the instruction (window `regs`), whose second key tier 0's `finishOp`
+    /// reads there too. As `finishMetaCompare`, the second lookup's
     /// guards stay in the `ret`'s ordinal, which has no snapshot: a failure
     /// is coarse and re-runs the iteration, so the handler is not called
     /// twice. A result that is not a table, or a grid (a bare read would
@@ -4370,12 +4559,13 @@ pub const RecordingSession = struct {
         }
         self.cur_pc = fr.call_pc + 1;
         self.cur_proto_id = fr.caller_proto_id;
-        const mk = self.meta_keys[self.inline_depth];
+        const proto = self.frameProto();
+        const ins = proto.code[fr.call_pc];
         if (!isTableValue(v)) return self.abort(.bad_type);
         if (table_mod.Table.fromHeader(v.asHeap()).array.isGrid()) return self.abort(.nyi_opcode);
         // Every read shape guards its table (`guard_table`), which pins the
         // handler's result as one.
-        return self.index2Second(regs, mk.proto, fr.ret_dest, mk.reg, .{ .ref = r, .value = v }, mk.value);
+        return self.index2Second(regs, proto, ins.a, @intCast(ins.aux), .{ .ref = r, .value = v });
     }
 
     /// Doc 77 §6.3: the handler answering a fused store's first lookup
@@ -4393,7 +4583,7 @@ pub const RecordingSession = struct {
         }
         self.cur_pc = fr.call_pc + 1;
         self.cur_proto_id = fr.caller_proto_id;
-        const proto = self.meta_keys[self.inline_depth].proto;
+        const proto = self.frameProto();
         const ins = proto.code[fr.call_pc];
         if (!isTableValue(v)) return self.abort(.bad_type);
         if (table_mod.Table.fromHeader(v.asHeap()).array.isGrid()) return self.abort(.nyi_opcode);
@@ -4410,6 +4600,7 @@ pub const RecordingSession = struct {
         var hops: u8 = 0;
         while (isTableValue(cur)) {
             const tbl = table_mod.Table.fromHeader(cur.asHeap());
+            if (tbl.array.isGrid()) return Value.nil();
             const raw = tbl.get(key);
             if (!raw.isNil()) return raw;
             const mt = tbl.metatable orelse return raw;
@@ -4513,15 +4704,15 @@ pub const RecordingSession = struct {
             if (table_mod.Table.fromHeader(mid.asHeap()).array.isGrid()) return self.abort(.nyi_opcode);
         }
         const rtab = try self.refOf(instr.a);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_NO_GRID | GUARD_TABLE_ANY_META }), .container_type, .a, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_NO_GRID | GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .container_type, .a, .neutral);
         const mid = observed orelse {
             // A handler answers the first lookup (tier 0's phase 0): it is
             // inlined, and its return makes the store.
             const depth = self.inline_depth;
-            try self.getShape(regs, .{ .dst = instr.a, .tab = instr.a, .key = .{ .reg = instr.b }, .tab_od = .a, .key_od = .b, .frame_proto = proto, .finish = .index2_set_mid });
+            try self.getShape(regs, .{ .dst = instr.a, .tab = instr.a, .key = .{ .reg = instr.b }, .tab_od = .a, .key_od = .b, .frame_proto = proto });
             if (!self.active) return;
-            if (self.inline_depth != depth + 1 or self.frames[depth].finish != .index2_set_mid) return self.abort(.has_metatable);
-            self.meta_keys[depth] = .{ .value = Value.nil(), .reg = 0, .proto = proto };
+            if (self.inline_depth != depth + 1) return self.abort(.has_metatable);
+            std.debug.assert(self.frames[depth].finish == .index2_set_mid);
             return;
         };
         var held: ?Ref = null;
@@ -4596,7 +4787,7 @@ pub const RecordingSession = struct {
             // `load_meta` (doc 77) too, fail-closed: no trace store writes
             // the metatable field, but it reads the table's state. And
             // `uvload` (doc 77 §6.6), `uload`'s computed-callee twin.
-            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .guard_tostring or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext or ins.op == .tlen) return true;
+            if (ins.op == .aload or ins.op == .hload or ins.op == .gload or ins.op == .uload or ins.op == .guard_absent or ins.op == .load_meta or ins.op == .uvload or ins.op == .tconcat or ins.op == .sdecode or ins.op == .sgsub or ins.op == .tnext or ins.op == .tlen) return true;
         }
         return false;
     }
@@ -4812,6 +5003,7 @@ pub const RecordingSession = struct {
             if (self.landForward(f, try self.forwardArrayLoadRef(rtab, rkey, keyIndexOf(key).?, vtab.asHeap()))) return;
         } else if (self.landForward(f, try self.forwardHashLoadRef(rtab, rkey, vtab.asHeap()))) return;
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, f.tab_od, .neutral);
         self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rtab, .b = rkey }), .present, .loaded, .neutral);
         // Doc 77 §5.3: a raw miss on a table with a metatable reads nil only
@@ -4833,7 +5025,7 @@ pub const RecordingSession = struct {
             if (f.out != null) return self.abort(.has_metatable);
             if (f.frame_proto) |fp| if (try self.metamethodIsClosure(mt, "__index")) {
                 const args = [_]Ref{ rtab, try self.operandRef(f.key) };
-                return self.recMetaCall(fp, rtab, mt, "__index", &args, f.dst, if (f.finish == .result) 1 else 0, f.tab_od, f.finish, .{ .phase = f.phase });
+                return self.recMetaCall(fp, rtab, mt, "__index", &args, f.tab_od, .{ .phase = f.phase });
             };
             if (!try self.guardNoMetamethod(rtab, mt, "__index", f.tab_od, f.dst)) return;
         };
@@ -4898,11 +5090,11 @@ pub const RecordingSession = struct {
             .hit => return self.abort(.store_fwd_ambiguity),
             .miss => {},
         }
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, f.tab_od, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .container_type, f.tab_od, .neutral);
         self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rtab, .b = rkey }), .present, .none, .neutral);
         if (!hop) {
             const args = [_]Ref{ rtab, try self.operandRef(f.key), try self.refOf(f.val) };
-            return self.recMetaCall(f.frame_proto.?, rtab, mt, "__newindex", &args, 0, 0, f.tab_od, .result, .{ .phase = f.phase });
+            return self.recMetaCall(f.frame_proto.?, rtab, mt, "__newindex", &args, f.tab_od, .{ .phase = f.phase });
         }
         const next = (try self.metaTableHop(rtab, mt, "__newindex", f.hops, f.tab_od)) orelse return;
         var nf = f;
@@ -4922,6 +5114,7 @@ pub const RecordingSession = struct {
         const vkey = frameKeyValue(regs, f);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
         // A metatable (doc 77 §5.3): a present field never consults it, and
         // `hload`'s fused tag check exits if the field is gone (a dead cell
         // reads nil), so the read records under `GUARD_TABLE_ANY_META`. A miss
@@ -4996,7 +5189,7 @@ pub const RecordingSession = struct {
         // same table ref + key, so no chain is re-emitted here), NO keeps
         // scanning / falls through to the heap read, MAY promotes/aborts fail-closed.
         if (self.landForward(f, try self.forwardHashLoadRef(rtab, rkey, vtab.asHeap()))) return;
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, f.tab_od, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_ALLOW_GRID }), .container_type, f.tab_od, .neutral);
         const ref = if (self.lastUnmutatedHref(rtab, rkey)) |prev| prev else blk: {
             // Seed the loop-invariant cell pointer for native (H1) when the key is
             // a constant; dynamic string keys resolve per-iteration via `resolveHashCell`
@@ -5040,7 +5233,7 @@ pub const RecordingSession = struct {
         } else if (is_tbl_field) {
             // P3: pin "table, metatable-free" at run time — the mirror of the
             // `.value`-lane element pin. Downstream accesses chain off `rload`.
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = field_aux }), .field_type, .loaded, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = field_aux | GUARD_TABLE_ALLOW_GRID }), .field_type, .loaded, .neutral);
         } else if (is_str_field) {
             self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .field_type, .loaded, .neutral);
         } else if (is_native_field) {
@@ -5098,7 +5291,7 @@ pub const RecordingSession = struct {
         const gh = self.context.globals_header orelse return true;
         if (vtab.asHeap() == gh) return true;
         const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op == .tnew or tab_op == .tclone) return true;
+        if (trace_ir.opSpec(tab_op).fresh_table) return true;
         if (konst_key) |k| {
             if (!isStringKey(k)) return true;
             const id = objIdentity(k.asHeap());
@@ -5119,8 +5312,8 @@ pub const RecordingSession = struct {
         const rg = (try self.globalsTableRef()) orelse return false;
         // Both operands proven tables, as the other alias guards' are: the
         // native compare needs the kind (the seed slot is untyped).
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rg, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rg, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .container_type, .none, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .container_type, .none, .neutral);
         try self.guardDistinctTables(rtab, rg);
         return true;
     }
@@ -5161,6 +5354,7 @@ pub const RecordingSession = struct {
         // (`recSetGlobal`); a store through a `_G` handle keeps the coarse rule.
         if (!f.own_global and self.globalsStoreBars(vtab)) return self.abort(.aliased_input);
         const tbl = table_mod.Table.fromHeader(vtab.asHeap());
+        if (tbl.array.isGrid()) return self.abort(.bad_type);
         // A metatable (doc 77 §5.3): an overwrite of a present key never
         // consults `__newindex`, and `guard_hash` exits if the key has gone,
         // so the store records under ANY_META. An absent key with a
@@ -5212,7 +5406,7 @@ pub const RecordingSession = struct {
         }
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
         if (!f.own_global and !try self.storeClearOfGlobalSeeds(rtab, vtab, if (is_konst_key) vkey else null)) return;
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | metaAux(tbl) }), .container_type, f.tab_od, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | metaAux(tbl) | GUARD_TABLE_ALLOW_GRID }), .container_type, f.tab_od, .neutral);
         const ref = if (self.lastUnmutatedHref(rtab, rkey)) |prev| prev else blk: {
             // Seed the cell pointer for native (H1) when the key is a constant;
             // dynamic string keys resolve per-iteration via `resolveHashCell` (`aux = -1`).
@@ -5249,15 +5443,15 @@ pub const RecordingSession = struct {
 
     /// `eq`/`ne` into `f.dst`.
     pub fn recEq(self: *RecordingSession, op: IrOp, f: BinaryFrame, regs: RegWindow) !void {
-        if (try self.eqRef(op, f, regs, if (op == .ne) .truthy_not else .truthy)) |r| self.setReg(f.dst, r);
+        if (try self.eqRef(op, f, regs)) |r| self.setReg(f.dst, r);
     }
 
     /// The IR value of `eq`/`ne` over `f`'s operands (`f.dst` unused), or
-    /// null after an abort or when an `__eq` handler was inlined (finished
-    /// as `finish` says, `eqTables`). Numbers, booleans, strings, tables,
+    /// null after an abort or when an `__eq` handler was inlined
+    /// (`eqTables`). Numbers, booleans, strings, tables,
     /// and folds of constants and of operands of differing types; other
     /// types abort.
-    fn eqRef(self: *RecordingSession, op: IrOp, f: BinaryFrame, regs: RegWindow, finish: MetaFinish) !?Ref {
+    fn eqRef(self: *RecordingSession, op: IrOp, f: BinaryFrame, regs: RegWindow) !?Ref {
         const vb = operandValue(regs, f.lhs);
         const vc = operandValue(regs, f.rhs);
         // Doc 57: value-specialize nil/bool inputs first, so a pinned input
@@ -5277,7 +5471,7 @@ pub const RecordingSession = struct {
             const equal = kb.eql(kc);
             return try self.konst(Value.boolean(if (op == .eq) equal else !equal));
         };
-        if (isTableValue(vb) and isTableValue(vc)) return self.eqTables(op, f, vb, vc, rb, rc, finish);
+        if (isTableValue(vb) and isTableValue(vc)) return self.eqTables(op, f, vb, vc, rb, rc);
         if (!vb.isNumber() or !vc.isNumber()) {
             // Doc 57: two booleans whose types are both proven (a konst, or a
             // typed producer — a compare, `not`, a bool-lane load, a bool
@@ -5323,8 +5517,8 @@ pub const RecordingSession = struct {
                 if (vc.isNumber() and self.konstValueOf(rc) == null) try self.guardNum(rc, vc, .operand_type, f.rhs_od);
                 if (b_str) try self.pinString(rb, f.lhs_od);
                 if (c_str) try self.pinString(rc, f.rhs_od);
-                if (isTableValue(vb)) self.stampProv(try self.emit(.{ .op = .guard_table, .a = rb, .aux = GUARD_TABLE_ANY_META }), .operand_type, f.lhs_od, .neutral);
-                if (isTableValue(vc)) self.stampProv(try self.emit(.{ .op = .guard_table, .a = rc, .aux = GUARD_TABLE_ANY_META }), .operand_type, f.rhs_od, .neutral);
+                if (isTableValue(vb)) self.stampProv(try self.emit(.{ .op = .guard_table, .a = rb, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .operand_type, f.lhs_od, .neutral);
+                if (isTableValue(vc)) self.stampProv(try self.emit(.{ .op = .guard_table, .a = rc, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .operand_type, f.rhs_od, .neutral);
                 return try self.konst(Value.boolean(op == .ne));
             }
             self.abort(.bad_type);
@@ -5373,7 +5567,7 @@ pub const RecordingSession = struct {
                 const below = self.base_off - fr.base_off;
                 try self.recReturn(instr, multret);
                 if (!self.active) return;
-                return self.finishClose(fr, regs.below(below, self.meta_keys[self.inline_depth].proto.num_registers));
+                return self.finishClose(fr, regs.below(below, self.frameProto().num_registers));
             }
             if (fr.finish == .protect_ok) {
                 try self.recReturn(instr, multret);
@@ -5395,12 +5589,10 @@ pub const RecordingSession = struct {
                 const below = self.base_off - fr.base_off;
                 try self.recReturn(instr, multret);
                 if (!self.active) return;
+                const caller = regs.below(below, self.frameProto().num_registers);
                 switch (fr.finish) {
-                    .index2_mid => return self.finishIndex2Mid(fr, r, v, regs),
-                    .index2_set_mid => {
-                        const caller = regs.below(below, self.meta_keys[self.inline_depth].proto.num_registers);
-                        return self.finishIndex2SetMid(fr, r, v, caller);
-                    },
+                    .index2_mid => return self.finishIndex2Mid(fr, r, v, caller),
+                    .index2_set_mid => return self.finishIndex2SetMid(fr, r, v, caller),
                     else => return self.finishMetaCompare(fr, r, v),
                 }
             }
@@ -5455,6 +5647,8 @@ pub const RecordingSession = struct {
             self.defineSlotAbs(new_base_off + @as(usize, pop.ret_dest) + k, ref);
         }
         self.base_off = new_base_off;
+        self.glue_avail_pops[self.glue_pops_used].return_pc = self.cur_pc - 1;
+        self.glue_avail_pops[self.glue_pops_used].dynamic = instr.b == bytecode.all_results;
         self.glue_pops_used += 1;
         self.cur_proto_id = pop.parent_proto.id;
         if (self.glue_max_open_upval_slot) |m| {
@@ -5529,15 +5723,12 @@ pub const RecordingSession = struct {
                 self.abort(.has_metatable);
                 return false;
             };
-            const depth = self.inline_depth;
             // Doc 89 §6.18 D1: `closeStep` pushes with the variable's register
             // as the cursor, and the span 0 every recorded close has (a
             // `close`, or a fixed-count `ret_close`; a multret one records
             // `recCloseScope` and pushes nothing).
-            try self.recMetaCall(proto, r, mt, "__close", &.{ r, try self.konst(Value.nil()) }, tv.reg, 0, .a, .close, .{ .cursor = tv.reg, .span = 0 });
-            if (!self.active) return false;
-            self.meta_keys[depth] = .{ .value = Value.nil(), .reg = from, .proto = proto };
-            return true;
+            try self.recMetaCall(proto, r, mt, "__close", &.{ r, try self.konst(Value.nil()) }, .a, .{ .cursor = tv.reg, .span = 0 });
+            return self.active;
         }
         return false;
     }
@@ -5558,9 +5749,10 @@ pub const RecordingSession = struct {
         }
         self.cur_pc = fr.call_pc + 1;
         self.cur_proto_id = fr.caller_proto_id;
-        const mk = self.meta_keys[self.inline_depth];
-        if (try self.recCloseStage(mk.proto, fr.call_pc, mk.reg, fr.ret_dest, regs) or !self.active) return;
-        const ins = mk.proto.code[fr.call_pc];
+        const proto = self.frameProto();
+        const ins = proto.code[fr.call_pc];
+        const from: u16 = if (ins.op == .close) ins.a else 0;
+        if (try self.recCloseStage(proto, fr.call_pc, from, fr.ret_dest, regs) or !self.active) return;
         if (ins.op == .close) return;
         return self.recRetTail(ins, regs, null);
     }
@@ -5712,17 +5904,24 @@ pub const RecordingSession = struct {
     /// record shares the boundary vector (`Builder.addShared`). `post`: the
     /// branch bytecode counts toward the exit's work. Only a condition test's
     /// successor is retargeted (`??` and the rest keep resuming AT the
-    /// branch, which re-executing from its boundary state is exact too); so
-    /// is a branch whose record the budget refuses.
+    /// branch, which re-executing from its boundary state is exact too). If
+    /// `addShared` hits the budget, drop the guard's snapshot (`snap = 0`)
+    /// so the trace cannot commit a post-handler exit that resumes at the
+    /// comparison and re-runs the handler.
     fn retargetBranchExit(self: *RecordingSession, gref: Ref, cb: bytecode.CondBranch, jumped: bool) !void {
         const si = self.instrs.items[gref].snap;
         if (si == 0 or self.precise or !cb.cond.isCondition()) return;
         const b: i64 = @as(i64, self.cur_pc) - 1;
         const p: i64 = if (jumped) b + 1 else cb.target;
-        const proto = if (self.exit_depth == 0) self.anchor.proto else self.exit_frames[self.exit_depth - 1].proto.?;
+        const proto = self.exitRoot(self.exit_pops).leaf(self.exit_frames[0..self.exit_depth]).proto;
         if (p < 0 or p >= @as(i64, @intCast(proto.code.len))) return;
         const ni = self.snap_builder.addShared(si, @intCast(p), true) catch |e| switch (e) {
-            error.SnapshotLimit => return,
+            error.SnapshotLimit => {
+                // A handler may already have returned. Its caller's comparison
+                // cannot be retried once the effect in the handler has run.
+                self.instrs.items[gref].snap = 0;
+                return;
+            },
             error.OutOfMemory => return error.OutOfMemory,
         };
         self.instrs.items[gref].snap = ni;
@@ -5913,7 +6112,7 @@ pub const RecordingSession = struct {
             .int => .{ .op = .guard_int },
             .float => .{ .op = .guard_float },
             .number => .{ .op = if (v.isInt()) .guard_int else .guard_float },
-            .table => .{ .op = .guard_table, .aux = GUARD_TABLE_ANY_META },
+            .table => .{ .op = .guard_table, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID },
             .string => .{ .op = .guard_string },
             .nil => .{ .op = .guard_is_nil },
             .false_ => .{ .op = .guard_is_false },
@@ -6036,7 +6235,7 @@ pub const RecordingSession = struct {
             } else if (v1.isHeap()) switch (v1.heapType()) {
                 .string => self.stampProv(try self.emit(.{ .op = .guard_string, .a = r1 }), .operand_type, .a, .neutral),
                 // The control value is only carried (doc 77 §5.4).
-                .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = r1, .aux = metaAux(table_mod.Table.fromHeader(v1.asHeap())) }), .operand_type, .a, .neutral),
+                .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = r1, .aux = metaAux(table_mod.Table.fromHeader(v1.asHeap())) | GUARD_TABLE_ALLOW_GRID }), .operand_type, .a, .neutral),
                 else => return self.abort(.bad_type),
             } else return self.abort(.bad_type);
         }
@@ -6048,6 +6247,31 @@ pub const RecordingSession = struct {
             if (!self.context.hasInnerRoot() and self.glue_untraced_for == null) {
                 self.glue_untraced_for = .{ .proto = proto, .pc = target, .proto_id = proto.id };
             }
+        }
+        // Doc 89 §6.19 E4: a side or continuation recording that comes back
+        // round to a traced generic `for` links to a root there that its
+        // state fits, `recForLoop`'s rule (doc 56 Phase 3). The control pin
+        // above is the loop's own test and the control is published, so the
+        // registers are the root's entry state.
+        if ((self.kind == .continuation or self.kind == .side) and self.inline_depth == 0 and
+            !self.precise and target != self.anchor.pc) link: {
+            const view: TForEntryView = .{ .regs = regs, .ctrl_slot = a + 2, .ctrl_val = v1 };
+            const root = self.linkableInnerRoot(view) orelse break :link;
+            if (!try self.transferLinkContract(root.guards, view)) {
+                self.link_contract_refusals +|= 1;
+                break :link;
+            }
+            self.link_target = target;
+            self.link_root = root.id;
+            self.link_kind = self.linkKindAt(self.anchor.proto, target);
+            self.pending_link_provenance = .{ .link_terminal = .{
+                .path = pathFromFrames(&self.frames, self.inline_depth),
+                .inline_depth = self.inline_depth,
+                .source_proto_id = self.cur_proto_id,
+                .source_pc = self.cur_pc -| 1, // the tfor_loop opcode
+            } };
+            self.close_requested = true;
+            return;
         }
         // Going round a generic `for` that is not our own anchor's unrolls it
         // (G6-Q1(d)).
@@ -6086,7 +6310,7 @@ pub const RecordingSession = struct {
                     .string => self.stampProv(try self.emit(.{ .op = .guard_string, .a = rc }), .operand_type, .a, .neutral),
                     // Doc 77 §5.4: a ctrl with a metatable pins under ANY_META;
                     // nothing here consults it.
-                    .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = rc, .aux = metaAux(table_mod.Table.fromHeader(vc.asHeap())) }), .operand_type, .a, .neutral),
+                    .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = rc, .aux = metaAux(table_mod.Table.fromHeader(vc.asHeap())) | GUARD_TABLE_ALLOW_GRID }), .operand_type, .a, .neutral),
                     else => {}, // exotic heap ctrl: leave unpinned (tier-1a).
                 }
             }
@@ -6271,8 +6495,7 @@ pub const RecordingSession = struct {
         if (glue_pop_root != null and !glue_pop_carried) self.link_contract_refusals +|= 1;
         if (glue_pop_carried) {
             const root = glue_pop_root.?;
-            const ancestor_proto = self.glue_avail_pops[self.glue_pops_used - 1].parent_proto;
-            const gm = self.buildGlueMeta(ancestor_proto) orelse return self.abort(.cross_frame);
+            const gm = self.buildGlueMeta(self.frameProto()) orelse return self.abort(.cross_frame);
             self.link_target = target;
             self.link_root = root.id;
             self.link_kind = .glue_pop;
@@ -6619,8 +6842,9 @@ pub const RecordingSession = struct {
     /// guards, emits the entry test and first-index bindings, and stamps
     /// `glue_meta` for `trace_finalize`.
     /// Doc 87 Phase 5b: build `GlueMeta` for the current `(glue_pops_used,
-    /// inline_depth)` frame transition, validating every pushed frame and
-    /// recording `glue_unused_shift` for `trace_finalize`'s slot rebase.
+    /// inline_depth)` frame transition and record `glue_unused_shift` for
+    /// `trace_finalize`'s slot rebase. The pushes come from the live frames'
+    /// images (`frame_images`). Null when a frame is not a plain call's.
     fn buildGlueMeta(self: *RecordingSession, target_proto: *const Proto) ?trace_code.GlueMeta {
         const pop_count = self.glue_pops_used;
         if (pop_count == 0 or pop_count > self.glue_avail_pop_count) return null;
@@ -6643,31 +6867,30 @@ pub const RecordingSession = struct {
         };
         pi = 0;
         while (pi < pop_count) : (pi += 1) gm.pops[pi] = self.glue_avail_pops[pi];
-        var j: usize = 0;
-        while (j < push_count) : (j += 1) {
-            const fr = self.frames[j];
-            if (fr.finish != .result or fr.tostr_answer or fr.callee == null) return null;
-            const callee_proto = self.glue_callee_protos[j] orelse return null;
-            if (fr.base_off < unused_shift) return null;
-            const caller_rel: u32 = fr.base_off - unused_shift;
-            const caller_nreg: u16 = if (j == 0)
-                gm.ancestorProto().num_registers
-            else
-                gm.pushes[j - 1].callee_proto.num_registers;
-            if (fr.ret_dest >= caller_nreg) return null;
-            const next_abs: u32 = if (j + 1 < push_count) self.frames[j + 1].base_off else self.base_off;
-            if (next_abs < unused_shift) return null;
-            const next_rel: u32 = next_abs - unused_shift;
-            if (caller_rel + fr.ret_dest > std.math.maxInt(u16)) return null;
+        var caller_off: u32 = unused_shift;
+        for (self.liveFrameImages(), 0..) |image, j| {
+            std.debug.assert(self.frames[j].base_off == caller_off);
+            // The glue pushes what tier 0 pushes for a call: the closure in
+            // the call's `R[a]`, where the results land, and no protection.
+            // A `.finish_op` frame's handler is in no register of its caller
+            // and a protected callee's return lands past its `true`, so
+            // neither can be pushed from a `GlueCall`.
+            if (image.cont != .none or image.protect != .none) return null;
+            const callee_proto = image.proto.?;
+            const caller_rel: u32 = caller_off - unused_shift;
+            const next_rel: u32 = image.base_off - unused_shift;
+            if (caller_rel + image.ret_dest > std.math.maxInt(u16)) return null;
             if (next_rel + callee_proto.num_registers > std.math.maxInt(u16)) return null;
+            std.debug.assert(self.reg_map[caller_off + image.ret_dest].ref == image.closure);
             gm.pushes[j] = .{
                 .callee_proto = callee_proto,
-                .call_pc = fr.call_pc,
-                .callee_slot = @intCast(caller_rel + fr.ret_dest),
-                .ret_dest = fr.ret_dest,
-                .ret_count = fr.ret_count,
+                .call_pc = pendingPc(image),
+                .callee_slot = @intCast(caller_rel + image.ret_dest),
+                .ret_dest = image.ret_dest,
+                .ret_count = image.ret_count,
                 .base_off = @intCast(next_rel),
             };
+            caller_off = image.base_off;
         }
         gm.target_base_shift = if (push_count == 0) 0 else gm.pushes[push_count - 1].base_off;
         if (@as(u32, gm.target_base_shift) + target_proto.num_registers > std.math.maxInt(u16)) return null;
@@ -6760,7 +6983,9 @@ pub const RecordingSession = struct {
 
     fn linkKindAt(self: *const RecordingSession, proto: *const Proto, target: u32) trace_ir.LinkKind {
         std.debug.assert(self.inline_depth == 0);
-        const a = trace_code.entryPc(self.anchor.pc);
+        // Doc 89 §6.19 E1: a framed recording's place in this proto is where
+        // its outermost call returns.
+        const a = if (self.entry_frames.isEmpty()) trace_code.entryPc(self.anchor.pc) else self.entry_frames.rootPc();
         const ext = bytecode.loopExtentFor(proto, target) orelse return .inner_root;
         return if (ext.start <= a and a <= ext.end) .enclosing_iteration else .inner_root;
     }
@@ -7042,15 +7267,7 @@ pub const RecordingSession = struct {
         // inline call edge (A-i.2): `proto` is the caller here, and `cur_pc` is the
         // `.call`'s post-increment PC, so the source `.call` opcode is at `cur_pc − 1`.
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.glue_callee_protos[self.inline_depth] = cp;
-        self.pushInlineFrame(.{
-            .base_off = self.base_off,
-            .ret_dest = instr.a,
-            .ret_count = instr.c,
-            .caller_proto_id = proto.id,
-            .call_pc = self.cur_pc - 1,
-            .callee = callee_ref,
-        }, .{ .call = .{ .a = instr.a, .c = instr.c } }, cp, callee_ref, callee_base_off);
+        self.pushInlineFrame(.{ .call = .{ .a = instr.a, .c = instr.c } }, cp, callee_ref, callee_base_off);
     }
 
     /// Doc 27 D3: the argument count of `call a, b, c`. A dynamic argument
@@ -7107,7 +7324,7 @@ pub const RecordingSession = struct {
         const depth = self.inline_depth;
         // Tier 0 enters the handler as an ordinary call of `a` with `c`
         // (`enterCallee`, shift 0), not as a `.finish_op` frame.
-        try self.recMetaCallAt(@max(proto.num_registers, span_end), .{ .call = .{ .a = instr.a, .c = instr.c } }, proto, obj, mt, "__call", args, instr.a, instr.c, .a, .result);
+        try self.recMetaCallAt(@max(proto.num_registers, span_end), .{ .call = .{ .a = instr.a, .c = instr.c } }, proto, obj, mt, "__call", args, .a);
         if (self.inline_depth == depth) return;
         // And the handler in `R[a]`, which its results overwrite.
         const fr = self.frames[depth];
@@ -7365,8 +7582,7 @@ pub const RecordingSession = struct {
             .pcall => try self.recBProtectedCall(eff, regs, proto, false),
             .xpcall => try self.recBProtectedCall(eff, regs, proto, true),
         }
-        // Doc 45 D2: a snapshot boundary cannot carry dynamic multret state —
-        // precise mode refuses the shadow's producer outright, fail-closed.
+        // Doc 45 D2: inline-effects traces still exclude dynamic multret.
         if (was_dynamic_c and !inline_dynamic_c and self.active and self.precise)
             return self.abort(.nyi_opcode);
         // D1 publish — only a LIVE recording may leave a shadow (an aborting arm
@@ -7482,7 +7698,7 @@ pub const RecordingSession = struct {
     /// and the remaining heap kinds abort — check `active` after the call.
     fn pinHeapTypeOf(self: *RecordingSession, arg_slot: u16, arg_ref: Ref, argv: Value) !void {
         switch (argv.heapType()) {
-            .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = metaAux(table_mod.Table.fromHeader(argv.asHeap())) }), .operand_type, .a1, .neutral),
+            .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = metaAux(table_mod.Table.fromHeader(argv.asHeap())) | GUARD_TABLE_ALLOW_GRID }), .operand_type, .a1, .neutral),
             // A proven producer needs no pin, and tropt's GuardKey dedup
             // drops the duplicate behind a string load's own pin.
             .string => if (!self.isProvenStringRef(arg_ref)) {
@@ -7533,7 +7749,7 @@ pub const RecordingSession = struct {
         const arg_raw = try self.refOf(arg_slot);
         const arg_ref = (try self.pinPrim(arg_raw, argv, .a1)) orelse arg_raw;
         if (self.konstValueOf(arg_ref)) |kv| {
-            if (!kv.isHeap()) {
+            if (!kv.isHeap() and !kv.isRowView()) {
                 try self.guardBuiltinCallee(instr.a, .tostring);
                 var buf: [128]u8 = undefined;
                 var w = io.Writer.fixed(&buf);
@@ -7560,7 +7776,7 @@ pub const RecordingSession = struct {
             try self.guardBuiltinCallee(instr.a, .tostring);
             try self.pinString(arg_ref, .a1);
             const rsmt = (try self.stringMetatableRef()) orelse return;
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rsmt, .aux = metaAux(smt) }), .metamethod, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rsmt, .aux = metaAux(smt) | GUARD_TABLE_ALLOW_GRID }), .metamethod, .a1, .neutral);
             if (try self.forwardPendingHashLoad(instr.a, rsmt, key_ref, smt_hdr)) return;
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rsmt, .b = key_ref }), .metamethod, .a1, .neutral);
             self.setReg(instr.a, arg_ref);
@@ -7585,12 +7801,7 @@ pub const RecordingSession = struct {
     /// `guard_string`)? The tostr/snew producers stamp `ty = .heap` with
     /// string-typed results by construction.
     pub fn isProvenStringRef(self: *const RecordingSession, r: Ref) bool {
-        return switch (self.instrs.items[@intCast(r)].op) {
-            .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .sjpart, .sjoin, .sconcat, .sdecode, .tconcat, .sgsub, .sfmt => true,
-            // Doc 30: an interned capture span is a string by construction.
-            .scap_str => true,
-            else => false,
-        };
+        return trace_ir.opSpec(self.instrs.items[@intCast(r)].op).result == .string;
     }
 
     /// Resolve a builtin STRING argument (doc 24 c3): a konst interned string
@@ -7934,6 +8145,7 @@ pub const RecordingSession = struct {
         const stv = regs.get(state_slot);
         if (!stv.isHeap() or stv.heapType() != .table) return self.abort(.bad_type);
         const st_tbl = table_mod.Table.fromHeader(stv.asHeap());
+        if (st_tbl.array.isGrid()) return self.abort(.bad_type);
         if (st_tbl.metatable != null) return self.abort(.has_metatable);
         const state_ref = try self.refOf(state_slot);
         // Fail-closed corner (§6): a SECOND composite step against the same
@@ -8170,7 +8382,7 @@ pub const RecordingSession = struct {
             // Doc 77 §5.4: raw, so a metatable is never consulted.
             const tbl = table_mod.Table.fromHeader(argv.asHeap());
             try self.guardBuiltinCallee(instr.a, .rawequal);
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra, .aux = metaAux(tbl) }), .operand_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra, .aux = metaAux(tbl) | GUARD_TABLE_ALLOW_GRID }), .operand_type, .a1, .neutral);
         } else {
             return self.abort(.bad_type); // float same-ref: NaN ~= NaN
         }
@@ -8310,7 +8522,7 @@ pub const RecordingSession = struct {
             return self.abort(if (self.precise) .nyi_opcode else .needs_precise);
         }
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, tab_od, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_ALLOW_GRID }), .container_type, tab_od, .neutral);
         // Doc 77 §5.4: `#t` on a table with a metatable is the raw border
         // only while it has no `__len` (a Lua function one is called
         // above); `rawlen` never asks.
@@ -8509,7 +8721,7 @@ pub const RecordingSession = struct {
 
         try self.guardBuiltinCallee(instr.a, .ipairs);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, .a1, .neutral);
         if (instr.c >= 1) {
             const iter_ref = (try self.recLibNativeSlot(.ipairs_iter)) orelse return;
             // Pin as `.ipairs_iter` so `nativegen_prove` proves `.native` even
@@ -8598,7 +8810,7 @@ pub const RecordingSession = struct {
 
         try self.guardBuiltinCallee(instr.a, .pairs);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, .a1, .neutral);
         if (instr.c >= 1) {
             const iter_ref = (try self.recLibNativeSlot(.next)) orelse return;
             if (!self.guarded_refs.contains(iter_ref)) {
@@ -8640,7 +8852,7 @@ pub const RecordingSession = struct {
                 },
                 .table => {
                     const ft = table_mod.Table.fromHeader(fv.asHeap());
-                    self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = metaAux(ft) }), .field_type, .loaded, .neutral);
+                    self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = metaAux(ft) | GUARD_TABLE_ALLOW_GRID }), .field_type, .loaded, .neutral);
                 },
                 .string => {
                     self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .field_type, .loaded, .neutral);
@@ -8749,7 +8961,7 @@ pub const RecordingSession = struct {
 
         try self.guardBuiltinCallee(callee_slot, .next);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = metaAux(tbl) }), .container_type, .a1, .neutral);
 
         // Disambiguate any pending stores to distinct tables.
         for (self.pending_stores.items) |ps| {
@@ -8776,7 +8988,7 @@ pub const RecordingSession = struct {
                 switch (vctrl.heapType()) {
                     .string => if (!self.isProvenStringRef(rctrl))
                         self.stampProv(try self.emit(.{ .op = .guard_string, .a = rctrl }), .operand_type, .a2, .neutral),
-                    .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = rctrl, .aux = metaAux(table_mod.Table.fromHeader(vctrl.asHeap())) }), .operand_type, .a2, .neutral),
+                    .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = rctrl, .aux = metaAux(table_mod.Table.fromHeader(vctrl.asHeap())) | GUARD_TABLE_ALLOW_GRID }), .operand_type, .a2, .neutral),
                     .function => {
                         const cl = function.Closure.fromHeader(vctrl.asHeap());
                         self.stampProv(try self.emit(.{ .op = .guard_func, .a = rctrl, .aux = @bitCast(cl.proto.id) }), .operand_type, .a2, .neutral);
@@ -8837,7 +9049,7 @@ pub const RecordingSession = struct {
                 if (!mt.get(self.konstValueOf(key_ref).?).isNil()) return self.abort(.has_metatable);
                 try self.guardBuiltinCallee(instr.a, .getmetatable);
                 const arg_ref = try self.refOf(arg_slot);
-                self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
+                self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .container_type, .a1, .neutral);
                 const rmt = try self.emit(.{ .op = .load_meta, .a = arg_ref, .ty = .heap });
                 self.stampProv(rmt, .metamethod, .a1, .neutral);
                 switch (try self.forwardHashLoadRef(rmt, key_ref, &mt.header)) {
@@ -8850,7 +9062,7 @@ pub const RecordingSession = struct {
             } else {
                 try self.guardBuiltinCallee(instr.a, .getmetatable);
                 const arg_ref = try self.refOf(arg_slot);
-                self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = 0 }), .container_type, .a1, .neutral);
+                self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = GUARD_TABLE_ALLOW_GRID }), .container_type, .a1, .neutral);
                 if (instr.c == 1) self.setReg(instr.a, try self.konst(Value.nil()));
             }
             return;
@@ -9178,9 +9390,7 @@ pub const RecordingSession = struct {
                     .string => if (!self.isProvenStringRef(r))
                         self.stampProv(try self.emit(.{ .op = .guard_string, .a = r }), .operand_type, od, .neutral),
                     .table => {
-                        const top = self.instrs.items[@intCast(r)].op;
-                        if (top != .tnew and top != .tclone)
-                            self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = metaAux(table_mod.Table.fromHeader(v.asHeap())) }), .operand_type, od, .neutral);
+                        self.stampProv(try self.emit(.{ .op = .guard_table, .a = r, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .operand_type, od, .neutral);
                     },
                     .function => {
                         const cl = function.Closure.fromHeader(v.asHeap());
@@ -9253,15 +9463,14 @@ pub const RecordingSession = struct {
             return self.abort(fallback_abort);
         }
         const rtab = try self.frameTabRef(f.tab, f.tab_in);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
         if (ni_key_ref) |kref| {
-            const aux: i32 = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID | GUARD_TABLE_ANY_META;
+            const aux: i32 = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META;
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = aux }), .container_type, f.tab_od, .neutral);
             const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
             self.stampProv(rmt, .container_type, f.tab_od, .neutral);
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, f.tab_od, .neutral);
-        } else if (tab_op != .tnew and tab_op != .tclone) {
-            const aux: i32 = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID | (if (f.raw) GUARD_TABLE_ANY_META else 0);
+        } else {
+            const aux: i32 = GUARD_TABLE_WRITABLE | (if (f.raw) GUARD_TABLE_ANY_META else 0);
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = aux }), .container_type, f.tab_od, .neutral);
         }
         const rkey = (try self.pinAnyValRef(f.key, vkey, f.key_od)) orelse return self.abort(.bad_type);
@@ -9295,44 +9504,20 @@ pub const RecordingSession = struct {
             return self.abort(.nyi_opcode);
         }
         const rtab = try self.refOf(instr.c);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .c, .neutral);
-        } else if (tab_op == .tnew and self.instrs.items[@intCast(rtab)].aux == 0 and instr.aux == 1 and n > 0 and n + 1 <= std.math.maxInt(u16)) {
-            // Pre-size fresh table constructors directly in the observed run's
-            // target lane (mirroring tier-0's `ArrayPart.storeRun`) so mixed or
-            // multi-element constructors (`{ item, left, right }`, `{ x, y, z }`)
-            // never allocate a throwaway narrow array and `convertInto` on element 2.
-            var all_non_nil = true;
-            var first_val: Value = Value.nil();
-            var ri: usize = 0;
-            while (ri < n) : (ri += 1) {
-                const v = regs.get(@intCast(@as(usize, instr.a) + ri));
-                if (v.isNil()) {
-                    all_non_nil = false;
-                    break;
-                }
-                if (ri == 0) first_val = v;
-            }
-            if (all_non_nil) {
-                const commit = arr.ArrayPart.laneForValue(first_val);
-                var lane = commit;
-                ri = 1;
-                while (ri < n) : (ri += 1) {
-                    const v = regs.get(@intCast(@as(usize, instr.a) + ri));
-                    if (!arr.ArrayPart.laneFits(lane, v)) lane = arr.ArrayPart.widenTarget(lane, v);
-                }
-                if (lane != .grid and (lane == .value or n >= 2)) {
-                    const hint = table_runtime.TnewHint.encode(lane, @intCast(n + 1), commit.isNarrow());
-                    self.instrs.items[@intCast(rtab)].aux = @bitCast(hint);
-                }
-            }
-        }
-        const k0: i64 = instr.aux;
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE }), .container_type, .c, .neutral);
         const rvals = (try self.pinOperandRun(instr.a, n, regs)) orelse return self.abort(.bad_type);
-        for (rvals, 0..) |rval, vi| {
-            const rkey = try self.konst(Value.int(k0 + @as(i64, @intCast(vi))));
-            _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
+        comptime std.debug.assert(gc.stage_max >= bytecode.set_list_batch and gc.stage_max >= gc.fmt_max);
+        if (n > 0 and n <= gc.stage_max and instr.aux >= 1) {
+            for (rvals, 0..) |rval, vi| {
+                _ = try self.emit(.{ .op = .sfmt_arg, .a = rval, .b = @intCast(vi) });
+            }
+            _ = try self.emit(.{ .op = .tset_run, .a = rtab, .b = @intCast(n), .aux = instr.aux });
+        } else {
+            const k0: i64 = instr.aux;
+            for (rvals, 0..) |rval, vi| {
+                const rkey = try self.konst(Value.int(k0 + @as(i64, @intCast(vi))));
+                _ = try self.emit(.{ .op = .tset, .a = rtab, .b = rkey, .aux = @intCast(rval) });
+            }
         }
     }
 
@@ -9386,12 +9571,12 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .table_clone);
         const rtab = try self.refOf(tab_slot);
         if (mm_key_ref) |kref| {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
             const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
             self.stampProv(rmt, .container_type, .a1, .neutral);
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, .a1, .neutral);
         } else {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = 0 }), .container_type, .a1, .neutral);
         }
         const rcopy = try self.emitAlloc(.{ .op = .tclone, .a = rtab, .ty = .heap });
         if (instr.c >= 1) self.setReg(instr.a, rcopy);
@@ -9422,12 +9607,12 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .table_freeze);
         const rtab = try self.refOf(tab_slot);
         if (mm_key_ref) |kref| {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
             const rmt = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
             self.stampProv(rmt, .container_type, .a1, .neutral);
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rmt, .b = kref }), .present, .a1, .neutral);
         } else {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         }
         _ = try self.emit(.{ .op = .tfreeze, .a = rtab });
         if (instr.c >= 1) self.setReg(instr.a, rtab);
@@ -9465,18 +9650,18 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .setmetatable);
         const rtab = try self.refOf(tab_slot);
         if (mm_key_ref) |kref| {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
             const rcur = try self.emit(.{ .op = .load_meta, .a = rtab, .ty = .heap });
             self.stampProv(rcur, .container_type, .a1, .neutral);
             self.stampProv(try self.emit(.{ .op = .guard_absent, .a = rcur, .b = kref }), .present, .a1, .neutral);
         } else {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         }
         var rmt = try self.refOf(mt_slot);
         if (mt_is_nil) {
             rmt = (try self.pinPrim(rmt, vmt, .a2)) orelse return self.abort(.bad_type);
         } else {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rmt, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .operand_type, .a2, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rmt, .aux = GUARD_TABLE_ANY_META }), .operand_type, .a2, .neutral);
         }
         _ = try self.emit(.{ .op = .tsetmt, .a = rtab, .b = rmt });
         if (instr.c >= 1) self.setReg(instr.a, rtab);
@@ -9592,7 +9777,7 @@ pub const RecordingSession = struct {
         if (tbl.array.isGrid()) return self.abort(.bad_type);
         try self.guardBuiltinCallee(instr.a, .decode);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
         const r = try self.emitAlloc(.{ .op = .sdecode, .a = rtab, .ty = .heap });
         if (instr.c >= 1) self.setReg(instr.a, r);
         var k: u16 = 1;
@@ -9658,15 +9843,7 @@ pub const RecordingSession = struct {
             self.defineSlotAbs(callee_base_off + i, seed);
         }
 
-        const ret_dest: u16 = if (instr.c == 0) instr.a else @intCast(@as(usize, instr.a) + 1);
-        const ret_count: u16 = if (instr.c == bytecode.all_results)
-            bytecode.all_results
-        else if (instr.c >= 2)
-            instr.c - 1
-        else
-            0;
         try self.emitRoomGuard(callee_base_off, cp.num_registers);
-        self.glue_callee_protos[self.inline_depth] = cp;
         // Publish tier 0's protected prefix only after the room guard. The
         // call's own boundary still sees the builtin and original callee.
         if (self.options.committed_exits) {
@@ -9675,17 +9852,8 @@ pub const RecordingSession = struct {
         }
         // Doc 89 §6.18 D1: tier 0 enters `f` through `enterCallee` with
         // shift 1 (`pcall`) or 2 (`xpcall`), so its image lands at `a + 1`
-        // and marks the frame protected, whatever `ret_dest` the recording
-        // uses for `c == 0`.
-        self.pushInlineFrame(.{
-            .base_off = self.base_off,
-            .ret_dest = ret_dest,
-            .ret_count = ret_count,
-            .caller_proto_id = proto.id,
-            .call_pc = self.cur_pc - 1,
-            .callee = fn_ref,
-            .finish = if (instr.c == 0) .result else .protect_ok,
-        }, .{ .call = .{ .a = instr.a, .c = instr.c, .protect = if (is_xpcall) .xpcall else .pcall } }, cp, fn_ref, callee_base_off);
+        // and marks the frame protected, for every `c`.
+        self.pushInlineFrame(.{ .call = .{ .a = instr.a, .c = instr.c, .protect = if (is_xpcall) .xpcall else .pcall } }, cp, fn_ref, callee_base_off);
     }
 
     /// Record `table.insert(t, v)` or `table.insert(t, pos, v)` via `IrOp.tinsert`.
@@ -9712,10 +9880,7 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_insert);
         const rtab = try self.refOf(tab_slot);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         const rpos: Ref = if (is_pos)
             ((try self.resolveUnpackIntArg(@intCast(@as(usize, instr.a) + 2), regs, .a2)) orelse return).ref
         else
@@ -9770,10 +9935,7 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_remove);
         const rtab = try self.refOf(tab_slot);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         const rpos: Ref = if (has_pos)
             ((try self.resolveUnpackIntArg(pos_slot, regs, .a2)) orelse return).ref
         else blk: {
@@ -9832,19 +9994,13 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_move);
         const ra1 = try self.refOf(a1_slot);
-        const a1_op = self.instrs.items[@intCast(ra1)].op;
-        if (a1_op != .tnew and a1_op != .tclone) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra1, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = ra1, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
         const rf = ((try self.resolveUnpackIntArg(f_slot, regs, .a2)) orelse return).ref;
         const re = ((try self.resolveUnpackIntArg(e_slot, regs, .a3)) orelse return).ref;
         const rtpos = ((try self.resolveUnpackIntArg(tpos_slot, regs, .none)) orelse return).ref;
         const ra2: Ref = if (has_a2) blk: {
             const r2 = try self.refOf(a2_slot);
-            const a2_op = self.instrs.items[@intCast(r2)].op;
-            if (a2_op != .tnew and a2_op != .tclone) {
-                self.stampProv(try self.emit(.{ .op = .guard_table, .a = r2, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .none, .neutral);
-            }
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = r2, .aux = GUARD_TABLE_ANY_META }), .container_type, .none, .neutral);
             break :blk r2;
         } else blk: {
             if (instr.b == 5) {
@@ -9878,10 +10034,7 @@ pub const RecordingSession = struct {
         }
         try self.guardBuiltinCallee(instr.a, .table_sort);
         const rtab = try self.refOf(tab_slot);
-        const tab_op = self.instrs.items[@intCast(rtab)].op;
-        if (tab_op != .tnew and tab_op != .tclone) {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
-        }
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_WRITABLE }), .container_type, .a1, .neutral);
         if (instr.b == 2) {
             _ = try self.pinPrim(try self.refOf(comp_slot), regs.get(comp_slot), .a2);
         }
@@ -9903,7 +10056,7 @@ pub const RecordingSession = struct {
         if (tbl.array.isGrid()) return self.abort(.bad_type);
         try self.guardBuiltinCallee(instr.a, .table_isfrozen);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
         if (instr.c >= 1) {
             const r = try self.emit(.{ .op = .tis_frozen, .a = rtab, .ty = .boolean });
             self.setReg(instr.a, r);
@@ -10002,7 +10155,7 @@ pub const RecordingSession = struct {
 
         try self.guardBuiltinCallee(instr.a, .table_unpack);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
 
         // Resolve i (arg 2; omitted or nil → 1).
         const ib: UnpackBound = if (i_given)
@@ -10140,7 +10293,7 @@ pub const RecordingSession = struct {
         try self.guardBuiltinCallee(instr.a, .codes_iter);
         const rtab = try self.refOf(tab_slot);
         const lane_ord: i32 = @intFromEnum(arr.Lane.value);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_WRITABLE | GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
         try self.emitLaneGuardPinned(rtab, lane_ord, .a1, vtab.asHeap());
 
         const k1 = try self.konst(Value.int(1));
@@ -10248,7 +10401,7 @@ pub const RecordingSession = struct {
 
         try self.guardBuiltinCallee(instr.a, .table_concat);
         const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a1, .neutral);
+        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
 
         const rsep: Ref = if (sep_given) blk: {
             const sep_slot: u16 = @intCast(@as(usize, instr.a) + 2);
@@ -10341,7 +10494,7 @@ pub const RecordingSession = struct {
         if (repl_is_str) {
             try self.pinString(rrepl, .a3);
         } else {
-            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rrepl, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_NOT_GRID }), .container_type, .a3, .neutral);
+            self.stampProv(try self.emit(.{ .op = .guard_table, .a = rrepl, .aux = GUARD_TABLE_ANY_META }), .container_type, .a3, .neutral);
         }
         if (instr.b >= 4) {
             const s4: u16 = @intCast(@as(usize, instr.a) + 4);
@@ -10473,7 +10626,7 @@ pub const RecordingSession = struct {
         const top = multret orelse return self.abort(.cross_frame);
         if (top < first) return self.abort(.cross_frame);
         if (top - first >= bytecode.all_results) return self.abort(.cross_frame);
-        if (top > self.anchor_num_registers or top >= std.math.maxInt(u16)) return self.abort(.nyi_opcode);
+        if (top > self.root_num_registers or top >= std.math.maxInt(u16)) return self.abort(.nyi_opcode);
         self.closeHeadTerminal(kind, @intCast(top + 1));
     }
 
@@ -10800,7 +10953,7 @@ pub const RecordingSession = struct {
     /// aborts.
     ///
     /// Fail-closed aborts (all keep the pre-doc-53 `.aliased_input` verdict):
-    /// a cell over an INLINED frame's window (`rel >= anchor_num_registers` —
+    /// a cell over an INLINED frame's window (`rel >= root_num_registers` —
     /// unreachable today without on-trace closures, doc 24), and depth 0
     /// (lexically impossible: a function cannot capture its own locals as
     /// upvalues). A computed callee, which has no slab slot for the seed,
@@ -10808,7 +10961,7 @@ pub const RecordingSession = struct {
     /// §6.6).
     fn recUpvalSlotAlias(self: *RecordingSession, dest: u16, source: u16, open_idx: usize) !void {
         const rel_usize = open_idx - self.anchor_abs_base;
-        if (rel_usize >= self.anchor_num_registers) return self.abort(.aliased_input);
+        if (rel_usize >= self.root_num_registers) return self.abort(.aliased_input);
         if (self.inline_depth == 0) return self.abort(.aliased_input);
         const rel: u16 = @intCast(rel_usize);
         const path_slot = self.upvalAccessPathSlot() orelse return self.recComputedUpvalSlotAlias(dest, source, rel);
@@ -10893,6 +11046,7 @@ pub const RecordingSession = struct {
         const callee_ir = self.instrs.items[callee_ref];
         if (callee_ir.op != .slot_load) return self.recComputedCalleeUpval(dest, source, callee_ref, resolved);
         const callee_slot: u16 = @intCast(callee_ir.aux);
+        if (self.carried_callee_slots.contains(callee_slot)) return self.recComputedCalleeUpval(dest, source, callee_ref, resolved);
 
         // Dedup: (callee_upvalue << 32) | (callee_slot << 16) | source.
         // Two different inlined callees might both read upvalue index 0, so the
@@ -10997,7 +11151,7 @@ pub const RecordingSession = struct {
             },
             .table => {
                 const tbl = table_mod.Table.fromHeader(resolved.asHeap());
-                self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = metaAux(tbl) }), .field_type, .loaded, .neutral);
+                self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = metaAux(tbl) | GUARD_TABLE_ALLOW_GRID }), .field_type, .loaded, .neutral);
             },
             .string => self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .field_type, .loaded, .neutral),
             // Pinned by its consumer, as for an `hload`ed native.
@@ -11078,7 +11232,9 @@ pub const RecordingSession = struct {
         const callee_ref = self.frames[self.inline_depth - 1].callee orelse return null;
         const callee_ir = self.instrs.items[callee_ref];
         if (callee_ir.op != .slot_load) return null;
-        return @intCast(callee_ir.aux);
+        const slot: u16 = @intCast(callee_ir.aux);
+        if (self.carried_callee_slots.contains(slot)) return null;
+        return slot;
     }
 
     /// Get-or-create the alias class for an observed closed cell, seen through
@@ -11511,7 +11667,7 @@ pub const RecordingSession = struct {
                 // The body's own heap guards are emitted raw, not through
                 // `guard`, so `guarded_refs` does not see them.
                 if (self.hasGuardOn(s.ref, op)) continue;
-                self.stampProv(try self.emit(.{ .op = op, .a = s.ref }), .operand_type, .none, .neutral);
+                self.stampProv(try self.emit(.{ .op = op, .a = s.ref, .aux = if (op == .guard_table) GUARD_TABLE_ALLOW_GRID else 0 }), .operand_type, .none, .neutral);
             }
         }
     }
@@ -11656,6 +11812,40 @@ pub const RecordingSession = struct {
         return self.reset(gpa, anchor, num_registers);
     }
 
+    /// Doc 89 §6.19 E3: open the inlined frames `frames` this just-started
+    /// recording begins in, as though it had inlined their calls itself
+    /// (LuaJIT's `lj_snap_replay` seeds a side trace's frames the same way).
+    /// The slab holds every slot of their windows, so their registers stay
+    /// `.undef` and load lazily like the root's. Their closures it does not
+    /// hold: each is an entry seed of its own (`InputKind.entry_closure`),
+    /// which is what an upvalue read in the frame goes through. The recording
+    /// was started with `frames.window()` registers.
+    ///
+    /// Each frame returns as `returnWiring` says, like one it pushed.
+    pub fn openEntryFrames(self: *RecordingSession, frames: *const trace_snapshot.EntryFrames) std.mem.Allocator.Error!void {
+        std.debug.assert(self.active and self.inline_depth == 0 and self.instrs.items.len == 0);
+        std.debug.assert(trace_code.isFramedAnchor(self.anchor.pc) and self.anchor_num_registers == frames.window());
+        std.debug.assert(frames.fitsSlots()); // `internExitAnchor` refused the rest
+        self.root_num_registers = self.anchor.proto.num_registers;
+        self.entry_frames = frames.*;
+        var caller = self.anchor.proto;
+        var caller_off: u32 = 0;
+        for (frames.items(), 0..) |f, i| {
+            const slot = self.next_input_slot;
+            self.next_input_slot += 1;
+            const closure = try self.emit(.{ .op = .slot_load, .aux = @intCast(slot), .ty = .unknown });
+            try self.entry_slots.append(self.gpa, slot);
+            try self.input_seeds.append(self.gpa, .{ .kind = .entry_closure, .source = @intCast(i), .slot = slot });
+            self.frame_images[i] = f;
+            self.frame_images[i].closure = closure;
+            self.frames[i] = inlineFrameOf(caller, caller_off, self.frame_images[i]);
+            caller = f.proto.?;
+            caller_off = f.base_off;
+        }
+        self.inline_depth = frames.len;
+        self.base_off = caller_off;
+    }
+
     /// Clear the buffer and arm a fresh recording for `anchor` over a frame with
     /// `num_registers` registers. Reuses retained capacity; only (re)allocates
     /// `reg_map` when the register count changes.
@@ -11675,7 +11865,6 @@ pub const RecordingSession = struct {
         self.glue_reserved_shift = 0;
         self.glue_pops_used = 0;
         self.glue_unused_shift = 0;
-        self.glue_callee_protos = @splat(null);
         self.glue_meta = null;
         self.glue_untraced_for = null;
         self.glue_max_open_upval_slot = null;
@@ -11713,6 +11902,8 @@ pub const RecordingSession = struct {
         self.string_mt_ref = null;
         self.route_global_reads = false; // doc 81 §7: arm() seeds the anchor memo after reset
         self.route_upvalue_reads = false; // doc 43 P5: arm() seeds the anchor memo after reset
+        self.carried_callee_slots = .{};
+        self.pending_carried_callees = .{};
         self.precise = false; // doc 45 D2: arm() seeds the anchor memo after reset
         self.force_ordinary = false; // A1' (task 27): arm() sets it from the pending's policy
         self.host_snap = 0;
@@ -11748,6 +11939,8 @@ pub const RecordingSession = struct {
         self.abort_reason = null;
         self.kind = .root;
         self.anchor_num_registers = num_registers;
+        self.root_num_registers = num_registers;
+        self.entry_frames = .{};
         self.base_off = 0;
         self.unrolled_while = false;
         self.next_input_slot = num_registers;
@@ -11957,8 +12150,7 @@ test "doc 89 §6.18 D1: a protected call's image lands past pcall's true and dro
     const testing = std.testing;
     const callee = Proto{ .code = &.{}, .id = 9, .name = "callee", .num_registers = 2 };
     // `enterCallee` with shift 1 or 2: `ret_dest = call_a + 1`, and
-    // `ret_count = c -| 1` unless `c` is `all_results`. The recording's own
-    // `c == 0` landing at `a` (finish `.result`) does not change the image.
+    // `ret_count = c -| 1` unless `c` is `all_results`.
     const cases = [_][2]u16{ .{ 0, 0 }, .{ 1, 0 }, .{ 2, 1 }, .{ 5, 4 }, .{ bytecode.all_results, bytecode.all_results } };
     for ([_]FrameProtect{ .pcall, .xpcall }) |protect| {
         for (cases) |cs| {
@@ -11996,6 +12188,61 @@ test "doc 89 §6.18 D1: a finish_op image keeps the caller at the pending pc wit
     try testing.expectEqual(@as(u1, 0), close.phase);
 }
 
+test "doc 89 §6.19 F4b: a frame returns as tier 0's finishOp completes its instruction" {
+    const testing = std.testing;
+    const callee = Proto{ .code = &.{}, .id = 2, .name = "callee", .num_registers = 2 };
+
+    // A call's return is its image's, protected or not.
+    for (std.enums.values(FrameProtect)) |protect| {
+        for ([_]u16{ 0, 1, 2, 5, bytecode.all_results }) |c| {
+            const img = frameImage(.{ .call = .{ .a = 4, .c = c, .protect = protect } }, 0, &callee, 5, 30);
+            const caller = Proto{ .code = &.{Instr.opABC(.call, 4, 1, c)}, .id = 1, .name = "caller", .num_registers = 8 };
+            try testing.expectEqual(ReturnWiring{
+                .ret_dest = if (protect == .none) 4 else 5,
+                .ret_count = if (protect == .none or c == bytecode.all_results) c else c -| 1,
+                .finish = if (protect == .none) .result else .protect_ok,
+            }, returnWiring(&caller, img));
+            try testing.expectEqual(@as(u32, 0), pendingPc(img));
+        }
+    }
+
+    // A metamethod's, for every instruction one is called for. The cursor
+    // and span are a `close`'s only.
+    const vm_ops = @import("interp.zig").Vm;
+    var seen: usize = 0;
+    for (std.enums.values(bytecode.OpCode)) |op| {
+        if (!vm_ops.finishesOp(op)) continue;
+        seen += 1;
+        const code = [_]Instr{ Instr.op0(.halt), Instr.opABC(op, 6, 1, 2) };
+        const caller = Proto{ .code = &code, .id = 1, .name = "caller", .num_registers = 8 };
+        for ([_]u1{ 0, 1 }) |phase| {
+            const img = frameImage(.{ .finish_op = .{ .phase = phase, .cursor = 3, .span = 9 } }, 1, &callee, 5, 30);
+            try testing.expectEqual(@as(u32, 1), pendingPc(img));
+            const got = returnWiring(&caller, img);
+            const want: ReturnWiring = switch (op) {
+                .tostr => .{ .ret_dest = 6, .ret_count = 1, .tostr_answer = true },
+                .eq, .lt, .le, .gt, .ge => .{ .ret_dest = 6, .ret_count = 0, .finish = .truthy },
+                .ne => .{ .ret_dest = 6, .ret_count = 0, .finish = .truthy_not },
+                .set_index, .set_field => .{ .ret_dest = 0, .ret_count = 0 },
+                .get_index2 => if (phase == 0)
+                    .{ .ret_dest = 6, .ret_count = 0, .finish = .index2_mid }
+                else
+                    .{ .ret_dest = 6, .ret_count = 1 },
+                .set_index2 => if (phase == 0)
+                    .{ .ret_dest = 6, .ret_count = 0, .finish = .index2_set_mid }
+                else
+                    .{ .ret_dest = 0, .ret_count = 0 },
+                .close, .ret_close => .{ .ret_dest = 3, .ret_count = 0, .finish = .close },
+                .jlt, .jle, .jgt, .jge, .jeq, .jlt_k, .jle_k, .jgt_k, .jge_k, .jeq_p, .jeq_s, .jeq_n => .{ .ret_dest = 0, .ret_count = 0, .finish = .branch },
+                else => .{ .ret_dest = 6, .ret_count = 1 },
+            };
+            errdefer std.debug.print("op: {s}, phase {d}\n", .{ @tagName(op), phase });
+            try testing.expectEqual(want, got);
+        }
+    }
+    try testing.expect(seen >= 40);
+}
+
 test "doc 89 §6.18 D2: a __call span shift leaves a gap slot only when it reaches the window end" {
     const testing = std.testing;
     // `call 2, nargs=1` in a 4-register window: `[obj, x]` moves to 3..4,
@@ -12011,7 +12258,8 @@ test "doc 89 §6.18 D1: every push fills its image next to its frame, outermost 
     const testing = std.testing;
     const gpa = testing.allocator;
     const anchor = Proto{ .code = &.{}, .id = 1, .name = "anchor", .num_registers = 4 };
-    const f = Proto{ .code = &.{}, .id = 2, .name = "f", .num_registers = 3 };
+    const get2 = Instr{ .op = .get_index2, .a = 1, .b = 0, .c = 2, .aux = 0 };
+    const f = Proto{ .code = &.{ Instr.op0(.halt), Instr.op0(.halt), get2 }, .id = 2, .name = "f", .num_registers = 3 };
     const h = Proto{ .code = &.{}, .id = 3, .name = "h", .num_registers = 2 };
     var s: RecordingSession = .{};
     defer s.deinit(gpa);
@@ -12020,13 +12268,14 @@ test "doc 89 §6.18 D1: every push fills its image next to its frame, outermost 
 
     // `call 1, 2, 2` at pc 5 of the anchor.
     s.cur_pc = 6;
-    s.pushInlineFrame(.{ .base_off = 0, .ret_dest = 1, .ret_count = 2, .caller_proto_id = anchor.id, .call_pc = 5, .callee = 11 }, .{ .call = .{ .a = 1, .c = 2 } }, &f, 11, 4);
+    s.pushInlineFrame(.{ .call = .{ .a = 1, .c = 2 } }, &f, 11, 4);
     try testing.expectEqual(@as(u8, 1), s.inline_depth);
     try testing.expectEqual(@as(u32, 4), s.base_off);
-    // A `__index` handler of `f`'s instruction at pc 2: the recording lands
-    // its result at 0 (`InlineFrame`), tier 0's image holds cursor 0, span 0.
+    // The second `__index` handler of `f`'s `get_index2` at pc 2: the
+    // recording lands its result at 1 (`InlineFrame`), tier 0's image holds
+    // cursor 0, span 0.
     s.cur_pc = 3;
-    s.pushInlineFrame(.{ .base_off = 4, .ret_dest = 0, .ret_count = 1, .caller_proto_id = f.id, .call_pc = 2, .callee = 17, .finish = .result }, .{ .finish_op = .{ .phase = 1 } }, &h, 17, 7);
+    s.pushInlineFrame(.{ .finish_op = .{ .phase = 1 } }, &h, 17, 7);
 
     const imgs = s.liveFrameImages();
     try testing.expectEqual(@as(usize, 2), imgs.len);
@@ -12050,6 +12299,52 @@ test "doc 89 §6.18 D1: every push fills its image next to its frame, outermost 
     // The frames themselves are untouched by the images.
     try testing.expectEqual(@as(u16, 1), s.frames[1].ret_count);
     try testing.expectEqual(@as(u32, 7), s.base_off);
+}
+
+test "doc 87: a glue pushes a plain call's frame, at its image's base, and no other" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const inner = Proto{ .code = &.{}, .id = 1, .name = "inner", .num_registers = 3 };
+    const code = [_]Instr{ Instr.op0(.halt), Instr.opABC(.get_index, 1, 0, 2) };
+    const caller = Proto{ .code = &code, .id = 2, .name = "caller", .num_registers = 4 };
+    const h = Proto{ .code = &.{}, .id = 3, .name = "h", .num_registers = 2 };
+    const closure: Ref = 11;
+    var s: RecordingSession = .{};
+    defer s.deinit(gpa);
+
+    const Case = struct { push: FramePush, slot: u16, base: u16 = 4, pushed: bool };
+    for ([_]Case{
+        .{ .push = .{ .call = .{ .a = 1, .c = 2 } }, .slot = 1, .pushed = true },
+        // A `__call` whose shifted span passes the caller's window.
+        .{ .push = .{ .call = .{ .a = 1, .c = 2 } }, .slot = 1, .base = 5, .pushed = true },
+        .{ .push = .{ .call = .{ .a = 1, .c = 0, .protect = .pcall } }, .slot = 2, .pushed = false },
+        .{ .push = .{ .call = .{ .a = 1, .c = 2, .protect = .xpcall } }, .slot = 2, .pushed = false },
+        .{ .push = .{ .finish_op = .{} }, .slot = 0, .pushed = false },
+    }) |c| {
+        try s.reset(gpa, .{ .proto = &inner, .pc = 0, .proto_id = inner.id }, 8);
+        // The recording left `inner` for `caller`, whose window is its own now.
+        s.glue_avail_pops[0] = .{ .parent_proto = &caller, .parent_resume_pc = 1, .ret_dest = 0, .ret_count = 1, .shift = 4 };
+        s.glue_avail_pop_count = 1;
+        s.glue_reserved_shift = 4;
+        s.glue_pops_used = 1;
+        s.cur_pc = 2;
+        s.pushInlineFrame(c.push, &h, closure, c.base);
+        s.reg_map[c.slot] = .{ .ref = closure, .state = .def };
+        const gm = s.buildGlueMeta(&h);
+        try testing.expectEqual(c.pushed, gm != null);
+        if (gm) |g| {
+            try testing.expectEqual(@as(u8, 1), g.push_count);
+            try testing.expectEqual(trace_code.GlueCall{
+                .callee_proto = &h,
+                .call_pc = 1,
+                .callee_slot = 1,
+                .ret_dest = 1,
+                .ret_count = 2,
+                .base_off = c.base,
+            }, g.pushes[0]);
+            try testing.expectEqual(c.base, g.target_base_shift);
+        }
+    }
 }
 
 test "session abort snapshot is consumed exactly once" {
@@ -12245,7 +12540,7 @@ test "doc 89 §6.15 round 14: contract predicates lower and imply without weaken
     try testing.expectEqual(IrOp.guard_float, S.lowerContractGuard(.number, Value.float(0.5)).op);
     const tl = S.lowerContractGuard(.table, Value.nil());
     try testing.expectEqual(IrOp.guard_table, tl.op);
-    try testing.expectEqual(GUARD_TABLE_ANY_META, tl.aux);
+    try testing.expectEqual(GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID, tl.aux);
     try testing.expectEqual(IrOp.guard_is_true, S.lowerContractGuard(.true_, Value.boolean(true)).op);
     try testing.expectEqual(IrOp.guard_bool, S.lowerContractGuard(.boolean, Value.boolean(false)).op);
     try testing.expectEqual(IrOp.guard_is_nil, S.lowerContractGuard(.nil, Value.nil()).op);
@@ -12462,7 +12757,7 @@ test "F1 lazy capture retains the boundary frame after a pop and a register over
     const closure = try s.emit(.{ .op = .slot_load, .aux = 1 });
     for (0..4) |slot| s.defineSlotAbs(slot, old);
     s.cur_pc = 1;
-    s.pushInlineFrame(.{ .base_off = 0, .ret_dest = 1, .ret_count = 1, .caller_proto_id = anchor.id, .call_pc = 0, .callee = closure }, .{ .call = .{ .a = 1, .c = 1 } }, &leaf, closure, 2);
+    s.pushInlineFrame(.{ .call = .{ .a = 1, .c = 1 } }, &leaf, closure, 2);
     try s.exitBoundary(&leaf, 1);
     s.inline_depth = 0;
     s.base_off = 0;
@@ -12472,4 +12767,108 @@ test "F1 lazy capture retains the boundary frame after a pop and a register over
     try std.testing.expect(b.frames.items.len == 1 and b.frames.items[0].closure == closure);
     try std.testing.expect(b.slots.items.len == 2);
     try std.testing.expect(b.slots.items[0].slot == 0 and b.slots.items[1].slot == 3 and b.slots.items[1].ref == old);
+}
+
+test "F3 top: a lazy guard sees the consumer boundary, not its next result span" {
+    const a = std.testing.allocator;
+    const root = Proto{ .code = &.{Instr.opABC(.call, 0, bytecode.all_results, bytecode.all_results)}, .name = "both", .num_registers = 2, .maskable = true, .reg_live = .{ .words = 1, .bits = &.{3} } };
+    var s: RecordingSession = .{};
+    defer s.deinit(a);
+    try s.reset(a, .{ .proto = &root, .pc = 0, .proto_id = root.id }, 2);
+    s.options.committed_exits = true;
+    const old = try s.emit(.{ .op = .slot_load, .aux = 0 });
+    const new = try s.emit(.{ .op = .slot_load, .aux = 1 });
+    s.defineSlotAbs(2, old);
+    s.multret_top = 3;
+    try s.exitBoundary(&root, 1);
+    s.multret_top = 1;
+    s.defineSlotAbs(2, new);
+    _ = try s.emit(.{ .op = .guard_int, .a = old });
+    const b = &s.snap_builder;
+    try std.testing.expect(b.records.items.len == 1 and b.records.items[0].top == 4);
+    try std.testing.expect(b.slots.items.len == 1 and b.slots.items[0].slot == 2 and b.slots.items[0].ref == old);
+    // The scratch reservation runs out before the wire encoding does.
+    s.multret_top = @intCast(s.reg_map.len);
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(s.exit_snap_pending);
+    s.multret_top = @intCast(s.reg_map.len + 1);
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(!s.exit_snap_pending);
+}
+
+test "F3 top: the largest slab end fits the map but not the biased encoding" {
+    const a = std.testing.allocator;
+    const live: [1024]u64 = @splat(~@as(u64, 0));
+    const root = Proto{ .code = &.{Instr.opABC(.call, 0, bytecode.all_results, 1)}, .name = "full", .num_registers = 65535, .maskable = true, .reg_live = .{ .words = live.len, .bits = &live } };
+    var s: RecordingSession = .{};
+    defer s.deinit(a);
+    try s.reset(a, .{ .proto = &root, .pc = 0, .proto_id = root.id }, root.num_registers);
+    s.options.committed_exits = true;
+    s.multret_top = 65534;
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(s.exit_snap_pending and s.exit_top == 65535);
+    s.multret_top = 65535;
+    try s.exitBoundary(&root, 1);
+    try std.testing.expect(!s.exit_snap_pending);
+}
+
+test "doc 89 F2: a lazy exit captures the producer frame after inline depth is reused" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const callee = Proto{ .code = &.{Instr.op0(.halt)}, .id = 1, .name = "callee", .num_registers = 4 };
+    const caller = Proto{
+        .code = &.{ Instr.opABC(.call, 0, 0, 1), Instr.op0(.halt) },
+        .id = 2,
+        .name = "caller",
+        .num_registers = 4,
+        .reg_live = .{ .words = 1, .bits = &.{ 15, 15 } },
+    };
+    const producer = Proto{
+        .code = &.{Instr.opAB(.ret, 0, 1)},
+        .id = 3,
+        .name = "producer",
+        .num_registers = 2,
+        .reg_live = .{ .words = 1, .bits = &.{3} },
+    };
+    const replacement = Proto{
+        .code = &.{Instr.op0(.halt)},
+        .id = 4,
+        .name = "replacement",
+        .num_registers = 3,
+        .reg_live = .{ .words = 1, .bits = &.{7} },
+    };
+    var s: RecordingSession = .{};
+    defer s.deinit(gpa);
+    try s.reset(gpa, .{ .proto = &callee, .pc = 0, .proto_id = callee.id }, 8);
+    s.kind = .glue;
+    s.options.committed_exits = true;
+    s.glue_reserved_shift = 4;
+    s.glue_pops_used = 1;
+    s.glue_avail_pop_count = 1;
+    s.glue_avail_pops[0] = .{ .parent_proto = &caller, .parent_resume_pc = 1, .shift = 4, .ret_dest = 0, .ret_count = 1 };
+    const closure = try s.konst(Value.int(1));
+    const replacement_closure = try s.konst(Value.int(2));
+    const result = try s.konst(Value.int(42));
+    s.cur_pc = 1;
+    s.pushInlineFrame(.{ .call = .{ .a = 0, .c = 1 } }, &producer, closure, 4);
+    s.defineSlotAbs(4, result);
+    try s.exitBoundary(&producer, 1);
+    try testing.expect(s.exit_snap_pending);
+
+    // Drive the otherwise unobservable interval between freezing and lazy
+    // capture, without a VM switch or a second guest-bytecode boundary.
+    try s.recReturn(producer.code[0], null);
+    s.pushInlineFrame(.{ .call = .{ .a = 0, .c = 1 } }, &replacement, replacement_closure, 4);
+    try testing.expectEqual(&replacement, s.liveFrameImages()[0].proto.?);
+    try s.commitExitSnap();
+    const id = s.exit_snap_by_ord.items[s.cur_ord];
+    try testing.expect(id != 0);
+    const snap = s.snap_builder.records.items[id - 1];
+    try testing.expectEqual(@as(u8, 1), snap.pops);
+    try testing.expectEqual(@as(u8, 1), snap.frames_len);
+    try testing.expectEqual(@as(u16, 2), snap.register_count);
+    const image = s.snap_builder.frames.items[snap.frames_begin];
+    try testing.expectEqual(&producer, image.proto.?);
+    try testing.expectEqual(closure, image.closure);
+    try testing.expectEqual(@as(u32, 1), image.caller_pc);
 }

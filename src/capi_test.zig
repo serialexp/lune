@@ -145,6 +145,36 @@ test "runtime error: non-error fault (indexing nil) also restores" {
     try expectInt(v, 9);
 }
 
+test "runtime error: last_error is the fault inside a coroutine.wrap function or a callback" {
+    const box = try newVm();
+    defer freeVm(box);
+    var results: [1]mh_value = undefined;
+    var n: usize = 0;
+    const cases = [_]struct { src: []const u8, want: []const u8 }{
+        .{
+            .src = "local w = coroutine.wrap(function() local x = 1 + {} end)\nw()",
+            .want = "t:2: t:1: attempt to perform arithmetic on a table value",
+        },
+        .{
+            .src = "table.sort({3, 2, 1}, coroutine.wrap(function() return 1 + {} end))",
+            .want = "t:1: attempt to perform arithmetic on a table value",
+        },
+        .{
+            .src = "\ntable.sort({3, 2, 1}, function(a) return a + {} end)",
+            .want = "t:2: attempt to perform arithmetic on a table value",
+        },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(capi.mh_status.err_runtime, capi.mh_eval(box, s(c.src), s("t"), &results, 1, &n));
+        try testing.expectEqualStrings(c.want, lastError(box));
+    }
+    // And through `mh_call` of the wrap function itself, which no guest code
+    // calls, so its call has no place.
+    const w = try evalOne(box, "return coroutine.wrap(function() return 1 + {} end)");
+    try testing.expectEqual(capi.mh_status.err_runtime, capi.mh_call(box, w, null, 0, &results, 1, &n));
+    try testing.expectEqualStrings("test:1: attempt to perform arithmetic on a table value", lastError(box));
+}
+
 test "compile once, run twice" {
     const box = try newVm();
     defer freeVm(box);

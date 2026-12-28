@@ -147,6 +147,17 @@ fn expectResumeWith(gpa: std.mem.Allocator, source: [:0]const u8, ctl: SuspendCt
 // Corpus: nested calls + loops + closures/upvalues + tables. Each is replayed at
 // two cuts — one anywhere mid-run (depth gate off), one forced *inside a call*.
 const f2c_corpus = [_][:0]const u8{
+    // Native upvalues, not mutable globals, identify JSON's sentinels.
+    \\local enc, dec, null = json.encode, json.decode, json.null
+    \\local data = dec('[null,[],{}]')
+    \\package.loaded.json = nil
+    \\json = nil
+    \\local function check()
+    \\  assert(dec('null') == null and data[1] == null)
+    \\  print(enc(data))
+    \\end
+    \\check()
+    ,
     // Doc 18 §T: a 0-indexed array fill + pairs walk (slot-0 array part). A
     // mid-fill cut captures an array whose key 0 is array-resident (v7
     // positional serialization incl. the identity slot 0); resume must
@@ -308,6 +319,29 @@ test "F2c: resume from a mid-execution keyframe reproduces output and final stat
             .after_safepoints = 1,
         }, ref));
     }
+}
+
+test "display numbers survive a keyframe with the last numbered object swept" {
+    const gpa = testing.allocator;
+    const source =
+        \\local saved = {}
+        \\print(saved)
+        \\tostring({})
+        \\for i = 1, 5000 do local junk = {} end
+        \\local function finish() print(saved, {}) end
+        \\finish()
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    try testing.expectEqualStrings("table: 0x1\ntable: 0x1\ttable: 0x3\n", ref.full_out);
+    const mid = try expectResume(gpa, source, .{ .min_depth = 2, .after_safepoints = 1 }, ref);
+    defer gpa.free(mid);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const decoded = try @import("keyframeser.zig").schema.SnapshotFile.decode(arena.allocator(), mid);
+    try testing.expectEqual(@as(u64, 3), decoded.keyframe.next_display_number);
+    try testing.expectEqual(@as(usize, 1), decoded.keyframe.display_numbers.len);
+    try testing.expectEqual(@as(u64, 1), decoded.keyframe.display_numbers[0].number);
 }
 
 test "F2c: linking-shaped nested numeric-for resumes from a tier-0 keyframe" {
@@ -664,6 +698,8 @@ fn expectTwoFrameWindowError(second_base: u32, stack: []const schema.StackValue)
             .io_output_id = 0,
             .next_file_id = 3,
             .next_obj_id = 10,
+            .next_display_number = 1,
+            .display_numbers = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
@@ -758,6 +794,8 @@ test "doc 86: a frame's visit_pc outside its proto is rejected (InvalidFrameVisi
             .io_output_id = 0,
             .next_file_id = 3,
             .next_obj_id = 10,
+            .next_display_number = 1,
+            .display_numbers = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
@@ -803,6 +841,8 @@ test "F2c: a frame window that doesn't tile from 0 is rejected (FrameWindowMisma
             .io_output_id = 0,
             .next_file_id = 3,
             .next_obj_id = 10,
+            .next_display_number = 1,
+            .display_numbers = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
@@ -858,6 +898,127 @@ fn jitFinalSnapshot(gpa: std.mem.Allocator, source: [:0]const u8, ref: RefRun) !
     _ = try vm.run(chunk.proto);
     try testing.expectEqualStrings(ref.full_out, sink.buffered());
     return try encodeSnapshot(gpa, &vm);
+}
+
+test "doc 89 G7: a keyframe after a glue return preserves the survivor and stable ids" {
+    const source =
+        \\local function work(t, r)
+        \\  local s = r
+        \\  for i = 1, #t do s = s + t[i] end
+        \\  return s
+        \\end
+        \\local t, acc = {1,2,3,4,5,6,7,8}, 0
+        \\for r = 1, 200 do
+        \\  local v = work(t, r)
+        \\  if r > 150 then v = v + 1 end
+        \\  acc = acc + v
+        \\end
+        \\print(acc)
+    ;
+    const gpa = testing.allocator;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    for ([_]bool{ false, true }) |native| {
+        var diags = Diagnostics.init(gpa);
+        defer diags.deinit();
+        var tree = try mahina_parser.parse(gpa, source, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try mahina_compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+        defer chunk.deinit();
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        vm.trace.config.native_codegen = native and @import("nativegen.zig").is_x64_linux;
+        // Suspending every safepoint would abort the recording itself.
+        // Let it warm up, then cut just after the first cold branch.
+        vm.setSuspendCtl(.{ .after_safepoints = 1300 });
+        var result = try vm.start(chunk.proto);
+        while (result == .suspended and (vm.trace.frame_restore_pops == 0 or vm.depth != 1)) {
+            vm.setSuspendCtl(.{ .after_safepoints = vm.safepoint_seq + 1 });
+            result = try vm.exec();
+        }
+        try testing.expect(result == .suspended);
+        const mid = try encodeSnapshot(gpa, &vm);
+        defer gpa.free(mid);
+        const resumed = try restore(gpa, mid, .of(source), NativeRegistry.base());
+        defer {
+            resumed.deinit();
+            gpa.destroy(resumed);
+        }
+        try testing.expectEqual(vm.frames[0].call_seq, resumed.frames[0].call_seq);
+        try testing.expectEqual(vm.frames[0].closure.proto.id, resumed.frames[0].closure.proto.id);
+        try testing.expectEqual(vm.frames[0].pc, resumed.frames[0].pc);
+        resumed.out = &sink;
+        resumed.setSuspendCtl(null);
+        try testing.expect((try resumed.exec()) == .finished);
+        try testing.expectEqualStrings(ref.full_out, sink.buffered());
+        const final = try encodeSnapshot(gpa, resumed);
+        defer gpa.free(final);
+        try util.expectSameStateAcrossTiers(ref.final_snap, final);
+    }
+}
+
+test "doc 89 §6.19: a keyframe cut after a framed resume restores and finishes as tier 0 does" {
+    // From lap 60 on, every other lap leaves the trace inside `f`, inside
+    // `g`: tier 0 goes on in frames the exit pushed, and a cut there
+    // captures them. The restored VM runs tier 0 to the end.
+    const gpa = testing.allocator;
+    const source =
+        \\local t = { 1, 2, 3, 4 }
+        \\local function f(i, k) if k > 60 and t[i % 4 + 1] > 2 then return i + k end return i - 1 end
+        \\local function g(i, k) return f(i, k) * 2 end
+        \\local s = 0
+        \\for i = 1, 200 do s = s + g(i, i) end
+        \\print(s)
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    var in_callee: usize = 0;
+    var cut: u64 = 40;
+    while (true) : (cut += 5) {
+        var diags = Diagnostics.init(gpa);
+        defer diags.deinit();
+        var tree = try mahina_parser.parse(gpa, source, &diags);
+        defer tree.deinit();
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        var buf: [64]u8 = undefined;
+        var sink = io.Writer.fixed(&buf);
+        vm.out = &sink;
+        var chunk = try mahina_compiler.compile(gpa, vm.heap, source, tree.root, &diags);
+        defer chunk.deinit();
+        vm.trace.config.enabled = true;
+        vm.trace.config.execute = true;
+        vm.trace.config.optimize = true;
+        vm.trace.config.native_codegen = @import("nativegen.zig").is_x64_linux;
+        vm.trace.config.hotloop = 4;
+        vm.setSuspendCtl(.{ .after_safepoints = cut });
+        if ((try vm.start(chunk.proto)) == .finished) {
+            try testing.expectEqualStrings(ref.full_out, sink.buffered());
+            break;
+        }
+        if (vm.trace.frame_restore_exits > 0 and vm.depth == 3) in_callee += 1;
+        const mid = try encodeSnapshot(gpa, &vm);
+        defer gpa.free(mid);
+        const vm_r = try restore(gpa, mid, .of(source), NativeRegistry.base());
+        defer {
+            vm_r.deinit();
+            gpa.destroy(vm_r);
+        }
+        vm_r.out = &sink;
+        vm_r.setSuspendCtl(null);
+        try testing.expect((try vm_r.exec()) == .finished);
+        try testing.expectEqualStrings(ref.full_out, sink.buffered());
+        const final = try encodeSnapshot(gpa, vm_r);
+        defer gpa.free(final);
+        try util.expectSameStateAcrossTiers(ref.final_snap, final);
+    }
+    try testing.expect(in_callee >= 10);
 }
 
 test "doc 21 §T-A.2: cross-tier final snapshots byte-identical (the minimized H-5(i) g-loop shape)" {

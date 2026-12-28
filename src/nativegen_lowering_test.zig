@@ -3621,3 +3621,145 @@ test "doc 30 c5 (m02): post-sgmatch projection OOM — the deferred sgm_setpos l
     }
     try testing.expect(decisive >= 1);
 }
+
+test "opSpec exhaustive over IrOp and verified against stralloc/table_runtime return types" {
+    const ngalloc = @import("nativegen_alloc.zig");
+    const string_std = @import("stdlib/string.zig");
+    const table_rt = @import("table_runtime.zig");
+    const trace_ir = @import("trace_ir.zig");
+
+    var heap = gc.Heap.init(testing.allocator);
+    defer heap.deinit();
+
+    const s_hi = try heap.intern("hi");
+    const s_pat = try heap.intern("h");
+    const s_rep = try heap.intern("H");
+    const s_fmt = try heap.intern("%s:%d");
+    const s_sep = try heap.intern("-");
+
+    const bytes_tbl = try heap.newTable();
+    try bytes_tbl.set(testing.allocator, Value.int(1), Value.int('A'));
+    try bytes_tbl.set(testing.allocator, Value.int(2), Value.int('B'));
+
+    const parts_tbl = try heap.newTable();
+    try parts_tbl.set(testing.allocator, Value.int(1), Value.heap(&s_hi.header));
+    try parts_tbl.set(testing.allocator, Value.int(2), Value.heap(&s_rep.header));
+
+    // Fill match_scratch once so scap_str has a valid capture span to intern.
+    try testing.expectEqual(string_std.MatchStatus.ok, string_std.smatchCore(&heap, s_hi, 1, "(h)"));
+
+    inline for (@typeInfo(trace.IrOp).@"enum".field_values) |v| {
+        const op: trace.IrOp = @enumFromInt(v);
+        const spec = trace.opSpec(op);
+
+        // Derived predicates must agree with opSpec for every IrOp.
+        try testing.expectEqual(spec.result == .string, ngalloc.isStringProducerOp(op));
+        const expected_transient = op != .slot_load and op != .phi and spec.result != .none;
+        try testing.expectEqual(expected_transient, ngalloc.isTransient(op));
+        if (spec.fresh_table) try testing.expectEqual(trace.ResultType.table, spec.result);
+
+        // Every StrResult-returning op must actually return the heap object
+        // type that opSpec declares (catching a table-returning string builtin
+        // like `.sencode` from ever being listed as `.string`).
+        if (trace_ir.isStrAllocOp(op)) {
+            const hdr: *object.GcHeader = switch (op) {
+                .tostr_int => stralloc.tostrIntRuntime(&heap, 42).hdr().?,
+                .tostr_num => stralloc.tostrNumRuntime(&heap, 1.5).hdr().?,
+                .ssub => stralloc.ssubRuntime(&heap, &s_hi.header, 1, 2).hdr().?,
+                .srev => stralloc.srevRuntime(&heap, &s_hi.header).hdr().?,
+                .schar1 => stralloc.schar1Runtime(&heap, 65).hdr().?,
+                .srep2 => stralloc.srep2Runtime(&heap, &s_hi.header, 2).hdr().?,
+                .supper => stralloc.supperRuntime(&heap, &s_hi.header).hdr().?,
+                .slower => stralloc.slowerRuntime(&heap, &s_hi.header).hdr().?,
+                .sencode => stralloc.sencodeRuntime(&heap, &s_hi.header).hdr().?,
+                .sdecode => stralloc.sdecodeRuntime(&heap, &bytes_tbl.header).hdr().?,
+                .scap_str => stralloc.scapStrRuntime(&heap, gc.MatchScratch.slot_cap0).hdr().?,
+                .sjpart => stralloc.sjpartRuntime(&heap, &s_hi.header, 0).hdr().?,
+                .sjoin => blk: {
+                    _ = stralloc.sjpartRuntime(&heap, &s_hi.header, 0).hdr().?;
+                    break :blk stralloc.sjoinRuntime(&heap, &s_hi.header, 1).hdr().?;
+                },
+                .sconcat => blk: {
+                    const h1 = stralloc.sconcatStrRuntime(&heap, &s_hi.header, &s_rep.header).hdr().?;
+                    const h2 = stralloc.sconcatRuntime(&heap, @intFromEnum(value.Tag.heap_ref), @intFromPtr(&s_hi.header), @intFromEnum(value.Tag.int), 1).hdr().?;
+                    try testing.expectEqual(object.ObjectType.string, h2.type);
+                    break :blk h1;
+                },
+                .tconcat => stralloc.tconcatRuntime(&heap, &parts_tbl.header, &s_sep.header, 0).hdr().?,
+                .sgsub => blk: {
+                    const h_str = stralloc.sgsubRuntime(&heap, &s_hi.header, &s_pat.header, &s_rep.header).hdr().?;
+                    const h_tbl = stralloc.sgsubRuntime(&heap, &s_hi.header, &s_pat.header, &parts_tbl.header).hdr().?;
+                    try testing.expectEqual(object.ObjectType.string, h_tbl.type);
+                    break :blk h_str;
+                },
+                .sfmt => blk: {
+                    heap.fmt_args[0] = Value.heap(&s_hi.header);
+                    heap.fmt_args[1] = Value.int(7);
+                    break :blk stralloc.sfmtRuntime(&heap, &s_fmt.header, 2).hdr().?;
+                },
+                else => unreachable,
+            };
+            const expected_obj: object.ObjectType = switch (spec.result) {
+                .string => .string,
+                .table => .table,
+                else => return error.UnexpectedResultType,
+            };
+            try testing.expectEqual(expected_obj, hdr.type);
+        }
+
+        // Verify table_runtime fresh-table producers return `.table`.
+        if (op == .tnew) {
+            var out_t: *table.Table = undefined;
+            try testing.expectEqual(table_rt.Status.ok, table_rt.tnew(&heap, &out_t));
+            try testing.expectEqual(object.ObjectType.table, out_t.header.type);
+            try testing.expectEqual(trace.ResultType.table, spec.result);
+        } else if (op == .tclone) {
+            var out_t: *table.Table = undefined;
+            try testing.expectEqual(table_rt.Status.ok, table_rt.tclone(&heap, &bytes_tbl.header, &out_t));
+            try testing.expectEqual(object.ObjectType.table, out_t.header.type);
+            try testing.expectEqual(trace.ResultType.table, spec.result);
+        }
+    }
+}
+
+test "carried string slot overwritten by sencode (table) bails in nativegen" {
+    var heap = @import("gc.zig").Heap.init(testing.allocator);
+    defer heap.deinit();
+    const s_lit = try heap.intern("abcdefgh");
+    var consts = [_]Value{Value.heap(&s_lit.header)};
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: s (string at entry, table on iter 2)
+        .{ .op = .guard_string, .a = 0, .snap = 1 }, // 1
+        .{ .op = .slen, .a = 0, .ty = .int, .snap = 1 }, // 2: #s
+        .{ .op = .slot_load, .aux = 1 }, // 3: acc
+        .{ .op = .guard_int, .a = 3, .snap = 1 }, // 4
+        .{ .op = .add, .a = 3, .b = 2, .ty = .int, .snap = 1 }, // 5
+        .{ .op = .guard_gc, .aux = 1, .snap = 1 }, // 6
+        .{ .op = .konst, .aux = 0 }, // 7: "abcdefgh"
+        .{ .op = .sencode, .a = 7, .ty = .heap, .snap = 1 }, // 8: returns *Table, NOT *String
+        .{ .op = .phi, .b = 8, .aux = 0 }, // s <- table
+        .{ .op = .phi, .b = 5, .aux = 1 }, // acc <- acc + #s
+        .{ .op = .loop },
+    };
+    const tsnap = @import("trace_snapshot.zig");
+    var snaps = [_]tsnap.Snapshot{.{ .resume_pc = 0, .slots_begin = 0, .slots_len = 0, .register_count = 2 }};
+    const t = Trace{
+        .anchor = undefined,
+        .instrs = &instrs,
+        .consts = &consts,
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .deopt_mode = .committed,
+        .inline_effects = true,
+        .exit_snapshots = &snaps,
+        .exit_snapshot_slots = &.{},
+    };
+    var kinds: [instrs.len]Kind = undefined;
+    var slot_of: [instrs.len]i32 = undefined;
+    try testing.expect(proveKinds(testing.allocator, &t, &kinds, &slot_of));
+    var maybe_al = analyze(testing.allocator, &t, &kinds, &slot_of);
+    if (maybe_al) |*al| {
+        al.deinit(testing.allocator);
+        return error.ExpectedBail;
+    }
+}

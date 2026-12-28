@@ -409,13 +409,6 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (r >= i) return false; // not linear SSA → malformed
                 if (t.instrs[r].op == .slot_load) host_guarded[r] = true;
             },
-            // Doc 82: the guard's own callout type-checks the value; the
-            // slot_load only needs to be a heap pointer (tag-lane check).
-            .guard_tostring => {
-                const r = ins.a;
-                if (r >= i) return false; // not linear SSA → malformed
-                if (t.instrs[r].op == .slot_load) host_guarded[r] = true;
-            },
             // guard_string (doc 24 c3): on a slot_load it pins the observed-string
             // input for the prologue (marked here); on anything else Pass B decides
             // — a guard on a proven-string producer discharges to nothing, any
@@ -499,7 +492,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
     // lane, readonly bit, or hash seed survives a mutation.
     var has_table_mut = false;
     for (t.instrs) |ins| {
-        if (ins.op == .tset or ins.op == .tfreeze or ins.op == .tinsert or ins.op == .tremove or ins.op == .tmove or ins.op == .tsort or ins.op == .tsetmt) {
+        if (ins.op == .tset or ins.op == .tset_run or ins.op == .tfreeze or ins.op == .tinsert or ins.op == .tremove or ins.op == .tmove or ins.op == .tsort or ins.op == .tsetmt) {
             has_table_mut = true;
             break;
         }
@@ -542,11 +535,12 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     // keeps payload and tag in their source slots; terminal
                     // writeback copies the complete boxed Value.
                     kinds[i] = .boxed;
-                } else if (t.inline_effects and !body_read[i]) {
-                    // Doc 45 D6: an `inline_effects` recording's load that
-                    // only an exit record names (a register a move copied,
-                    // say; until doc 89 §6.17 P3 also every dead window
-                    // register, force-loaded at entry). A load with no
+                } else if (t.deopt_mode == .committed and !body_read[i]) {
+                    // Doc 45 D6: a load that only an exit record names (a
+                    // register a move copied; the closure of an inlined frame
+                    // a framed trace starts in, doc 89 §6.19 E3; until doc 89
+                    // §6.17 P3 also every dead window register of a precise
+                    // trace, force-loaded at entry). A load with no
                     // semantic use at all is admitted as `.none`: no home,
                     // no prologue check,
                     // nothing emitted; an exit's restore leaves it alone
@@ -818,15 +812,6 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                     else => return false,
                 };
             },
-            // Doc 82 `guard_tostring`: a = the table value (a real runtime
-            // heap value — the callout type-checks it), b = the interned key
-            // string konst. Produces nothing.
-            .guard_tostring => {
-                if (ins.a >= i or ins.b >= i) return false;
-                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
-                if (!(kinds[ins.b] == .heap and is_string[ins.b])) return false;
-                kinds[i] = .none;
-            },
             // guard_func (U1, cross-frame): covers the callee-snapshot slot_load
             // (proven `.func`) — pinned to a prologue identity check (closure type
             // + recorded `Proto.id`), lowering to nothing in the body, like
@@ -1002,9 +987,9 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 is_string[i] = true;
             },
             .sfmt_arg => {
-                if (ins.a >= i or ins.b >= gc.fmt_max) return false;
+                if (ins.a >= i or ins.b >= gc.stage_max) return false;
                 switch (kinds[ins.a]) {
-                    .int, .float, .bool, .nil, .heap, .ptr => {},
+                    .int, .float, .bool, .nil, .heap, .ptr, .func, .native => {},
                     else => return false,
                 }
                 kinds[i] = .none;
@@ -1206,6 +1191,13 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 }
                 // General table stores may widen any table's array lane; force
                 // any subsequent array access to re-establish its lane guard.
+                @memset(root_bind, .{});
+                kinds[i] = .none;
+            },
+            .tset_run => {
+                if (!t.inline_effects) return false;
+                if (ins.a >= i or ins.b == 0 or ins.b > gc.stage_max or ins.aux < 1) return false;
+                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
                 @memset(root_bind, .{});
                 kinds[i] = .none;
             },
@@ -1956,6 +1948,18 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // above.)
             else => return false,
         }
+        if (std.debug.runtime_safety) {
+            switch (trace_ir.opSpec(ins.op).result) {
+                .none => std.debug.assert(kinds[i] == .none and !is_string[i]),
+                .ref => std.debug.assert((kinds[i] == .aref or kinds[i] == .href or (ins.op == .tnext and kinds[i] == .none)) and !is_string[i]),
+                .int => std.debug.assert(kinds[i] == .int and !is_string[i]),
+                .float => std.debug.assert(kinds[i] == .float and !is_string[i]),
+                .boolean => std.debug.assert(kinds[i] == .bool and !is_string[i]),
+                .string => std.debug.assert(kinds[i] == .heap and is_string[i]),
+                .table => std.debug.assert(kinds[i] == .heap and !is_string[i]),
+                .dynamic => {},
+            }
+        }
     }
 
     // Every loop-carried writeback must reference a boxable value. A raw table
@@ -2026,7 +2030,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // table through aref.a, so they read only the aref token (a). astore reads
         // the aref token (a) plus the value to write (b). astore_append is the grow
         // analogue (aref token + value).
-        .aref, .astore, .astore_append, .guard_absent, .guard_tostring => .{ .a = true, .b = true },
+        .aref, .astore, .astore_append, .guard_absent => .{ .a = true, .b = true },
         .aload, .guard_bounds, .guard_present, .guard_table, .guard_lane => .{ .a = true, .b = false },
         // Doc 77: load_meta reads the table it loads the metatable from (a).
         .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort => .{ .a = true, .b = false },
@@ -2056,7 +2060,7 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // doc 26: scp reads string (a) + start index (b) — its END index ref
         // rides `aux` (the ssub encoding), extended in `analyzeInner` exactly
         // like ssub's. supper/slower read only their string (a), like srev.
-        .sfmt_arg => .{ .a = true, .b = false },
+        .sfmt_arg, .tset_run => .{ .a = true, .b = false },
         .ssub, .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scp, .scodes_step, .tbounds, .tconcat, .sgsub, .tnext, .tset, .tinsert, .tremove, .tmove, .tsetmt => .{ .a = true, .b = true },
         .srev, .schar1, .guard_string, .supper, .slower, .sencode, .sdecode => .{ .a = true, .b = false },
         // doc 30: sfindp/smatch read string (a) + init (b) — their pattern

@@ -191,22 +191,6 @@ pub noinline fn srep2Runtime(heap: *gc.Heap, s: *object.GcHeader, n: i64) callco
     return .ok(&r.header);
 }
 
-/// Is `header` a table whose metatable's raw `__tostring` (the interned `key`)
-/// is a Lua closure of proto `proto_id`? The ONE predicate behind
-/// `guard_tostring`: tier-1a and the native callout both run it. Reads only.
-pub fn tostringHandlerIs(header: *object.GcHeader, key: *object.GcHeader, proto_id: u32) bool {
-    if (header.type != .table) return false;
-    const mt = table_mod.Table.fromHeader(header).metatable orelse return false;
-    const h = mt.getHeap(Value.heap(key));
-    if (!h.isHeap() or h.heapType() != .function) return false;
-    return function_mod.Closure.fromHeader(h.asHeap()).proto.id == proto_id;
-}
-
-/// `guard_tostring` body: 1 when `tostringHandlerIs`, else 0.
-pub noinline fn tostringHandlerRuntime(header: *object.GcHeader, key: *object.GcHeader, proto_id: i64) callconv(.c) u64 {
-    return @intFromBool(tostringHandlerIs(header, key, @truncate(@as(u64, @bitCast(proto_id)))));
-}
-
 /// `sjpart` body (doc 82 §5): keep the string `s` as part `k` of the template
 /// being joined, and hand it back (the op's result is the part itself, which
 /// keeps the part live and the ops ordered). Allocates and links nothing; a
@@ -498,7 +482,6 @@ pub noinline fn sfmtRuntime(heap: *gc.Heap, fmt_hdr: *object.GcHeader, nargs: i6
 // ---------------------------------------------------------------------------
 
 const table_mod = @import("table.zig");
-const function_mod = @import("function.zig");
 const arith = @import("arith.zig");
 
 /// `smatch` body (find/match flavor): locate + scratch fill. Status result:

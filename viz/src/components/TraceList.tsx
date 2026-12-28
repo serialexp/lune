@@ -16,8 +16,8 @@ export default function TraceList() {
             classList={{ selected: i() === state.selected }}
             onClick={() => selectTrace(i())}
           >
-            <span class="anchor" title={`anchor: proto ${t.anchorProtoId}, pc ${t.anchorPc}`}>
-              <Show when={traceLoc({ protoId: t.anchorProtoId, pc: t.anchorPc })} fallback={`proto ${t.anchorProtoId}:${t.anchorPc}`}>
+            <span class="anchor" title={`starts at: proto ${t.start.protoId}, pc ${t.start.pc}`}>
+              <Show when={traceLoc(t.start)} fallback={`proto ${t.start.protoId}:${t.start.pc}`}>
                 {(loc) => `from ${locLabel(loc())}`}
               </Show>
             </span>

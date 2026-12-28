@@ -119,14 +119,167 @@ pub fn phiLiveRow(rec: anytype, buf: *[PHI_LIVE_WORDS]u64) ?[]const u64 {
     return row;
 }
 
+/// The anchor proto's own window in `rec` (`root_num_registers`), or the
+/// entry window for a glue recording and a fixture, which have one count.
+fn rootNumRegisters(rec: anytype) u16 {
+    if (@hasField(@TypeOf(rec.*), "root_num_registers")) return rec.root_num_registers;
+    return rec.anchor_num_registers;
+}
+
 /// Whether anchor-window slot `slot`, defined by the recording, gets a φ
 /// writeback at the close. `live` is `phiLiveRow`'s answer. A slot the trace
 /// read at entry is always kept.
+/// Except above the root's own window (doc 89 §6.19 E10): a framed trace
+/// reads its callees' windows at entry, and those frames are gone at its
+/// `.link`.
 pub fn phiWritebackKept(rec: anytype, slot: u16, live: ?[]const u64) bool {
+    if (slot >= rootNumRegisters(rec)) return false;
     if (std.mem.indexOfScalar(u16, rec.entry_slots.items, slot) != null) return true;
     const row = live orelse return true;
     if (slot / 64 >= row.len) return true;
     return (row[slot / 64] >> @intCast(slot % 64)) & 1 != 0;
+}
+
+fn isCarriedPhiSlot(instrs: []const ir.IrInstr, slot: u16) bool {
+    for (instrs) |ins| {
+        if (ins.op != .phi or ins.aux < 0) continue;
+        if (@as(u16, @intCast(ins.aux)) != slot) continue;
+        const b = instrs[ins.b];
+        if (b.op == .slot_load and b.aux == ins.aux) continue;
+        return true;
+    }
+    return false;
+}
+
+/// Fail-closed finalization invariant for `.loop` traces: no `.callee_upvalue`,
+/// `.upvalue_slot_alias`, or non-anchor `.upvalue_cell` seed may depend
+/// (directly or transitively through another `.callee_upvalue` seed) on a
+/// loop-carried `phi` slot. Zero heap allocation.
+pub fn loopSeedsClean(instrs: []const ir.IrInstr, inputs: []const InputSeed) bool {
+    for (inputs) |seed| {
+        const dep_slot: ?u16 = switch (seed.kind) {
+            .callee_upvalue, .upvalue_slot_alias => seed.callee_slot,
+            .upvalue_cell => if (seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR) seed.callee_slot else null,
+            else => null,
+        };
+        const dep = dep_slot orelse continue;
+        if (isCarriedPhiSlot(instrs, dep)) return false;
+    }
+    return true;
+}
+
+inline fn seedIsWriter(seed: InputSeed) bool {
+    return seed.kind != .upvalue_slot_alias and !(seed.kind == .upvalue_cell and seed.verify);
+}
+
+fn countWriterSeeds(seeds: []const InputSeed) usize {
+    var count: usize = 0;
+    for (seeds) |seed| {
+        if (seedIsWriter(seed)) count += 1;
+    }
+    return count;
+}
+
+inline fn glueSlotValid(v: u16, orig: u16, unused: u16, nslot: usize) bool {
+    return if (v < orig) v >= unused else v < nslot;
+}
+
+fn isUpvalueCellWriterSlot(seeds: []const InputSeed, idx: usize, orig_limit: u16, slot: u16, bits: *const [4]u64) bool {
+    const w_idx = slot - orig_limit;
+    if (w_idx < 256) return (bits[w_idx >> 6] & (@as(u64, 1) << @intCast(w_idx & 63))) != 0;
+    var w: usize = 0;
+    for (seeds[0..idx]) |prev| {
+        if (!seedIsWriter(prev)) continue;
+        if (w == w_idx) return prev.kind == .upvalue_cell;
+        w += 1;
+    }
+    return false;
+}
+
+fn validateGlueInputs(rec: anytype, orig_limit: u16, unused: u16, slot_bound: usize) error{InvalidSnapshotMetadata}!usize {
+    if (slot_bound > 65535) return error.InvalidSnapshotMetadata;
+    var upval_cell_writers: [4]u64 = .{ 0, 0, 0, 0 };
+    var next_slot: usize = orig_limit;
+    for (rec.input_seeds.items, 0..) |seed, idx| {
+        if (seed.kind == .upvalue_slot_alias) {
+            if (seed.slot < unused or seed.slot >= orig_limit) return error.InvalidSnapshotMetadata;
+        } else if (seed.kind == .upvalue_cell and seed.verify) {
+            if (seed.slot < orig_limit or seed.slot >= next_slot) return error.InvalidSnapshotMetadata;
+            if (!isUpvalueCellWriterSlot(rec.input_seeds.items, idx, orig_limit, seed.slot, &upval_cell_writers)) {
+                return error.InvalidSnapshotMetadata;
+            }
+        } else {
+            const w_idx = next_slot - orig_limit;
+            if (seed.slot != next_slot or slot_bound + w_idx >= 65535) return error.InvalidSnapshotMetadata;
+            if (seed.kind == .upvalue_cell and w_idx < 256) {
+                upval_cell_writers[w_idx >> 6] |= @as(u64, 1) << @intCast(w_idx & 63);
+            }
+            next_slot += 1;
+        }
+        if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
+            seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
+        {
+            if (!glueSlotValid(seed.callee_slot, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        }
+        if (seed.kind == .hash_cell) {
+            if (!glueSlotValid(seed.table_reg, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        }
+    }
+    for (rec.instrs.items) |ins| {
+        if (ins.op == .slot_load or ins.op == .uref or (ins.op == .href and ins.aux >= 0)) {
+            if (ins.aux < 0 or ins.aux > std.math.maxInt(u16)) return error.InvalidSnapshotMetadata;
+            const raw: u16 = @intCast(ins.aux);
+            if (!glueSlotValid(raw, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        } else if (ins.op == .guard_uvslot) {
+            const ua = ir.UvslotAux.decode(ins.aux);
+            if (!glueSlotValid(ua.slot, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+        }
+    }
+    for (rec.entry_slots.items) |es| {
+        if (!glueSlotValid(es, orig_limit, unused, next_slot)) return error.InvalidSnapshotMetadata;
+    }
+    return next_slot - orig_limit;
+}
+
+fn rebaseGlueInputs(rec: anytype, orig_limit: u16, unused: u16, actual_anchor_nreg: u16, slot_bound: usize) void {
+    const seed_delta: i32 = @as(i32, @intCast(slot_bound)) - @as(i32, orig_limit);
+    const Rebase = struct {
+        inline fn slot(v: u16, orig: u16, un: u16, sdelta: i32) u16 {
+            if (v < orig) {
+                std.debug.assert(v >= un);
+                return v - un;
+            }
+            return @intCast(@as(i32, v) + sdelta);
+        }
+    };
+    for (rec.input_seeds.items) |*seed| {
+        seed.slot = Rebase.slot(seed.slot, orig_limit, unused, seed_delta);
+        if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
+            seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
+        {
+            seed.callee_slot = Rebase.slot(seed.callee_slot, orig_limit, unused, seed_delta);
+        }
+        if (seed.kind == .hash_cell) {
+            seed.table_reg = Rebase.slot(seed.table_reg, orig_limit, unused, seed_delta);
+        }
+    }
+    for (rec.instrs.items) |*ins| {
+        if (ins.op == .slot_load or ins.op == .uref or (ins.op == .href and ins.aux >= 0)) {
+            const raw: u16 = @intCast(ins.aux);
+            ins.aux = @intCast(Rebase.slot(raw, orig_limit, unused, seed_delta));
+        } else if (ins.op == .uvload) {
+            var ua = ir.UvloadAux.decode(ins.aux);
+            ua.window = @intCast(actual_anchor_nreg);
+            ins.aux = ua.encode();
+        } else if (ins.op == .guard_uvslot) {
+            var ua = ir.UvslotAux.decode(ins.aux);
+            ua.slot = @intCast(Rebase.slot(ua.slot, orig_limit, unused, seed_delta));
+            ins.aux = ua.encode();
+        }
+    }
+    for (rec.entry_slots.items) |*es| {
+        es.* = Rebase.slot(es.*, orig_limit, unused, seed_delta);
+    }
 }
 
 /// `rec` is a mutable scratch pointer whose type is inferred at comptime.
@@ -173,54 +326,19 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     }
     const glue_meta: ?code_mod.GlueMeta = if (@hasField(@TypeOf(rec.*), "glue_meta")) rec.glue_meta else null;
     const glue_unused_shift: u16 = if (@hasField(@TypeOf(rec.*), "glue_unused_shift")) rec.glue_unused_shift else 0;
-    const flush_limit: usize = if (glue_meta) |gm| gm.flushLimit() else rec.anchor_num_registers;
+    const flush_limit: usize = if (glue_meta) |gm| gm.flushLimit() else rootNumRegisters(rec);
     const orig_limit: u16 = rec.anchor_num_registers;
+    if (glue_unused_shift > orig_limit) return error.InvalidSnapshotMetadata;
     const actual_anchor_nreg: u16 = if (glue_meta != null) orig_limit - glue_unused_shift else orig_limit;
     const slot_bound: usize = @max(@as(usize, actual_anchor_nreg), flush_limit);
-    // Doc 87 Phase 1/5b: rebase recorded slots for a Shape A glue trace.
-    // Real frame slots (`< orig_limit`) strip `glue_unused_shift` (unused
-    // reserved ancestor prefix); synthetic input seed slots (`>= orig_limit`)
-    // relocate to `>= slot_bound` so entry seeds and pushed-frame φ writebacks
-    // stay strictly disjoint.
+    // Doc 87 Phase 1/5b: validate every glue's seeds and operands before any
+    // rewrite so a refusal leaves `rec` untouched, then rebase when needed.
+    const writer_count: usize = if (glue_meta != null)
+        try validateGlueInputs(rec, orig_limit, glue_unused_shift, slot_bound)
+    else
+        countWriterSeeds(rec.input_seeds.items);
     if (glue_meta != null and (glue_unused_shift != 0 or slot_bound != orig_limit)) {
-        const seed_delta: i32 = @as(i32, @intCast(slot_bound)) - @as(i32, orig_limit);
-        const Rebase = struct {
-            inline fn slot(v: u16, orig: u16, unused: u16, sdelta: i32) u16 {
-                if (v < orig) {
-                    std.debug.assert(v >= unused);
-                    return v - unused;
-                }
-                return @intCast(@as(i32, v) + sdelta);
-            }
-        };
-        for (rec.input_seeds.items) |*seed| {
-            seed.slot = Rebase.slot(seed.slot, orig_limit, glue_unused_shift, seed_delta);
-            if ((seed.kind == .callee_upvalue or seed.kind == .upvalue_cell or seed.kind == .upvalue_slot_alias) and
-                seed.callee_slot != code_mod.UPVALUE_CELL_ANCHOR)
-            {
-                seed.callee_slot = Rebase.slot(seed.callee_slot, orig_limit, glue_unused_shift, seed_delta);
-            }
-            if (seed.kind == .hash_cell) {
-                seed.table_reg = Rebase.slot(seed.table_reg, orig_limit, glue_unused_shift, seed_delta);
-            }
-        }
-        for (rec.instrs.items) |*ins| {
-            if (ins.op == .slot_load or ins.op == .uref or (ins.op == .href and ins.aux >= 0)) {
-                const raw: u16 = @intCast(ins.aux);
-                ins.aux = @intCast(Rebase.slot(raw, orig_limit, glue_unused_shift, seed_delta));
-            } else if (ins.op == .uvload) {
-                var ua = ir.UvloadAux.decode(ins.aux);
-                ua.window = @intCast(actual_anchor_nreg);
-                ins.aux = ua.encode();
-            } else if (ins.op == .guard_uvslot) {
-                var ua = ir.UvslotAux.decode(ins.aux);
-                ua.slot = @intCast(Rebase.slot(ua.slot, orig_limit, glue_unused_shift, seed_delta));
-                ins.aux = ua.encode();
-            }
-        }
-        for (rec.entry_slots.items) |*es| {
-            es.* = Rebase.slot(es.*, orig_limit, glue_unused_shift, seed_delta);
-        }
+        rebaseGlueInputs(rec, orig_limit, glue_unused_shift, actual_anchor_nreg, slot_bound);
     }
 
     // Dead-at-every-resume slots get no φ (doc 61 §5, `phiLiveRow`).
@@ -306,7 +424,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     var exit_by_ord: []ir.SnapIdx = &.{};
     errdefer if (exit_owned) |o| o.deinit(gpa);
     errdefer if (exit_by_ord.len != 0) gpa.free(exit_by_ord);
-    if (glue_meta == null and (if (rec.peel) |p| p.records_ok else true) and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
+    if ((if (rec.peel) |p| p.records_ok else true) and !rec.exit_ord_overflow and rec.cur_ord != 0 and rec.snap_builder_init and rec.snap_builder.records.items.len != 0) {
         if (rec.precise) {
             const o = try rec.snap_builder.finalize(gpa);
             errdefer o.deinit(gpa);
@@ -319,6 +437,12 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             } else |_| o.deinit(gpa);
         } else |_| {}
     }
+    // Strip the unused reserved prefix once per flat element. Even above
+    // orig_limit these are real destinations, never synthetic inputs.
+    if (glue_unused_shift != 0) if (exit_owned) |o| {
+        for (o.snapshot_slots) |*ss| ss.slot = std.math.sub(u16, ss.slot, glue_unused_shift) catch return error.InvalidSnapshotMetadata;
+        for (o.frames) |*f| f.base_off = std.math.sub(u32, f.base_off, glue_unused_shift) catch return error.InvalidSnapshotMetadata;
+    };
     // A terminal trace merges every exit to entry. Inline records have no
     // consumer there, even via the ordinal map (attachment is anchor-only).
     if (rec.terminal_close != null) if (exit_owned) |o| {
@@ -333,6 +457,10 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
 
     const fields: tropt.Optimized = if (options.optimize and !rec.precise and rec.link_target == null and rec.peel == null and rec.terminal_close == null)
         tropt.optimize(gpa, instrs, consts, exit_for_opt) catch |e| switch (e) {
+            error.OutOfMemory => try tropt.dupe(gpa, instrs, consts, entry),
+        }
+    else if (options.optimize and rec.precise)
+        tropt.elideTableGuards(gpa, instrs, consts, entry, exit_for_opt) catch |e| switch (e) {
             error.OutOfMemory => try tropt.dupe(gpa, instrs, consts, entry),
         }
     else
@@ -378,7 +506,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         &.{};
     errdefer if (src_by_ord_owned.len != 0) gpa.free(src_by_ord_owned);
 
-    assertWellFormed(fields.instrs, fields.consts.len, slot_bound, slot_bound + rec.input_seeds.items.len, rec.precise);
+    assertWellFormed(fields.instrs, fields.consts.len, slot_bound, slot_bound + writer_count, rec.precise);
 
     var entry_guards: std.ArrayListUnmanaged(EntryGuard) = .empty;
     errdefer entry_guards.deinit(gpa);
@@ -429,6 +557,9 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     else
         try gpa.dupe(InputSeed, rec.input_seeds.items);
     errdefer if (inputs_owned.len != 0) gpa.free(inputs_owned);
+    if (fields.instrs.len > 0 and fields.instrs[fields.instrs.len - 1].op == .loop and !loopSeedsClean(fields.instrs, inputs_owned)) {
+        return error.InvalidSnapshotMetadata;
+    }
 
     // Doc 48: commit the recorder's lane pins against the COMMITTED index
     // space. tropt compaction is an index-lifetime transition (codex
@@ -524,7 +655,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
     // (after tropt's remap). Any defect drops them all — fail-soft, since an
     // ordinary exit without a snapshot merely stays anchor-coherent.
     if (exit_owned) |o| {
-        if (!exitSnapshotsValid(fields.instrs, o, exit_by_ord, rec.anchor_num_registers, @intCast(rec.anchor.proto.code.len))) {
+        if (!validateExits(fields.instrs, o, exit_by_ord, if (glue_meta != null) rec.anchor.proto.num_registers else rootNumRegisters(rec), rec.anchor.proto.code, if (glue_meta) |*gm| gm else null)) {
             if (rec.precise) return error.InvalidSnapshotMetadata;
             o.deinit(gpa);
             exit_owned = null;
@@ -599,6 +730,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         .exit_snapshot_slots = if (exit_owned) |o| o.snapshot_slots else &.{},
         .exit_snap_by_ord = exit_by_ord,
         .glue = glue_meta,
+        .entry_frames = if (@hasField(@TypeOf(rec.*), "entry_frames")) rec.entry_frames else .{},
         .lane_pins = pins_owned,
     };
     // Doc 89 §6.1: convert the whole trace or none of it. Before the memos
@@ -608,6 +740,12 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
         if (std.debug.runtime_safety) assertGuardsFirst(&code);
         if (comptime jitdbg.enabled) commitRefusalCensus(rec, &code, options.committed_exits);
         settleCommitted(gpa, &code, options.committed_exits);
+        if (code.glue) |*gm| if (code.deopt_mode == .committed) {
+            for (code.exit_snapshots) |s| {
+                gm.exit_pushes = @max(gm.exit_pushes, s.frames_len);
+                if (s.top != 0) gm.scratch_end = @max(gm.scratch_end, @as(u16, @intCast(s.slabExtent(&code))));
+            }
+        };
     } else {
         // Doc 89 §6.17 P2: commit is mandatory for a recording with inline
         // effects, whatever `committed_exits` says: falling back to entry
@@ -656,11 +794,40 @@ pub fn exitSnapshotsValid(
     o: trace_snapshot.Builder.Owned,
     by_ord: []const ir.SnapIdx,
     register_count: u16,
-    code_len: u32,
+    root_code: []const @import("bytecode.zig").Instr,
 ) bool {
-    if (!trace_snapshot.validateFramed(o.snapshots, o.snapshot_slots, o.frames, code_len)) return false;
+    return validateExits(instrs, o, by_ord, register_count, root_code, null);
+}
+
+fn validateExits(
+    instrs: []const IrInstr,
+    o: trace_snapshot.Builder.Owned,
+    by_ord: []const ir.SnapIdx,
+    register_count: u16,
+    root_code: []const @import("bytecode.zig").Instr,
+    glue: ?*const code_mod.GlueMeta,
+) bool {
+    if (glue) |gm| {
+        if (gm.pop_count == 0 or gm.pop_count > gm.pops.len or gm.push_count > gm.pushes.len or instrs.len == 0) return false;
+        const last = instrs[instrs.len - 1];
+        const kind: ir.LinkKind = if (gm.push_count == 0) .glue_pop else .glue_call;
+        if (last.op != .link or last.a != @intFromEnum(kind)) return false;
+        var shift: u32 = 0;
+        for (gm.pops[0..gm.pop_count]) |pop| {
+            if (pop.shift != pop.parent_proto.num_registers or pop.parent_resume_pc == 0 or pop.parent_resume_pc >= pop.parent_proto.code.len or
+                @as(u32, pop.ret_dest) + pop.ret_count > pop.shift) return false;
+            shift += pop.shift;
+        }
+        if (shift != gm.total_pop_shift or shift + register_count > 65535) return false;
+    }
+    if (!trace_snapshot.validateFramed(o.snapshots, o.snapshot_slots, o.frames, @intCast(root_code.len), glue)) return false;
     for (o.snapshots) |s| {
-        if (s.frames_len == 0 and s.register_count != register_count) return false;
+        const parent = if (s.pops == 0) null else glue.?.pops[s.pops - 1].parent_proto;
+        if (glue != null and s.pops == 0 and s.frames_len != 0 and
+            o.frames[s.frames_begin].base_off < @as(u32, glue.?.total_pop_shift) + register_count) return false;
+        if (s.frames_len == 0 and s.register_count != (if (parent) |p| p.num_registers else register_count)) return false;
+        const leaf = if (s.frames_len != 0) o.frames[s.frames_begin + s.frames_len - 1].proto.?.code else if (parent) |p| p.code else root_code;
+        if (!s.validTop(leaf[s.resume_pc])) return false;
     }
     for (o.snapshot_slots) |ss| {
         if (ss.ref >= instrs.len) return false;
@@ -1026,7 +1193,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             .uref => std.debug.assert(ins.aux >= 0 and @as(usize, @intCast(ins.aux)) < input_limit),
             // `uload` reads its uref; `ustore` reads uref + value.
             .uload => std.debug.assert(ins.a < i),
-            .ustore, .guard_absent, .guard_tostring => std.debug.assert(ins.a < i and ins.b < i),
+            .ustore, .guard_absent => std.debug.assert(ins.a < i and ins.b < i),
             .konst => std.debug.assert(ins.aux >= 0 and @as(usize, @intCast(ins.aux)) < consts_len),
             .loop => std.debug.assert(i == last), // the only loop, and it is terminal
             // `.link` (doc 15): terminal hand-off to an inner root. Like `.loop`
@@ -1092,7 +1259,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             },
             .sfmt_arg => {
                 std.debug.assert(ins.a < i);
-                std.debug.assert(@as(usize, ins.b) < gc.fmt_max);
+                std.debug.assert(@as(usize, ins.b) < gc.stage_max);
             },
             // Doc 30 str2num: unary on a proven-string ref.
             .str2num_i, .str2num_f => std.debug.assert(ins.a < i),
@@ -1122,7 +1289,11 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `aref` pairs (table, index) into an address descriptor;
             // `astore`/`astore_append` read the `aref` (`a`) and the value (`b`).
             // `href` (table, key konst) and `hstore` (href, value) mirror them.
-            .aref, .astore, .astore_append, .href, .hstore => std.debug.assert(ins.a < i and ins.b < i),
+            .aref, .astore, .astore_append => {
+                std.debug.assert(ins.a < i and ins.b < i);
+                if (ins.op != .astore_append or ins.aux >= 0) std.debug.assert(ins.aux != ir.GRID_LANE);
+            },
+            .href, .hstore => std.debug.assert(ins.a < i and ins.b < i),
             // Grid cell access (doc 14, Phase 8): `garow` pairs (table,row),
             // `gcell` pairs (garow,col), `gstore` reads (gcell, value) — all two
             // prior operands. `gload` and the grid guards read one prior node.
@@ -1131,7 +1302,11 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `aload` and the array-access guards read one prior node
             // (the table value, or the `aref`). `guard_append` reads the `aref`.
             // `hload`/`guard_hash` read the `href` (`a`).
-            .aload, .guard_table, .guard_lane, .guard_present, .guard_fits, .guard_append, .hload, .guard_hash => {
+            .aload, .guard_lane => {
+                std.debug.assert(ins.a < i);
+                std.debug.assert(ins.aux != ir.GRID_LANE);
+            },
+            .guard_table, .guard_present, .guard_fits, .guard_append, .hload, .guard_hash => {
                 std.debug.assert(ins.a < i);
             },
             // Doc 77 §5.1: `load_meta` reads its table (`a`).
@@ -1177,6 +1352,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             .tnew => std.debug.assert(precise),
             // Doc 45 D3 `tset`/`tinsert`/`tmove`: precise-only ternary table ops.
             .tset, .tinsert, .tmove => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
+            .tset_run => std.debug.assert(precise and ins.a < i and ins.b >= 1 and ins.b <= gc.stage_max and ins.aux >= 1),
             .tremove => std.debug.assert(precise and ins.a < i and ins.b < i),
             .tclone, .tfreeze, .tsort, .sencode => std.debug.assert(precise and ins.a < i),
             .tsetmt => std.debug.assert(precise and ins.a < i and ins.b < i),
@@ -1211,7 +1387,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tlen, .tset, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tlen, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };
@@ -1237,7 +1413,7 @@ fn funcGuardedBefore(instrs: []const IrInstr, at: usize, f: Ref) bool {
 /// Is `tab` a table by the time instruction `at` runs: a `load_meta`
 /// result, or covered by an earlier `guard_table`?
 fn tableGuardedBefore(instrs: []const IrInstr, at: usize, tab: Ref) bool {
-    if (instrs[tab].op == .load_meta or instrs[tab].op == .tnew or instrs[tab].op == .tclone or instrs[tab].op == .sencode) return true;
+    if (ir.opSpec(instrs[tab].op).result == .table) return true;
     for (instrs[0..at]) |g| {
         if (g.op == .guard_table and g.a == tab) return true;
     }

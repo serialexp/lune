@@ -49,6 +49,8 @@ fn expectPlace(row: nativegen.ExitLoc, alloc: *const ngalloc.Alloc, loc: ngalloc
         },
         // No exit materializes a flags compare (`isFlagsCompare`).
         .flags => return error.FlagsCompareAtExit,
+        // `.none` has no materialized place.
+        .none => return error.NoPlaceAtExit,
         // A konst's row is `.konst`, never a place.
         .imm, .fk => return error.ImmediateAtExit,
     }

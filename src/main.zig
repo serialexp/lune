@@ -260,10 +260,33 @@ const TraceOpts = struct {
     /// `--trace`, NOT `coverage`: coverage turns entry patching off and so
     /// runs a different machine. Subsumed by `--jit-stats`.
     jit_counters: bool = false,
+    /// `--trace-max-records <N>` (hidden): override
+    /// `Config.snapshot_budget.max_records`. Output-neutral tiering switch.
+    max_records: ?u32 = null,
+    /// `--trace-max-slots <N>` (hidden): override
+    /// `Config.snapshot_budget.max_slots`. Output-neutral tiering switch.
+    max_slots: ?u32 = null,
+    /// `--trace-max-depth <N>` (hidden): override
+    /// `Config.snapshot_budget.max_depth`. Output-neutral tiering switch.
+    max_depth: ?u8 = null,
+    /// `--trace-max-length <N>` (hidden): override `Config.maxrecord`.
+    /// Output-neutral tiering switch.
+    max_length: ?u32 = null,
     /// `--system <groups>`: the interface groups `enableSystem` installs, and
     /// whether the clock and seed sources are wired (doc 65 §5.2).
     system: mahina.system.Groups = .all,
 };
+
+fn parseNumericTraceArg(comptime T: type, flag: []const u8, it: anytype) ?T {
+    const val = it.next() orelse {
+        mahina.io.eprint("mahina: error: {s} requires a numeric argument\n", .{flag});
+        return null;
+    };
+    return std.fmt.parseUnsigned(T, val, 10) catch {
+        mahina.io.eprint("mahina: error: {s} requires a numeric argument, got '{s}'\n", .{ flag, val });
+        return null;
+    };
+}
 
 /// `std.start` hands `main` the `smp_allocator` in a fast or small build
 /// that links no libc and has threads (`callMain`); the block cache then
@@ -386,24 +409,22 @@ pub fn main(init: std.process.Init) u8 {
             topts.jit_counters = true;
         } else if (std.mem.eql(u8, arg, "--trace-hotguard")) {
             topts.enabled = true;
-            const val = it.next() orelse {
-                mahina.io.eprint("mahina: error: --trace-hotguard requires a numeric argument\n", .{});
-                return 2;
-            };
-            topts.hotguard = std.fmt.parseUnsigned(u32, val, 10) catch {
-                mahina.io.eprint("mahina: error: --trace-hotguard requires a numeric argument, got '{s}'\n", .{val});
-                return 2;
-            };
+            topts.hotguard = parseNumericTraceArg(u32, "--trace-hotguard", &it) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--trace-silent-budget")) {
             topts.enabled = true;
-            const val = it.next() orelse {
-                mahina.io.eprint("mahina: error: --trace-silent-budget requires a numeric argument\n", .{});
-                return 2;
-            };
-            topts.silent_budget = std.fmt.parseUnsigned(usize, val, 10) catch {
-                mahina.io.eprint("mahina: error: --trace-silent-budget requires a numeric argument, got '{s}'\n", .{val});
-                return 2;
-            };
+            topts.silent_budget = parseNumericTraceArg(usize, "--trace-silent-budget", &it) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--trace-max-records")) {
+            topts.enabled = true;
+            topts.max_records = parseNumericTraceArg(u32, "--trace-max-records", &it) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--trace-max-slots")) {
+            topts.enabled = true;
+            topts.max_slots = parseNumericTraceArg(u32, "--trace-max-slots", &it) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--trace-max-depth")) {
+            topts.enabled = true;
+            topts.max_depth = parseNumericTraceArg(u8, "--trace-max-depth", &it) orelse return 2;
+        } else if (std.mem.eql(u8, arg, "--trace-max-length")) {
+            topts.enabled = true;
+            topts.max_length = parseNumericTraceArg(u32, "--trace-max-length", &it) orelse return 2;
         } else if (std.mem.eql(u8, arg, "--emit-traces")) {
             topts.enabled = true;
             topts.emit_path = it.next() orelse {
@@ -830,6 +851,10 @@ fn configureVm(vm: *mahina.interp.Vm, topts: TraceOpts, real_sys: *mahina.host_s
     vm.trace.config.coverage = topts.coverage;
     if (topts.hotguard) |v| vm.trace.config.hotguard = v;
     if (topts.silent_budget) |v| vm.trace.config.silent_budget = v;
+    if (topts.max_records) |v| vm.trace.config.snapshot_budget.max_records = v;
+    if (topts.max_slots) |v| vm.trace.config.snapshot_budget.max_slots = v;
+    if (topts.max_depth) |v| vm.trace.config.snapshot_budget.max_depth = v;
+    if (topts.max_length) |v| vm.trace.config.maxrecord = v;
     vm.trace.config.exit_side_native = topts.exit_side_native;
     vm.trace.config.loop_lane = topts.loop_lane;
     vm.trace.config.committed_exits = topts.committed_exits;
@@ -1132,7 +1157,7 @@ fn dumpAborts(vm: *mahina.interp.Vm) void {
         w.print("mahina: no recording aborts\n", .{}) catch {};
     } else {
         w.print("mahina: {d} distinct recording-abort site(s)\n", .{rows.len}) catch {};
-        mahina.trace.writeAborts(w, rows) catch {};
+        mahina.trace.writeAborts(w, rows, &vm.trace.frame_anchors) catch {};
     }
     w.flush() catch {};
 }
@@ -1170,7 +1195,8 @@ fn dumpOpportunities(vm: *mahina.interp.Vm) void {
         };
         defer mahina.troptdiag.deinitFindings(gpa, findings);
 
-        w.print("trace {s}:{d}  waste opportunities:\n", .{ t.code.anchor.proto.name, t.code.anchor.pc }) catch {};
+        mahina.trace.writeTraceName(w, t) catch {};
+        w.writeAll("  waste opportunities:\n") catch {};
         mahina.troptdiag.writeFindings(w, &t.code, findings) catch {};
         total += findings.len;
     }

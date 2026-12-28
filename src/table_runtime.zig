@@ -38,15 +38,20 @@ pub const Status = enum(u32) {
     lua_error = 3,
     /// Doc 63: `host_out` is exhausted.
     stack_overflow = 4,
+    /// Doc 63: an entry nested in the host call ended with an error nothing
+    /// may catch (`os.exit`, a fatal one), which ends the caller too. The
+    /// error itself is in the trace state's `host_error`.
+    uncatchable = 5,
 };
 
 /// The guest error a failure status raises, located at the failing
 /// bytecode. Exactly tier-0's error for the same failure: an OOM is
 /// uncatchable (doc 45 D5), and a host's `lua_error` leaves its pending value
-/// to the VM. `.ok` is not a failure.
+/// to the VM. `.ok` is not a failure, and `.uncatchable` is the VM's to
+/// decode (`Vm.raisedError`).
 pub fn toError(status: Status) error{ OutOfMemory, TypeError, LuaError, StackOverflow } {
     return switch (status) {
-        .ok => unreachable,
+        .ok, .uncatchable => unreachable,
         .out_of_memory => error.OutOfMemory,
         .type_error => error.TypeError,
         .lua_error => error.LuaError,
@@ -62,49 +67,48 @@ pub fn toError(status: Status) error{ OutOfMemory, TypeError, LuaError, StackOve
 /// OOM (D5: partial heap preserved, no rollback). GC headroom is the
 /// caller's problem: `guard_gc` (aux = the trace's alloc bound) already
 /// proved the budget at the loop head, so this shim never collects.
-/// Packed `tnew.aux` constructor preallocation hint (0 = no hint):
-/// bits 0..15 = exact initial array `cap`, bits 16..23 = `lane_ord + 1`,
-/// bit 24 = `frozen` (`commit.isNarrow()`, matching `ArrayPart.storeRun`).
-pub const TnewHint = struct {
-    lane: arr.Lane,
-    cap: u16,
-    frozen: bool,
-
-    pub fn encode(lane: arr.Lane, cap: u16, frozen: bool) u32 {
-        std.debug.assert(lane != .grid and cap > 0);
-        const lane_bits: u32 = @as(u32, @intFromEnum(lane)) + 1;
-        const freeze_bit: u32 = if (frozen) (@as(u32, 1) << 24) else 0;
-        return freeze_bit | (lane_bits << 16) | cap;
-    }
-
-    pub fn decode(raw: u32) ?TnewHint {
-        if (raw == 0) return null;
-        const lane_plus = (raw >> 16) & 0xFF;
-        if (lane_plus == 0) return null;
-        const lane = std.enums.fromInt(arr.Lane, lane_plus - 1) orelse return null;
-        if (lane == .grid) return null;
-        const cap: u16 = @truncate(raw);
-        if (cap == 0) return null;
-        return .{
-            .lane = lane,
-            .cap = cap,
-            .frozen = (raw & (@as(u32, 1) << 24)) != 0,
-        };
-    }
-};
-
-pub noinline fn tnew(heap: *Heap, out: **table.Table, hint_raw: u32) callconv(.c) Status {
-    var pre: arr.ArrayPart = .{};
-    if (TnewHint.decode(hint_raw)) |h| {
-        pre.preallocateHint(heap.gpa, h.lane, h.cap, h.frozen) catch return .out_of_memory;
-    }
-    errdefer pre.deinit(heap.gpa);
-    const t = heap.newTable() catch {
-        pre.deinit(heap.gpa);
-        return .out_of_memory;
-    };
-    if (pre.cap != 0) t.array = pre;
+pub noinline fn tnew(heap: *Heap, out: **table.Table) callconv(.c) Status {
+    const t = heap.newTable() catch return .out_of_memory;
     out.* = t;
+    return .ok;
+}
+
+/// Positional constructor store (`set_list`) on a non-grid, writable,
+/// metatable-free table. Values `0..n-1` are staged in `heap.fmt_args`. Runs
+/// the exact same `Table.storeRun` + tail `Table.set` sequence as tier-0
+/// `opSetList`, so the resulting array lane, capacity, `frozen` bit, and OOM
+/// point match tier 0 for any runtime values.
+pub noinline fn tsetRun(
+    heap: *Heap,
+    header: *object.GcHeader,
+    k0: i64,
+    n: u32,
+) callconv(.c) Status {
+    const Run = struct {
+        args: []const Value,
+        pub fn get(self: @This(), idx: usize) Value {
+            return self.args[idx];
+        }
+    };
+    const gc_mod = @import("gc.zig");
+    const t = table.Table.fromHeader(header);
+    const count: usize = n;
+    std.debug.assert(count >= 1 and count <= gc_mod.stage_max);
+    const vals: Run = .{ .args = heap.fmt_args[0..count] };
+    const stored = t.storeRun(heap.gpa, k0, vals, count) catch |e| return switch (e) {
+        error.OutOfMemory => .out_of_memory,
+        error.TypeError => .type_error,
+    };
+    var i: usize = 0;
+    while (i < stored) : (i += 1) heap.writeBarrier(&t.header, vals.get(i));
+    while (i < count) : (i += 1) {
+        const val = vals.get(i);
+        t.set(heap.gpa, Value.int(k0 + @as(i64, @intCast(i))), val) catch |e| return switch (e) {
+            error.OutOfMemory => .out_of_memory,
+            error.TypeError => .type_error,
+        };
+        heap.writeBarrier(&t.header, val);
+    }
     return .ok;
 }
 
@@ -425,7 +429,8 @@ test "effect-shim status ABI ordinals" {
     // Doc 63 §5.8: the host-call statuses.
     try std.testing.expectEqual(@as(u32, 3), @intFromEnum(Status.lua_error));
     try std.testing.expectEqual(@as(u32, 4), @intFromEnum(Status.stack_overflow));
-    try std.testing.expectEqual(@as(usize, 5), std.enums.values(Status).len);
+    try std.testing.expectEqual(@as(u32, 5), @intFromEnum(Status.uncatchable));
+    try std.testing.expectEqual(@as(usize, 6), std.enums.values(Status).len);
 }
 
 test "every failure status decodes to tier-0's error" {
@@ -519,40 +524,53 @@ pub noinline fn tnextRuntime(
     return tnextStep(&heap.next_pair, header, ctrl);
 }
 
-test "TnewHint: preallocates mixed-type constructor in one array allocation with zero conversion" {
+test "tsetRun: chooses exact lane, cap, and frozen at runtime for mixed, narrow, and nil-hole runs" {
     const testing = std.testing;
     const mem = @import("mem.zig");
     var tracker = mem.TrackingAllocator.init(testing.allocator);
     var heap = Heap.init(tracker.allocator());
     defer heap.deinit();
 
-    const hint = TnewHint.encode(.value, 4, true);
-    const dec = TnewHint.decode(hint).?;
-    try testing.expectEqual(arr.Lane.value, dec.lane);
-    try testing.expectEqual(@as(u16, 4), dec.cap);
-    try testing.expect(dec.frozen);
-    try testing.expectEqual(@as(?TnewHint, null), TnewHint.decode(0));
-
     var child: *table.Table = undefined;
-    try testing.expectEqual(Status.ok, tnew(&heap, &child, 0));
+    try testing.expectEqual(Status.ok, tnew(&heap, &child));
 
+    // Mixed int + table + table: one Table alloc + one ArrayPart alloc (.value, cap=4, frozen=true).
     const allocs_before = tracker.stats.alloc_count;
     var node: *table.Table = undefined;
-    try testing.expectEqual(Status.ok, tnew(&heap, &node, hint));
+    try testing.expectEqual(Status.ok, tnew(&heap, &node));
+    try testing.expectEqual(@as(usize, 0), node.array.cap);
+    heap.fmt_args[0] = Value.int(42);
+    heap.fmt_args[1] = Value.heap(&child.header);
+    heap.fmt_args[2] = Value.heap(&child.header);
+    try testing.expectEqual(Status.ok, tsetRun(&heap, &node.header, 1, 3));
+    try testing.expectEqual(allocs_before + 2, tracker.stats.alloc_count);
     try testing.expectEqual(arr.Lane.value, node.array.lane);
     try testing.expectEqual(@as(usize, 4), node.array.cap);
     try testing.expect(node.array.frozen);
 
-    const allocs_after_tnew = tracker.stats.alloc_count;
-    // Exactly 2 allocations: 1 ArrayPart buffer + 1 Table struct.
-    try testing.expectEqual(allocs_before + 2, allocs_after_tnew);
+    // Varying integer widths on fresh tables: narrowest fitting lane per runtime values.
+    var small: *table.Table = undefined;
+    try testing.expectEqual(Status.ok, tnew(&heap, &small));
+    heap.fmt_args[0] = Value.int(1);
+    heap.fmt_args[1] = Value.int(200);
+    try testing.expectEqual(Status.ok, tsetRun(&heap, &small.header, 1, 2));
+    try testing.expectEqual(arr.Lane.u8, small.array.lane);
+    try testing.expect(small.array.frozen);
 
-    const Tag = @import("value.zig").Tag;
-    // Storing mixed int + table + table performs ZERO further allocations/conversions.
-    try testing.expectEqual(Status.ok, tset(&heap, &node.header, @intFromEnum(Tag.int), 1, @intFromEnum(Tag.int), 42));
-    try testing.expectEqual(Status.ok, tset(&heap, &node.header, @intFromEnum(Tag.int), 2, @intFromEnum(Tag.heap_ref), @intFromPtr(&child.header)));
-    try testing.expectEqual(Status.ok, tset(&heap, &node.header, @intFromEnum(Tag.int), 3, @intFromEnum(Tag.heap_ref), @intFromPtr(&child.header)));
-    try testing.expectEqual(allocs_after_tnew, tracker.stats.alloc_count);
-    try testing.expectEqual(arr.Lane.value, node.array.lane);
-    try testing.expectEqual(@as(usize, 4), node.array.cap);
+    var wide: *table.Table = undefined;
+    try testing.expectEqual(Status.ok, tnew(&heap, &wide));
+    heap.fmt_args[0] = Value.int(1);
+    heap.fmt_args[1] = Value.int(100000);
+    try testing.expectEqual(Status.ok, tsetRun(&heap, &wide.header, 1, 2));
+    try testing.expectEqual(arr.Lane.i32, wide.array.lane);
+    try testing.expect(wide.array.frozen);
+
+    // Leading nil followed by value: falls through to tail t.set cleanly.
+    var hole: *table.Table = undefined;
+    try testing.expectEqual(Status.ok, tnew(&heap, &hole));
+    heap.fmt_args[0] = Value.nil();
+    heap.fmt_args[1] = Value.int(7);
+    try testing.expectEqual(Status.ok, tsetRun(&heap, &hole.header, 1, 2));
+    try testing.expect(hole.getInt(1).isNil());
+    try testing.expectEqual(@as(i64, 7), hole.getInt(2).asInt());
 }

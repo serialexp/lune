@@ -193,7 +193,9 @@ pub const schema = @import("gen/trace_schema.zig");
 /// the one a capture accepts; a restored VM runs it to its boundary
 /// (`Vm.resumeHostEntry`). The main stack's bottom frame then sits at the
 /// entry's base, above the entry's arguments for a vararg callee.
-pub const snapshot_format_version: u32 = 28;
+/// v29: `Keyframe` carries the next display number and a sparse list of
+/// numbered heap objects. These numbers are independent of `GcHeader.id`.
+pub const snapshot_format_version: u32 = 29;
 
 /// `HeapObject.obj_type` of a `HeapHostNative`. Every other value mirrors
 /// `object.ObjectType`; a host native's ObjectType is `native`, but its body
@@ -486,7 +488,7 @@ fn captureContext(a: std.mem.Allocator, vm: *const Vm) !schema.ThreadContext {
         .pc = @intCast(f.pc),
         .base = @intCast(f.base),
         .ret_dest = f.ret_dest,
-        .ret_count = f.ret_count,
+        .ret_count = if (f.ctl.cont == .finish_op) @intCast(f.close_span) else f.ret_count,
         .varargs_base = @intCast(f.varargs_base),
         .varargs_count = @intCast(f.varargs_count),
         .ctl = @bitCast(f.ctl),
@@ -521,6 +523,21 @@ fn heapObjectsById(a: std.mem.Allocator, heap: *const gc.Heap) ![]*GcHeader {
     // to reverse allocation order, a run pdq detects in linear time.
     std.mem.sortUnstable(*GcHeader, all, {}, idLessThan);
     return all;
+}
+
+fn displayNumberLessThan(_: void, a: schema.DisplayNumber, b: schema.DisplayNumber) bool {
+    return a.number < b.number;
+}
+
+fn captureDisplayNumbers(a: std.mem.Allocator, heap: *const gc.Heap) ![]schema.DisplayNumber {
+    const numbers = &heap.display_numbers;
+    const entries = try a.alloc(schema.DisplayNumber, numbers.count());
+    for (entries, numbers.keys(), numbers.values()) |*entry, h, number| {
+        entry.* = .{ .object_id = h.id, .number = number };
+    }
+    // The weak map's physical order may change during collection.
+    std.mem.sortUnstable(schema.DisplayNumber, entries, {}, displayNumberLessThan);
+    return entries;
 }
 
 /// A register's wire form: its value, or a tombstone when capture dropped it.
@@ -641,6 +658,8 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
             // this but left no `objects` entry, so reconstructing it as max(id)+1
             // would drift it low and diverge every post-restore id.
             .next_obj_id = vm.heap.next_obj_id,
+            .next_display_number = vm.heap.next_display_number,
+            .display_numbers = try captureDisplayNumbers(a, vm.heap),
             // Doc 61 Phase K: the collection threshold, so a restored VM
             // collects at the same allocation as the uninterrupted run.
             .gc_target = vm.heap.gc_target,
@@ -712,6 +731,7 @@ pub const RestoreError = error{
     UnsupportedVersion, // SnapshotFile.version != snapshot_format_version
     HeapNotEmpty, // restoring into a non-bare VM would collide ids/interning
     DuplicateId, // two HeapObjects share an id (corrupt snapshot)
+    InvalidDisplayNumber, // malformed number or reference in the display map
     DuplicateInternedString, // two HeapStrings carry identical bytes (corrupt snapshot — breaks interning)
     IdSpaceExhausted, // restored ids fill the u32 space, leaving no room for recompiled chunk literals
     NextObjIdBelowObjects, // serialized next_obj_id sits at/below a restored id (corrupt — a live object can't hold an unallocated id)
@@ -764,6 +784,24 @@ const SchemaDecodeError = blk: {
 /// Maps a snapshot's stable id to the freshly-restored object. Built in pass 1,
 /// read in pass 2 + the root rebind.
 const IdMap = std.AutoHashMap(u32, *GcHeader);
+
+fn restoreDisplayNumbers(heap: *gc.Heap, kf: schema.Keyframe, idmap: *const IdMap) RestoreError!void {
+    if (kf.next_display_number == 0 or kf.display_numbers.len > kf.objects.len)
+        return error.InvalidDisplayNumber;
+    try heap.display_numbers.ensureTotalCapacity(heap.gpa, kf.display_numbers.len);
+    var previous: u64 = 0;
+    for (kf.display_numbers) |entry| {
+        if (entry.number <= previous or entry.number >= kf.next_display_number)
+            return error.InvalidDisplayNumber;
+        const h = idmap.get(entry.object_id) orelse return error.InvalidDisplayNumber;
+        if (h.type == .string) return error.InvalidDisplayNumber;
+        const slot = heap.display_numbers.getOrPutAssumeCapacity(h);
+        if (slot.found_existing) return error.InvalidDisplayNumber;
+        slot.value_ptr.* = entry.number;
+        previous = entry.number;
+    }
+    heap.next_display_number = kf.next_display_number;
+}
 
 /// Resolves a serialized native (by name) back to its function. Backed by the
 /// single `interp.base_natives` table, so install and restore share one truth.
@@ -1038,7 +1076,7 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
     for (ctx.stack, 0..) |sv, i| vm.regSet(i, try fromStackValue(sv, idmap));
     vm.stack_top = ctx.stack.len;
 
-    if (ctx.frames.len > vm.frames.len) return error.TooManyFrames;
+    if (ctx.frames.len > vm.depthLimit()) return error.TooManyFrames;
     var expected_base: usize = 0;
     for (ctx.frames, 0..) |fr, i| {
         const fh = idmap.get(fr.closure_id) orelse return error.UnresolvedHeapRef;
@@ -1112,7 +1150,10 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
         vm.frames[i].pc = fr.pc;
         vm.frames[i].ctl = ctl;
         vm.frames[i].visit_pc = fr.visit_pc;
-        if (ctl.cont == .finish_op) vm.frames[i - 1].in_flight = true;
+        if (ctl.cont == .finish_op) {
+            vm.frames[i].close_span = fr.ret_count;
+            vm.frames[i - 1].in_flight = true;
+        }
         expected_base = @as(usize, fr.base) + cl.proto.num_registers;
     }
     // `pushFrameVararg` raises this to each physical window end. The serialized
@@ -1473,6 +1514,7 @@ fn restoreImpl(
         vm.heap.linkRestored(&cl.header, o.id);
         idmap.putAssumeCapacityNoClobber(o.id, &cl.header);
     }
+    try restoreDisplayNumbers(vm.heap, kf, &idmap);
 
     // --- Pass 2: wire inter-object edges (all shells now exist). ---
     for (kf.objects) |o| {

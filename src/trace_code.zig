@@ -91,10 +91,14 @@ pub const LanePin = struct { guard_ref: u32, table_id: u32 };
 /// is re-proven at entry. ANY failure (missing/open cell, non-function callee,
 /// verifier mismatch) declines the whole candidate to tier-0 — `uref` has no
 /// operands to re-derive from, so no tier-1a downgrade exists.
+/// `entry_closure` (doc 89 §6.19 E3): the closure of inlined frame `source`
+/// (outermost first) a framed trace starts in. The parent's exit left it in
+/// the run's result, not in the slab, so the seed copies it to its slot. A
+/// framed trace's first seeds are these, one per frame.
 /// `globals` (doc 81 §7): the VM's globals table itself, the root a
 /// recorded `set_global` (and a global read it routes) stores and loads
 /// through. `source` is unused.
-pub const InputKind = enum(u8) { upvalue, global, hash_cell, callee_upvalue, callee_global, upvalue_cell, upvalue_slot_alias, globals, caller_upvalue, lib_native, string_metatable };
+pub const InputKind = enum(u8) { upvalue, global, hash_cell, callee_upvalue, callee_global, upvalue_cell, upvalue_slot_alias, globals, caller_upvalue, lib_native, string_metatable, entry_closure };
 
 /// `upvalue_cell` sentinel for `callee_slot`: resolve through the ANCHOR
 /// closure (a depth-0 `get_upval`/`set_upval` path). Never a real slab slot —
@@ -116,42 +120,82 @@ pub const FUNC_HEAD_PC: u32 = std.math.maxInt(u32);
 /// Doc 44 D12b: the `AnchorKey.pc` tag bit of a CONTINUATION anchor (a hot
 /// post-call resume pc; the return-side one-shot root). Anchor pc =
 /// `CONT_PC_BIT | resume_pc`. Sound ONLY under the compiler contract that
-/// every proto's code length stays `< 1 << 31` (`compiler.zig` hard-fails
-/// past it), which both keeps bit 31 free on executable pcs and excludes
-/// `resume_pc == 0x7fffffff` (whose encoding would alias `FUNC_HEAD_PC`).
+/// every proto's code length stays `< 1 << 30` (`compiler.zig` hard-fails
+/// past it), which both keeps bits 30 and 31 free on executable pcs and
+/// excludes `resume_pc == 0x7fffffff` (whose encoding would alias
+/// `FUNC_HEAD_PC`).
 /// All encode/decode goes through `contAnchorPc` / `anchorKind` / `entryPc`
 /// — never raw bit tests at use sites.
 pub const CONT_PC_BIT: u32 = 1 << 31;
 
-/// Doc 44 D12b: the three anchor identity classes an `AnchorKey.pc` can
-/// carry. `head` and `cont` are the ONE-SHOT family (terminal-closing roots
-/// with a patched entry and no back-edge walk); `loop` is everything
-/// classic. One-shot is a behavior class, never an identity equivalence —
-/// per-anchor state (counters, gates, walks, wants, row validation) is
-/// always keyed on the EXACT `AnchorKey`.
-pub const AnchorPcKind = enum { loop, head, cont };
+/// Doc 89 §6.19 E1: the `AnchorKey.pc` tag bit of a FRAMED anchor, a side
+/// trace that starts inside inlined frames. The rest of the pc is the index
+/// of its entry state in `TraceState.frame_anchors`, not a bytecode pc: such
+/// an anchor names a leaf pc in another proto and the frames between. Free on
+/// executable pcs under the compiler's code-length contract.
+pub const FRAMED_PC_BIT: u32 = 1 << 30;
+
+/// Entry states `TraceState.frame_anchors` holds at most. An index plus one
+/// fits `ExitFacts.frame_anchor`.
+pub const MAX_FRAME_ANCHORS: u32 = 16_384;
+
+/// Doc 44 D12b: the anchor identity classes an `AnchorKey.pc` can carry.
+/// `head` and `cont` are the ONE-SHOT family (terminal-closing roots with a
+/// patched entry and no back-edge walk, `isOneShotAnchor`); `loop` is
+/// everything classic; `framed` (doc 89 §6.19) is a classic continuation
+/// whose pc is no bytecode pc. One-shot is a behavior class, never an
+/// identity equivalence — per-anchor state (counters, gates, walks, wants,
+/// row validation) is always keyed on the EXACT `AnchorKey`.
+pub const AnchorPcKind = enum { loop, head, cont, framed };
 
 /// Decode an `AnchorKey.pc`'s identity class. Head first: the sentinel
 /// (`maxInt`) has bit 31 set, so the cont test must never see it.
 pub inline fn anchorKind(pc: u32) AnchorPcKind {
     if (pc == FUNC_HEAD_PC) return .head;
     if (pc & CONT_PC_BIT != 0) return .cont;
+    if (pc & FRAMED_PC_BIT != 0) return .framed;
     return .loop;
 }
 
+/// Is `pc` a one-shot anchor's (a function head or a post-call
+/// continuation)? Both have bit 31 set and nothing else does.
+pub inline fn isOneShotAnchor(pc: u32) bool {
+    return pc & CONT_PC_BIT != 0;
+}
+
+/// Is `pc` a framed anchor's (doc 89 §6.19)?
+pub inline fn isFramedAnchor(pc: u32) bool {
+    return anchorKind(pc) == .framed;
+}
+
+/// Encode a framed anchor's `AnchorKey.pc` from its index.
+pub inline fn framedAnchorPc(index: u32) u32 {
+    std.debug.assert(index < MAX_FRAME_ANCHORS);
+    return FRAMED_PC_BIT | index;
+}
+
+/// The index a framed anchor's pc carries.
+pub inline fn frameAnchorIndex(pc: u32) u32 {
+    std.debug.assert(isFramedAnchor(pc));
+    return pc & ~FRAMED_PC_BIT;
+}
+
 /// The real bytecode pc an anchor's recording/entry starts at: pc 0 for a
-/// head, the masked resume pc for a cont, the pc itself for a loop.
+/// head, the masked resume pc for a cont, the pc itself for a loop. A framed
+/// anchor's pc does not say (`TraceCode.entry_frames.leaf_pc` does), so it
+/// must not come here.
 pub inline fn entryPc(pc: u32) u32 {
     return switch (anchorKind(pc)) {
         .head => 0,
         .cont => pc & ~CONT_PC_BIT,
         .loop => pc,
+        .framed => unreachable,
     };
 }
 
 /// Encode a continuation anchor's `AnchorKey.pc` from its resume pc.
 pub inline fn contAnchorPc(resume_pc: u32) u32 {
-    std.debug.assert(resume_pc & CONT_PC_BIT == 0); // compiler length contract
+    std.debug.assert(resume_pc & (CONT_PC_BIT | FRAMED_PC_BIT) == 0); // compiler length contract
     return CONT_PC_BIT | resume_pc;
 }
 
@@ -266,6 +310,11 @@ pub const NativeSeedCtx = struct {
     /// The seed slots don't fit the register slab (`base + count > capacity`):
     /// nothing was written; the candidate itself is unusable at this depth.
     pub const SEED_CAPACITY_DECLINE: u64 = 3;
+    /// A snapshot/alias/upvalue-cell seed declined because a cell is open at
+    /// or above `seed_base` on the running stack, or an alias/cell relation
+    /// failed: nothing runs this candidate, and the caller may specialize a
+    /// sibling trace for the current upvalue shape (`countFingerprintMiss`).
+    pub const SEED_MISMATCH_DECLINE: u64 = 4;
 
     // (Values 16/17 were the doc 44 D11 `self_call_push_fn` PUSH_OK/
     // PUSH_DECLINE grammar — doc 54 P2 replaced the last helper-driven push
@@ -292,7 +341,8 @@ pub const NativeSeedCtx = struct {
     ret_resume_pc: u32 = 0,
     /// The C-ABI seeding twin (interp.zig `nativeSeedFn`): resolves the plan's
     /// ACTIVE seeds into the slab, returns SEED_OK / SEED_HASH_DECLINE /
-    /// SEED_CAPACITY_DECLINE. Installed once at VM init; never reassigned.
+    /// SEED_CAPACITY_DECLINE / SEED_MISMATCH_DECLINE. Installed once at VM init;
+    /// never reassigned.
     ///
     /// The plan travels BY VALUE (`plan_bits`, the `SeedPlan.bits` bitmap): the
     /// caller is JIT-emitted prologue code that bakes its arguments as imm64s at
@@ -308,7 +358,7 @@ pub const NativeSeedCtx = struct {
     /// slot; seed plans are a native-page concept (carried-heap rewrites) that
     /// never deactivates tier-1a's needs — and it is a plain Zig fn pointer (the
     /// callers are chain seams, not JIT-emitted code, so nothing is baked).
-    /// Same tri-state result grammar. Optional so hand-built test ctxs that only
+    /// Same four-state result grammar. Optional so hand-built test ctxs that only
     /// exercise the C-ABI prologue keep compiling; consumers fail closed.
     seed_tier1a_fn: ?*const fn (ctx: *const NativeSeedCtx, t: *const TraceCode) u64 = null,
     // (Doc 44 D11's `self_call_push_fn` C-ABI push helper lived here until
@@ -477,9 +527,16 @@ pub const ExitFacts = packed struct(u64) {
     cont_seed: bool = false,
     /// `TraceCode.isGlueSeed` (doc 87 Phase 1).
     glue_seed: bool = false,
-    _pad: u26 = 0,
-    /// The resume pc `P` (`trace_exit_attach.resumeOf`) when `attachable`;
-    /// 0 otherwise.
+    /// Doc 89 §6.19 E5: attachable from a record with inlined frames, so the
+    /// exit's children are anchored at a framed anchor, not at `resume_pc`.
+    framed: bool = false,
+    /// One plus the framed anchor's index, once the exit got hot and
+    /// `TraceState.internExitAnchor` named it; 0 before. The only field
+    /// written after commit.
+    frame_anchor: u15 = 0,
+    _pad: u10 = 0,
+    /// The resume pc `P` (`trace_exit_attach.resumeOf`) when `attachable`, a
+    /// pc of the proto the exit leaves in; 0 otherwise.
     resume_pc: u32 = 0,
 };
 
@@ -524,6 +581,8 @@ pub const MAX_GLUE_PUSHES: usize = trace_types.MAX_INLINE_DEPTH;
 pub const GluePop = struct {
     parent_proto: *const bytecode.Proto,
     parent_resume_pc: u32,
+    return_pc: u32 = 0,
+    dynamic: bool = false,
     ret_dest: u16,
     ret_count: u16,
     /// `parent_proto.num_registers` (adjacency distance `frame.base - parent.base`).
@@ -561,6 +620,20 @@ pub const GlueMeta = struct {
     target_base_shift: u16,
     target_proto: *const bytecode.Proto,
 
+    /// Headroom for intermediate exits; the terminal may push fewer frames.
+    exit_pushes: u8 = 0,
+    scratch_end: u16 = 0,
+
+    pub fn sequenceCount(self: *const GlueMeta) u8 {
+        return @max(self.exit_pushes, self.push_count);
+    }
+
+    /// Both executors must be able to mint the deepest restoring prefix,
+    /// even when the terminal link itself is pop-only.
+    pub fn lastEntrySequence(self: *const GlueMeta) u64 {
+        return std.math.maxInt(u64) - @as(u64, self.sequenceCount());
+    }
+
     pub inline fn ancestorProto(self: *const GlueMeta) *const bytecode.Proto {
         return self.pops[self.pop_count - 1].parent_proto;
     }
@@ -576,7 +649,7 @@ pub const GlueMeta = struct {
 
     /// Upper bound on slots addressed across initial callee and pushed target frames.
     pub inline fn entrySlotBound(self: *const GlueMeta, initial_callee_nreg: u16) u16 {
-        return @max(self.total_pop_shift + initial_callee_nreg, self.flushLimit());
+        return @max(self.total_pop_shift + initial_callee_nreg, self.flushLimit(), self.scratch_end);
     }
 };
 
@@ -718,10 +791,14 @@ pub const TraceCode = struct {
     /// `bridge_cand`: an OOM leaves it unbuilt and every reader asks the
     /// identical oracle. Built but empty when the trace has no instructions.
     /// Owned; freed in `deinit`.
-    exit_facts: []const ExitFacts = &.{},
+    exit_facts: []ExitFacts = &.{},
     exit_facts_built: bool = false,
     /// Doc 87 Phase 1: present iff this trace is a Shape A cross-frame glue trace.
     glue: ?GlueMeta = null,
+    /// Doc 89 §6.19 E10: the inlined frames this trace starts in, when its
+    /// anchor is a framed one; empty on every other trace. The protos are
+    /// borrowed, as the anchor's is.
+    entry_frames: trace_snapshot.EntryFrames = .{},
 
     /// Doc 48: eviction metadata ONLY — the record-time table identity behind
     /// each `guard_lane` on a slot_load-covered root, so widen-eviction
@@ -755,6 +832,23 @@ pub const TraceCode = struct {
         if (self.exit_facts.len != 0) gpa.free(self.exit_facts);
         if (self.lane_pins.len != 0) gpa.free(self.lane_pins);
         self.* = undefined;
+    }
+
+    /// Doc 89 §6.19 E10: how many slots above the base an entry may read
+    /// (and its synthetic input slots start past): the root's own window,
+    /// through the leaf's for a framed trace.
+    pub inline fn entryWindow(self: *const TraceCode) u32 {
+        if (self.entry_frames.isEmpty()) return self.anchor.proto.num_registers;
+        return self.entry_frames.window();
+    }
+
+    /// Doc 89 §6.19 E1: the place of this trace's anchor in its ROOT
+    /// proto's loops: the anchor pc, or the outermost call's return for a
+    /// framed anchor. Not for a one-shot anchor, which has no place in a
+    /// loop.
+    pub inline fn rootPc(self: *const TraceCode) u32 {
+        if (self.entry_frames.isEmpty()) return self.anchor.pc;
+        return self.entry_frames.rootPc();
     }
 
     pub fn provAt(self: *const TraceCode, idx: u32) ?ExitProvenance {
@@ -808,7 +902,9 @@ pub const TraceCode = struct {
             return;
         }
         const bytes = gpa.alloc(u8, (self.instrs.len + 7) / 8) catch return;
-        @memset(bytes, 0);
+        // A glue guard is never an anchor-relative source, even at
+        // inline depth zero: a real return may have preceded it.
+        @memset(bytes, if (self.isGlue()) 0xff else 0);
         for (self.exit_prov) |e| {
             if (e.index >= self.instrs.len) continue;
             const off = switch (e.prov) {
@@ -824,7 +920,7 @@ pub const TraceCode = struct {
     /// The oracle behind `isAnchorFrameGuard` (`noinline`: see
     /// `computeNumericForLoopDoneGuard`).
     noinline fn computeAnchorFrameGuard(self: *const TraceCode, idx: usize) bool {
-        if (idx >= self.instrs.len) return false;
+        if (self.isGlue() or idx >= self.instrs.len) return false;
         const prov = self.provAt(@intCast(idx)) orelse return true;
         return switch (prov) {
             .guard => |gp| gp.inline_depth == 0,
@@ -966,7 +1062,7 @@ pub const TraceCode = struct {
     pub fn linkClosesIteration(self: *const TraceCode) bool {
         const n = self.instrs.len;
         if (n == 0 or self.instrs[n - 1].op != .link) return false;
-        return @as(trace_ir.LinkKind, @enumFromInt(self.instrs[n - 1].a)) == .enclosing_iteration;
+        return @as(trace_ir.LinkKind, @fromBackingInt(@intCast(self.instrs[n - 1].a))) == .enclosing_iteration;
     }
 
     /// Doc 56 §4.3: the resume pc `P` of an attachable exit (the branch
@@ -976,6 +1072,36 @@ pub const TraceCode = struct {
         if (instr_idx >= self.exit_facts.len) return null;
         const f = self.exit_facts[instr_idx];
         return if (f.attachable) f.resume_pc else null;
+    }
+
+    /// Doc 89 §6.19 E5: is exit `instr_idx` attachable from inside inlined
+    /// frames?
+    pub inline fn exitIsFramed(self: *const TraceCode, instr_idx: usize) bool {
+        return instr_idx < self.exit_facts.len and self.exit_facts[instr_idx].framed;
+    }
+
+    /// Doc 89 §6.19 E5: the anchor pc an attachable exit's children are
+    /// looked up by. Its resume pc (`exitResumePc`), or the framed anchor of
+    /// an exit inside inlined frames once `TraceState.internExitAnchor`
+    /// named one; null before that, and when the exit is not attachable.
+    /// Everything that finds a child, compares with a child's anchor or
+    /// files a revival asks this; everything that indexes bytecode or
+    /// resumes tier 0 asks `exitResumePc`.
+    /// Inline: the region topology asks it of every exit of every trace.
+    pub inline fn exitServePc(self: *const TraceCode, instr_idx: usize) ?u32 {
+        if (!self.exit_facts_built) return self.exitServePcUnbuilt(instr_idx);
+        if (instr_idx >= self.exit_facts.len) return null;
+        const f = &self.exit_facts[instr_idx];
+        if (!f.attachable) return null;
+        if (!f.framed) return f.resume_pc;
+        return if (f.frame_anchor == 0) null else framedAnchorPc(f.frame_anchor - 1);
+    }
+
+    /// `exitServePc` without the memo, which alone could name a framed
+    /// exit's anchor.
+    noinline fn exitServePcUnbuilt(self: *const TraceCode, instr_idx: usize) ?u32 {
+        const p = self.exitResumePc(instr_idx) orelse return null;
+        return if (exit_attach.exitFrames(self, instr_idx).len != 0) null else p;
     }
 
     /// Doc 43 P5 (the sgm_setpos precedent, generalized): the eligibility gate
@@ -1116,7 +1242,7 @@ pub const TraceCode = struct {
         // otherwise classify here (its guard_true really does source from a
         // `for_loop` op) and route into the loop-done slot/snapshot
         // machinery. Kind check, fail-closed.
-        if (anchorKind(self.anchor.pc) != .loop) return false;
+        if (isOneShotAnchor(self.anchor.pc)) return false;
         if (self.instrs[instr_idx].op != .guard_true) return false;
         // Depth 0 only (`anchorSourcePc`): a callee's `for_loop` is not ours.
         const src = self.anchorSourceInstr(instr_idx) orelse return false;
@@ -1234,7 +1360,7 @@ pub const TraceCode = struct {
         if (self.isLoopTestCopy(idx)) return false;
         const src = self.anchorSourceInstr(idx) orelse return false;
         if (src.op != .for_loop) return false;
-        return exit_attach.continuationReachesEnclosingBackEdge(self.anchor.proto, exit_pc, self.anchor.pc);
+        return exit_attach.reachesEnclosing(self, exit_pc);
     }
 
     /// Doc 87 Phase 1: can guard `idx` seed a Shape A glue recording at its
@@ -1287,7 +1413,7 @@ pub const TraceCode = struct {
         // An `inline_effects` trace's exits are terminal (doc 45 D6): its
         // records restore the exit's own state, never a bridge's hand-off
         // state.
-        if (self.inline_effects) return false;
+        if (self.inline_effects or self.isGlue()) return false;
         // Doc 44 D1/D12b: a ONE-SHOT trace (head or cont) is never a bridge
         // member — its branch guards (e.g. fib's base-case `jmp_if` guard)
         // carry `.branch_cond` provenance and slot-bound φs below them, so
