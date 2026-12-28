@@ -43,6 +43,29 @@ local function floatSpec(name, taskHash, headerHash)
 end
 
 local specs = {
+    ["objects-v1"] = {
+        packet = root .. "objects-v1",
+        header = "objects.h",
+        local_only = true,
+        hashes = {
+            ["TASK.md"] = "88a82d45a810c25dfe09b51a29fa2601d793a5195ed0711ccd97809c30cb8fbd",
+            ["objects.h"] = "b9d7393b5ae82945a25a54b6314cc4645a11bc314c04f7d0a38b355871f968f3",
+        },
+        zig = true,
+        pic = true,
+        judge = root .. "objects-v1/judge.zig",
+        object = ".zig-cache/trial-objects-v1.o",
+        exports = { "objects" },
+        sizes = { 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 },
+        unit = "node",
+        archive = "objects-v1-trial-runs",
+        coverage = {
+            axes = {
+                { "operation", 0, 3 },
+            },
+            mixed = { "shuffled", "hot", "miss", "branch", "sparse" },
+        },
+    },
     ["significant-v1"] = floatSpec(
         "significant",
         "b1a88d0fd3120cdc7c9b07d26e8d1164c6fe99f5eb0d826f35c7f43855af5183",

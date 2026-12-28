@@ -233,6 +233,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_ring.mah
     ./zig-out/bin/mahina aot/blind/test_sieve.mah
     ./zig-out/bin/mahina aot/blind/test_text.mah
+    ./zig-out/bin/mahina aot/blind/test_objects.mah
     zig test aot/bounds/sieve/search.zig
     ./zig-out/bin/mahina aot/blind/test_lab.mah
     ./zig-out/bin/mahina aot/blind/test_lab.mah deny

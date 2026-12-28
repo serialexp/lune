@@ -1,6 +1,6 @@
 # 91 — Objects in standalone native programs
 
-Status: reviewed — representation and collection not implemented
+Status: partial — scalar globals and native controls landed; managed objects outstanding
 Owner: Bart + agents
 Last updated: 2026-12-28
 
@@ -9,11 +9,11 @@ Last updated: 2026-12-28
 ### Done
 
 - [x] **Shared lowering.** Mutable payload/tag homes, CFG type joins and disjoint inlined calls exist on experiment/aot. These are not yet GC maps.
+- [x] **Globals.** Scalar script globals and direct global functions without an emitted heap or collector (`aot/whole/globals.zig`).
+- [x] **Baseline.** Measure allocation, field lookup, hashing and iterative marking on small and large heaps ([local controls](../../aot/blind/objects-v1/README.md)).
 
 ### Outstanding
 
-- [ ] **Globals.** Lower scalar globals first, with no emitted heap or collector.
-- [ ] **Baseline.** Measure allocation, field lookup, hashing and iterative marking on small and large heaps before choosing layout constants.
 - [ ] **Values and roots.** Add precise safe points, emitted allocation and tracing; verify stress mode.
 - [ ] **Tables.** Generate checked growth, mixed layouts, nested constructors, canonical next/pairs and ipairs.
 - [ ] **Calls.** Add environments, shared captured cells, indirect calls and methods.

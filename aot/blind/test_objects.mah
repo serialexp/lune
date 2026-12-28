@@ -1,0 +1,29 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("objects-v1")
+local runner = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+local invite = require("aot.blind.invitations").invite
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/objects.XXXXXXXX" })
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+assert(spec.local_only and #spec.sizes == 10 and #spec.modes == 9)
+local ok, err = pcall(invite, spec, "claude", root, 1, function()
+    error("unexpected provider")
+end)
+assert(not ok and tostring(err):find("local controls only", 1, true))
+
+local function check(path)
+    runner.compiled(spec, path, function(exe)
+        for _, seed in ipairs({ 1, 4294967295 }) do
+            scores.summarize(spec, runner.measure(exe, cpu, seed))
+        end
+    end)
+end
+
+check(spec.packet .. "/entry.zig")
+local path = root .. "/entry.zig"
+F.write(path, "export fn objects(_:u32,_:u32,_:[*]u8,_:[*]u32,_:[*]u32)u64{return 0;}")
+ok, err = pcall(check, path)
+assert(not ok and tostring(err):find("WrongResult", 1, true), tostring(err))
+assert(os.remove(path))
+assert(os.remove(root))
+print("Object controls: isolated 90 regions, bad result and invitation rejection: OK")

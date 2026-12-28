@@ -97,6 +97,7 @@ local function version(provider, work)
 end
 
 function M.invite(spec, provider, root, round, runProcess, getVersion, replacement)
+    assert(not spec.local_only, "local controls only")
     local lane
     if spec.revisions then
         assert(round == 2, "revision-only cohort")
