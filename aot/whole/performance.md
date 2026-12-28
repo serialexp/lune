@@ -360,3 +360,15 @@ Set | Protos | general | integer | CALL incl. host | fixed argc | named | genera
 
 This rules out a pure integer-only detour. A general entry must admit effects,
 allocation, heterogeneous parameters, pointers and unknown tagged values.
+
+### First per-value register homes
+
+`call-abi/reps/run.mah`, same protocol as the fixed-call comparison, against
+8ef590dc before the separate traceback change. CPU 3 Safe compiler/runtime
+medians in ms (before → after): small_fn 1.100 → 1.062 / 5.879 → 5.878,
+two_shapes 1.227 → 1.205 / 10.354 → 10.074, recursive-fib 1.103 → .964 /
+4.583 → 4.604, mutual 1.248 → 1.052 / 10.200 → 10.188, dispatch 1.158 →
+1.200 / 6.245 → 6.281. No demonstrated speedup. First two cases inline;
+the others retain tagged inputs because the callee is unresolved. Saving
+payload registers is not the same as excluding tag traffic through a whole
+recursive component. `--disable=registers` retains the previous convention.

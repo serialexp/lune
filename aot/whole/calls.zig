@@ -52,7 +52,12 @@ pub fn expand(builder: *lift.Builder, callee: Type, params: []const Type, slots:
     }
     part.end = g.ops.items.len;
     const frame = try g.arena.create(ir.Frame);
-    frame.* = .{ .target = callee.info, .name = cl.proto.name, .caller_line = block.line, .parent = block.frame };
+    const name = if (std.mem.eql(u8, cl.proto.name, @import("../../src/bytecode.zig").anonymous_name)) blk: {
+        const at = builder.at.*;
+        const origin = @import("../../src/bc_names.zig").originOf(at.proto, @intCast(at.pc), @intCast(dst - block.base));
+        break :blk if (origin) |o| o.name else cl.proto.name;
+    } else cl.proto.name;
+    frame.* = .{ .target = callee.info, .name = name, .caller_line = block.line, .parent = block.frame };
     ret.frame = frame;
     const entry = try builder.frame(cl.proto, args, up, &ret, depth + 1);
     part.term = .{ .jump = entry };
@@ -64,9 +69,11 @@ pub fn invoke(builder: *lift.Builder, callee: Type, params: []const Type, slots:
     const at = builder.at.*;
     for (params) |t| if (!t.tagged()) return error.UnsupportedArgument;
     const direct = callee.kind == .closure;
-    const info = if (direct) "" else if (@import("../../src/bc_names.zig").originOf(at.proto, @intCast(at.pc), @intCast(dst - block.base))) |o| try std.fmt.allocPrint(g.arena, " ({s} '{s}')", .{ @tagName(o.kind), o.name }) else "";
+    const anonymous = @import("../../src/bytecode.zig").anonymous_name;
+    const origin = if (!direct or std.mem.eql(u8, builder.closures.items[callee.info].proto.name, anonymous)) @import("../../src/bc_names.zig").originOf(at.proto, @intCast(at.pc), @intCast(dst - block.base)) else null;
+    const info = if (direct) "" else if (origin) |o| try std.fmt.allocPrint(g.arena, " ({s} '{s}')", .{ @tagName(o.kind), o.name }) else "";
     g.functions = true;
     g.general = true;
-    try g.add(.{ .invoke = .{ .dst = dst, .args = .{ .first = dst + 1, .count = if (tail) ir.open else @intCast(params.len), .fixed = @intCast(params.len) }, .want = want, .target = if (direct) callee.info else null, .info = info } });
+    try g.add(.{ .invoke = .{ .dst = dst, .args = .{ .first = dst + 1, .count = if (tail) ir.open else @intCast(params.len), .fixed = @intCast(params.len) }, .want = want, .target = if (direct) callee.info else null, .info = info, .call_name = if (origin) |o| o.name else anonymous } });
     if (want != ir.open) @memset(slots[0..want], .{ .kind = .mixed });
 }

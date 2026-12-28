@@ -1,6 +1,6 @@
 //! Development controls are compiler inputs, never executable inputs.
 const std = @import("std");
-pub const Pass = enum { constants, allocation, induction, flags, narrow, fill, reduce, typed, pack };
+pub const Pass = enum { constants, allocation, induction, flags, narrow, fill, reduce, typed, pack, registers };
 pub const Options = struct {
     disabled: ?Pass = null,
     census: ?@import("census.zig").Counts = null,

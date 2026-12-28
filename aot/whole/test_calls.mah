@@ -59,6 +59,20 @@ print(field({x=4}),wide(1,2,3),open(1,2))]])
     local e=t[4](1,2,3) local f=t[4](1) print(a,b,c,d,e,f,t[2](7,8))]=], "")
     check("open-fixed", [=[local t={function(...) return ... end,function(x,y) return x,y end}
     print(t[2](t[1]()),t[2](t[1](9)),t[2](t[1](8,7,6)))]=], "")
+    check("kept-parameter", [=[local t={function(obj,k)
+    local a={k} local b={a} obj.next=b return obj,k end}
+    local a,b=t[1]({x=42},true) print(a.x,a.next[1][1],b)]=], "")
+    check("renamed", [[local f=function(x) assert(x) end local alias=f alias(false)]], "")
+    check("mixed-stack", [=[local even,odd
+    even=function(n,t) if n==0 then return t.x end return odd(n-1,t,true) end
+    odd=function(n,t,...) local k={t} if n==0 then return k[1].x end return even(n-1,t) end
+    print(even(tonumber(arg[1]) or 2,{x=42}))]=], "200")
+    check("mixed-arithmetic", [=[local t={function(n,x)
+    if n then return x+1 end return x+0.5 end}
+    print(t[1](true,9223372036854775807),t[1](false,3),t[1](true,3.75))]=], "")
+    check("register-join", [=[local function f(t,x)
+    local function inner() return t end t.x=x return t.x end
+    print(f({},true),f({},3.75),f({},7))]=], "")
     check("mutual", [[local even,odd
     even=function(n) if n==0 then return true end return odd(n-1) end
     odd=function(n) if n==0 then return false end return even(n-1) end

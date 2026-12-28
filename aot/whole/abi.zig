@@ -2,10 +2,12 @@
 //! rbp marks the start of this activation's descending tagged window.
 //! Values below the compiler's fixed homes hold a pending open result span.
 //! rsp carries only native return PCs and fixed leaf scratch; no guest data.
+const std = @import("std");
 const ir = @import("ir.zig");
 const x = @import("../../src/x64.zig");
 const V = @import("machine.zig").ValueCode;
 const A = x.Assembler;
+const regs = @import("registers.zig");
 pub const parent = 0;
 pub const map = 8;
 pub const words = 16;
@@ -135,15 +137,8 @@ pub fn enter(ctx: anytype, b: ir.Body) !void {
     }
     try ctx.mark(.normalize);
     a.bind(ctx.direct[b.graph.body]);
-    if (small and b.params >= 1) {
-        try a.movMemReg(.rdi, -16, .rax);
-        try a.movMemReg(.rdi, -8, .rdx);
-    }
-    if (small and b.params == 2) {
-        try a.movMemReg(.rdi, -32, .r11);
-        try a.movMemReg(.rdi, -24, .r12);
-    }
-    try a.subRegImm32(.rsp, 328);
+    try regs.enter(ctx.v, b);
+    try a.subRegImm32(.rsp, if (regs.savedCount(ctx.v) == 1) 320 else 328);
     try a.movMemReg(.rdi, parent, .rbp);
     try a.movRegReg(.rbp, .rdi);
     try a.movMemReg(.rbp, depth, .r10);
@@ -204,7 +199,12 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     try ctx.mark(.roots);
     const line = try ctx.location();
     const label = try a.label();
-    try ctx.pool.append(a.gpa, .{ .label = label, .bytes = line, .part = .traces });
+    // Store the name for the callee after the suspended caller's line.
+    // No extra frame words or instructions on a successful call.
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(c.call_name.len + 2), .little);
+    const record = try std.mem.concat(ctx.arena, u8, &.{ line, &len, c.call_name, "'\n" });
+    try ctx.pool.append(a.gpa, .{ .label = label, .bytes = record, .part = .traces });
     try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x05 });
     try a.recordFixup(label);
     try a.movMemReg(.rbp, site, .rax);
@@ -213,7 +213,10 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     const fixed = c.args.count != ir.open;
     const params = if (c.target) |id| g.bodies[id].params else g.max_params;
     const generic = if (c.target) |id| g.bodies[id].variadic or params > 2 else g.needs_span;
-    if (!fixed or generic) try span(a, g, c.args);
+    if (!fixed or generic) {
+        try regs.materialize(ctx.v, c.args);
+        try span(a, g, c.args);
+    }
     try ctx.v.read(c.dst, .r8);
     try ctx.mark(.args);
     try a.movRegMem(.r10, .rbp, depth);
@@ -245,8 +248,7 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     try ctx.mark(.checks);
     try a.subRegImm32(.rdi, header);
     if (fixed and (c.target == null or !generic)) {
-        if (params >= 1) try ctx.v.load(if (c.args.fixed > 0) .{ .reg = c.args.first } else .nil, .rax, .rdx);
-        if (params >= 2) try ctx.v.load(if (c.args.fixed > 1) .{ .reg = c.args.first + 1 } else .nil, .r11, .r12);
+        try regs.args(ctx.v, c, params, if (c.target) |id| g.bodies[id] else null, g.options.enabled(.registers));
     }
     if (c.target) |id| {
         try @import("stream.zig").call(a, if (fixed) ctx.direct[id] else ctx.entries[id]);
@@ -273,6 +275,7 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
         try a.shlRegImm8(.rcx, 1);
         try a.xorRegReg(.rax, .rax);
         try a.code.appendSlice(a.gpa, &.{ 0xf3, 0x48, 0xab });
+        try regs.reload(ctx.v, c);
     }
 }
 pub fn unwind(ctx: anytype) !void {
@@ -283,6 +286,21 @@ pub fn unwind(ctx: anytype) !void {
     try a.movRegMem(.rbp, .rbp, parent);
     try a.cmpRegImm32(.rbp, 0);
     try a.jcc(.e, done);
+    // raw advances rsi just past the printed trace. Only anonymous lines
+    // lack their final newline. The main frame has no incoming edge.
+    const complete = try a.label();
+    try a.cmpRegImm32(.rax, 0);
+    try a.jcc(.le, done);
+    try a.movzxRegMem8(.rax, .rsi, -1);
+    try a.cmpRegImm32(.rax, '\n');
+    try a.jcc(.e, complete);
+    try a.movRegMem(.rsi, .rbp, site);
+    try a.addRegMem(.rsi, .rbp, site_len);
+    try a.movRegMem32(.rdx, .rsi, 0);
+    try a.addRegImm32(.rsi, 4);
+    try a.movRegImm32(.rdi, 2);
+    try @import("stream.zig").call(a, ctx.stream.raw);
+    a.bind(complete);
     try a.movRegMem(.rsi, .rbp, site);
     try a.movRegMem(.rdx, .rbp, site_len);
     try a.movRegImm32(.rdi, 2);
@@ -301,11 +319,15 @@ pub fn emit(ctx: anytype, ins: ir.Inst) !void {
         },
         .give => |r| {
             try ctx.mark(.body);
+            try regs.materialize(v, r);
             try span(a, g, r);
             // The first adjusted result is always available in registers,
             // regardless of whether this particular caller wants the span.
             if (r.fixed != 0) {
-                try v.load(.{ .reg = r.first }, .rax, .rdx);
+                if (ctx.typed and g.options.enabled(.registers) and regs.tag(r.kind) != null) {
+                    try v.read(r.first, .rax);
+                    try a.movRegImm32(.rdx, regs.tag(r.kind).?);
+                } else try v.load(.{ .reg = r.first }, .rax, .rdx);
             } else {
                 try a.xorRegReg(.rax, .rax);
                 try a.xorRegReg(.rdx, .rdx);
@@ -319,7 +341,8 @@ pub fn emit(ctx: anytype, ins: ir.Inst) !void {
                 }
             }
             try a.movRegMem(.rbp, .rbp, parent);
-            try a.addRegImm32(.rsp, 328);
+            try a.addRegImm32(.rsp, if (regs.savedCount(v) == 1) 320 else 328);
+            try regs.leave(v);
             try a.ret();
             try ctx.mark(.give);
         },

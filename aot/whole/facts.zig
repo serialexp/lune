@@ -7,7 +7,10 @@ const float = 2;
 const boolean = 4;
 const nil = 8;
 const number = int | float;
-const other = 16;
+const table = 16;
+const closure = 64;
+const cell = 128;
+const other = table | closure | cell;
 const string = 32;
 const any = number | boolean | nil | other | string;
 fn get(row: []const u8, o: ir.Operand) u8 {
@@ -25,6 +28,10 @@ fn kind(t: u8) ir.Kind {
         float => .float,
         boolean => .boolean,
         number => .numeric,
+        nil => .nil,
+        string => .string,
+        table => .table,
+        closure => .closure,
         else => .unknown,
     };
 }
@@ -62,13 +69,21 @@ fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
         .parse => |p| row[p.dst] = number | nil,
         .logical_not => |p| row[p.dst] = boolean,
         .load => |p| row[p.dst] = any,
-        inline .array, .environment => |p| row[p.dst] = other,
+        .array => |p| row[p.dst] = table,
+        .environment => |p| row[p.dst] = if (p.target == null) cell else closure,
         .get_slot => |p| row[p.dst] = any,
         .get_field => |v| row[v.dst] = any,
         .literal_string => |p| row[p.dst] = string,
         .len => |p| row[p.dst] = int,
         inline .global_read, .vararg => |p| row[p.dst] = any,
-        .invoke => |c| if (c.want != ir.open) {
+        .give => |*r| if (annotate and r.fixed > 0) {
+            r.kind = kind(row[r.first]);
+        },
+        .invoke => |*c| {
+            if (annotate) for (&c.inputs, 0..) |*k, i| {
+                k.* = if (i < c.args.fixed) kind(row[c.args.first + i]) else if (c.args.count == ir.open) .unknown else .nil;
+            };
+            if (c.want == ir.open) return;
             @memset(row[c.dst..][0..c.want], any);
             if (c.want != 0) row[c.dst] = switch (c.result) {
                 .int => int,
@@ -76,6 +91,9 @@ fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
                 .numeric => number,
                 .nil => nil,
                 .boolean => boolean,
+                .table => table,
+                .closure => closure,
+                .string => string,
                 else => any,
             };
         },
@@ -157,6 +175,19 @@ pub fn analyze(g: *ir.Graph) !void {
     @memset(f.pending, false);
     const row = try a.alloc(u8, g.count);
     @memset(row, any);
+    if (g.body != 0) for (g.bodies[g.body].signature, 0..) |k, i| {
+        if (i >= g.bodies[g.body].params) break;
+        row[i] = switch (k) {
+            .int => int,
+            .float => float,
+            .boolean => boolean,
+            .nil => nil,
+            .table => table,
+            .closure => closure,
+            .string => string,
+            else => any,
+        };
+    };
     f.run(g, row) catch return methods.checkUnknown(g);
     for (g.blocks.items, 0..) |*b, i| {
         if (!f.seen[i]) continue;

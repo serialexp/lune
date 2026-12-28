@@ -40,7 +40,7 @@ pub fn bitwise(op: Binary) bool {
 }
 pub const open = @import("../../src/bytecode.zig").all_results;
 pub const Span = struct { first: Id, count: u16, fixed: Id, kind: Kind = .unknown };
-pub const Invoke = struct { dst: Id, args: Span, want: u16, target: ?Id, info: []const u8, result: Kind = .unknown, collects: bool = true, checked: bool = true };
+pub const Invoke = struct { inputs: [2]Kind = @splat(.unknown), dst: Id, args: Span, want: u16, target: ?Id, info: []const u8, call_name: []const u8, result: Kind = .unknown, collects: bool = true, checked: bool = true };
 pub const Summary = struct {
     result: Kind = .unknown,
     arity: ?u16 = null,
@@ -55,6 +55,7 @@ pub const Body = struct {
     registers: u32,
     variadic: bool,
     summary: Summary = .{},
+    signature: [2]Kind = @splat(.unknown),
 };
 pub const Inst = union(enum) {
     copy: struct { dst: Id, src: Operand, same_tag: bool = false, kind: Kind = .unknown },

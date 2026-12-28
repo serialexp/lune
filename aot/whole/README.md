@@ -25,6 +25,11 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   returns, calls, list constructors and print can consume a dynamic tail.
   Fixed calls (including indirect ones) pass up to two tagged arguments in
   registers. A one-result consumer reads the adjusted first result directly.
+  `registers.zig` keeps payloads in callee-saved homes, materializing
+  contiguous spans only when needed and spilling live roots at safepoints.
+  A fixed direct entry can omit known tags when all incoming edges agree;
+  an unresolved edge retains the tagged convention. Anonymous functions
+  take their traceback name from the actual caller, not the closure object.
   Inlining is optional (entry calls only, 128 bytecodes per leaf, 1,536 total).
   Reverse call edges propagate effects through cycles; indirect sites share
   a single union of all callable bodies. `--report-passes` includes body,

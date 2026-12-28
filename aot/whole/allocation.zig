@@ -20,7 +20,11 @@ pub const Homes = struct {
         @memset(h.physical, null);
         @memset(h.xmm, null);
         @memset(h.weights, 0);
-        if (!g.options.enabled(.allocation) or g.bodies.len != 0) return h;
+        if (!g.options.enabled(.allocation)) return h;
+        if (g.bodies.len != 0) {
+            @import("registers.zig").allocate(g, h.physical);
+            return h;
+        }
         const fp = try g.arena.alloc(u32, g.count);
         @memset(fp, 0);
         // Count backedge intervals by differences. This only prices uses;

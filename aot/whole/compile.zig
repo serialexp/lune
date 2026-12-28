@@ -62,6 +62,7 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         for (builder.graph.bodies) |body| options.ops += body.graph.ops.items.len;
         try @import("summaries.zig").solve(builder.graph.bodies);
         try @import("facts.zig").analyze(&builder.graph);
+        try @import("registers.zig").select(&builder.graph);
         for (builder.graph.bodies) |body| if (body.graph.body != 0) {
             try @import("extent.zig").plan(body.graph);
             try @import("facts.zig").analyze(body.graph);

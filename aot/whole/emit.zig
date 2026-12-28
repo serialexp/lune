@@ -49,7 +49,10 @@ const Code = struct {
     }
     pub fn location(self: *Code) ![]const u8 {
         if (self.graph.body == 0) return std.fmt.allocPrint(self.arena, "    {s}:{d}: in main chunk\n", .{ self.path, self.line });
-        return std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '{s}'\n", .{ self.path, self.line, self.graph.bodies[self.graph.body].name });
+        const name = self.graph.bodies[self.graph.body].name;
+        // Anonymous frames get their name from the actual incoming edge.
+        if (std.mem.eql(u8, name, @import("../../src/bytecode.zig").anonymous_name)) return std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '", .{ self.path, self.line });
+        return std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '{s}'\n", .{ self.path, self.line, name });
     }
     fn trace(self: *Code) ![]const u8 {
         if (self.frame == null and self.graph.body == 0) return "";
