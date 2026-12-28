@@ -216,6 +216,27 @@ pub const Builder = struct {
                     regs[a] = .{ .kind = .boolean };
                     try g.add(.{ .logical_not = .{ .dst = dst, .src = base + b } });
                 },
+                .concat => {
+                    const first = g.ops.items.len;
+                    for ([_]Id{ base + b, base + c }) |r| {
+                        const t = regs[r - base];
+                        if (t.numeric()) {
+                            const copy = try g.regs(1);
+                            try g.add(.{ .copy = .{ .dst = copy, .src = reg(r) } });
+                        } else if (t.kind != .string) return unsupported;
+                    }
+                    var pieces = try g.arena.alloc(ir.Inst, 2);
+                    var cursor = first;
+                    for ([_]Id{ base + b, base + c }, 0..) |r, i| {
+                        const t = regs[r - base];
+                        if (t.numeric()) {
+                            pieces[i] = .{ .print = .{ .src = g.ops.items[cursor].copy.dst, .kind = t.kind } };
+                            cursor += 1;
+                        } else pieces[i] = .{ .text = self.strings.items[t.info] };
+                    }
+                    regs[a] = .{ .kind = .formatted, .info = @intCast(self.formats.items.len) };
+                    try self.formats.append(g.arena, pieces);
+                },
                 .get_global => regs[a] = try global(try text(p.constants[b])),
                 .get_field => {
                     const key = try text(p.constants[c]);
@@ -266,7 +287,7 @@ pub const Builder = struct {
                     for (child.upvalues, up) |desc, *t| {
                         t.* = if (desc.in_stack) regs[desc.index] else captures[desc.index];
                         if (t.kind != .builtin) return unsupported;
-                        for (p.code[pc + 1 ..]) |later| if (desc.in_stack and later.a == desc.index and later.op != .close_upvalues) return unsupported;
+                        for (p.code[pc + 1 ..]) |later| if (desc.in_stack and later.a == desc.index and later.op != .close_upvalues and later.op != .ret and later.op != .jmp and bc.cmpBranchOf(later.op) == null) return unsupported;
                     }
                     regs[a] = .{ .kind = .closure, .info = @intCast(self.closures.items.len) };
                     try self.closures.append(g.arena, .{ .proto = child, .captures = up });
@@ -284,6 +305,18 @@ pub const Builder = struct {
                             try self.output(t, dst + 1 + @as(Id, @intCast(i)));
                         }
                         if (is(callee, .print)) try g.add(.{ .text = "\n" });
+                    } else if (is(callee, .assertion)) {
+                        if (c != 0 or params.len != 1 or params[0].kind != .boolean) return unsupported;
+                        try g.add(.{ .assertion = dst + 1 });
+                    } else if (is(callee, .raise)) {
+                        if (c != 0 or params.len != 1 or (params[0].kind != .formatted and params[0].kind != .string)) return unsupported;
+                        try g.add(.error_start);
+                        try self.output(params[0], dst + 1);
+                        try g.add(.error_end);
+                    } else if (is(callee, .floor)) {
+                        if (params.len != 1 or !params[0].numeric()) return unsupported;
+                        try g.add(.{ .floor = .{ .dst = dst, .src = dst + 1 } });
+                        regs[a] = .{ .kind = .numeric };
                     } else if (is(callee, .format)) {
                         const value = try self.format(params, dst + 1);
                         regs[a] = value;
@@ -308,7 +341,7 @@ pub const Builder = struct {
                 },
                 .ret, .halt => {
                     if (ret) |r| {
-                        if (b != 1) return unsupported;
+                        if (b != 1 and !(b == bc.all_results and top == @as(usize, a) + 1)) return unsupported;
                         r.kind = if (r.kind) |t| t.join(regs[a]) else regs[a];
                         try g.add(.{ .copy = .{ .dst = r.dst, .src = reg(dst) } });
                         block.term = .{ .jump = r.to };

@@ -47,7 +47,10 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, f
             failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
             return why;
         };
-        try @import("optimize.zig").run(&builder.graph);
+        @import("optimize.zig").run(&builder.graph) catch |why| {
+            failure.* = .{ .line = builder.graph.proof_line, .operation = "storage proof" };
+            return why;
+        };
         failure.operation = "native emission";
         return @import("emit.zig").emit(gpa, &builder.graph, path);
     };

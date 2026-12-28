@@ -30,6 +30,10 @@ pub const Inst = union(enum) {
     text: []const u8,
     format: struct { dst: Id, src: Id, precision: u8 = 0, width: u8 = 0, arg: u16 },
     buffer: Id,
+    floor: struct { dst: Id, src: Id },
+    assertion: Id,
+    error_start,
+    error_end,
     argument: u16,
     print: struct { src: Id, kind: Kind },
     array: struct { dst: Id, size: u32, header: Id, dynamic: bool = false },
@@ -54,6 +58,7 @@ pub const Graph = struct {
     blocks: std.ArrayList(Block) = .empty,
     ops: std.ArrayList(Inst) = .empty,
     count: Id = 0,
+    proof_line: u32 = 1,
     pub fn reserve(self: *Graph, n: usize) !Id {
         if (n > 65536 - self.blocks.items.len) return error.ProofBudget;
         const start = self.blocks.items.len;

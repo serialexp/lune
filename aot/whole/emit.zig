@@ -17,6 +17,7 @@ const Code = struct {
     path: []const u8,
     arena: std.mem.Allocator,
     line: u32 = 1,
+    diagnostic: bool = false,
     faults: std.ArrayList(Literal) = .empty,
 
     parse: Label,
@@ -35,8 +36,9 @@ const Code = struct {
         return label;
     }
     fn call(self: *Code, l: Label) !void {
+        if (l.id == self.write.id and self.diagnostic) try self.a.movRegImm32(.rdi, 2);
         try self.a.code.append(self.a.gpa, 0xe8);
-        try self.a.recordFixup(l);
+        try self.a.recordFixup(if (l.id == self.write.id and self.diagnostic) self.stderr else l);
     }
     fn literal(self: *Code, s: []const u8) !void {
         if (s.len == 0) return;
@@ -150,6 +152,39 @@ const Code = struct {
                 const fail = if (b.op == .mod) try self.fault("attempt to perform integer division or modulo by zero at {s}:{d}", .{ self.path, self.line }) else null;
                 try v.binary(b.op, b.x, b.y, fail);
                 try v.save(b.dst, .rax, .r8);
+            },
+            .assertion => |src| {
+                try v.truth(src, false);
+                try a.jcc(.e, try self.fault("{s}:{d}: assertion failed!", .{ self.path, self.line }));
+            },
+            .error_start => {
+                self.diagnostic = true;
+                try self.literal(try std.fmt.allocPrint(self.arena, "mahina: runtime error: {s}:{d}: ", .{ self.path, self.line }));
+            },
+            .error_end => {
+                try self.literal("\n");
+                self.diagnostic = false;
+                try exit(a, 1);
+            },
+            .floor => |f| {
+                try v.load(.{ .reg = f.src }, .rax, .r8);
+                const ready = try a.label();
+                const large = try a.label();
+                try a.cmpRegImm32(.r8, 1);
+                try a.jcc(.e, ready);
+                try a.movqXmmReg(x.xmm0, .rax);
+                try a.code.appendSlice(a.gpa, &.{ 0x66, 0x0f, 0x3a, 0x0b, 0xc0, 1 }); // roundsd floor
+                try a.cvttsd2siRegReg(.rax, x.xmm0);
+                try a.cvtsi2sdRegReg(x.xmm1, .rax);
+                try a.ucomisdRegReg(x.xmm0, x.xmm1);
+                try a.jcc(.ne, large);
+                try a.jcc(.p, large);
+                try a.movRegImm32(.r8, 1);
+                try a.jmp(ready);
+                a.bind(large);
+                try a.movqRegXmm(.rax, x.xmm0);
+                a.bind(ready);
+                try v.save(f.dst, .rax, .r8);
             },
             .parse => |p| try self.argument(p.index, p.dst),
             .format => |f| {

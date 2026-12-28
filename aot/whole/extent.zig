@@ -6,7 +6,7 @@
 const ir = @import("ir.zig");
 const Id = ir.Id;
 const unsupported = error.UnprovedTableExtent;
-const Shape = struct {
+pub const Shape = struct {
     reserve: ?usize = null,
     limit: ?Id = null,
     fixed: ?i64 = null,
@@ -97,6 +97,7 @@ pub fn plan(g: *ir.Graph) !void {
             prep.end = g.ops.items.len;
         }
     }
+    const proved = try @import("ranges.zig").stores(g, shapes);
     @memset(facts, .unknown);
     @memset(loops, null);
     for (g.blocks.items, 0..) |block, i| {
@@ -108,7 +109,9 @@ pub fn plan(g: *ir.Graph) !void {
             record(op, facts);
             if (op != .store or op.store.list) continue;
             const s = op.store;
+            g.proof_line = block.line;
             const shape = shapes[s.owner];
+            if (proved[i]) continue;
             if (!shape.dense and shape.observed) return error.UnprovedBorder;
             if (s.key) |key| if (key >= 1 and key <= (shape.fixed orelse 0)) continue;
             if (s.index != .reg) return unsupported;

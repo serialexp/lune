@@ -60,15 +60,15 @@ transfer to the independently developed JIT.
 `.zig-cache/aot-compile path/to/script.lua`. It writes `path/to/script`
 (exclusive, no overwrite). Linux x86-64 only. No interpreter, dynamic loader,
 external compiler, workload selection or source lookup in the emitted ELF.
-The standalone path lowers production bytecode, **not** the five witness
+The [standalone path](whole/README.md) lowers production bytecode, **not** the five witness
 analyzers. Unsupported reachable operations are compile errors, not fallback.
 
 The experimental driver is now `.zig-cache/aot-witnesses`. Its measurements
 are targets, **not standalone coverage**. `aot-recheck` compares this historical
 driver; passing it does not establish whole-program compilation or parity.
 `just aot-whole-check` compiles renamed copies of all five unchanged scripts,
-then requires standalone output parity with no source or tools on PATH. It
-fails while coverage is incomplete. No live JIT changes.
+then requires stdout, stderr and status parity with no source or tools on PATH.
+The five-script gate covers 54 invocations. No live JIT changes.
 
 ## Shared compiler recheck
 
