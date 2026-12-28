@@ -2,6 +2,14 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Native JIT 3x slower than tier 0 on lists of lists (2026-12-28)
+
+`~/Projects/aot-open-corpus/memory/workloads/lists_of_lists.lua`, warm, CPU 0,
+binary from `4e089ba9` (JIT vs tier 0): 1,024 lists 1.59/0.54 ms, 16,384
+14.6/4.3 ms, 131,072 124.1/39.9 ms (3.1x at the largest size). Same output,
+similar RSS. Not diagnosed; start with `--jit-stats` and the exit-arming
+ladder (CLAUDE.md Rule Z-8).
+
 ## Large insertion-ordered maps (2026-12-28, deferred until needed)
 
 Pinned ReleaseFast `perf stat`, constructor reservation in both versions,
