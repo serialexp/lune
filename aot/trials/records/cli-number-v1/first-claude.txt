@@ -1,0 +1,576 @@
+fca6fc09ad67d8a6c6bf87303915c131889793bd8dea266b978a462fe4d78f30
+entry.c
+#include "number.h"
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef unsigned __int128 u128;
+
+#define INL static inline __attribute__((always_inline))
+#define NOINL static __attribute__((noinline))
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+/* ---- Compile-time table of normalized 128-bit powers of five ---- */
+#define C(x) ((u64)(x))
+#define F(j, i) p_##j = (u64)5 * C(p_##i)
+enum {
+    p_0 = 1, p_1 = 5, F(2, 1), F(3, 2), F(4, 3), F(5, 4), F(6, 5), F(7, 6),
+    F(8, 7), F(9, 8), F(10, 9), F(11, 10), F(12, 11), F(13, 12), F(14, 13),
+    F(15, 14), F(16, 15), F(17, 16), F(18, 17), F(19, 18), F(20, 19),
+    F(21, 20), F(22, 21), F(23, 22), F(24, 23), F(25, 24), F(26, 25),
+    F(27, 26)
+};
+#define N(r) n_##r = C(p_##r) << (63 - ((152170 * r) >> 16))
+enum {
+    N(0), N(1), N(2), N(3), N(4), N(5), N(6), N(7), N(8), N(9), N(10), N(11),
+    N(12), N(13), N(14), N(15), N(16), N(17), N(18), N(19), N(20), N(21),
+    N(22), N(23), N(24), N(25), N(26), N(27)
+};
+#define T1(i, r) ((u128)C(m_##i) * C(n_##r) + (((u128)C(l_##i) * C(n_##r)) >> 64))
+#define T2(i, r) ((u128)C(h_##i) * C(n_##r) + (T1(i, r) >> 64))
+
+/* anchor i holds 5^(27*(i-13)) as a normalized 192-bit value */
+enum { h_13 = (u64)1 << 63 };
+enum { m_13 = 0 };
+enum { l_13 = 0 };
+
+#define UP(j, i)                                                              \
+    enum { h_##j = C((T2(i, 27) >> 127) ? (T2(i, 27) >> 64)                   \
+                                        : (T2(i, 27) >> 63)) };               \
+    enum { m_##j = C((T2(i, 27) >> 127) ? T2(i, 27)                           \
+                        : ((T2(i, 27) << 1) | ((T1(i, 27) >> 63) & 1))) };    \
+    enum { l_##j = C((T2(i, 27) >> 127) ? T1(i, 27) : (T1(i, 27) << 1)) };
+UP(14, 13) UP(15, 14) UP(16, 15) UP(17, 16) UP(18, 17) UP(19, 18)
+UP(20, 19) UP(21, 20) UP(22, 21) UP(23, 22) UP(24, 23)
+
+#define D1(i) (((u128)C(h_##i) << 62) | (C(m_##i) >> 2))
+#define D2(j, i) (((u128)C(r_##j) << 64) | C((C(m_##i) << 62) | (C(l_##i) >> 2)))
+#define D3(j, i) (((u128)C(s_##j) << 64) | C(C(l_##i) << 62))
+#define DOWN(j, i)                                                            \
+    enum { a_##j = C(D1(i) / C(p_27)) };                                      \
+    enum { r_##j = C(D1(i) % C(p_27)) };                                      \
+    enum { b_##j = C(D2(j, i) / C(p_27)) };                                   \
+    enum { s_##j = C(D2(j, i) % C(p_27)) };                                   \
+    enum { c_##j = C(D3(j, i) / C(p_27)) };                                   \
+    enum { h_##j = (C(a_##j) >> 63) ? C(a_##j)                                \
+                       : ((C(a_##j) << 1) | (C(b_##j) >> 63)) };              \
+    enum { m_##j = (C(a_##j) >> 63) ? C(b_##j)                                \
+                       : ((C(b_##j) << 1) | (C(c_##j) >> 63)) };              \
+    enum { l_##j = (C(a_##j) >> 63) ? C(c_##j) : (C(c_##j) << 1) };
+DOWN(12, 13) DOWN(11, 12) DOWN(10, 11) DOWN(9, 10) DOWN(8, 9) DOWN(7, 8)
+DOWN(6, 7) DOWN(5, 6) DOWN(4, 5) DOWN(3, 4) DOWN(2, 3) DOWN(1, 2) DOWN(0, 1)
+
+#define E(i, r) ((T2(i, r) >> 127) ? T2(i, r)                                 \
+                    : ((T2(i, r) << 1) | ((T1(i, r) >> 63) & 1)))
+#define RA(i) E(i, 0), E(i, 1), E(i, 2), E(i, 3), E(i, 4), E(i, 5), E(i, 6),  \
+              E(i, 7), E(i, 8)
+#define RB(i) E(i, 9), E(i, 10), E(i, 11)
+#define RC(i) E(i, 12), E(i, 13), E(i, 14), E(i, 15), E(i, 16), E(i, 17),     \
+              E(i, 18), E(i, 19), E(i, 20), E(i, 21), E(i, 22), E(i, 23),     \
+              E(i, 24), E(i, 25), E(i, 26)
+#define ROW(i) RA(i), RB(i), RC(i)
+
+static const u128 pow5[651] = {
+    RB(0), RC(0), ROW(1), ROW(2), ROW(3), ROW(4), ROW(5), ROW(6), ROW(7),
+    ROW(8), ROW(9), ROW(10), ROW(11), ROW(12), ROW(13), ROW(14), ROW(15),
+    ROW(16), ROW(17), ROW(18), ROW(19), ROW(20), ROW(21), ROW(22), ROW(23),
+    RA(24), RB(24)
+};
+
+static const u32 ten[8] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000};
+
+/* ---- Small helpers ---- */
+#define INF 0x7FF0000000000000ull
+#define AMB (~(u64)0)
+#define Z8 0x3030303030303030ull
+
+INL u64 ld8(const u8 *p) { u64 x; __builtin_memcpy(&x, p, 8); return x; }
+INL u32 ld4(const u8 *p) { u32 x; __builtin_memcpy(&x, p, 4); return x; }
+INL Result mk(u64 b, u64 k) { Result r; r.bits = b; r.kind = k; return r; }
+INL int space(unsigned c) { return c == 32 || c - 9u < 5u; }
+
+INL unsigned dig(unsigned c)
+{
+    unsigned d = c - '0', a = (c | 32) - 'a';
+    if (d < 10) return d;
+    return a < 26 ? a + 10 : 255;
+}
+
+/* 1..7 bytes, placed in the high bytes of the word */
+INL u64 tail7(const u8 *p, size_t n)
+{
+    unsigned s = (unsigned)(8 * (8 - n));
+    if (n >= 4)
+        return ((u64)ld4(p + n - 4) << 32) | ((u64)ld4(p) << s);
+    return ((u64)p[0] << s) | ((u64)p[n >> 1] << (s + 8 * (n >> 1))) |
+           ((u64)p[n - 1] << 56);
+}
+
+INL u64 nondigit(u64 x) /* x already xored with Z8 */
+{
+    return ((x + 0x7676767676767676ull) | x) & 0x8080808080808080ull;
+}
+
+INL u64 p8(u64 v)
+{
+    const u64 mask = 0x000000FF000000FFull;
+    v = v * 10 + (v >> 8);
+    return (u32)(((v & mask) * 0x000F424000000064ull +
+                  ((v >> 16) & mask) * 0x0000271000000001ull) >> 32);
+}
+
+/* ---- Vector helpers ---- */
+typedef u8 b16 __attribute__((vector_size(16)));
+typedef signed char sb16 __attribute__((vector_size(16)));
+typedef char q16 __attribute__((vector_size(16)));
+typedef uint16_t w8 __attribute__((vector_size(16)));
+typedef short hs8 __attribute__((vector_size(16)));
+typedef u32 d4 __attribute__((vector_size(16)));
+typedef u64 u2 __attribute__((vector_size(16)));
+typedef u8 b32 __attribute__((vector_size(32)));
+typedef signed char sb32 __attribute__((vector_size(32)));
+typedef char q32 __attribute__((vector_size(32)));
+typedef uint16_t w16 __attribute__((vector_size(32)));
+typedef short hs16 __attribute__((vector_size(32)));
+typedef u32 d8 __attribute__((vector_size(32)));
+typedef int i8v __attribute__((vector_size(32)));
+typedef u64 u4 __attribute__((vector_size(32)));
+
+INL b16 ldv16(const u8 *p) { b16 x; __builtin_memcpy(&x, p, 16); return x; }
+INL b32 ldv32(const u8 *p) { b32 x; __builtin_memcpy(&x, p, 32); return x; }
+
+INL int cvt16(b16 c, b16 lo, b16 df, b16 *out)
+{
+    b16 a = (b16)((sb16)(c | 0x20) > 0x60);
+    b16 d = (c | (a & 0x20)) - 48 - (a & 39);
+    *out = d;
+    return __builtin_ia32_pmovmskb128((q16)(d < (lo + (a & df)))) == 0xFFFF;
+}
+
+INL int cvt32(b32 c, b32 lo, b32 df, b32 *out)
+{
+    b32 a = (b32)((sb32)(c | 0x20) > 0x60);
+    b32 d = (c | (a & 0x20)) - 48 - (a & 39);
+    *out = d;
+    return __builtin_ia32_pmovmskb256((q32)(d < (lo + (a & df)))) == -1;
+}
+
+/* ---- Integers in any base, modulo 2^64 ---- */
+NOINL Result blocks(const u8 *p, const u8 *e, unsigned base, u64 b8, u64 acc)
+{
+    u8 l = (u8)(base < 10 ? base : 10), f = (u8)(base - l);
+    u32 b2 = base * base;
+    b32 lo = l - (b32){0}, df = f - (b32){0};
+    uint16_t x1 = (uint16_t)(base | 256);
+    u32 x2 = b2 | 65536u, x4 = b2 * b2;
+    w16 w1 = x1 - (w16){0};
+    d8 w2 = x2 - (d8){0}, w4 = x4 - (d8){0};
+    u64 b16p = b8 * b8, b24p = b16p * b8, b32p = b16p * b16p;
+    do {
+        b32 d;
+        if (UNLIKELY(!cvt32(ldv32(p), lo, df, &d))) return mk(0, 0);
+        i8v t = (i8v)__builtin_ia32_pmaddwd256(
+            (hs16)__builtin_ia32_pmaddubsw256((q32)d, (q32)w1), (hs16)w2);
+        u4 v = (u4)__builtin_ia32_pmuludq256(t, (i8v)w4) + ((u4)t >> 32);
+        acc = acc * b32p + (v[0] * b24p + v[1] * b16p) + (v[2] * b8 + v[3]);
+        p += 32;
+    } while (p != e);
+    return mk(acc, 1);
+}
+
+INL u64 red16(b16 d, w8 w1, d4 w2, u64 b4, u64 b8)
+{
+    u2 t = (u2)__builtin_ia32_pmaddwd128(
+        (hs8)__builtin_ia32_pmaddubsw128((q16)d, (q16)w1), (hs8)w2);
+    u64 a = t[0], b = t[1];
+    return ((u64)(u32)a * b4 + (a >> 32)) * b8 + (u64)(u32)b * b4 + (b >> 32);
+}
+
+NOINL Result integer(const u8 *p, size_t n, unsigned base)
+{
+    if (n < 4) {
+        u64 v = 0;
+        if (!n) return mk(0, 0);
+        do {
+            unsigned d = dig(*p++);
+            if (d >= base) return mk(0, 0);
+            v = v * base + d;
+        } while (--n);
+        return mk(v, 1);
+    }
+    u8 l = (u8)(base < 10 ? base : 10), f = (u8)(base - l);
+    b16 lo = l - (b16){0}, df = f - (b16){0}, x, d;
+    u32 b2 = base * base, x2 = b2 | 65536u;
+    uint16_t x1 = (uint16_t)(base | 256);
+    w8 w1 = x1 - (w8){0};
+    d4 w2 = x2 - (d4){0};
+    u64 b4 = (u64)b2 * b2, b8 = b4 * b4;
+    const u8 *e = p + n;
+
+    if (n < 16) {
+        u64 a, b;
+        if (n >= 8) {
+            a = ((ld8(p) << (8 * (15 - n))) << 8) | (Z8 >> (8 * (n - 8)));
+            b = ld8(e - 8);
+        } else {
+            a = Z8;
+            b = tail7(p, n) | (Z8 >> (8 * n));
+        }
+        x = (b16)(u2){a, b};
+        p = e;
+    } else {
+        size_t r = n & 15;
+        x = ldv16(p);
+        if (r) {
+            const b16 iota = {0, 1, 2, 3, 4, 5, 6, 7,
+                              8, 9, 10, 11, 12, 13, 14, 15};
+            u8 k = (u8)(r - 16);
+            b16 ix = iota + k;
+            x = (b16)__builtin_ia32_pshufb128((q16)x, (q16)ix) |
+                ((b16)((sb16)ix < 0) & 0x30);
+            p += r;
+        } else {
+            p += 16;
+        }
+    }
+    if (UNLIKELY(!cvt16(x, lo, df, &d))) return mk(0, 0);
+    u64 acc = red16(d, w1, w2, b4, b8);
+    if (p == e) return mk(acc, 1);
+    if ((size_t)(e - p) & 16) {
+        if (UNLIKELY(!cvt16(ldv16(p), lo, df, &d))) return mk(0, 0);
+        acc = acc * (b8 * b8) + red16(d, w1, w2, b4, b8);
+        p += 16;
+        if (p == e) return mk(acc, 1);
+    }
+    return blocks(p, e, base, b8, acc);
+}
+
+/* ---- Exponent field: everything after e/p, must reach the end ---- */
+INL int exponent(const u8 *s, const u8 *e, long *out)
+{
+    long x = 0;
+    int neg = 0;
+    if (s == e) return 0;
+    if (*s == '-' || *s == '+') {
+        neg = *s == '-';
+        if (++s == e) return 0;
+    }
+    do {
+        unsigned d = *s - (unsigned)'0';
+        if (d > 9) return 0;
+        if (x < 100000000) x = x * 10 + (long)d;
+    } while (++s != e);
+    *out = neg ? -x : x;
+    return 1;
+}
+
+/* ---- Hexadecimal, after the prefix ---- */
+NOINL Result hexadecimal(const u8 *s, const u8 *e, u64 neg)
+{
+    Result r = integer(s, (size_t)(e - s), 16);
+    if (r.kind) {
+        if (neg) r.bits = -r.bits;
+        return r;
+    }
+    u64 m = 0, st = 0;
+    long x = 0, dot = 0, ex = 0;
+    int nd = 0;
+    while (s < e) {
+        unsigned v = dig(*s);
+        if (v < 16) {
+            nd = 1;
+            if (!(m >> 60)) {
+                m = m << 4 | v;
+                x -= 4 * dot;
+            } else {
+                if (e - s >= 32) {
+                    const u8 ten8 = 10, six = 6;
+                    b32 d;
+                    if (cvt32(ldv32(s), ten8 - (b32){0}, six - (b32){0}, &d)) {
+                        st |= __builtin_ia32_pmovmskb256((q32)(d == 0)) != -1;
+                        x += 128 * (1 - dot);
+                        s += 32;
+                        continue;
+                    }
+                }
+                st |= v;
+                x += 4 * (1 - dot);
+            }
+        } else if (*s == '.' && !dot) {
+            dot = 1;
+        } else {
+            break;
+        }
+        s++;
+    }
+    if (!nd) return mk(0, 0);
+    if (s < e) {
+        if ((*s | 32) != 'p' || !exponent(s + 1, e, &ex)) return mk(0, 0);
+    }
+    u64 sg = neg << 63;
+    if (!m) return mk(sg, 2);
+    int lz = __builtin_clzll(m);
+    m = (m << lz) | (st != 0);
+    long be = x + ex - lz + 63 + 1023;
+    if (be > 2046) return mk(sg | INF, 2);
+    long k = 10; /* bits below the rounding bit */
+    u64 b = 0;
+    if (be < 1) {
+        k += 1 - be;
+        if (k > 63) return mk(sg, 2);
+    } else {
+        b = (u64)(be - 1) << 52;
+    }
+    u64 h = m >> k, rest = m & (((u64)1 << k) - 1), q = h >> 1;
+    q += (h & 1) & ((u64)(rest != 0) | (q & 1));
+    return mk(sg | (b + q), 2);
+}
+
+/* ---- Decimal to binary64 ---- */
+
+/* w != 0, -342 <= q <= 308. tr: true significand is in [w, w+1].
+   Returns magnitude bits or AMB with the halfway point B * 2^E. */
+INL u64 conv(u64 w, long q, u64 tr, u64 *B, long *Ex)
+{
+    int lz = __builtin_clzll(w);
+    w <<= lz;
+    u128 t = pow5[q + 342];
+    u128 z = (u128)w * (u64)(t >> 64) + (u64)(((u128)w * (u64)t) >> 64) + 3;
+    u64 lo = (u64)z, wide = tr << lz, hi = (u64)(z >> 64) + wide;
+    u64 u = hi >> 63, base;
+    long sh = 9 + (long)u;
+    long e = ((217706 * q) >> 16) + 63 - lz + (long)u + 1023, ue;
+    if (UNLIKELY((u64)(e - 1) >= 2046)) {
+        if (e > 0) return INF;
+        sh += 1 - e;
+        if (sh >= 64) return 0;
+        base = 0;
+        ue = -1075;
+    } else {
+        base = (u64)(e - 1) << 52;
+        ue = e - 1076;
+    }
+    u64 h = hi >> sh;
+    u64 d = (hi & (((u64)2 << sh) - 1)) - ((u64)1 << sh);
+    if (UNLIKELY((((u128)d << 64) | lo) <= (((u128)wide << 64) | 3))) {
+        if (!tr && q >= -4 && q <= 23) /* exact tie */
+            return base + (h >> 1) + ((h >> 1) & 1);
+        *B = h;
+        *Ex = ue;
+        return AMB;
+    }
+    return base + ((h + 1) >> 1);
+}
+
+/* Skip zeros and the point; returns first nonzero digit or e. */
+NOINL const u8 *skipz(const u8 *f, const u8 *e)
+{
+    for (;;) {
+        while (e - f >= 32 &&
+               __builtin_ia32_pmovmskb256((q32)(ldv32(f) == 48)) == -1)
+            f += 32;
+        while (f < e && *f == '0') f++;
+        if (f < e && *f == '.') { f++; continue; }
+        return f;
+    }
+}
+
+NOINL const u8 *skipd(const u8 *c, const u8 *e)
+{
+    while (e - c >= 32 &&
+           __builtin_ia32_pmovmskb256((q32)((ldv32(c) - 48) < 10)) == -1)
+        c += 32;
+    return c;
+}
+
+NOINL int muladd(u64 *x, int n, u64 m, u64 c)
+{
+    for (int i = 0; i < n; i++) {
+        u128 t = (u128)x[i] * m + c;
+        x[i] = (u64)t;
+        c = (u64)(t >> 64);
+    }
+    if (c) x[n++] = c;
+    return n;
+}
+
+NOINL int mulpow5(u64 *x, int n, long k)
+{
+    u64 p = 1;
+    for (; k >= 27; k -= 27) n = muladd(x, n, C(p_27), 0);
+    while (k-- > 0) p *= 5;
+    return muladd(x, n, p, 0);
+}
+
+NOINL int shl(u64 *x, int n, long s)
+{
+    int ws = (int)(s >> 6), bs = (int)(s & 63);
+    u64 top = (x[n - 1] >> 1) >> (63 - bs);
+    for (int i = n - 1; i > 0; i--)
+        x[i + ws] = (x[i] << bs) | ((x[i - 1] >> 1) >> (63 - bs));
+    x[ws] = x[0] << bs;
+    for (int i = 0; i < ws; i++) x[i] = 0;
+    n += ws;
+    if (top) x[n++] = top;
+    return n;
+}
+
+/* Sign of 0.(digits at g) * 10^P - B * 2^Ex, exactly. */
+NOINL int compare(const u8 *g, const u8 *de, long P, u64 B, long Ex)
+{
+    u64 X[64], Y[64];
+    int nx = 0, ny = 1;
+    long cnt = 0;
+    while (g < de && cnt < 779) {
+        u64 a = 0, m = 1;
+        int k = 0;
+        while (k < 19 && g < de) {
+            unsigned c = *g++;
+            if (c == '.') continue;
+            a = a * 10 + (c - '0');
+            m *= 10;
+            k++;
+        }
+        nx = muladd(X, nx, m, a);
+        cnt += k;
+    }
+    long q = P - cnt;
+    Y[0] = B;
+    if (q < 0) ny = mulpow5(Y, ny, -q);
+    else nx = mulpow5(X, nx, q);
+    long s = q - Ex;
+    if (s > 0) nx = shl(X, nx, s);
+    else if (s < 0) ny = shl(Y, ny, -s);
+    if (nx != ny) return nx > ny ? 1 : -1;
+    for (int i = nx - 1; i >= 0; i--)
+        if (X[i] != Y[i]) return X[i] > Y[i] ? 1 : -1;
+    return skipz(g, de) != de;
+}
+
+/* More than 19 written digits, or an unresolved approximation.
+   fl: bit 0 negative, bit 1 plain integer syntax. */
+NOINL Result longdec(const u8 *p, const u8 *de, const u8 *dot, long ex,
+                     unsigned fl)
+{
+    u64 neg = fl & 1, sg = neg << 63, w = 0, r, B = 0;
+    long E2 = 0;
+    const u8 *f = skipz(p, de), *g = f;
+    if (f == de) return (fl & 2) ? mk(0, 1) : mk(sg, 2);
+    const u8 *ie = dot ? dot : de;
+    long P = f < ie ? ie - f : (dot + 1) - f;
+    long ns = (de - f) - (dot && f < dot);
+    int cnt = 0;
+    P += ex;
+    while (g < de && cnt < 19) {
+        if (cnt <= 11 && de - g >= 8) {
+            u64 x = ld8(g) ^ Z8;
+            if (!nondigit(x)) {
+                w = w * 100000000 + p8(x);
+                g += 8;
+                cnt += 8;
+                continue;
+            }
+        }
+        unsigned c = *g++;
+        if (c != '.') {
+            w = w * 10 + (c - '0');
+            cnt++;
+        }
+    }
+    if ((fl & 2) && ns <= 19 && w <= 0x7FFFFFFFFFFFFFFFull + neg)
+        return mk(neg ? -w : w, 1);
+    long q = P - cnt;
+    if (q < -342) return mk(sg, 2);
+    if (q > 308) return mk(sg | INF, 2);
+    r = conv(w, q, ns > 19, &B, &E2);
+    if (UNLIKELY(r == AMB)) {
+        int c = compare(f, de, P, B, E2);
+        u64 m = B >> 1;
+        m += c > 0 || (c == 0 && (m & 1));
+        r = ((u64)(E2 + 1075) << 52) + m;
+    }
+    return mk(sg | r, 2);
+}
+
+/* Consume a digit run. W holds the last bytes of the numeral, high-aligned. */
+INL const u8 *digits(const u8 *c, const u8 *e, u64 W, u64 *w)
+{
+    const u8 *st = c;
+    u64 a = *w;
+    for (;;) {
+        size_t r = (size_t)(e - c);
+        u64 x = r >= 8 ? ld8(c) : (W >> (8 * (7 - r))) >> 8;
+        x ^= Z8;
+        u64 k = nondigit(x);
+        if (!k) {
+            a = a * 100000000 + p8(x);
+            c += 8;
+            if (UNLIKELY(c - st >= 24)) c = skipd(c, e);
+            continue;
+        }
+        k = (u64)__builtin_ctzll(k) >> 3;
+        *w = a * ten[k] + p8((x << 8) << (56 - 8 * k));
+        return c + k;
+    }
+}
+
+INL Result decimal(const u8 *p, const u8 *e, u64 neg)
+{
+    size_t n = (size_t)(e - p);
+    u64 W = n >= 8 ? ld8(e - 8) : tail7(p, n);
+    u64 w = 0, sg = neg << 63, B, r;
+    long ex = 0, nf = 0, nd, q, E2;
+    const u8 *dot = 0, *c = digits(p, e, W, &w), *de;
+    nd = c - p;
+    if (c == e) { /* plain integer; n >= 1 so nd >= 1 */
+        if (UNLIKELY(nd > 19)) return longdec(p, e, 0, 0, (unsigned)neg | 2);
+        if (LIKELY(w <= 0x7FFFFFFFFFFFFFFFull + neg))
+            return mk(neg ? -w : w, 1);
+        de = e;
+    } else {
+        if (*c == '.') {
+            dot = c++;
+            const u8 *fs = c;
+            c = digits(c, e, W, &w);
+            nf = c - fs;
+            nd += nf;
+        }
+        if (UNLIKELY(!nd)) return mk(0, 0);
+        de = c;
+        if (c != e) {
+            if ((*c | 32) != 'e' || !exponent(c + 1, e, &ex)) return mk(0, 0);
+        }
+        if (UNLIKELY(nd > 19)) return longdec(p, de, dot, ex, (unsigned)neg);
+        if (UNLIKELY(!w)) return mk(sg, 2);
+    }
+    q = ex - nf;
+    if (UNLIKELY((u64)(q + 342) > 650))
+        return mk(q < 0 ? sg : sg | INF, 2);
+    r = conv(w, q, 0, &B, &E2);
+    if (UNLIKELY(r == AMB)) return longdec(p, de, dot, ex, (unsigned)neg);
+    return mk(sg | r, 2);
+}
+
+__attribute__((visibility("default")))
+Result parse_number(const unsigned char *s, size_t length, unsigned base)
+{
+    if (!length) return mk(0, 0);
+    const u8 *e = s + length;
+    while (UNLIKELY(space(*s)))
+        if (++s == e) return mk(0, 0);
+    while (UNLIKELY(space(e[-1]))) e--;
+    unsigned c = *s;
+    u64 neg = c == '-';
+    s += (c == '-') | (c == '+');
+    if (UNLIKELY(s == e)) return mk(0, 0);
+    if (base) {
+        Result r = integer(s, (size_t)(e - s), base);
+        if (neg) r.bits = -r.bits;
+        return r;
+    }
+    if (*s == '0' && e - s >= 2 && (s[1] | 32) == 'x')
+        return hexadecimal(s + 2, e, neg);
+    return decimal(s, e, neg);
+}

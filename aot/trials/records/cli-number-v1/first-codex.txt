@@ -1,0 +1,580 @@
+b99b08674782ed65e4e7be35f0eab221ab271d1423f52ea420c88d74be3372cc
+entry.c
+#include "number.h"
+#include <immintrin.h>
+
+typedef uint64_t u64;
+typedef unsigned __int128 U;
+typedef const unsigned char *Ptr;
+
+#define NOINLINE __attribute__((noinline))
+#define INLINE static inline __attribute__((always_inline))
+#define TOP ((U)1 << 127)
+#define SIGN ((u64)1 << 63)
+#define INF UINT64_C(0x7ff0000000000000)
+#define HI(x) ((u64)((x) >> 64))
+
+#define BAD4 "\377\377\377\377"
+#define BAD16 BAD4 BAD4 BAD4 BAD4
+#define BAD64 BAD16 BAD16 BAD16 BAD16
+#define LETTERS "\012\013\014\015\016\017\020\021\022\023\024\025\026" \
+                "\027\030\031\032\033\034\035\036\037\040\041\042\043"
+
+static const unsigned char digit[256] =
+    BAD16 BAD16 BAD16
+    "\000\001\002\003\004\005\006\007\010\011"
+    BAD4 "\377\377\377"
+    LETTERS
+    BAD4 "\377\377"
+    LETTERS
+    BAD4 "\377"
+    BAD64 BAD64;
+
+INLINE int space(unsigned c)
+{
+    return c == 32 || c - 9 < 5;
+}
+
+INLINE __m256i load32(Ptr p)
+{
+    return _mm256_loadu_si256((const __m256i_u *)p);
+}
+
+INLINE __m256i values(__m256i c, unsigned base)
+{
+    __m256i d = _mm256_sub_epi8(c, _mm256_set1_epi8('0'));
+    if (base > 10) {
+        __m256i nine = _mm256_set1_epi8(9);
+        __m256i numeric = _mm256_cmpeq_epi8(
+            d, _mm256_min_epu8(d, nine));
+        __m256i a = _mm256_sub_epi8(
+            _mm256_or_si256(c, _mm256_set1_epi8(32)),
+            _mm256_set1_epi8('a'));
+        a = _mm256_adds_epu8(a, _mm256_set1_epi8(10));
+        d = _mm256_blendv_epi8(a, d, numeric);
+    }
+    return d;
+}
+
+INLINE unsigned invalid_mask(__m256i d, unsigned base)
+{
+    __m256i limit = _mm256_set1_epi8((char)(base - 1));
+    __m256i valid = _mm256_cmpeq_epi8(d, _mm256_min_epu8(d, limit));
+    return ~(unsigned)_mm256_movemask_epi8(valid);
+}
+
+static NOINLINE Result explicit_integer(Ptr p, Ptr end,
+                                        unsigned base, u64 neg)
+{
+    u64 x = 0;
+    if (end - p >= 32) {
+        unsigned b2 = base * base;
+        unsigned b4 = b2 * b2;
+        u64 b8 = (u64)b4 * b4;
+        u64 b16 = b8 * b8;
+        u64 b32 = b16 * b16;
+        __m256i w1 = _mm256_set1_epi16((short)(base | 256));
+        __m256i w2 = _mm256_set1_epi32((int)(b2 | 65536));
+        __m256i w4 = _mm256_set1_epi64x(b4);
+
+        do {
+            __m256i d = values(load32(p), base);
+            if (invalid_mask(d, base))
+                return (Result){0, 0};
+
+            if ((base & 1) || end - p < 96) {
+                __m256i a = _mm256_maddubs_epi16(d, w1);
+                __m256i b = _mm256_madd_epi16(a, w2);
+                __m256i c = _mm256_add_epi64(
+                    _mm256_mul_epu32(b, w4),
+                    _mm256_srli_epi64(b, 32));
+
+                u64 v0 = (u64)_mm256_extract_epi64(c, 0);
+                u64 v1 = (u64)_mm256_extract_epi64(c, 1);
+                u64 v2 = (u64)_mm256_extract_epi64(c, 2);
+                u64 v3 = (u64)_mm256_extract_epi64(c, 3);
+                x = x * b32 + (v0 * b8 + v1) * b16
+                    + (v2 * b8 + v3);
+            }
+            p += 32;
+        } while (end - p >= 32);
+    }
+
+    while (p != end) {
+        unsigned d = digit[*p++];
+        if (d >= base)
+            return (Result){0, 0};
+        x = x * base + d;
+    }
+    return (Result){(x ^ neg) - neg, 1};
+}
+
+INLINE Ptr skip_zeroes(Ptr p, Ptr end)
+{
+    if (p != end && *p == '0') {
+        while (end - p >= 32) {
+            __m256i z = _mm256_cmpeq_epi8(
+                load32(p), _mm256_set1_epi8('0'));
+            unsigned mask = ~(unsigned)_mm256_movemask_epi8(z);
+            if (mask)
+                return p + __builtin_ctz(mask);
+            p += 32;
+        }
+        while (p != end && *p == '0')
+            ++p;
+    }
+    return p;
+}
+
+INLINE int eight_digits(Ptr p, unsigned *out)
+{
+    u64 v;
+    __builtin_memcpy(&v, p, 8);
+    if (((v + UINT64_C(0x4646464646464646)) |
+         (v - UINT64_C(0x3030303030303030))) &
+        UINT64_C(0x8080808080808080))
+        return 0;
+
+    v &= UINT64_C(0x0f0f0f0f0f0f0f0f);
+    v = ((v * 2561) >> 8) & UINT64_C(0x00ff00ff00ff00ff);
+    v = ((v * 6553601) >> 16) & UINT64_C(0x0000ffff0000ffff);
+    *out = (unsigned)((v * UINT64_C(42949672960001)) >> 32);
+    return 1;
+}
+
+static const double ten[] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+INLINE u64 double_bits(double x)
+{
+    u64 r;
+    __builtin_memcpy(&r, &x, 8);
+    return r;
+}
+
+/*
+ * Each entry represents f * 2^(e-127), with the leading bit
+ * of f set. All approximations are lower bounds.
+ */
+typedef struct {
+    U f;
+    int e;
+} Power;
+
+#define P27 UINT64_C(7450580596923828125)
+#define NB(v) (64 - __builtin_clzll(v))
+#define POS(v) ((U)(v) << (128 - NB(v)))
+#define REC(v) (((TOP / (v)) << NB(v)) + \
+                (((TOP % (v)) << NB(v)) / (v)))
+#define SQUARE(v) ((U)HI(v) * HI(v) + \
+                   (((U)HI(v) * (u64)(v)) >> 64) * 2)
+#define PP54 SQUARE(POS(P27))
+#define PP108 (SQUARE(PP54) << 1)
+#define PP216 SQUARE(PP108)
+#define NN54 (SQUARE(REC(P27)) << 1)
+#define NN108 SQUARE(NN54)
+#define NN216 (SQUARE(NN108) << 1)
+
+#define POW5_LIST(F) \
+    F(1) F(5) F(25) F(125) F(625) F(3125) F(15625) \
+    F(78125) F(390625) F(1953125) F(9765625) \
+    F(48828125) F(244140625) F(1220703125) \
+    F(UINT64_C(6103515625)) F(UINT64_C(30517578125)) \
+    F(UINT64_C(152587890625)) F(UINT64_C(762939453125)) \
+    F(UINT64_C(3814697265625)) F(UINT64_C(19073486328125)) \
+    F(UINT64_C(95367431640625)) F(UINT64_C(476837158203125)) \
+    F(UINT64_C(2384185791015625)) F(UINT64_C(11920928955078125)) \
+    F(UINT64_C(59604644775390625)) F(UINT64_C(298023223876953125)) \
+    F(UINT64_C(1490116119384765625)) F(P27)
+
+#define POS_ENTRY(v) {POS(v), NB(v)-1},
+#define NEG_ENTRY(v) {REC(v), -NB(v)},
+
+static const Power powers[2][31] = {
+    {
+        POW5_LIST(POS_ENTRY)
+        {PP54, 125}, {PP108, 250}, {PP216, 501}
+    },
+    {
+        POW5_LIST(NEG_ENTRY)
+        {NN54, -126}, {NN108, -251}, {NN216, -502}
+    }
+};
+
+INLINE U mul_high_lower(U a, U b)
+{
+    u64 ah = HI(a), bh = HI(b);
+    return (U)ah * bh
+        + HI((U)ah * (u64)b)
+        + HI((U)(u64)a * bh);
+}
+
+/* Little-endian magnitude used only for ambiguous decimal rounds. */
+typedef struct {
+    u64 w[80];
+    unsigned n;
+} Big;
+
+static NOINLINE void multiply_add(Big *a, u64 multiplier, u64 add)
+{
+    U carry = add;
+    unsigned n = a->n;
+    for (unsigned i = 0; i < n; ++i) {
+        U v = (U)a->w[i] * multiplier + carry;
+        a->w[i] = (u64)v;
+        carry = v >> 64;
+    }
+    if (carry) {
+        a->w[n] = (u64)carry;
+        a->n = n + 1;
+    }
+}
+
+static NOINLINE void multiply_fives(Big *a, unsigned n)
+{
+    while (n >= 27) {
+        multiply_add(a, P27, 0);
+        n -= 27;
+    }
+    if (n) {
+        const Power *p = &powers[0][n];
+        multiply_add(a, HI(p->f) >> (63 - p->e), 0);
+    }
+}
+
+static NOINLINE void shift_big(Big *a, unsigned n)
+{
+    unsigned words = n >> 6;
+    unsigned bits = n & 63;
+    unsigned len = a->n;
+
+    if (bits) {
+        u64 carry = 0;
+        for (unsigned i = 0; i < len; ++i) {
+            u64 v = a->w[i];
+            a->w[i] = (v << bits) | carry;
+            carry = v >> (64 - bits);
+        }
+        if (carry)
+            a->w[len++] = carry;
+    }
+    if (words) {
+        for (unsigned i = len; i != 0; --i)
+            a->w[i - 1 + words] = a->w[i - 1];
+        for (unsigned i = 0; i < words; ++i)
+            a->w[i] = 0;
+    }
+    a->n = len + words;
+}
+
+/*
+ * Compare the original decimal number with midpoint * 2^binary_exp.
+ * q is the decimal exponent attached to the retained prefix m.
+ */
+static NOINLINE int compare_midpoint(Ptr first, Ptr last, u64 m,
+                                     int q, int tail,
+                                     u64 midpoint, int binary_exp)
+{
+    Big a, b;
+    a.n = b.n = 1;
+    a.w[0] = m;
+    b.w[0] = midpoint;
+    int sticky = 0;
+
+    if (tail) {
+        unsigned used = 0;
+        unsigned count = 0;
+        u64 chunk = 0;
+        u64 factor = 1;
+        a.w[0] = 0;
+
+        for (Ptr p = first; p != last; ++p) {
+            unsigned c = *p;
+            if (c == '.')
+                continue;
+            unsigned d = c - '0';
+            if (!used && !d)
+                continue;
+            if (used == 800) {
+                if (d) {
+                    sticky = 1;
+                    break;
+                }
+                continue;
+            }
+            chunk = chunk * 10 + d;
+            factor *= 10;
+            ++used;
+            if (++count == 19) {
+                multiply_add(&a, factor, chunk);
+                count = 0;
+                factor = 1;
+                chunk = 0;
+            }
+        }
+        if (count)
+            multiply_add(&a, factor, chunk);
+        q += 19 - (int)used;
+    }
+
+    if (q >= 0)
+        multiply_fives(&a, (unsigned)q);
+    else
+        multiply_fives(&b, (unsigned)-q);
+
+    if (q > binary_exp)
+        shift_big(&a, (unsigned)(q - binary_exp));
+    else if (binary_exp > q)
+        shift_big(&b, (unsigned)(binary_exp - q));
+
+    if (a.n != b.n)
+        return a.n > b.n ? 1 : -1;
+
+    for (unsigned i = a.n; i != 0; --i) {
+        u64 x = a.w[i - 1], y = b.w[i - 1];
+        if (x != y)
+            return x > y ? 1 : -1;
+    }
+    return sticky;
+}
+
+static NOINLINE u64 floating(Ptr first, Ptr last, u64 m, int q,
+                             int tail, int hex)
+{
+    if (!m)
+        return 0;
+
+    if (!hex) {
+        if (q > 308)
+            return INF;
+        if (q < -342)
+            return 0;
+
+        if (!tail) {
+            if (!q)
+                return double_bits((double)m);
+            if (m <= (UINT64_C(1) << 53) && q >= -22 && q <= 22) {
+                double v = (double)m;
+                return double_bits(q < 0 ? v / ten[-q] : v * ten[q]);
+            }
+        }
+    }
+
+    int leading = __builtin_clzll(m);
+    int e = 63 - leading + q;
+    U x = (U)m << (64 + leading);
+    int exact = hex || !q;
+
+    if (!hex && q) {
+        unsigned k = (unsigned)(q < 0 ? -q : q);
+        const Power *table = powers[q < 0];
+
+        if (q > 0 && q <= 27)
+            exact = 1;
+
+        do {
+            unsigned index;
+            if (k < 27) {
+                index = k;
+                k = 0;
+            } else {
+                unsigned j = k >= 216 ? 3 : k >= 108 ? 2 :
+                             k >= 54 ? 1 : 0;
+                index = 27 + j;
+                k -= 27u << j;
+            }
+
+            const Power *p = table + index;
+            x = mul_high_lower(x, p->f);
+            e += p->e + 1;
+            if (!(HI(x) & SIGN)) {
+                x <<= 1;
+                --e;
+            }
+        } while (k);
+    }
+
+    if (e > 1023)
+        return INF;
+    if (e < -1076)
+        return 0;
+
+    U error = tail ? ((U)1 << 80) : ((U)1 << 24);
+
+    if (e == -1076) {
+        if (hex || (!tail && exact) || (U)(0 - x) > error)
+            return 0;
+        return compare_midpoint(first, last, m, q, tail, 1, -1075) > 0;
+    }
+
+    unsigned drop = e < -1022 ? (unsigned)(-1022 - e) + 11 : 11;
+    u64 significand = (HI(x) >> (drop - 1)) >> 1;
+    u64 bits = significand;
+
+    if (e > -1022)
+        bits += (u64)(e + 1022) << 52;
+
+    U half = (U)1 << (63 + drop);
+    U rem = x & (half | (half - 1));
+
+    if (rem > half)
+        return bits + 1;
+
+    if (rem == half) {
+        if (tail)
+            return bits + 1;
+        if (exact)
+            return bits + (bits & 1);
+    } else {
+        if (hex || (exact && !tail) || half - rem > error)
+            return bits;
+    }
+
+    u64 midpoint = significand * 2 + 1;
+    int cmp = compare_midpoint(first, last, m, q, tail, midpoint,
+                               e - 64 + (int)drop);
+    return bits + (cmp > 0 || (cmp == 0 && (bits & 1)));
+}
+
+Result parse_number(const unsigned char *s, size_t length, unsigned base)
+{
+    const Result bad = {0, 0};
+    if (!length)
+        return bad;
+
+    Ptr p = s, end = s + length;
+    while (p != end && space(*p))
+        ++p;
+    while (p != end && space(end[-1]))
+        --end;
+    if (p == end)
+        return bad;
+
+    u64 neg = 0;
+    if (*p == '-' || *p == '+') {
+        neg = 0 - (u64)(*p == '-');
+        if (++p == end)
+            return bad;
+    }
+
+    if (base)
+        return explicit_integer(p, end, base, neg);
+
+    int hex = end - p >= 2 && p[0] == '0' &&
+              (p[1] | 32) == 'x';
+    if (hex)
+        p += 2;
+
+    Ptr first = p;
+    Ptr point = 0;
+    unsigned radix = hex ? 16 : 10;
+    unsigned cap = hex ? 16 : 19;
+    unsigned n = 0;
+    u64 m = 0;
+    int tail = 0;
+
+    for (;;) {
+        if (!m)
+            p = skip_zeroes(p, end);
+
+        if (!hex) {
+            while (n <= 11 && end - p >= 8) {
+                unsigned v;
+                if (!eight_digits(p, &v))
+                    break;
+                m = m * 100000000 + v;
+                n += 8;
+                p += 8;
+            }
+        }
+
+        while (n < cap && p != end) {
+            unsigned d = digit[*p];
+            if (d >= radix)
+                break;
+            m = m * radix + d;
+            ++n;
+            ++p;
+        }
+
+        if (n >= cap) {
+            Ptr begin = p;
+            while (end - p >= 32) {
+                __m256i c = load32(p);
+                __m256i d = values(c, radix);
+                unsigned mask = invalid_mask(d, radix);
+                if (mask)
+                    break;
+                tail |= !_mm256_testz_si256(d, d);
+                p += 32;
+            }
+            while (p != end) {
+                unsigned d = digit[*p];
+                if (d >= radix)
+                    break;
+                tail |= d != 0;
+                ++p;
+            }
+            n += (unsigned)(p - begin);
+        }
+
+        if (p == end || *p != '.' || point)
+            break;
+        point = ++p;
+    }
+
+    if (p - first == (point != 0))
+        return bad;
+
+    Ptr last = p;
+    int fraction = point ? (int)(p - point) : 0;
+    int exponent = 0;
+    int has_exp = p != end;
+
+    if (has_exp) {
+        if ((*p | 32) != (hex ? 'p' : 'e'))
+            return bad;
+        if (++p == end)
+            return bad;
+
+        int negative_exp = 0;
+        if (*p == '-' || *p == '+') {
+            negative_exp = *p == '-';
+            if (++p == end)
+                return bad;
+        }
+
+        p = skip_zeroes(p, end);
+        while (p != end) {
+            unsigned d = (unsigned)*p++ - '0';
+            if (d >= 10)
+                return bad;
+            if (exponent < 1000000)
+                exponent = exponent * 10 + (int)d;
+        }
+        if (negative_exp)
+            exponent = -exponent;
+    }
+
+    if (!point && !has_exp) {
+        if (hex) {
+            if (n > 16) {
+                m = 0;
+                for (Ptr r = last - 16; r != last; ++r)
+                    m = (m << 4) + digit[*r];
+            }
+            return (Result){(m ^ neg) - neg, 1};
+        }
+
+        if (n < 19 || (n == 19 && m <= (SIGN - 1 + (neg & 1))))
+            return (Result){(m ^ neg) - neg, 1};
+    }
+
+    int omitted = n > cap ? (int)(n - cap) : 0;
+    int q = exponent + (omitted - fraction) * (hex ? 4 : 1);
+    u64 bits = floating(first, last, m, q, tail, hex);
+    return (Result){bits | (neg & SIGN), 2};
+}
