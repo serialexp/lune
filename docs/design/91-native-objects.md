@@ -1,6 +1,6 @@
 # 91 — Objects in standalone native programs
 
-Status: partial — native frames, open spans and cross-frame collection implemented; call performance, text and input outstanding
+Status: partial — native frames, register homes, tagged arguments and cross-frame collection implemented; traversal, libraries, dynamic text and input outstanding
 Owner: Bart + agents
 Last updated: 2026-12-28
 
@@ -17,11 +17,15 @@ Last updated: 2026-12-28
 - [x] **Environments.** Closures share traced cells; methods evaluate their receiver once.
 - [x] **Calls.** `aot/whole/abi.zig` emits one body per callable Proto, checked recursive frames, open spans and varargs. Suspended callers publish precise root maps. Direct entry and bounded leaf inlining are optional. `test_calls.mah` checks depth, slot limits, output, errors, GC and graph scaling.
 
+- [x] **Call attribution and first register entries.** Shared cold paths, tagged direct and indirect arguments, adjusted first results and solved per-value homes. See `aot/whole/performance.md` for the measured limits.
+- [x] **Argument values.** Preserve selected tagged operands at joins; intern live argv strings with literals once. Gate Safe and Fast compiler images together.
+
 ### Outstanding
 
-- [ ] **Call performance.** Attribute bytes and cycles, share cold paths and specialize fixed indirect and proved numeric calls. Measure unrelated scripts, compilation and execution together (steering, 2026-12-28).
-- [ ] **Traversal.** Generate canonical next/pairs and ipairs; retain the runtime-string-key traversal refusal.
-- [ ] **Order elision.** If insertion order is adopted, omit bookkeeping for unobserved sites and statically ordered descriptors.
+- [ ] **Traversal.** Generate live `next`/`pairs` including runtime strings, and `ipairs`.
+- [ ] **Order elision.** Omit bookkeeping for unobserved sites and statically ordered descriptors.
+- [ ] **Library calls.** Share checked signatures and first-class builtin entries across direct, aliased and rebound calls.
+- [ ] **Call tuning.** Defer further tuning until call-heavy independent programs compile.
 - [ ] **Errors and metatables.** Add protected call edges and metamethod dispatch.
 - [ ] **Text.** Add dynamic strings, conversions, comparisons, patterns and string/table library operations.
 - [ ] **Input.** Generate file operations, reads, line iterators and close paths.
@@ -57,16 +61,17 @@ collection. No stale field cache survives a descriptor change.
 The general table tracks tier-zero logical array size separately from
 physical capacity. Reproduce its density decisions, migration, normalization
 (including -0), deletion and border search. Geometric backing growth and a
-bounded-load hash index give amortized constant-time insertion. Build an
-ordered index only at first traversal; record mutations thereafter in a
-coalesced delta by key. Apply the delta to a balanced index on the next
-traversal, charging logarithmic work per changed key. Count comparisons
-under alternating insertion and next; never re-sort per mutation. `next` resumes from the normalized control in the *current* table:
-array indices from zero skipping holes, then tag ordinal and unsigned bits
-or stable object ID. `ipairs` starts at one and stops at nil. Hashing never
-uses addresses. Reads of absent keys yield nil; invalid stores raise located
-errors. Compare against `src/table.zig`, `src/stdlib/base.zig:111` and
-`src/key_order.zig`, including insertion and deletion during traversal.
+bounded-load hash index give amortized constant-time insertion. The original
+lazy sorted index cannot recover insertion history. Bart, 2026-12-28, master
+`06f2d89d`: `next` resumes from its normalized control in the *current* table.
+Visit array indices from zero skipping holes, then live hash bindings in
+insertion order. Overwriting preserves position, nil removes, re-adding
+appends. Additions are visible to live controls. A deleted hash control can
+resume until a new hash binding is inserted; expired or unknown hash controls
+end the walk without error. Array holes remain resumable. Growth may skip or
+revisit keys after migration. `ipairs` starts at one and stops at nil. Hashing
+never uses addresses. Compare against `src/table.zig`, `src/stdlib/base.zig`
+and `src/hash_part.zig`, including mutation, growth, GC and nested walks.
 
 Strings are immutable interned UTF-8 bytes with byte and codepoint lengths;
 the weak intern index does not keep objects alive. File handles carry a
@@ -78,8 +83,7 @@ finalizers. The current VM has no weak references or finalizers (`src/gc.zig`).
 
 ## Conditional order bookkeeping
 
-Bart, 2026-12-28: hash traversal order is not settled. If insertion order
-is adopted, a table proved never to reach order observation must have **no
+Bart, 2026-12-28: a table proved never to reach order observation must have **no
 order storage or order writes**, including reserved-but-unused fields. Derive
 observers from the installed builtin implementations, including `next`,
 `pairs`, JSON encoding and any other traversal with the same order. With no
@@ -93,16 +97,15 @@ When a fixed descriptor determines order, keep it in static data with no
 per-instance bookkeeping. Distinguish different insertion sequences for the
 same field set. On deletion and reinsertion, transition before the descriptor
 stops describing the order. Check both cases, including mutation during
-traversal. Until the decision, do not implement insertion order or remove the
-runtime-string-key traversal refusal.
+traversal. Do not reconstruct order from physical bucket or allocation order.
 
 ## Identity is not a pointer
 
 Keep ID assignment and key comparison behind separate replaceable operations.
-Preserve relative creation order of objects, including stack objects. Check
-constant string interning order against CLI startup names and bytecode constants.
-No simulation of GC timing: a dynamic key dying and being re-interned can
-change its tier-zero order. Refuse traversal that may see runtime string keys.
+Before `06f2d89d`, key order depended on creation IDs and dynamic string
+traversal could not reproduce intern lifetimes. Insertion order supersedes
+that refusal: hash positions belong to bindings, not string objects. Deleted
+controls must not retain their keys or match a recycled object address.
 Bart's 2026-12-28 decision replaces the output refusal: assign printed IDs on
 first conversion, independently of allocation and key identity (master
 `5eab9a42`). Do not simulate intern lifetimes.
@@ -168,5 +171,5 @@ measurements, not by a single script.
 ## Review
 
 2026-12-28, steering review: accepted all six changes. Globals precede
-collection, traversal indexing is lazy, ID policy is replaceable, and
+collection, traversal indexing was originally lazy (superseded above), ID policy is replaceable, and
 unwinding, the metatable field and bounded recursion are part of the ABI.
