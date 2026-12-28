@@ -1,3 +1,5 @@
+PACKAGES (doc 92), IN PROGRESS (2026-12-28, steered by @kind-weasel): built by one Antigravity Neon session in ~/Projects/lune-packages, own git, base e88ce867. Order: Phases 0, 1, 2, 3, then the Q1 TLS check, then Phase 4 against a local test registry. Phase 5 needs gothab's registry live; Phase 6 waits for AOT to support `require`. Phase 1 changes schema/trace.json and keyframeser.zig, which @plucky-toucan's uncommitted pairs-order experiment on main also changes: settle that before landing it. The JIT work below stays on hold (Bart, 2026-12-28: "Hold phase 10 for a bit").
+
 PAUSED (2026-12-25, Bart: "pause after current in progress work is done"; written by @kind-weasel, the steering session). main is e53210e2, clean, nothing pushed since v0.2.0. No agent or job of this family runs. Start here.
   MODELS: Bart: no Antigravity Helium or Hydrogen for mahina, neither building nor reviewing; Neon is fine.
   OPEN QUESTIONS TO BART: (1) prepare 0.2.1? (recommended; ask again before tag and push) (2) list v0.2.0's known bugs in its release notes on Gothab? (3) install.sh installs v0.1.2 from GitHub: download from Gothab, or publish GitHub releases too?
