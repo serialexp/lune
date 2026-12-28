@@ -90,20 +90,24 @@ local function fixture(jitProgram, jitMetric)
     local function scores(id)
         local lines = {}
         for _, engine in ipairs({ "candidate", "previous", "tier0", "jit", "native" }) do
-            local values = { "9", "9", "9", "9", "0", "9" }
+            local aot = engine == "candidate" or engine == "previous"
+            local values = {
+                "9",
+                "9",
+                "9",
+                "9",
+                "0",
+                aot and "9" or "0",
+            }
             if engine == "previous" then
                 values[1] = "7"
             end
             if engine == "jit" and id == jitProgram then
-                local columns = { warm_ns = 1, cold_ns = 2, peak_bytes = 3, compile_ns = 6 }
+                local columns = { warm_ns = 1, cold_ns = 2, peak_bytes = 3 }
                 values[columns[jitMetric]] = "8"
             end
-            lines[#lines + 1] = id
-                .. "\t"
-                .. engine
-                .. "\t"
-                .. table.concat(values, "\t")
-                .. "\t5\t1\t5\t1\t5\t1\n"
+            local tail = aot and "\t5\t1\t5\t1\t5\t1\n" or "\t5\t1\t5\t1\t0\t0\n"
+            lines[#lines + 1] = id .. "\t" .. engine .. "\t" .. table.concat(values, "\t") .. tail
         end
         return table.concat(lines)
     end
@@ -175,13 +179,54 @@ for suite, id in pairs({ public = "open", private = "opaque", unrelated = "anoth
         end)
     end
 end
-for _, metric in ipairs({ "peak_bytes", "compile_ns" }) do
-    local e, r, _, make = fixture("another", metric)
+do
+    local e, r, _, make = fixture("another", "peak_bytes")
     L.transition(e, state(), make(), true)
     table.remove(r)
     reject("missing regression reason", function()
         L.transition(e, state(), make(), true)
     end)
+end
+do
+    -- previous<TAB>refused is valid for newly supported programs; non-AOT compile columns must be 0/0/0.
+    local text = files[dir .. "private.tsv"]:gsub(
+        "opaque\tprevious[^\n]+",
+        "opaque\tprevious\trefused"
+    )
+    local losses = {}
+    assert(S.check("private", text, {}, losses, env.report) == "opaque")
+    assert(next(losses) == nil)
+    for _, bad in ipairs({
+        { "previous", "opaque\tprevious\trefused\textra", "invalid previous marker" },
+        { "previous", "opaque\tprevious\tabsent", "missing metric or spread" },
+        { "tier0", "opaque\ttier0\trefused", "missing metric or spread" },
+        { "candidate", "opaque\tcandidate\trefused", "missing metric or spread" },
+    }) do
+        reject(bad[3], function()
+            S.check(
+                "private",
+                (files[dir .. "private.tsv"]:gsub("opaque\t" .. bad[1] .. "[^\n]+", bad[2])),
+                {},
+                {},
+                env.report
+            )
+        end)
+    end
+    for _, engine in ipairs({ "tier0", "jit", "native" }) do
+        for _, col in ipairs({ 8, 13, 14 }) do
+            local rows_parsed = S.rows(files[dir .. "private.tsv"])
+            local rebuilt = {}
+            for _, row_fields in ipairs(rows_parsed) do
+                if row_fields[2] == engine then
+                    row_fields[col] = "1"
+                end
+                rebuilt[#rebuilt + 1] = table.concat(row_fields, "\t") .. "\n"
+            end
+            reject("invalid sample or metric", function()
+                S.check("private", table.concat(rebuilt), {}, {}, env.report)
+            end)
+        end
+    end
 end
 reject("new or changed untrialed", function()
     L.transition(env, st, debt, true)

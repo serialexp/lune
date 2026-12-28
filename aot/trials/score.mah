@@ -44,21 +44,29 @@ function M.check(suite, text, programs, losses, report)
         local group = scores[id]
         assert(not group[engine], "duplicate score")
         group[engine] = row
-        if engine == "native" and row[3] == "absent" then
-            assert(#row == 3, "invalid absent reference")
+        if (engine == "native" and row[3] == "absent")
+            or (engine == "previous" and row[3] == "refused") then
+            assert(#row == 3, "invalid " .. engine .. " marker")
         else
             assert(#row == 14, "missing metric or spread")
+            local aot = engine == "candidate" or engine == "previous"
             for i = 3, 14 do
                 local n = tonumber(row[i])
-                local minimum = 1
+                local minimum, maximum = 1, nil
                 if i == 7 or i == 10 or i == 12 or i == 14 then
                     minimum = 0
                 end
                 if i == 9 or i == 11 or i == 13 then
                     minimum = 3
                 end
+                if not aot and (i == 8 or i == 13 or i == 14) then
+                    minimum, maximum = 0, 0
+                end
                 assert(
-                    row[i]:match("^%d+$") and math.type(n) == "integer" and n >= minimum,
+                    row[i]:match("^%d+$")
+                        and math.type(n) == "integer"
+                        and n >= minimum
+                        and (not maximum or n <= maximum),
                     "invalid sample or metric"
                 )
                 row[i] = n
@@ -72,17 +80,19 @@ function M.check(suite, text, programs, losses, report)
         for _, engine in ipairs(engines) do
             local row = assert(group[engine], "missing " .. engine)
             group[engine] = nil
-            if row[3] ~= "absent" then
+            if row[3] ~= "absent" and row[3] ~= "refused" then
                 for m, metric in ipairs(metrics) do
-                    local a, b = candidate[m + 2], row[m + 2]
-                    if a > b then
-                        local key = table.concat({ suite, id, engine, metric }, "\t")
-                        local detail = key .. ": " .. b .. " -> " .. a
-                        if engine == "jit" and (metric == "warm_ns" or metric == "cold_ns") then
-                            error("JIT PROCESS FAILURE " .. detail)
+                    if metric ~= "compile_ns" or engine == "previous" then
+                        local a, b = candidate[m + 2], row[m + 2]
+                        if a > b then
+                            local key = table.concat({ suite, id, engine, metric }, "\t")
+                            local detail = key .. ": " .. b .. " -> " .. a
+                            if engine == "jit" and (metric == "warm_ns" or metric == "cold_ns") then
+                                error("JIT PROCESS FAILURE " .. detail)
+                            end
+                            losses[key] = true
+                            report("REGRESSION " .. detail)
                         end
-                        losses[key] = true
-                        report("REGRESSION " .. detail)
                     end
                 end
             end

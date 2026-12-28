@@ -77,17 +77,24 @@ program_id engine warm_ns cold_ns peak_bytes image_bytes syscall_count compile_n
 One row per engine per program: `candidate`, `previous`, `tier0`, `jit`,
 plus `native` if a hand-written reference exists. Include a `native` row
 for every program: when none exists its entire row is `program_id native absent`.
-Use positive integer medians in ns, bytes, nonnegative integer syscall counts,
-sample counts >= 3, and nonnegative max-minus-min spreads in ns. IDs use
-lowercase ASCII letters, digits, hyphens and underscores. Use distinct IDs
-across suites; at least two unrelated programs. No pooled results.
+When `previous` cleanly refuses compilation for a newly supported program, its
+entire row is `program_id previous refused` (crashes or wrong answers still
+fail). For AOT engines (`candidate` and compiling `previous`), `compile_ns` is
+a positive integer median with `compile_n >= 3` and nonnegative spread. For
+non-AOT engines (`tier0`, `jit`, `native`), `compile_ns`, `compile_n` and
+`compile_spread_ns` must be `0`, `0`, `0` and are not compared against
+`candidate`. Use positive integer medians in ns and bytes, nonnegative integer
+syscall counts, `warm_n`/`cold_n >= 3`, and nonnegative max-minus-min spreads
+in ns. IDs use lowercase ASCII letters, digits, hyphens and underscores. Use
+distinct IDs across suites; at least two unrelated programs. No pooled results.
 
 On **any** public, private or unrelated program, candidate `warm_ns` or
 `cold_ns` strictly above native `jit` is a blocking **JIT PROCESS FAILURE**
 (doc 93). Neither a matching `reason` nor wins elsewhere can waive it. Ties
-pass. All other strict increases, including `compile_ns`, memory, size and
-syscalls versus `jit`, are reported and require a `reason` per comparator
-(suite is `public`, `private` or `unrelated`; metric is the exact column name).
+pass. All other strict increases (including `compile_ns` versus compiling
+`previous`, plus memory, size and syscalls versus any comparator) are reported
+and require a `reason` per comparator (suite is `public`, `private` or
+`unrelated`; metric is the exact column name).
 
 Only the independent evaluator (@snowy-wombat) produces `private.tsv`, with
 opaque IDs. They commit `attest/<cohort>/private.sha256` to the public
