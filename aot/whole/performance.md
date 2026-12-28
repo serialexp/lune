@@ -148,3 +148,27 @@ Final 11 alternating pairs (`pair-flat.txt`): summed medians 19.875 →
 14.609 ms, byte-identical on all 17, same 73 refusals. Small_array was
 inconclusive (3.359 → 3.312 ms, ranges 2.309–3.919 / 2.230–4.661),
 6096 KiB RSS, 1309 faults. The pinned image and budgets stayed unchanged.
+### Directory ablations at 516210ad
+
+`just aot-check-directory {bench,aot/whole/examples} 3 3` (separate runs)
+matched 8/81 and 9/9 respectively; 73 refused, zero mismatches. Entries are
+changed images / lower run-time medians. Totals are not independent wins.
+
+| pass | bench | examples |
+|---|---:|---:|
+| allocation | 8/4 | 9/8 |
+| constants | 0/0 | 0/0 |
+| fill | 1/1 | 3/3 |
+| flags | 1/1 | 3/3 |
+| induction | 7/5 | 6/5 |
+| narrow | 1/1 | 3/3 |
+| pack | 6/4 | 9/4 |
+| reduce | 1/1 | 3/3 |
+| typed | 8/4 | 9/7 |
+
+Only sieve exercises fill/flags in bench, only ring narrow/reduce. The
+examples do not substitute for unseen evidence. Pack saved 6.865 ms on
+io_print but the sum of example deltas was -0.073 ms. Native pi (75.602
+vs JIT 41.109 ms) and call_small_fn (4.489 vs 3.500) remain slower. Full
+rows including compile deltas: `bench-flat.txt`, `examples-flat.txt` in
+the same archive.
