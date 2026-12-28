@@ -8,7 +8,7 @@ const x = @import("../../src/x64.zig");
 const rt = @import("cli_print_rt.zig");
 const Options = @import("passes.zig").Options;
 const emit = @import("cli_number_emit.zig");
-const Fact = union(enum) {
+pub const Fact = union(enum) {
     unknown,
     print,
     number,
@@ -20,7 +20,7 @@ const Fact = union(enum) {
     result: u32,
     nil,
     boolean: bool,
-    fn integral(f: Fact) ?i64 {
+    pub fn integral(f: Fact) ?i64 {
         return switch (f) {
             .integer => f.integer,
             .float => value.floatAsExactInt(f.float),
@@ -28,11 +28,11 @@ const Fact = union(enum) {
         };
     }
 };
-fn bytes(v: value.Value) ?[]const u8 {
+pub fn bytes(v: value.Value) ?[]const u8 {
     if (!v.isHeap() or v.heapType() != .string) return null;
     return String.fromHeader(v.asHeap()).bytes();
 }
-fn known(v: value.Value, b: u32) Fact {
+pub fn known(v: value.Value, b: u32) Fact {
     if (v.isInt()) return .{ .integer = v.asInt() };
     if (v.isFloat()) return .{ .float = v.asFloat() };
     if (v.isNil()) return .nil;

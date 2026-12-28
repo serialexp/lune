@@ -10,9 +10,9 @@ const Options = @import("passes.zig").Options;
 const A = x.Assembler;
 const L = x.Label;
 const initial = rt.block + 64;
-const prefix = "mahina: runtime error: ";
-const suffix = ": bad argument #1 to 'tonumber' (string expected, got nil)\n";
-const Labels = struct {
+pub const prefix = "mahina: runtime error: ";
+pub const suffix = ": bad argument #1 to 'tonumber' (string expected, got nil)\n";
+pub const Labels = struct {
     parse: L,
     argv: L,
     show: L,
@@ -24,24 +24,24 @@ const Labels = struct {
     failed: L,
     write: L,
     reason: L,
-    fn init(a: *A) !Labels {
+    pub fn init(a: *A) !Labels {
         var l: Labels = undefined;
         inline for (@typeInfo(Labels).@"struct".field_names) |n| @field(l, n) = try a.label();
         return l;
     }
 };
-fn literal(p: *const bc.Proto, k: u32) []const u8 {
+pub fn literal(p: *const bc.Proto, k: u32) []const u8 {
     return String.fromHeader(p.constants[k].asHeap()).bytes();
 }
-fn span(a: *A, label: L, n: usize) !void {
+pub fn span(a: *A, label: L, n: usize) !void {
     try rt.address(a, .rsi, label);
     try a.movRegImm32(.rdx, @intCast(n));
 }
-fn argument(a: *A, label: L, n: usize) !void {
+pub fn argument(a: *A, label: L, n: usize) !void {
     try rt.address(a, .rdi, label);
     try a.movRegImm32(.rsi, @intCast(n));
 }
-fn argv(a: *A, l: Labels) !void {
+pub fn argv(a: *A, l: Labels) !void {
     const loop = try a.label();
     const end = try a.label();
     const absent = try a.label();
@@ -65,7 +65,7 @@ fn argv(a: *A, l: Labels) !void {
     try a.xorRegReg(.rax, .rax);
     try a.ret();
 }
-fn diagnostic(a: *A, l: Labels, print: rt.Labels, path: []const u8) !void {
+pub fn diagnostic(a: *A, l: Labels, print: rt.Labels, path: []const u8) !void {
     // rcx=line. Render the line with the admitted unsigned converter into
     // the drained buffer; the path itself is shared across all call sites.
     a.bind(l.failed);
@@ -86,7 +86,7 @@ fn diagnostic(a: *A, l: Labels, print: rt.Labels, path: []const u8) !void {
     try a.jmp(print.exit);
     try stderr(a, l.write);
 }
-fn stderr(a: *A, write: L) !void {
+pub fn stderr(a: *A, write: L) !void {
     const done = try a.label();
     a.bind(write);
     try a.movRegImm32(.rax, 1);
@@ -102,7 +102,7 @@ fn stderr(a: *A, write: L) !void {
     a.bind(done);
     try a.ret();
 }
-fn show(a: *A, l: Labels, print: rt.Labels, plain: bool) !void {
+pub fn show(a: *A, l: Labels, print: rt.Labels, plain: bool) !void {
     a.bind(l.show);
     try a.cmpRegImm32(.rdx, 1);
     try a.jcc(.e, print.integer);
