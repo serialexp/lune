@@ -1,0 +1,305 @@
+a7b29f605e1c7947e0f48f66248f8f96976e7b59a497c679c36883b7080aba01
+entry.c
+#include "dense.h"
+
+typedef uint64_t u64;
+typedef int64_t i64;
+typedef u64 v4 __attribute__((vector_size(32)));
+typedef u64 v4u __attribute__((vector_size(32), aligned(8), may_alias));
+typedef union { u64 u; double d; } Bits;
+
+/* W[P][r] = sum of C(P,k) for k < r; r is capped at 5 */
+static const uint8_t W[5][6] = {
+    {0, 1, 1, 1, 1, 1},
+    {0, 1, 2, 2, 2, 2},
+    {0, 1, 3, 4, 4, 4},
+    {0, 1, 4, 7, 8, 8},
+    {0, 1, 5, 11, 15, 16}
+};
+/* prefix sums of W[P][1..m], m < 4 */
+static const uint8_t SW[5][4] = {
+    {0, 1, 2, 3}, {0, 1, 3, 5}, {0, 1, 4, 8}, {0, 1, 5, 12}, {0, 1, 6, 17}
+};
+/* prefix sums of the head's difference from the interior line, m capped at 3 */
+static const uint8_t EH[5][4] = {
+    {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 2, 2, 2}, {0, 10, 12, 12}, {0, 35, 47, 49}
+};
+/* negated intercept of the interior line */
+static const uint8_t NB[5] = {0, 2, 8, 25, 70};
+
+static inline double as_double(u64 u) { Bits b; b.u = u; return b.d; }
+static inline u64 as_bits(double d) { Bits b; b.d = d; return b.u; }
+static inline u64 quot(u64 a, u64 b) { return b == 1 ? a : a / b; }
+
+static inline u64 wsum(u64 p, u64 m)
+{
+    return m < 4 ? (u64)SW[p][m] : (m << p) - ((p << p) >> 1);
+}
+
+static inline int admit(double x, double lim, int asc)
+{
+    return asc ? x <= lim : x >= lim;
+}
+
+/* Write v, v+a, v+2a, ... to exactly p[0..len). */
+static void ramp(u64 *p, u64 len, u64 v, u64 a)
+{
+    if (len < 4) {
+        if (len > 0) p[0] = v;
+        if (len > 1) p[1] = v + a;
+        if (len > 2) p[2] = v + 2 * a;
+        return;
+    }
+    v4 x = {v, v + a, v + 2 * a, v + 3 * a};
+    if (len >= 32) {
+        u64 k = ((32 - ((uintptr_t)p & 31)) & 31) >> 3;
+        *(v4u *)p = x;
+        p += k;
+        len -= k;
+        x = x + k * a;
+    }
+    if (len >= 16) {
+        const u64 s = 16 * a;
+        const v4 vs = {s, s, s, s};
+        v4 x1 = x + 4 * a, x2 = x + 8 * a, x3 = x + 12 * a;
+        do {
+            *(v4u *)p = x;
+            *(v4u *)(p + 4) = x1;
+            *(v4u *)(p + 8) = x2;
+            *(v4u *)(p + 12) = x3;
+            x += vs; x1 += vs; x2 += vs; x3 += vs;
+            p += 16;
+            len -= 16;
+        } while (len >= 16);
+    }
+    while (len >= 4) {
+        *(v4u *)p = x;
+        x = x + 4 * a;
+        p += 4;
+        len -= 4;
+    }
+    if (len) { /* overlap backwards, still inside this span */
+        x = x - (4 - len) * a;
+        *(v4u *)(p - (4 - len)) = x;
+    }
+}
+
+static void integer_loop(u64 n, i64 first, const Value *limit, i64 step,
+                         u64 *count, u64 *neg)
+{
+    const int asc = step > 0;
+    i64 lim;
+    u64 diff, st, c, m;
+
+    *count = 0;
+    *neg = 0;
+    if (n == 0) return;
+    if (limit->kind == 0) {
+        lim = (i64)limit->bits;
+    } else {
+        const double d = as_double(limit->bits);
+        if (d != d) return;
+        if (d >= 0x1p63) {
+            if (!asc) return;
+            lim = INT64_MAX;
+        } else if (d < -0x1p63) {
+            if (asc) return;
+            lim = INT64_MIN;
+        } else {
+            lim = (i64)d;
+            if (asc) {
+                if ((double)lim > d) lim--;   /* floor */
+            } else {
+                if ((double)lim < d) lim++;   /* ceiling */
+            }
+        }
+    }
+    if (asc) {
+        if (first > lim) return;
+        diff = (u64)lim - (u64)first;
+        st = (u64)step;
+    } else {
+        if (first < lim) return;
+        diff = (u64)first - (u64)lim;
+        st = 0 - (u64)step;
+    }
+    c = quot(diff, st);
+    c = (c < n - 1 ? c : n - 1) + 1;
+    if (asc) {
+        m = 0;
+        if (first < 0) {
+            m = quot(~(u64)first, st) + 1;
+            if (m > c) m = c;
+        }
+    } else if (first < 0) {
+        m = c;
+    } else {
+        const u64 t = quot((u64)first, st) + 1;
+        m = t < c ? c - t : 0;
+    }
+    *count = c;
+    *neg = m;
+}
+
+/* Greatest double <= v (down), or least double >= v (!down). */
+static double directed(i64 v, int down)
+{
+    const double d = (double)v;
+    if (down) {
+        if (d == 0x1p63 || (i64)d > v)
+            return as_double(d > 0 ? as_bits(d) - 1 : as_bits(d) + 1);
+    } else {
+        if (d != 0x1p63 && (i64)d < v)
+            return as_double(d > 0 ? as_bits(d) + 1 : as_bits(d) - 1);
+    }
+    return d;
+}
+
+static void float_loop(u64 n, double x, const Value *limit, double step,
+                       u64 *count, u64 *neg)
+{
+    const u64 M = (UINT64_C(1) << 52) - 1;
+    const int asc = step > 0;
+    double lim = limit->kind == 0 ? directed((i64)limit->bits, asc)
+                                  : as_double(limit->bits);
+    u64 c = 0, m = 0;
+    u64 older = 0, old = ~UINT64_C(0);  /* cannot form a false triple */
+
+    if (lim == 0) lim = 0.0;            /* canonical zero for bit distance */
+    while (c != n && admit(x, lim, asc)) {
+        u64 b = as_bits(x);
+        if ((((b ^ old) | (b ^ older)) >> 52) == 0) {
+            /* Three values in one sign/binade: the increment is now fixed. */
+            const u64 delta = b - old;
+            const u64 f = b & M;
+            const u64 cap = n - c - 1;
+            u64 mag, j;
+            if (delta == 0) {           /* fixed point, including infinity */
+                if (x < 0) m += n - c;
+                c = n;
+                break;
+            }
+            if ((delta >> 63) == 0) {
+                mag = delta;
+                j = f < M ? (M - 1 - f) / mag : 0;
+            } else {
+                mag = 0 - delta;
+                j = f > 0 ? (f - 1) / mag : 0;
+            }
+            if (j > cap) j = cap;
+            if (j) {
+                const u64 yb = b + j * delta;
+                const double y = as_double(yb);
+                if (!admit(y, lim, asc)) {
+                    const u64 lb = as_bits(lim);
+                    const u64 dist = lb > b ? lb - b : b - lb;
+                    j = dist / mag + 1;
+                    c += j;
+                    if (x < 0) m += j;
+                    break;
+                }
+                c += j;
+                if (x < 0) m += j;
+                old = b;
+                b = yb;
+                x = y;
+            }
+        }
+        c++;
+        m += x < 0;
+        older = old;
+        old = b;
+        x += step;
+    }
+    *count = c;
+    *neg = m;
+}
+
+static inline void fail(Result *out, u64 status)
+{
+    out->status = status;
+    out->count = 0;
+    out->fp = 0;
+    out->sum = 0;
+    out->present = 0;
+    out->value = 0;
+}
+
+void dense(const Input *in, Result *out, uint64_t *cells)
+{
+    const u64 n = in->n;
+    if (n > UINT64_MAX / 16) { fail(out, 5); return; }
+    if (n > 65536) { fail(out, 6); return; }
+    if (in->first.kind > 1) { fail(out, 1); return; }
+    if (in->limit.kind > 1) { fail(out, 2); return; }
+    if (in->step.kind > 1) { fail(out, 3); return; }
+    if (in->step.kind == 0 ? in->step.bits == 0
+                           : (in->step.bits << 1) == 0) {
+        fail(out, 4);
+        return;
+    }
+
+    const u64 p = in->passes;
+    const i64 probe = in->probe;
+    const u64 fp = in->first.kind | in->step.kind;
+    u64 count, neg;
+    int asc;
+
+    if (fp == 0) {
+        const i64 step = (i64)in->step.bits;
+        asc = step > 0;
+        integer_loop(n, (i64)in->first.bits, &in->limit, step, &count, &neg);
+    } else {
+        const double first = in->first.kind ? as_double(in->first.bits)
+                                            : (double)(i64)in->first.bits;
+        const double step = in->step.kind ? as_double(in->step.bits)
+                                          : (double)(i64)in->step.bits;
+        asc = step > 0;
+        float_loop(n, first, &in->limit, step, &count, &neg);
+    }
+
+    u64 sum = 0, present = 0, value = 0;
+    if (count) {
+        const u64 a = UINT64_C(3) << p;
+        const u64 b = 0 - (u64)NB[p];
+        const u64 full = b + (fp << p);
+        const u64 seven = UINT64_C(7) << p;
+        const u64 tr = asc ? neg : count - neg;  /* last cell of sign run 1 */
+        const u64 c1 = full + (asc ? seven : 0);
+        const u64 c2 = full + (asc ? 0 : seven);
+
+        ramp(cells, tr, a + c1, a);
+        ramp(cells + tr, count - tr, a * (tr + 1) + c2, a);
+
+        /* Repair the first p cells, then the first p after a sign change. */
+        for (unsigned part = 0; part < 2; part++) {
+            const u64 base = part ? tr : 0;
+            if (part && (tr == 0 || tr == count)) break;
+            for (u64 r = 1; r <= p && base + r <= count; r++) {
+                const u64 j = base + r;
+                const u64 wj = W[p][j < 5 ? j : 5];
+                const u64 q = j > tr ? j - tr : 0;
+                const u64 wq = W[p][q < 5 ? q : 5];
+                const u64 e = j <= 3 ? (u64)EH[p][j] - EH[p][j - 1] : 0;
+                const u64 s = asc ? wj - wq : wq;
+                cells[j - 1] = a * j + b + e + fp * wj + 7 * s;
+            }
+        }
+
+        const u64 wc = wsum(p, count);
+        const u64 sg = asc ? wc - wsum(p, count - neg) : wsum(p, neg);
+        sum = a * (count * (count + 1) / 2) + b * count
+            + EH[p][count < 3 ? count : 3] + fp * wc + 7 * sg;
+
+        if (probe >= 1 && (u64)probe <= count) {
+            present = 1;
+            value = cells[probe - 1];
+        }
+    }
+    out->status = 0;
+    out->count = count;
+    out->fp = fp;
+    out->sum = sum;
+    out->present = present;
+    out->value = value;
+}

@@ -2,6 +2,14 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Blind Antigravity isolation (2026-12-28)
+
+Before future cohorts, mask global user instructions, memories and checkout
+with `bwrap` as in the Codex profile and test with a harmless canary. The
+`dense-loop-v1` agy revision reflected global rules and an unprovided name;
+strict tool denial alone did not isolate it. Keep that frozen profile and
+quarantined attempt unchanged. See `aot/trials/records/dense-loop-v1/revision.md`.
+
 ## Native operation trial queue (2026-12-28, Rule Z-0)
 
 First version means **not trialed**, even if parity gates passed or local
