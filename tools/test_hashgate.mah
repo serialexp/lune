@@ -4,7 +4,7 @@ local _src = (arg and arg[0]) or ""
 local _dir = _src:match("^(.*)[/\\][^/\\]+$")
 if _dir then
     local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
-    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
 end
 
 local args = require("tools.lib.args")
@@ -449,6 +449,33 @@ T.test(
                 "--generate",
             })
             T.eq(bad_flag.ok, false, "--flag with --generate must fail")
+        end)
+        fs.remove_tree(tmp)
+        if not ok then
+            error(err, 0)
+        end
+    end
+)
+
+T.test(
+    "tool loads only its own checkout tools/lib when run from a directory with a different tools/lib/args.mah",
+    function()
+        local tmp = fs.mkdtemp("mahina-pkgpath-test-")
+        local ok, err = pcall(function()
+            local fake_lib = fs.join(tmp, "tools", "lib")
+            fs.mkdir_p(fake_lib)
+            fs.write_text(
+                fs.join(fake_lib, "args.mah"),
+                'error("loaded poisoned tools/lib/args.mah from cwd!")\n'
+            )
+            local mahina = os.getenv("MAHINA") or fs.join(ROOT, "zig-out", "bin", "mahina")
+            local tool = fs.join(ROOT, "tools", "hashgate.mah")
+            local res = pool.run_one({ mahina, tool, "--help", cwd = tmp })
+            T.eq(res.code, 0, "expected --help exit 0, stderr: " .. bytes.decode_lossy(res.stderr))
+            T.ok(
+                bytes.decode_lossy(res.stdout):find("tools/hashgate.mah", 1, true) ~= nil,
+                "expected usage output from real args.mah"
+            )
         end)
         fs.remove_tree(tmp)
         if not ok then
