@@ -10,6 +10,31 @@ For AOT experiments, load the `aot-native-trial` skill
 
 ## Rules
 
+### Rule Z-0: Anything performance-sensitive goes through trials. No shortcuts.
+
+Bart, 2026-12-28, verbatim:
+
+> Claude. I have been very, fucking, goddamn, specific about this. Anything performance sensitive goes through trials. NO GODDAMN SHORTCUTS! I do not understand how to make you understand this any better than 28 fucking rules that tell you how to behave that you still seem to ignore more often than not.
+
+What that means here:
+
+- **No trial, no landing.** Code the AOT compiler emits, and anything else
+  performance-sensitive in it, goes through the complete `aot-native-trial`
+  process, every gate in order, **before** it is written into the compiler or
+  called supported. A correct first version that passes parity is not done.
+- **No agent grants an exception**, a steering session included. "It's
+  trivial", "the best code is well known", "features first, trials later" and
+  "it's only a bug fix" are the shortcuts this rule forbids. All of them were
+  used on 2026-12-28.
+- **Never order or accept work that skips it.** Whoever hands out the work
+  checks for the trial record before accepting the result.
+- **Don't ask Bart whether to run a trial.** It is already answered: yes, for
+  every gap, provider rounds included, within the skill's request limits.
+- **Trials score whole programs too**: memory, binary size, system calls and
+  cold caches, next to warm speed. A warm loop alone chose 63 KB of lookup
+  tables for printing an integer.
+- **Say plainly what has not been through a trial** whenever reporting it.
+
 ### Rule #1: Zig for performance-sensitive work, Mahina for scripts. No new Python.
 
 **Write performance-sensitive code in Zig from the start, including prototypes
