@@ -1111,6 +1111,17 @@ test "[REQ-35.2] [REQ-35.3] session: top-level locals persist from line to line,
     try testing.expectEqualStrings("", r.err.written());
 }
 
+test "generic for captures: REPL closures retain each loop cell across lines" {
+    const r = try Rig.init(testing.allocator);
+    defer r.deinit(testing.allocator);
+    _ = try r.feed("local saved = {}");
+    _ = try r.feed("for k,v in pairs({10,20}) do saved[k] = function() return k,v end end");
+    _ = try r.feed("saved[1]()");
+    _ = try r.feed("saved[2]()");
+    try testing.expectEqualStrings("1\t10\n2\t20\n", r.out.written());
+    try testing.expectEqualStrings("", r.err.written());
+}
+
 test "[REQ-36.1] session: locals of blocks and loops do not persist, and a recursive local function works" {
     const r = try Rig.init(testing.allocator);
     defer r.deinit(testing.allocator);
