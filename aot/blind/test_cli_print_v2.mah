@@ -1,0 +1,63 @@
+-- Offline only. The C fixture is an import/link probe, never a scored entrant.
+local F = require("aot.blind.files")
+local sandbox = require("aot.blind.sandbox")
+local registry = require("aot.blind.workloads")
+local v1, v2 = registry.get("cli-print-v1"), registry.get("cli-print-v2")
+assert(v2.local_only and v2.mask_agy and v2.dense_routes and v2.rejection_feedback)
+assert(v2.freestanding_flags and not v1.freestanding_flags)
+assert(v2.judge == v1.judge and v2.object == v1.object and #v2.modes == 73)
+assert(F.packet(v2)["print.h"] == F.packet(v1)["print.h"])
+assert(v2.reference == v1.packet .. "/reference/entry.S")
+local ok, why = pcall(
+    require("aot.blind.invitations").invite,
+    v2,
+    "agy",
+    "/not-accessible",
+    1,
+    function()
+        error("unexpected provider launch")
+    end
+)
+assert(not ok and tostring(why):find("local controls only", 1, true))
+local dir = F.cmd({ "mktemp", "-d", ".zig-cache/cli-freestanding.XXXXXXXX" })
+local file = dir .. "/entry.c"
+F.write(file, [[
+#include "print.h"
+void cli_start(void) { __builtin_trap(); }
+int run_print(const Event *events, uint64_t count, uint64_t line, Sink sink) {
+    unsigned char b[4096];
+    uint64_t n = count & 4095;
+    for (uint64_t i = 0; i < n; ++i) b[i] = 0;
+    if (sink(1, b, n) < 0) return 2;
+    const unsigned char *restrict src = events->data;
+    for (uint64_t i = 0; i < n; ++i) b[i] = src[i];
+    __builtin_memcpy(b + 4080, src, 16);
+    return sink(1, b, sizeof b) < 0 ? 2 : 0;
+}
+]])
+
+local function probe(_, meta, link)
+    local flags = table.concat(meta.flags, " ")
+    assert(
+        flags
+            == "-O3 -std=gnu17 -march=x86-64-v3 -fno-lto -falign-functions=64 -fno-stack-protector -fno-tree-loop-distribute-patterns"
+    )
+    assert(F.packet(v2)["TASK.md"]:find("GCC 13.3.0 " .. flags, 1, true))
+    for _, symbol in ipairs({ "__stack_chk_fail", "memset", "memcpy" }) do
+        assert(not meta.disassembly:find(symbol, 1, true))
+    end
+    F.publish(dir .. "/events.S", ".section .rodata\n.globl program\nprogram: .quad 0,0\n")
+    link(dir .. "/native", dir .. "/events.S")
+end
+
+-- inspect_object rejects any undefined symbol except program before probe runs.
+sandbox.compiled(v2, file, probe)
+-- The opt-in must not leak into a subsequent historical compile in this VM.
+sandbox.compiled(v1, v2.reference, function(_, meta)
+    assert(#meta.flags == 5 and meta.flags[5] == "-falign-functions=64")
+end)
+for _, name in ipairs({ "entry.c", "events.S", "native" }) do
+    assert(os.remove(dir .. "/" .. name))
+end
+assert(os.remove(dir))
+print("cli-print-v2: local-only, no libc imports, no-CRT link and historical flags checked")

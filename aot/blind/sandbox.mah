@@ -381,8 +381,13 @@ function M.compiled(spec, source, callback)
 
         local version = sandbox({ gcc, "-dumpfullversion" }, {}, true):match("^%s*(%S+)%s*$")
         assert(version == "13.3.0", "wrong trial toolchain")
+        local gccFlags = { table.unpack(flags) }
+        if spec.freestanding_flags then
+            assert(not spec.zig)
+            append(gccFlags, { "-fno-stack-protector", "-fno-tree-loop-distribute-patterns" })
+        end
         local compile = { gcc }
-        append(compile, flags)
+        append(compile, gccFlags)
         append(compile, { "-c", "/" .. name, "-o", "/product" })
         if spec.zig then
             compileZig(src, obj, spec.pic)
@@ -391,7 +396,7 @@ function M.compiled(spec, source, callback)
         end
         local disassembly, sections = inspect_object(obj, spec.exports, spec.imports)
 
-        if spec.id == "cli-print-v1" then
+        if spec.id == "cli-print-v1" or spec.id == "cli-print-v2" then
             local code, data = 0, 0
             for size, attr in sections:gmatch(
                 "%s%x+%s+%x+%s+(%x+)%s+%x+%s+([A-Z]+)%s+%d+%s+%d+%s+%d+%s*\n"
@@ -409,7 +414,7 @@ function M.compiled(spec, source, callback)
             assert(code > 0 and code <= 8192 and data <= 12288, "object budget")
         end
         local link = { gcc }
-        append(link, flags)
+        append(link, gccFlags)
         append(link, { "-static", "-Wl,-z,noexecstack" })
         local files = { ["entry.o"] = obj }
         if judge_object then
@@ -431,9 +436,9 @@ function M.compiled(spec, source, callback)
                 append(recorded_flags, { "-fPIC" })
             end
         end
-        append(recorded_flags, flags)
+        append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
-            if spec.id == "cli-print-v1" then
+            if spec.id == "cli-print-v1" or spec.id == "cli-print-v2" then
                 assert(descriptor)
                 sandbox(
                     {

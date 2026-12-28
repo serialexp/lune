@@ -411,6 +411,30 @@ specs["sieve-v2"] = {
     archive = "sieve-v2-trial-runs",
     coverage = sieve.coverage,
 }
+-- Same experiment and native ABI; the only scoring change is the GCC profile.
+local printV1 = specs["cli-print-v1"]
+specs["cli-print-v2"] = {
+    packet = root .. "cli-print-v2",
+    header = printV1.header,
+    local_only = true,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    hashes = {
+        ["TASK.md"] = "fb6af7ef18215afcdf3f314322311ea0786f72fa6bc8c0a0590f6cad6969d7b7",
+        ["print.h"] = printV1.hashes["print.h"],
+    },
+    reference = printV1.packet .. "/reference/entry.S",
+    judge = printV1.judge,
+    object = printV1.object,
+    exports = printV1.exports,
+    imports = printV1.imports,
+    sizes = printV1.sizes,
+    unit = printV1.unit,
+    archive = "cli-print-v2-trial-runs",
+    coverage = printV1.coverage,
+}
 local M = {}
 
 function M.get(id)
