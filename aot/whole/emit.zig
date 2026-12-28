@@ -139,7 +139,7 @@ const Code = struct {
                 try a.jcc(.ne, number);
                 try a.movRegMem(.rdx, .rdi, 0);
                 try a.movRegReg(.rsi, .rdi);
-                try a.addRegImm32(.rsi, 16);
+                try a.addRegImm32(.rsi, 24);
                 try self.write();
                 try a.jmp(done);
                 a.bind(number);
@@ -234,12 +234,15 @@ const Code = struct {
     pub fn intern(self: *Code, bytes: []const u8) !Label {
         const entry = try self.interned.getOrPut(self.arena, bytes);
         if (!entry.found_existing) {
-            const data = try self.arena.alloc(u8, 16 + bytes.len);
+            const data = try self.arena.alloc(u8, 24 + bytes.len);
             const len: u64 = bytes.len;
             const hash = @import("../../src/string.zig").denseHash(bytes);
             @memcpy(data[0..8], std.mem.asBytes(&len));
             @memcpy(data[8..16], std.mem.asBytes(&hash));
-            @memcpy(data[16..], bytes);
+            var points: u64 = 0;
+            for (bytes) |b| points += @intFromBool((b & 0xc0) != 0x80);
+            @memcpy(data[16..24], std.mem.asBytes(&points));
+            @memcpy(data[24..], bytes);
             entry.value_ptr.* = try self.a.label();
             try self.pool.append(self.a.gpa, .{ .label = entry.value_ptr.*, .bytes = data });
         }
@@ -356,6 +359,22 @@ const Code = struct {
             .text => |t| try self.literal(t),
             .argument => |i| try self.argument(i, null),
             .print => |p| try self.print(p.src, p.kind),
+            .check_table => |n| {
+                const pass = try a.label();
+                try a.movRegMem(.rax, .rbp, V.offset(n.src) + 8);
+                try a.cmpRegImm32(.rax, @import("heap.zig").tag);
+                try a.jcc(.e, pass);
+                if (n.read) {
+                    try a.cmpRegImm32(.rax, 5);
+                    try a.jcc(.e, pass);
+                }
+                inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" }, .{ 5, "string" } }) |kind| {
+                    try a.cmpRegImm32(.rax, kind[0]);
+                    try a.jcc(.e, try self.fault("attempt to index a {s} value{s} at {s}:{d}", .{ kind[1], n.info, self.path, self.line }));
+                }
+                try a.jmp(try self.fault("attempt to index a number value{s} at {s}:{d}", .{ n.info, self.path, self.line }));
+                a.bind(pass);
+            },
             .check_number => |n| {
                 const nil = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with nil") else "nil with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a nil value at {s}:{d}", .{ self.path, self.line });
                 const boolean = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with boolean") else "boolean with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a boolean value at {s}:{d}", .{ self.path, self.line });
@@ -366,6 +385,11 @@ const Code = struct {
                 try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, 5);
                 const string = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with string") else "string with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a string value at {s}:{d}", .{ self.path, self.line });
                 try a.jcc(.e, string);
+                if (self.graph.general) {
+                    try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, @import("heap.zig").tag);
+                    const table = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with table") else "table with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a table value at {s}:{d}", .{ self.path, self.line });
+                    try a.jcc(.e, table);
+                }
             },
             .logical_not => |n| {
                 try v.truth(n.src, false);
@@ -612,6 +636,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     try a.subRegImm32(.rsp, size + 320 + heap_space);
     var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical, .xmm = homes.xmm }, .fp = homes.live[0..homes.count], .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
+    if (g.general and heap_space == 0) return error.UnsupportedOperation;
     if (g.general) c.tables = try @import("tables.zig").Code.init(&a);
     if (heap_space != 0) c.heap = try Heap.init(&a, g, -size - heap_space);
     for (c.labels) |*l| l.* = try a.label();
@@ -628,12 +653,12 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         };
         try c.effects(ops);
         if (newline) try c.stream.newline(&a);
-        if (g.options.enabled(.fill)) {
+        if (!g.general and g.options.enabled(.fill)) {
             const before = a.code.items.len;
             try @import("fill.zig").emit(g, c.v, i, c.labels);
             if (a.code.items.len != before) g.options.note(.fill);
         }
-        if (g.options.enabled(.reduce)) {
+        if (!g.general and g.options.enabled(.reduce)) {
             const before = a.code.items.len;
             try @import("reduce.zig").emit(g, c.v, i, c.labels);
             if (a.code.items.len != before) g.options.note(.reduce);

@@ -59,7 +59,7 @@ const Return = struct {
         if (n > r.slots.len or (r.count != null and r.count.? != n)) return error.UnsupportedResultCount;
         for (r.slots[0..n], 0..) |*slot, i| {
             const t = if (i < values.len) values[i] else Type{ .kind = .nil };
-            slot.* = if (r.count == null) t else slot.join(t);
+            slot.* = if (r.count == null) t else slot.join(t, g);
             if (slot.kind == .unknown) return unsupported;
             const k: Id = @intCast(i);
             try g.add(.{ .copy = .{ .dst = r.dst + k, .src = if (i < values.len) reg(first + k) else .nil, .kind = t.kind } });
@@ -78,11 +78,27 @@ pub const Builder = struct {
     cells: usize = 0,
     fields: std.ArrayList(ir.Graph.Field) = .empty,
     shapes: std.AutoHashMapUnmanaged(Id, std.StringHashMapUnmanaged(Id)) = .empty,
-    fn slot(t: Type) !void {
+    fn slot(self: *Builder, t: Type) !void {
         switch (t.kind) {
             .nil, .int, .float, .boolean, .numeric, .optional, .mixed, .string => {},
+            .table => self.graph.general = true,
             else => return unsupported,
         }
+    }
+    fn container(self: *Builder, t: Type, id: Id, source: ?u16, read: bool) !Id {
+        if (t.kind == .table) {
+            if (t.info == 0xffffffff) self.graph.general = true;
+            return t.info;
+        }
+        if (t.kind != .mixed and t.kind != .numeric and t.kind != .nil) return unsupported;
+        const g = &self.graph;
+        g.general = true;
+        var info: []const u8 = "";
+        if (source) |r| if (@import("../../src/bc_names.zig").originOf(self.at.proto, @intCast(self.at.pc), r)) |o| {
+            info = try std.fmt.allocPrint(g.arena, " ({s} '{s}')", .{ @tagName(o.kind), o.name });
+        };
+        try g.add(.{ .check_table = .{ .src = id, .info = info, .read = read } });
+        return 0xffffffff;
     }
     fn field(self: *Builder, owner: Id, name: []const u8) !Id {
         const g = &self.graph;
@@ -90,10 +106,10 @@ pub const Builder = struct {
         if (!shape.found_existing) shape.value_ptr.* = .empty;
         const entry = try shape.value_ptr.getOrPut(g.arena, name);
         if (!entry.found_existing) {
-            const arr = &g.ops.items[g.blocks.items[owner].first].array;
+            const arr = if (owner == 0xffffffff) null else &g.ops.items[g.blocks.items[owner].first].array;
             entry.value_ptr.* = @intCast(self.fields.items.len);
-            try self.fields.append(g.arena, .{ .owner = owner, .name = name, .slot = arr.fields });
-            arr.fields += 1;
+            try self.fields.append(g.arena, .{ .owner = owner, .name = name, .slot = if (arr) |v| v.fields else 0 });
+            if (arr) |v| v.fields += 1;
         }
         return entry.value_ptr.*;
     }
@@ -176,17 +192,47 @@ pub const Builder = struct {
         @memcpy(regs[0..args.len], args);
         const incoming = try g.arena.alloc(?[]Type, p.code.len);
         @memset(incoming, null);
+        // The linear decoder has not seen an incoming backedge at its
+        // header. A table reassigned in the loop cannot keep its entry
+        // layout, even when every individual constructor has fixed fields.
+        const liveness = @import("../../src/bc_liveness.zig");
+        const back = try g.arena.alloc(usize, p.code.len);
+        @memset(back, 0);
+        for (p.code, 0..) |op, pc| {
+            for (liveness.successors(op, @intCast(pc), p.code.len)) |succ| {
+                if (succ) |to| if (to <= pc) {
+                    back[to] = @max(back[to], pc + 1);
+                };
+            }
+        }
         var live = true;
         var skip_until: usize = 0;
         var top: ?usize = null;
         for (p.code, 0..) |ins, pc| {
             if (incoming[pc]) |row| {
                 if (live) {
-                    for (regs, row) |*t, v| t.* = t.join(v);
+                    for (regs, row) |*t, v| t.* = t.join(v, g);
                 } else @memcpy(regs, row);
                 live = true;
             }
             if (!live) continue;
+            if (back[pc] != 0) {
+                self.cells += p.num_registers;
+                if (self.cells > 1_000_000) return error.ProofBudget;
+                for (regs[0..p.num_registers], 0..) |*t, i| {
+                    if (t.kind != .table and t.kind != .string and t.kind != .nil) continue;
+                    if (p.reg_live.available() and !p.reg_live.liveIn(@intCast(pc), @intCast(i))) continue;
+                    for (p.code[pc..back[pc]], pc..) |op, pos| {
+                        self.cells += 1;
+                        if (self.cells > 1_000_000) return error.ProofBudget;
+                        if (liveness.mayWrite(op, @intCast(pos), p.code.len, @intCast(i))) {
+                            if (t.kind == .table) g.general = true;
+                            t.* = .{ .kind = .mixed };
+                            break;
+                        }
+                    }
+                }
+            }
             self.at.* = .{ .proto = p, .pc = pc };
             const id = start + @as(Id, @intCast(pc));
             const next = id + 1;
@@ -331,8 +377,8 @@ pub const Builder = struct {
                 .set_global, .def_global => try self.globals.write(g, try text(p.constants[b]), dst, regs[a], ins.op == .def_global, depth == 0 and id >= skip_until, self.strings.items),
                 .get_field => {
                     const key = try text(p.constants[c]);
-                    if (regs[b].kind == .table) {
-                        const owner = regs[b].info;
+                    if (regs[b].kind != .builtin) {
+                        const owner = try self.container(regs[b], base + b, b, true);
                         const field_id = try self.field(owner, key);
                         try g.add(.{ .get_field = .{ .dst = dst, .table = base + b, .owner = owner, .field = field_id } });
                         regs[a] = .{ .kind = .mixed };
@@ -344,11 +390,31 @@ pub const Builder = struct {
                         if (key < 1 or key > 65535) return unsupported;
                         regs[a] = .{ .kind = .argument, .info = @intCast(key) };
                     } else {
-                        if (regs[b].kind != .table) return unsupported;
-                        try slot(regs[c]);
+                        const owner = try self.container(regs[b], base + b, b, true);
+                        try self.slot(regs[c]);
                         if (!regs[c].numeric() and regs[c].kind != .nil) g.general = true;
-                        try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c), .owner = regs[b].info, .integer_key = regs[c].kind == .int } });
+                        try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c), .owner = owner, .integer_key = regs[c].kind == .int } });
                         regs[a] = .{ .kind = if (g.general) .mixed else .numeric };
+                    }
+                },
+                .get_index2, .set_index2 => {
+                    const store = ins.op == .set_index2;
+                    const tab = if (store) a else b;
+                    const key = if (store) b else c;
+                    const extra: u16 = @intCast(ins.aux);
+                    const owner = try self.container(regs[tab], base + tab, tab, true);
+                    try self.slot(regs[key]);
+                    try self.slot(regs[extra]);
+                    g.general = true;
+                    const tmp = try g.regs(1);
+                    try g.add(.{ .load = .{ .table = base + tab, .index = reg(base + key), .dst = tmp, .owner = owner, .integer_key = regs[key].kind == .int } });
+                    _ = try self.container(.{ .kind = .mixed }, tmp, null, !store);
+                    if (store) {
+                        try self.slot(regs[c]);
+                        try g.add(.{ .store = .{ .table = tmp, .index = reg(base + c), .value = reg(base + extra), .owner = 0xffffffff, .integer_key = regs[c].kind == .int } });
+                    } else {
+                        try g.add(.{ .load = .{ .table = tmp, .index = reg(base + extra), .dst = dst, .owner = 0xffffffff, .integer_key = regs[extra].kind == .int } });
+                        regs[a] = .{ .kind = .mixed };
                     }
                 },
                 .new_table => {
@@ -356,30 +422,30 @@ pub const Builder = struct {
                     try g.add(.{ .array = .{ .dst = dst, .size = 0, .header = try g.regs(2) } });
                 },
                 .set_field => {
-                    if (regs[a].kind != .table) return unsupported;
-                    try slot(regs[c]);
-                    const owner = regs[a].info;
+                    const owner = try self.container(regs[a], dst, a, false);
+                    try self.slot(regs[c]);
                     const field_id = try self.field(owner, try text(p.constants[b]));
                     try g.add(.{ .set_field = .{ .table = dst, .owner = owner, .field = field_id, .src = base + c } });
                 },
                 .set_index => {
-                    if (regs[a].kind != .table) return unsupported;
-                    try slot(regs[b]);
-                    try slot(regs[c]);
+                    const owner = try self.container(regs[a], dst, a, false);
+                    try self.slot(regs[b]);
+                    try self.slot(regs[c]);
                     if (!regs[b].numeric() or (!regs[c].numeric() and regs[c].kind != .boolean)) g.general = true;
-                    try g.add(.{ .store = .{ .table = dst, .owner = regs[a].info, .key = regs[b].literal, .boolean = regs[c].kind == .boolean, .integer_key = regs[b].kind == .int, .index = reg(base + b), .value = reg(base + c) } });
+                    try g.add(.{ .store = .{ .table = dst, .owner = owner, .key = regs[b].literal, .boolean = regs[c].kind == .boolean, .integer_key = regs[b].kind == .int, .index = reg(base + b), .value = reg(base + c) } });
                 },
                 .set_list => {
                     if (b == bc.all_results or regs[c].kind != .table) return unsupported;
                     for (regs[a..][0..b]) |t| {
-                        try slot(t);
+                        try self.slot(t);
                         if (!t.numeric() and t.kind != .boolean) g.general = true;
                     }
                     for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .owner = regs[c].info, .list = true, .boolean = regs[a + i].kind == .boolean, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
                 },
                 .len => {
-                    if (regs[b].kind != .table) return unsupported;
-                    try g.add(.{ .len = .{ .dst = dst, .table = base + b, .owner = regs[b].info } });
+                    if (regs[b].kind != .table and regs[b].kind != .mixed and regs[b].kind != .numeric) return unsupported;
+                    if (regs[b].kind != .table or regs[b].info == 0xffffffff) g.general = true;
+                    try g.add(.{ .len = .{ .dst = dst, .table = base + b, .owner = if (regs[b].kind == .table) regs[b].info else 0xffffffff } });
                     regs[a] = .{ .kind = .int };
                 },
                 .jmp => block.term = .{ .jump = target(next, ins.aux) },
@@ -477,7 +543,7 @@ pub const Builder = struct {
                     if (self.cells > 1_000_000) return error.ProofBudget;
                     const row = &incoming[e - start];
                     if (row.*) |old| {
-                        for (old, regs) |*t, v| t.* = t.join(v);
+                        for (old, regs) |*t, v| t.* = t.join(v, g);
                     } else row.* = try g.arena.dupe(Type, regs);
                     if (block.term == .branch and block.term.branch.condition == .truth and regs[a].kind == .optional and block.term.branch.yes == e) {
                         row.*.?[a] = .{ .kind = .numeric };

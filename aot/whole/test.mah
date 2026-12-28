@@ -237,20 +237,36 @@ local s=0 for i=1,n do s=s+(t[i*7] or 0) end print(s,#t)]=], { "7000" })
 for i=1,4096 do seed=(seed*16807)%2147483647 local k=(seed%300)-12
 if seed%4==1 then t[k]=nil else t[k]=seed end
 s=s+#t+(t[(k+7)%300] or 0) end print(s,t.label,#t)]=], { "26" })
+    program("backedge-shapes", [[local t={x=2} for i=1,4 do print(t.x)
+if i==2 then t={} else t={y=3,x=4} end end]], {})
+    program("nested-shapes", [=[local n=tonumber(arg[1]) or 30 local row={} local s=0
+for i=1,n do
+if i==5 then row={count=7,sub={4,9}} end
+if i==9 then row.sub={11} end
+if i==14 then row.count=nil row.tag="東京💡" end
+s=s+(row.count or 0)+(row.sub and #row.sub or 0) end
+print(s,row.count,row.sub[1],#row.tag,row.tag.unknown,row.tag[1])]=], { "43" })
+    program("nested-writes", [=[local t={{3,7},{9}} t[1][2]=8
+local k={} t[k]=t[2] t[k].value=42 print(t[1][2]+0,t[2].value+0,t[k]==t[2],k==t)]=], {})
+    local cycles = [=[local n=tonumber(arg[1]) or 50 t={}
+for i=1,n do local p={x=i} p.self=p t[i]=p end
+local s=0 for i=1,n do s=s+t[i].self.x end print(s,#t)]=]
     local churn = [=[local n=tonumber(arg[1]) or 40
 local t={n,2}
 local s=0
 for i=1,n do local u={i,i+1} s=s+u[1]+u[2] end
 print(s,t[1],t[2])]=]
     program("heap", churn, { "20000" })
-    local stress = root .. "/stress"
-    F.write(stress .. ".lua", churn)
-    invoke({ compiler, "--stress-gc", "--slab-kib=8", stress .. ".lua" })
-    assert(invoke({ stress, "2000" }) == invoke({
-                "./zig-out/bin/mahina",
-                stress .. ".lua",
-                "2000",
-            }))
+    for i, source in ipairs({ churn, cycles }) do
+        local stress = root .. "/stress" .. i
+        F.write(stress .. ".lua", source)
+        invoke({ compiler, "--stress-gc", "--slab-kib=8", stress .. ".lua" })
+        assert(invoke({ stress, "2000" }) == invoke({
+                    "./zig-out/bin/mahina",
+                    stress .. ".lua",
+                    "2000",
+                }))
+    end
     program("array", [[local n=tonumber(arg[1]) or 2 local a={}
 for i=1,n do a[i]=i*2 end
 local function sum(t) local s=0 for j=1,#t do s=s+t[j] end return s end
@@ -347,6 +363,10 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         { [[local x=tonumber(arg[1]) or 1 print(4//x)]], "0" },
         { [[local x=tonumber(arg[1]) or 1 print(~x)]], "2.0" },
         { [[local x=tonumber(arg[1]) or 1 print(5&x)]], "2.75" },
+        { [=[local t={} print(t.missing.v)]=], "" },
+        { [=[local t={} print(t[1][2])]=], "" },
+        { [=[local t={x={}} print(t.x+1)]=], "" },
+        { [=[local t={x=2} print(#t.x)]=], "" },
         { [=[local t={} t[nil]=1]=], "" },
         { [=[local t={} t[0.0/0.0]=1]=], "" },
         { [=[global x=3 global x=4]=], "" },
@@ -381,12 +401,20 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         )
     end
     local file = root .. "/unsupported.mah"
+    for name in pairs(string) do
+        F.write(file, "local t={x='hello'} print(t.x." .. name .. "==nil)")
+        assert(invoke({ compiler, file }, true):find("UnsupportedStringMethod", 1, true), name)
+    end
     for name in pairs(_G) do
         F.write(file, name .. "=nil")
         assert(invoke({ compiler, file }, true):find("UnsupportedBuiltinAssignment", 1, true), name)
     end
     for _, source in ipairs({
         "print('before')\nlocal t = {}; print(t)",
+        "local t=nil if tonumber(arg[1]) then t={} end print(t)",
+        "local t={x={}} print(t.x)",
+        "local t={} t[1]=t print(t[1])",
+        "local t={x='hello'} print(t.x.len)",
         "while true do end",
         "local x=tonumber(arg[1]) or 2 print(x^x)",
         "local x=tonumber(arg[1]) or 2 print(x^17)",

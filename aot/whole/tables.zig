@@ -57,14 +57,34 @@ pub const Code = struct {
                 try storage.initialize(a);
             },
             .len => |l| {
-                try v.read(l.table, .rdi);
+                try v.load(.{ .reg = l.table }, .rdi, .r8);
+                const ready = try a.label();
+                const table = try a.label();
+                try a.cmpRegImm32(.r8, heap.tag);
+                try a.jcc(.e, table);
+                inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" } }) |kind| {
+                    try a.cmpRegImm32(.r8, kind[0]);
+                    try a.jcc(.e, try ctx.fault("attempt to get length of a {s} value at {s}:{d}", .{ kind[1], ctx.path, ctx.line }));
+                }
+                try a.cmpRegImm32(.r8, 5);
+                try a.jcc(.ne, try ctx.fault("attempt to get length of a number value at {s}:{d}", .{ ctx.path, ctx.line }));
+                try a.movRegMem(.rax, .rdi, 16);
+                try a.jmp(ready);
+                a.bind(table);
                 try call(a, c.length);
+                a.bind(ready);
                 try v.write(l.dst, .rax);
                 try v.tag(l.dst, 1);
             },
             inline .load, .get_field => |l| {
                 try inputs(ctx, ins);
                 const missing = try a.label();
+                // Strings delegate reads to the string module. Method-valued
+                // lookups are refused by the reference flow analysis.
+                if (l.owner == 0xffffffff) {
+                    try a.cmpQwordMemImm32(.rbp, V.offset(l.table) + 8, 5);
+                    try a.jcc(.e, missing);
+                }
                 const ready = try a.label();
                 try a.cmpRegImm32(.rdx, 0);
                 try a.jcc(.e, missing);

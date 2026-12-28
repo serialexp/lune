@@ -43,6 +43,7 @@ const Stripe = struct {
             .assertion => |id| s.use(id),
             .check_global => |v| s.use(v.id),
             .check_number => |v| s.use(v.src),
+            .check_table => |v| s.use(v.src),
             .print => |v| s.use(v.src),
             .reserve => |v| {
                 s.use(v.table);

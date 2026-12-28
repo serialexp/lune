@@ -13,11 +13,19 @@ pub const Type = struct {
     pub fn numeric(t: Type) bool {
         return t.kind == .int or t.kind == .float or t.kind == .numeric;
     }
-    pub fn join(x: Type, y: Type) Type {
+    fn tagged(t: Type) bool {
+        return switch (t.kind) {
+            .nil, .boolean, .mixed, .int, .float, .numeric, .optional, .string, .table => true,
+            else => false,
+        };
+    }
+    pub fn join(x: Type, y: Type, g: *Graph) Type {
         if (x.kind == y.kind and x.info == y.info) return .{ .kind = x.kind, .info = x.info, .literal = if (x.literal == y.literal) x.literal else null };
+        if (x.kind == .table or y.kind == .table) g.general = true;
+        if (x.kind == .table and y.kind == .table) return .{ .kind = .table, .info = 0xffffffff };
         if (x.numeric() and y.numeric()) return .{ .kind = .numeric };
         if ((x.numeric() or x.kind == .optional or x.kind == .nil) and (y.numeric() or y.kind == .optional or y.kind == .nil)) return .{ .kind = .optional };
-        if ((x.numeric() or x.kind == .optional or x.kind == .nil or x.kind == .boolean or x.kind == .mixed) and (y.numeric() or y.kind == .optional or y.kind == .nil or y.kind == .boolean or y.kind == .mixed)) return .{ .kind = .mixed };
+        if (x.tagged() and y.tagged()) return .{ .kind = .mixed };
         return .{ .kind = .unknown };
     }
 };
@@ -52,6 +60,7 @@ pub const Inst = union(enum) {
     load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool },
     store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false, boolean: bool = false },
     len: struct { dst: Id, table: Id, owner: Id },
+    check_table: struct { src: Id, info: []const u8, read: bool },
     check_number: struct { src: Id, proven: bool = false, comparison: bool = false, right: bool = false },
     logical_not: struct { dst: Id, src: Id },
 };

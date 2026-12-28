@@ -47,9 +47,10 @@ pub const Globals = struct {
             cell.direct = t;
             return;
         }
+        if (t.kind == .table) g.general = true;
         switch (t.kind) {
             .string => try g.add(.{ .literal_string = .{ .dst = cell.id, .bytes = strings[t.info] } }),
-            .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .copy = .{ .dst = cell.id, .src = .{ .reg = src } } }),
+            .table, .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .copy = .{ .dst = cell.id, .src = .{ .reg = src } } }),
             else => return error.UnsupportedGlobalValue,
         }
     }

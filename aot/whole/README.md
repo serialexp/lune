@@ -32,6 +32,11 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   tagged key/value buckets. Logical array extent, occupancy thresholds,
   migration and border search are independent of the physical mask.
   `--load-eighths=N` experiments with occupancy limits from 3/8 to 7/8.
+  Nested tables, cyclic references, identity keys and script globals use
+  this same representation. Dynamic receivers check their tag; reassignment
+  on a backedge invalidates the entry layout. A bounded flow analysis refuses
+  possible object printing and string method values, conservatively merging
+  like-named fields across tables and numeric slots across all indices.
 - **Optimization.** Specialization is by operation and storage facts. There
   is no quotient-grid or modular recurrence replacement. Historical witness
   scores are not compiler results.
