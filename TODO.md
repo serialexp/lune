@@ -32,7 +32,7 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Workaround*: hand-written `tools/lib/json_fmt.mah` wrapping `json.encode` for scalar escaping and formatting arrays/objects with 2-space indentation.
   - *Suggested API*: `json.encode(v, { indent = 2, sort_keys = true })`.
 - **Regex alternation & non-Lua-pattern matching** (`tools/jit_board.mah`, `tools/glue-census.mah`, `tools/lib/corpus.mah`):
-  - *Needed*: alternation (`in-place (ordinary|committed)`, `(?:"([^"]*)"|(\S+))`), word boundaries (`\b`), and multi-match regex scanning.
+  - *Needed*: alternation (`in-place (ordinary|committed)`, `(\w+)\s*=\s*(?:"([^"]*)"|(\S+))`), word boundaries (`@bench\b(.*)$`), and multi-match regex scanning.
   - *Mahina now*: Lua-style string patterns only (no `|`, no `(?:...)`, no `\b`).
   - *Workaround*: hand-written character/token parsers and multi-branch `string.match` loops.
   - *Suggested API*: optional `regex` module (RE2/linear-time engine) for CLI scripts and log parsers.
@@ -41,11 +41,6 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: no HTTP or network client in the stdlib (only `mahina viz`'s internal server in `src/viz_server.zig`).
   - *Workaround*: `proc.run({ "curl", "-fsSL", "-o", tarball, url })`.
   - *Suggested API*: `http.get(url [, opts])` / `http.download(url, path)` in the CLI-binding tier.
-- **Unsetting an inherited environment variable & reading `os.environ`** (`bench/embed/tracecall.mah`):
-  - *Needed*: remove `MH_NOJIT` from a child's inherited environment when the caller may have exported it (`env.pop("MH_NOJIT", None)`).
-  - *Mahina now*: `proc.run`'s `env` table accepts string values only (cannot unset an inherited variable) and `os` exposes only `os.getenv(name)` (no `os.environ()`).
-  - *Workaround*: prefix the command with `{ "env", "-u", "MH_NOJIT", ... }` / `{ "env", "MH_NOJIT=1", ... }`.
-  - *Suggested API*: allow `env = { VAR = false }` in `proc.run`/`proc.spawn`/`proc.pipe` to unset a variable, and add `os.environ()`.
 - **Waiting for whichever of several `proc.spawn` jobs finishes first** (`tools/lib/pool.mah`, `tools/hashgate.mah`):
   - *Needed*: bounded parallel worker pool (`ThreadPoolExecutor`) that backfills a slot as soon as any running child exits while draining its pipes.
   - *Mahina now*: `proc.spawn` exposes only per-job `job:wait()` and non-blocking `job:poll()`; `aio` supports sleep and file I/O, not subprocesses.
@@ -61,11 +56,6 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: `string.decode(bytes)` raises on any invalid UTF-8 byte; byte arrays are plain tables with no bulk compare/slice/hex ops.
   - *Workaround*: `pcall(string.decode, arr)` fast path with a manual UTF-8 decoder substituting `U+FFFD`, plus Lua loops for `equal`/`slice`/`to_hex`/`from_hex`.
   - *Suggested API*: `string.decode(bytes, "replace")` and a small `bytes` helper module (`bytes.equal`, `bytes.slice`, `bytes.to_hex`, `bytes.from_hex`).
-- **Non-pattern regex constructs (`\b`, alternation `a|b`)** (`tools/lib/corpus.mah`):
-  - *Needed*: `@bench\b(.*)$` and `(\w+)\s*=\s*(?:"([^"]*)"|(\S+))`.
-  - *Mahina now*: Lua patterns only (no word boundary `\b`, no alternation `|`, no non-capturing groups).
-  - *Workaround*: manual left-to-right scanning loops using `string.find` and character checks.
-  - *Suggested API*: optional `regex` module (or keep manual parsers for simple grammars).
 - **CLI argument parsing** (`tools/lib/args.mah`):
   - *Needed*: `argparse`-style flags, `--opt=val` / `--opt val`, repeatable `--flag`, multi-arg `--compare A B`, positionals, typed ints/floats, `--help`.
   - *Mahina now*: raw `arg[]` table only.

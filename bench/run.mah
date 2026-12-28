@@ -174,7 +174,9 @@ local function run_once(cmd, want_time, cwd, capture_stdout)
     return res.ok and not failed_msg, res.stdout, err_text, exec_ns, failed_msg
 end
 
--- Best-of-N full-process wall time in ms (same timed interval as bench/run.py).
+-- Best-of-N full-process wall time in ms, with the program's output discarded, so
+-- the runner reading it is not part of the time (the Python runner read it through
+-- a pipe; see bench/README.md, "Comparing with older boards").
 local function time_best(cmd, reps, cwd)
     local best = nil
     for _ = 1, reps do

@@ -115,38 +115,21 @@ function M.parse_perf_instructions(stderr_text)
 end
 
 -- (user instructions, checksum line) for one run.
--- Uses `/usr/bin/env` to unset or set MH_NOJIT because `proc.run`'s `env`
--- table accepts string values only and cannot unset an inherited variable.
 local function count_shape(exe, shape, iters, jit)
-    local cmd
-    if jit then
-        cmd = {
-            "env",
-            "-u",
-            "MH_NOJIT",
-            "perf",
-            "stat",
-            "-x,",
-            "-e",
-            "instructions:u",
-            exe,
-            shape,
-            tostring(iters),
-        }
-    else
-        cmd = {
-            "env",
-            "MH_NOJIT=1",
-            "perf",
-            "stat",
-            "-x,",
-            "-e",
-            "instructions:u",
-            exe,
-            shape,
-            tostring(iters),
-        }
-    end
+    -- `env` is the child's whole environment, so a nil here unsets the variable.
+    local env = os.environ()
+    env.MH_NOJIT = not jit and "1" or nil
+    local cmd = {
+        "perf",
+        "stat",
+        "-x,",
+        "-e",
+        "instructions:u",
+        exe,
+        shape,
+        tostring(iters),
+    }
+    cmd.env = env
     cmd.stdout = "capture"
     cmd.stderr = "capture"
     cmd.max_bytes = 1024 * 1024

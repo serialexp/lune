@@ -53,6 +53,16 @@ str_format       ok      ok          521.8     523.5      28.8   18.2x   18.1x  
 is dominated by native-call dispatch, which the tracing JIT does not accelerate
 (LuaJIT's fast-path builtins do — hence the gap).
 
+### Comparing with older boards
+
+Every engine is timed with its output discarded. The Python runner this one
+replaced (until 2026-12-28) read the output through a pipe, and counted that in the
+time. It matters only for the two rows that print a lot, `io_write` and
+`io_print`: `io_print` reads 20–50% lower and `io_write` 50–80% lower, for LuaJIT
+too, without either engine being any faster. Their `jit/lj` ratios shift as well,
+so don't compare those rows with a board from before that date. No other program
+prints more than 2 KB.
+
 ## Adding a program
 
 Drop a `.lua` file under `bench/` (or `bench/stdlib/`) carrying a single
