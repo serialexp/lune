@@ -261,7 +261,8 @@ function p.response(provider, stream, lab, diagnostics)
     assert(type(stream) == "string", "expected JSONL text")
     local answer, model, session
     local codexLab = lab and provider == "codex"
-    local needsCompletion = codexLab
+    local codexText = not lab and diagnostics and provider == "codex"
+    local needsCompletion = codexLab or codexText
     local completed = false
     -- Consume each line once even on Unicode streams; no repeated slicing or
     -- code-point indexing into the entire capture. Allow an unterminated last line.
@@ -280,7 +281,7 @@ function p.response(provider, stream, lab, diagnostics)
             diagnostics.events = (diagnostics.events or 0) + 1
             diagnostics.last_event = eventNames[kind] or "other"
         end
-        if codexLab then
+        if codexLab or codexText then
             assert(not completed, "malformed CLI event")
             local itemEvent = kind == "item.started"
                 or kind == "item.updated"
@@ -344,6 +345,13 @@ function p.response(provider, stream, lab, diagnostics)
                     if itemKind == "mcp_tool_call" then
                         answer = nil
                     end
+                elseif codexText and itemKind == "error" then
+                    assert(
+                        diagnostics.version == "codex-cli 0.172.0",
+                        "unverified Codex warning format"
+                    )
+                    itemKind = labEvents.codexItem(kind, item, diagnostics)
+                    answer = nil
                 else
                     checkTag(itemKind)
                     assert(

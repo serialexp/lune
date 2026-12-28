@@ -24,6 +24,24 @@ local function exercise(id, reference, wrong, count)
     local dir = invite(spec, "agy", archive, 1, mock, version)
     assert(R.read(dir .. "/run.json").requested_model == "gemini-4-neon-high")
     assert(not pcall(invite, spec, "grok", archive, 1, mock, version))
+    local function codexVersion()
+        return "codex-cli 0.172.0"
+    end
+    local function codex(cmd)
+        assert(cmd[1] == "bwrap" and cmd.stdin:find(spec.header, 1, true))
+        return { ok = true, stdout = string.encode([[
+{"type":"thread.started","thread_id":"test"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"private warning"}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"type":"agent_message","text":"notes"}}
+{"type":"turn.completed"}
+]]) }
+    end
+    local okDir = invite(spec, "codex", archive, 1, codex, codexVersion)
+    assert(R.read(okDir .. "/run.json").warning_items == 1)
+    assert(not pcall(invite, spec, "codex", archive .. "/fail", 1, codex, version))
+    local failed = R.read(archive .. "/fail/codex-r1/run.json")
+    assert(failed.validation == "unverified Codex warning format")
     local path = root .. "/entry.zig"
     local function check(code)
         F.write(path, code)
