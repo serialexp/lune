@@ -1,4 +1,5 @@
--- Release whole-process comparison. Include startup and output in every lane.
+-- Perf task-clock excludes the parent process polling interval. Estimate
+-- setup using the same CLI/script at zero trips, not an unrelated command.
 -- Measure the compiler separately, always on a new sibling destination.
 local F = require("aot.blind.files")
 local R = require("aot.blind.records")
@@ -18,12 +19,20 @@ end
 table.sort(paths)
 
 local function run(cmd)
-    cmd.timeout = 120
-    cmd.env = { PATH = "" }
-    local start = os.nsclock()
-    local result = proc.run(cmd)
-    local elapsed = os.nsclock() - start
-    assert(result.ok and not result.truncated and #result.stderr == 0)
+    local result = proc.run({
+        timeout = 120,
+        env = { PATH = "" },
+        "/usr/bin/perf",
+        "stat",
+        "-x,",
+        "-e",
+        "task-clock,cycles,instructions",
+        "--",
+        table.unpack(cmd),
+    })
+    local stats = string.decode(result.stderr)
+    assert(result.ok and not result.truncated, stats)
+    local elapsed = assert(tonumber(stats:match(",task%-clock[^,]*,(%d+),")), stats)
     return elapsed, string.decode(result.stdout)
 end
 
@@ -72,20 +81,37 @@ for i, path in ipairs(paths) do
             { cli, "--trace", "--jit-native", path },
         },
     }
-    local expected
+    local expected, zero
+    for _, lane in ipairs(lanes) do
+        row[lane[1] .. "_setup"] = {}
+    end
     for j = 0, 9 do
         for k = 0, 2 do
             local lane = lanes[(j + k) % 3 + 1]
+            local setup = { table.unpack(lane[2]) }
+            setup[#setup + 1] = "0"
+            local base, empty = run(setup)
+            zero = zero or empty
+            assert(zero == empty, path)
             local t, answer = run(lane[2])
             expected = expected or answer
             assert(expected == answer, path)
             if j > 0 then
                 row[lane[1]][j] = t
+                row[lane[1] .. "_setup"][j] = base
             end
         end
     end
     os.remove(exe)
     report.rows[i] = row
+    print(
+        string.format(
+            "setup ms native %.4f tier0 %.4f jit %.4f",
+            median(row.native_setup),
+            median(row.tier0_setup),
+            median(row.jit_setup)
+        )
+    )
     print(
         string.format(
             "%s compile %.3f ms standalone %.3f ms tier0 %.3f ms jit %.3f ms",
