@@ -22,7 +22,7 @@ pub const Type = struct {
     }
 };
 pub const Operand = union(enum) { reg: Id, int: i64, float: f64, boolean: bool, nil };
-pub const Binary = enum { add, sub, mul, div, idiv, mod, neg, band, bor, bxor, shl, shr, sar, eq, ne, lt, le, gt, ge };
+pub const Binary = enum { add, sub, mul, div, idiv, mod, pow, neg, band, bor, bxor, shl, shr, sar, eq, ne, lt, le, gt, ge };
 pub fn bitwise(op: Binary) bool {
     return switch (op) {
         .band, .bor, .bxor, .shl, .shr, .sar => true,

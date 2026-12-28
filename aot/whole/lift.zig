@@ -171,6 +171,7 @@ pub const Builder = struct {
                     .div => .div,
                     .mod => .mod,
                     .idiv => .idiv,
+                    .pow => .pow,
                     .band => .band,
                     .bor => .bor,
                     .bxor => .bxor,
@@ -184,10 +185,11 @@ pub const Builder = struct {
                 if (!regs[b].numeric() or (form.shape == .rr and !regs[c].numeric())) return unsupported;
                 if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b } });
                 if (form.shape == .rr and regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c } });
+                if (op == .pow and (form.shape != .rk or @import("power.zig").exponent(y) == null)) return error.UnsupportedExponent;
                 const tx = regs[b].kind;
                 const ty = if (form.shape == .rr) regs[c].kind else if (y == .int) ir.Kind.int else ir.Kind.float;
                 const ints = tx == .int and ty == .int;
-                regs[a] = .{ .kind = if (ir.bitwise(op)) .int else if (op == .div or tx == .float or ty == .float) .float else if (ints) .int else .numeric };
+                regs[a] = .{ .kind = if (ir.bitwise(op)) .int else if (op == .div or op == .pow or tx == .float or ty == .float) .float else if (ints) .int else .numeric };
                 try g.add(.{ .binary = .{ .dst = dst, .op = op, .left = if (form.shape == .kr) ty else tx, .right = if (form.shape == .kr) tx else ty, .x = if (form.shape == .kr) y else x, .y = if (form.shape == .kr) x else y } });
             } else if (bc.condBranchOf(ins, pc)) |br| {
                 const dest: Id = start + @as(Id, @intCast(br.target));

@@ -24,7 +24,13 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   arithmetic, comparisons and table accesses, and includes only needed
   self-contained [text operations](numbers.md). See [bounds](bounds.md).
   Neither a source-language interpreter nor a generic support library is
-  present. The system interface is Linux write, mmap and exit.
+  present. The Linux interface includes write, mmap, ioctl, signal mask and exit.
+- **Operators.** Integer and float `//`, signed negation, integer-only bit
+  operations, short-circuit scalar values, repeat backedges and fixed or
+  statically sized local call results lower directly. For a variable base,
+  only constant exponents 0 through 16 are supported. `power.zig` keeps
+  products normal until the final rescaling; plain repeated multiplication
+  can differ on subnormal results. Dynamic exponents are refused.
 
 `just aot-source-test` includes unrelated programs and refusal checks.
 `just aot-whole-check` independently tests the five unchanged fixtures,

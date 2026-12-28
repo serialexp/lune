@@ -77,6 +77,13 @@ pub const ValueCode = struct {
     pub fn binary(self: ValueCode, op: ir.Binary, l: ir.Operand, r: ir.Operand, fail: ?x.Label) !void {
         const a = self.a;
         try self.load(l, .rax, .r8);
+        if (op == .pow) {
+            try self.number(.rax, .r8, x.xmm0);
+            try @import("power.zig").emit(a, @import("power.zig").exponent(r).?);
+            try a.movqRegXmm(.rax, x.xmm0);
+            try a.movRegImm32(.r8, 2);
+            return;
+        }
         try self.load(r, .rcx, .r9);
         if (ir.bitwise(op)) return @import("bits.zig").emit(a, op, fail.?);
         const floating = try a.label();
