@@ -153,9 +153,11 @@ pub const Builder = struct {
                 if (!regs[b].numeric() or (form.shape == .rr and !regs[c].numeric())) return unsupported;
                 if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b } });
                 if (form.shape == .rr and regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c } });
-                const ints = regs[b].kind == .int and (if (form.shape == .rr) regs[c].kind == .int else y == .int);
-                regs[a] = .{ .kind = if (op == .div) .float else if (ints) .int else .numeric };
-                try g.add(.{ .binary = .{ .dst = dst, .op = op, .x = if (form.shape == .kr) y else x, .y = if (form.shape == .kr) x else y } });
+                const tx = regs[b].kind;
+                const ty = if (form.shape == .rr) regs[c].kind else if (y == .int) ir.Kind.int else ir.Kind.float;
+                const ints = tx == .int and ty == .int;
+                regs[a] = .{ .kind = if (op == .div or tx == .float or ty == .float) .float else if (ints) .int else .numeric };
+                try g.add(.{ .binary = .{ .dst = dst, .op = op, .left = if (form.shape == .kr) ty else tx, .right = if (form.shape == .kr) tx else ty, .x = if (form.shape == .kr) y else x, .y = if (form.shape == .kr) x else y } });
             } else if (bc.condBranchOf(ins, pc)) |br| {
                 const dest: Id = start + @as(Id, @intCast(br.target));
                 const yes = if (br.on_true) dest else next;
@@ -200,12 +202,12 @@ pub const Builder = struct {
                             .nil => .{ .kind = .nil },
                             else => unreachable,
                         };
-                        try g.add(.{ .copy = .{ .dst = dst, .src = src } });
+                        try g.add(.{ .copy = .{ .dst = dst, .src = src, .kind = regs[a].kind } });
                     }
                 },
                 .move => {
                     regs[a] = regs[b];
-                    try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b) } });
+                    try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b), .kind = regs[b].kind } });
                 },
                 .neg => {
                     if (!regs[b].numeric()) return unsupported;

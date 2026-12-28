@@ -33,3 +33,11 @@ represent boolean-only tables with one byte per cell (absent, false, true).
 The unspecialized path remains for float induction, mixed element kinds
 and fractional keys. Single-run task-clock after this change: ring 4.76,
 sieve 18.30, small 15.13 ms. Not a parity claim.
+
+Straight numeric while regions allocate loop inputs and temporaries in
+GPR/XMM registers under entry guards. A register-class conflict, nonlocal
+edge or effect keeps the original CFG. For pi at 50M terms the loop fell
+from 133 instructions/term to 20 (38.72 ms); hoisting constants and using
+immediate updates gives 15 instructions/term (38.21 ms). The scalar divide
+and ordered accumulation remain, so this alone does not separate us from
+the JIT. Input class guards also preserve the fractional bound path.

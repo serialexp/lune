@@ -24,8 +24,8 @@ pub const Operand = union(enum) { reg: Id, int: i64, float: f64, boolean: bool, 
 pub const Binary = enum { add, sub, mul, div, mod, eq, ne, lt, le, gt, ge };
 pub const Inst = union(enum) {
     fold: @import("recurrence.zig").Fold,
-    copy: struct { dst: Id, src: Operand },
-    binary: struct { dst: Id, x: Operand, y: Operand, op: Binary },
+    copy: struct { dst: Id, src: Operand, kind: Kind = .unknown },
+    binary: struct { dst: Id, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },
     parse: struct { dst: Id, index: u16 },
     text: []const u8,
     format: struct { dst: Id, src: Id, precision: u8 = 0, width: u8 = 0, arg: u16 },

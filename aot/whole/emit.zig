@@ -466,6 +466,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         c.line = block.line;
         a.bind(c.labels[i]);
         for (g.ops.items[block.first..block.end]) |ins| try c.op(ins);
+        try @import("scalar_loop.zig").emit(g, c.v, i, c.labels);
         try c.term(block.term, i + 1);
     }
     for (c.faults.items) |fault| {
