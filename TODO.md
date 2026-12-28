@@ -2,6 +2,15 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Native CLI follow-ups (2026-12-28)
+
+- Keep OS-specific entry, write and exit code in `aot/whole/cli_startup.zig`
+  and `cli_print_rt.zig`'s Linux shim separate from validation and rendering.
+  Future Mach-O and PE targets should not require a Cosmopolitan/APE-style
+  polyglot packager; keep that packaging option independent.
+- Migrate the Python JIT boundary scanner and its tests (`justfile:46–47`)
+  to Mahina under Rule #1, preserving the dependency checks in `just test`.
+
 ## Blind Antigravity isolation (2026-12-28)
 
 Before future cohorts, mask global user instructions, memories and checkout
