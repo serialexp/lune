@@ -1,0 +1,120 @@
+trial-v1	cli-print-v2	f9f61d07577f85373f7fd0405471083c2f0e97ab
+packet	2026-12-28T09:57:15Z	TASK.md	fb6af7ef18215afcdf3f314322311ea0786f72fa6bc8c0a0590f6cad6969d7b7	claude,codex,agy
+own	2026-12-28T09:57:15Z	entry.S	6abf0f7b7ac0d4c1b6ff0f74d60896c6dc5fc3992dddf09e9a5726741d2ea1fb
+first	2026-12-28T10:17:42Z	first-claude.txt	688855397e7237c44078c53b436da31cfaab1a0452028ca983f7ce0c11f7f997	claude	default	claude-opus-5-6	accepted
+first	2026-12-28T10:17:42Z	first-codex.txt	8f68871cab44ecaa6d12129243ab9a44660926989a615c3244002aac515448e2	codex	default	unreported	accepted
+first	2026-12-28T10:17:42Z	first-agy.txt	8782567c9d333567b99cd4c5ae0ef4b340af79085ea822fac4b94108920995b7	agy	gemini-4-neon-high	unreported	accepted
+revision	2026-12-28T10:30:54Z	revision-claude.txt	606be9874ae7b2d470e84624e227eeb806aba7690aa1de3657ed0d53ed9e174e	claude	default	claude-opus-5-6	accepted
+revision	2026-12-28T10:30:54Z	revision-codex.txt	7d5fb06b8e3facda80268151aab11e8649e53c4ac8884126629f5d52305d458c	codex	default	unreported	accepted
+revision	2026-12-28T10:30:54Z	revision-agy.txt	12dce389c80556717e28c584e6b4d422eb2301a46c6473f696a981d785fc8386	agy	gemini-4-neon-high	unreported	accepted
+synthesis	2026-12-28T10:39:17Z	synthesis.txt	d246a37ee489d1f515db0fe55b8167470694aba7039f0534a13a3b195007aa45	claude	default	claude-opus-5-6
+bounds	2026-12-28T15:20:53Z	bounds.md	b344e55a43892080069ae622ae4bf4e69d94329d5e3c1048d9e0f4275165b56e
+candidate	2026-12-28T15:20:53Z	candidate.tsv	4c496fc6d6f1dd6a55a1a496d4ee6a2d5a70096cb54b5e86901a77168a1fea87
+public	2026-12-28T15:20:53Z	public.tsv	6cc6324772d91b8c56ec154fd81661594eca00d8d52b2af6175420cacbc177a3
+private	2026-12-28T15:20:53Z	private.tsv	f1e171256fbfc9c1afba72e31c223c04e066050a9516f45f3ffedf0b16a00e4a	e3e1f23538c549d6765371fe2e082fa7ee2614d9	private.sha256	0ee51473fe03d7b76a72deb70c6fc40ac0fc947da3e068869aad7b82aedb3f6d
+rule	2026-12-28T15:20:53Z	rule.md	428b7dcb7de309b20aa7198d8025228f74c5b6ce5a9cef2c42fc0a02d028c6a8	Prove fixed print calls and literal provenance before effects; validate argv first, then share only the required runtime renderers and buffer ordered output.
+unrelated	2026-12-28T15:20:53Z	unrelated.tsv	2d8caad263da00ce768c58c2488f36a18a09006c3968b1eda5abe32b01d4c2ea
+covers	cli_print.Arg	ca977522700048a99a27b2b4bf45705b331b2eb14ff842f37c1ee24046d07367
+covers	cli_print.Arg.first_span	86c0589f837bd1412e9c471cc701c59fce3fb593348fc895a76308bd779994ef
+covers	cli_print.Arg.float	fbba77ecc0c85baae1b26cfbf93898eaf83b14701388e8e64805ff2a27638931
+covers	cli_print.Arg.integer	7dd62f34a498e06c6262becde5e7cdb9e95f5d628dfb885d33b487be0f4a4aff
+covers	cli_print.Arg.line	466efde892b0fec32c740678f88f490cfc11f511763db0b4a85341e87f1e065b
+covers	cli_print.Arg.span	aa42b233d98d302dfda2f5adbc7ba5d1c22d955842fccd620b452e95eb168b93
+covers	cli_print.Options	3defb8a39a201fab64b1907ac5bbf4271162a650c6f4c026d0e03f5da751c31c
+covers	cli_print.Plan	62b9aa7acaa14c8cb754a13d85bd77f5f9e32aa7e53932b25b7ebccafdf87d68
+covers	cli_print.Slot	ffafa2d5510b282d79f608901cf80a56f487db9cc7c84a3110e1371b5eccbed6
+covers	cli_print.Span	7f044aa29a2622d2197cdc6e26c0016b678cce98b089c0eeebb149e9a3459560
+covers	cli_print.String	98acd527bc11a5dbf7b811d1e7ae365028c7117fc0920ee59a2720501e4f8a86
+covers	cli_print.Value	cddcb7a81915ee32b772fefe4500d85bead3dbd5f503304802ac65a46880dc31
+covers	cli_print.bc	517850be802c8b27adf76082326a551d9c688afb518d31721766208ea8848f2f
+covers	cli_print.rt	f0b90171cc3c447e00f80a8fd0a78bd261be61549de2310a8f933ce2ed83a9c1
+covers	cli_print.std	93a64b350e7653f1a4187097b28df7b5af60cb3f97f267b39642e4c7a4c7997b
+covers	cli_print.x	5c11839f14359d84dd3f5c64d7e77a92c4f66c3e2ae90156de0940e2dd923fad
+covers	cli_print_float.A	4541937fc7d3c24ef04029ec05421701362969c2ccae26f40ed04027aa3bf9b1
+covers	cli_print_float.digits	f1f80608f8d687d0de9b540eb01976e446e142d6cf7a31d64c0fb28c4b391cfd
+covers	cli_print_float.dst	1b057a5d9ea499535d36ac95f49fd843ed48feae03b52db7b76a31cf4ae551a2
+covers	cli_print_float.exponent	d01fc729da4d1ba759b1f8ff880a466e3de165e143050fbbec41b4901ee3f4bf
+covers	cli_print_float.frame	6b82af4ac91a8e7599b68cd20f721677adcdc47d5194cf9e626eb088fc00e25f
+covers	cli_print_float.powers	742a33109e3da058acbb3964dd1705052ff0d7c179b20d6a2a75b066e45fc416
+covers	cli_print_float.rt	f0b90171cc3c447e00f80a8fd0a78bd261be61549de2310a8f933ce2ed83a9c1
+covers	cli_print_float.shift	bdd9031db963033eca8de75afbc32a2720aaef3116af2ad8a38528f15a1ea496
+covers	cli_print_float.x	5c11839f14359d84dd3f5c64d7e77a92c4f66c3e2ae90156de0940e2dd923fad
+covers	cli_print_powers.A	4541937fc7d3c24ef04029ec05421701362969c2ccae26f40ed04027aa3bf9b1
+covers	cli_print_powers.Tables	f1e30e185179288cec9dd7ddf031bf5167ef3d3067804f8abcfea97a6e1273a2
+covers	cli_print_powers.payload	e8c3637d4eab8dafff7a938d80b8092903070fe4e7b7d262dcb73d4dbfcb7e1d
+covers	cli_print_powers.rt	f0b90171cc3c447e00f80a8fd0a78bd261be61549de2310a8f933ce2ed83a9c1
+covers	cli_print_powers.split	3b8755d8eec17ec87c8fc6541be3befa1c78c91d5784d6565a0cc1b89bb80d6a
+covers	cli_print_powers.std	93a64b350e7653f1a4187097b28df7b5af60cb3f97f267b39642e4c7a4c7997b
+covers	cli_print_powers.x	5c11839f14359d84dd3f5c64d7e77a92c4f66c3e2ae90156de0940e2dd923fad
+covers	cli_print_rt.A	4541937fc7d3c24ef04029ec05421701362969c2ccae26f40ed04027aa3bf9b1
+covers	cli_print_rt.Kinds	564b1307dbff066337ff0adc3d8adcff567836568f03811fb344db441e34d4d7
+covers	cli_print_rt.L	ac353f4e2b61eca8fe784bc8e078284990307247a8ff5007353f9c8489e000b8
+covers	cli_print_rt.Labels	7f080d10a2ec649c638328d2ce3717aa87acdc02f3c18db246d4d87fcaedf528
+covers	cli_print_rt.block	1b838c74fa5572dc622c51289837e18583f0b8aa15ccbe7bc55a2a111039f32c
+covers	cli_print_rt.x	5c11839f14359d84dd3f5c64d7e77a92c4f66c3e2ae90156de0940e2dd923fad
+covers	cli_print_test.Value	cddcb7a81915ee32b772fefe4500d85bead3dbd5f503304802ac65a46880dc31
+covers	cli_print_test.io	260a6d7bc9acf2ea5c5dbb28cb2f1df323b779853e84142db719f00ac4fc3c80
+covers	cli_print_test.pages	e2462933f4ba986b15fa5e2997644f69638e76c341419268dca5b12dfa6ce1bb
+covers	cli_print_test.rt	f0b90171cc3c447e00f80a8fd0a78bd261be61549de2310a8f933ce2ed83a9c1
+covers	cli_print_test.save	85e6057b260d031bd691f88ef158befce205f992784b901816887adfd81c0ba8
+covers	cli_print_test.std	93a64b350e7653f1a4187097b28df7b5af60cb3f97f267b39642e4c7a4c7997b
+covers	cli_print_test.testing	7e293f4e91c050b730be9f0ec0aff7de26662eae5f6140e5a991e33f38a1fd51
+covers	cli_print_test.x	5c11839f14359d84dd3f5c64d7e77a92c4f66c3e2ae90156de0940e2dd923fad
+covers	fn.cli_print.Plan.prove	5eaf83e98852bf924c00e97ffb30cb8027c60f25c5f7d8dbc35ffed3d4771924
+covers	fn.cli_print.Span.bytes	98812ec81aaf753d48bbd5c666660603729107da069e48c2bd8f54f298e52fa2
+covers	fn.cli_print.compile	85f8d42ffff8cdfaae026b1218e210a9fd64804c8eab1db55f46922b8ebd047c
+covers	fn.cli_print.string	d6d458be97cd1a7abca8e4808a9ef8c6e1ea0671e9783c5b372c285714dd8ad6
+covers	fn.cli_print_float.emit	4d3815331f5266b105e6da17c456ddfd796e711ba91960ca47cda91f52683332
+covers	fn.cli_print_float.interval	53600bed4829d2932bca28174a383d3bc16b776b4d1350660c872c7fac6b02e8
+covers	fn.cli_print_float.layout	aa4135f88135c9e925aaf4624637be1cc684df7146d00b67cafc6c910994f37c
+covers	fn.cli_print_float.roundOdd	59cf3078b337a6d2a2fadf57aeb7aecfbe5aa4273e4bd32da2ac1c5b3bafd3cf
+covers	fn.cli_print_float.scale	5fad51e60f1938a9a30c452ef8fadfb77cecce60a91b9570ecc4a92a4a466fcb
+covers	fn.cli_print_powers.data	b32b616cfc9f4f2aa34cd7f108d7e8d185ba2fd6e07658a7e576c12d802e1bf3
+covers	fn.cli_print_powers.lookup	daa797ab8f8439fe0cb180e73ebe21da9362bf5063b72afb6ed1fe3cc9aed941
+covers	fn.cli_print_powers.tables	5280f903b9ff8ea8fd4214524a98c87ff72c0c14cebecb557b5945964134c6a0
+covers	fn.cli_print_rt.Labels.init	af1c9fccb17fb660c75931a46c2e13fbd45ab681f7b0f4d646d78f3f5536e43d
+covers	fn.cli_print_rt.address	24202df3eaa3bb7c5b8d6fed365223501ca35ae22f740576ff48904404ac8e87
+covers	fn.cli_print_rt.call	642ec34c3ec0c355045a0635b2d956772b34c736a93b42007f51e81849cc18e7
+covers	fn.cli_print_rt.emit	66a65f9ec808c27a2be93d960d6275962d9e3dc3cb30aebb260fd94ee9bab9fe
+covers	fn.cli_print_rt.linux	2b893089b555561e30ff5b3ed1a4526f7236a0ccef68afade6331df795c31393
+covers	fn.cli_print_rt.numbers	b87849184df15b7c94378a992b36f26e55e7f41cd523cf38ac8809bf4f36419f
+covers	fn.cli_print_rt.raw	c98819de7216ace53f1855dcbaea65ab5683beb7148163e8327252e857b4a5ab
+covers	fn.cli_print_rt.renderers	2c13f7252c033f72b3e7f7666379cd99a796ee0be9f869c4519eb89cebe5c686
+covers	fn.cli_print_rt.sink	7f2b31e69d14616cc08e8cbde303c847b5f09f871a44d05cc063c89b58312fdd
+covers	fn.cli_print_rt.spans	e1d34d0490fdc758b40e9d0bfe4a8d1077969f049433a50dbc103f71b45a85ed
+covers	fn.cli_print_rt.start	bc60611f047c6b4beef582da387ffd1a2d67dc2be7c39b881ff074da8a772f9b
+covers	fn.cli_print_rt.unsigned	dae47ebc39f14be0356f0c243e48a9ee79fc54a766e5381038c621dcc0ac2bf7
+covers	fn.cli_print_test.accepts	06a0a292054b71659ee310784ee6fe0b3a1378a50c0f078d7b9d9d8612cc204f
+covers	fn.cli_print_test.compare	9fa88bdc87f26d81568b55365dd7bc347781e732b3a8c7afcbaf9814f4e16552
+covers	fn.cli_print_test.enter	2db37222aeb19bf2f7d701ef319c4615cacf0f667a10855b0219bfa44ea9e18f
+covers	fn.cli_print_test.leave	ac50916a2392acbff99b2920e7afd3ce02d1d008ec57408476a728d08ce7c4bf
+covers	fn.cli_print_test.numeric	bf774b710b1e4bc90777e0c2457d05cd61284bec03cc0573ab7ba971f0c1814d
+covers	fn.cli_print_test.stream	17369b694fd1f4a6b29911d0760b8f6253cf869e2b0d171d3509d7c304813ae3
+covers	fn.compile.compile	3f6aec9fa489f2a6f75735ef12bfe8f3ebfcc3f24a579f532bcbab53db9ed323
+reason	public	signed_widths	previous	compile_ns	+22000 ns; candidate/previous spreads 287000/465000 ns. Proof, planning and fixups replace folding into static text; no uniform compilation win.
+reason	public	shortest	previous	warm_ns	+6000 ns; candidate/previous spreads 123000/85000 ns. Numeric rendering runs in the executable instead of writing pre-folded digits.
+reason	public	shortest	previous	cold_ns	+30000 ns; candidate/previous spreads 120000/47000 ns. Numeric rendering runs in the executable instead of writing pre-folded digits.
+reason	public	shortest	previous	image_bytes	+9753 B. The dense power table and runtime conversion replace static numeric output.
+reason	public	report	previous	warm_ns	+6000 ns; candidate/previous spreads 38000/22000 ns. Numeric rendering runs in the executable instead of writing pre-folded digits.
+reason	public	report	previous	cold_ns	+21000 ns; candidate/previous spreads 73000/57000 ns. Numeric rendering runs in the executable instead of writing pre-folded digits.
+reason	public	report	previous	image_bytes	+998 B. Mixed renderers and the compact power table replace folded output.
+reason	private	priv_207dd48e6b43	previous	warm_ns	+27000 ns; candidate/previous spreads 604000/151000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_207dd48e6b43	previous	cold_ns	+7000 ns; candidate/previous spreads 46000/32000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_207dd48e6b43	previous	image_bytes	+1285 B. Direct calls and runtime renderers can cost more bytes than static output; the opaque score does not isolate individual sections.
+reason	private	priv_316f976dbd6b	previous	warm_ns	+342000 ns; candidate/previous spreads 565000/562000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_316f976dbd6b	previous	cold_ns	+331000 ns; candidate/previous spreads 1225000/197000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_5f46e1904c0d	previous	warm_ns	+65000 ns; candidate/previous spreads 18000/14000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_5f46e1904c0d	previous	cold_ns	+58000 ns; candidate/previous spreads 209000/254000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_719647eb0d6f	previous	warm_ns	+7000 ns; candidate/previous spreads 34000/21000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_719647eb0d6f	previous	cold_ns	+20000 ns; candidate/previous spreads 299000/291000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_719647eb0d6f	previous	image_bytes	+533 B. Direct calls and runtime renderers can cost more bytes than static output; the opaque score does not isolate individual sections.
+reason	private	priv_86b5800471e1	previous	warm_ns	+4000 ns; candidate/previous spreads 12000/11000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_86b5800471e1	previous	compile_ns	+42000 ns; candidate/previous spreads 231000/87000 ns. Proof, planning and fixups replace folding into static text; no uniform compilation win.
+reason	private	priv_d05eb63dd2b1	previous	warm_ns	+59000 ns; candidate/previous spreads 89000/61000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_fe9ee20d29a0	previous	warm_ns	+38000 ns; candidate/previous spreads 30000/58000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	private	priv_fe9ee20d29a0	previous	cold_ns	+106000 ns; candidate/previous spreads 189000/82000 ns. Fewer syscalls did not offset the measured process loss. Runtime rendering replaces static folding; no input-specific attribution.
+reason	unrelated	local_copy	previous	warm_ns	+5000 ns; candidate/previous spreads 47000/110000 ns. Direct span and tab calls replace a single folded line despite fewer syscalls.
+reason	unrelated	local_copy	previous	cold_ns	+26000 ns; candidate/previous spreads 73000/71000 ns. Direct span and tab calls replace a single folded line despite fewer syscalls.
+reason	unrelated	local_copy	previous	compile_ns	+23000 ns; candidate/previous spreads 69000/180000 ns. Proof, planning and fixups replace folding into static text; no uniform compilation win.
+reason	unrelated	reader_limit	previous	cold_ns	+23000 ns; candidate/previous spreads 199000/137000 ns. Numeric rendering runs in the executable instead of writing pre-folded digits.
+reason	unrelated	reader_limit	previous	compile_ns	+46000 ns; candidate/previous spreads 186000/208000 ns. Proof, planning and fixups replace folding into static text; no uniform compilation win.

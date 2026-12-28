@@ -39,6 +39,9 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         return gpa.alloc(u8, 0);
     }
     if (try @import("cli_startup.zig").compile(gpa, chunk.proto, options)) |code| return code;
+    if (options.enabled(.constants)) {
+        if (try @import("cli_print.zig").compile(gpa, chunk.proto, options)) |image| return image;
+    }
     var out = Output{ .gpa = gpa };
     defer out.deinit();
     const lowering = @import("lower.zig");
