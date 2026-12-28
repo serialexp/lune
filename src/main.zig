@@ -27,6 +27,9 @@ const mahina = @import("mahina");
 const viz_assets = @import("viz_assets");
 const viz_server = @import("viz_server.zig");
 const fmt_cli = @import("fmt_cli.zig");
+const pkg_http = @import("pkg_http.zig");
+const pkg_registry = @import("pkg_registry.zig");
+const pkg_cli = @import("pkg_cli.zig");
 
 /// std's `SelfInfo` with JIT code kept out of its unwinder: in Debug and
 /// ReleaseSafe `init.gpa` traces every allocation (see `src/jit_unwind.zig`).
@@ -65,6 +68,13 @@ const usage =
     \\  mahina lsp                      run the language server on stdin/stdout
     \\                                  (`mahina lsp --help`; a script named
     \\                                  `lsp` runs as `./lsp`)
+    \\  mahina install [--locked]       install packages from mahina.toml / lockfile
+    \\  mahina add <spec> [--as name]   add a dependency and install
+    \\  mahina remove <name>            remove a dependency and update lockfile
+    \\  mahina update [name]            raise dependency versions on their line
+    \\  mahina show <name>              show version, dependents, and cache folder
+    \\  mahina cache verify|clean       verify or clean the shared package cache
+    \\                                  (a script named like a command runs as `./add`)
     \\
     \\options:
     \\  --trace              enable the tracing JIT: detect hot loops, record them
@@ -343,6 +353,7 @@ pub fn main(init: std.process.Init) u8 {
     if (pending) |arg| if (std.mem.eql(u8, arg, "lsp")) return lspMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "dap")) return dapMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "fmt")) return fmtMain(init, &it);
+    if (pending) |arg| if (pkg_cli.isSubcommand(arg)) return pkgCliMain(init, arg, &it);
 
     // Leading options precede the script / `-e`; the first non-option argument
     // ends flag parsing.
@@ -535,7 +546,9 @@ fn replMain(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.io
     var aio_host = mahina.aio_host.AioHost.init(thread_gpa, io);
     defer aio_host.deinit();
     if (configureVm(&vm, topts, &real_sys, &aio_host, &.{"mahina"})) |code| return code;
-    var pkg_proj = mahina.pkg.project.loadForCwd(gpa, io, .{}) catch |err| {
+    const pkg_cache_root = pkgCacheDir(gpa, env_map);
+    defer if (pkg_cache_root) |p| gpa.free(p);
+    var pkg_proj = mahina.pkg.project.loadForCwd(gpa, io, .{ .cache_root = pkg_cache_root }) catch |err| {
         mahina.io.eprint("mahina: error: failed to load project: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -613,6 +626,39 @@ const lsp_usage =
 ;
 
 /// `mahina fmt`: format files, a tree, or stdin (doc 83 §8.1).
+/// Package commands (`install`, `add`, `remove`, `update`, `show`, `cache`, doc 92 §8).
+fn pkgCliMain(init: std.process.Init, subcmd: []const u8, it: *std.process.Args.Iterator) u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    while (it.next()) |arg| {
+        args.append(init.arena.allocator(), arg) catch {
+            mahina.io.eprint("mahina {s}: out of memory\n", .{subcmd});
+            return 1;
+        };
+    }
+    const pkg_cache = pkgCacheDir(init.gpa, init.environ_map);
+    defer if (pkg_cache) |p| init.gpa.free(p);
+    const idx_cache = userCacheSubdir(init.gpa, init.environ_map, "indexes");
+    defer if (idx_cache) |p| init.gpa.free(p);
+    const lock_dir = userCacheSubdir(init.gpa, init.environ_map, "locks");
+    defer if (lock_dir) |p| init.gpa.free(p);
+
+    const ctx: pkg_cli.RunContext = .{
+        .gpa = init.gpa,
+        .io = init.io,
+        .environ_map = init.environ_map,
+        .pkg_cache_root = pkg_cache,
+        .index_cache_root = idx_cache,
+        .lock_dir_root = lock_dir,
+        .http_opts = .{ .environ_map = init.environ_map },
+        .stdout = mahina.io.stdout(),
+        .stderr = mahina.io.stderrWriter(),
+    };
+    const code = pkg_cli.run(&ctx, subcmd, args.items);
+    ctx.stdout.flush() catch {};
+    ctx.stderr.flush() catch {};
+    return code;
+}
+
 fn fmtMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
     var check = false;
     var stdin = false;
@@ -740,7 +786,9 @@ const DapEnv = struct {
         if (configureVm(vm, topts, &self.real_sys, &self.aio_host, argv) != null) return "launch: the VM could not be configured; see the adapter's stderr";
         self.deinitPkg();
         if (cfg.program) |prog| {
-            self.pkg_proj = mahina.pkg.project.loadForScript(self.gpa, self.io, prog, .{}) catch |err| {
+            const pkg_cache_root = pkgCacheDir(self.gpa, self.environ_map);
+            defer if (pkg_cache_root) |p| self.gpa.free(p);
+            self.pkg_proj = mahina.pkg.project.loadForScript(self.gpa, self.io, prog, .{ .cache_root = pkg_cache_root }) catch |err| {
                 self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: failed to load project: {s}", .{@errorName(err)}) catch return "launch: failed to load project";
                 return self.pkg_err.?;
             };
@@ -999,10 +1047,12 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     var aio_host = mahina.aio_host.AioHost.init(thread_gpa, io);
     defer aio_host.deinit();
     if (configureVm(&vm, topts, &real_sys, &aio_host, argv)) |code| return code;
+    const pkg_cache_root = pkgCacheDir(gpa, env_map);
+    defer if (pkg_cache_root) |p| gpa.free(p);
     var pkg_proj = (if (std.mem.eql(u8, name, "=(command line)"))
-        mahina.pkg.project.loadForCwd(gpa, io, .{})
+        mahina.pkg.project.loadForCwd(gpa, io, .{ .cache_root = pkg_cache_root })
     else
-        mahina.pkg.project.loadForScript(gpa, io, name, .{})) catch |err| {
+        mahina.pkg.project.loadForScript(gpa, io, name, .{ .cache_root = pkg_cache_root })) catch |err| {
         mahina.io.eprint("mahina: error: failed to load project: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1342,4 +1392,8 @@ test "cli smoke" {
 test {
     _ = viz_server;
     _ = fmt_cli;
+    _ = pkg_http;
+    _ = pkg_registry;
+    _ = pkg_cli;
+    _ = @import("pkg_cli_test.zig");
 }

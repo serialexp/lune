@@ -1,6 +1,6 @@
 # 92 — Packages (`mahina add`, `install`, `publish`) — Design
 
-Status: in progress (Phases 0–3 done; Phases 4–6 outstanding)
+Status: in progress (Phases 0–4 done; Phases 5–6 outstanding)
 Owner: Bart
 Last updated: 2026-12-28
 
@@ -38,16 +38,27 @@ land; move whole phases to Done once everything inside them is checked.
   (walk, choose, prune, check), order-independent canonical output and error
   chains, post-selection `mahina` check, brute-force property tests, and
   1,000-package / 10,000-version complexity tests (§6).
+- [x] **Phase 4 — cache, download, `install`, `add`, `remove`, `update`,
+  `show`, `cache verify|clean`** against a local test registry (§7, §8, §12):
+  streaming `.tar.gz` validator/unpacker (`src/pkg/archive.zig`, matching all
+  14 gothab archive fixtures plus refusing `x.mah` beside `x/init.mah`),
+  shared §7 cache (`src/pkg/cache.zig`, atomic temp-then-rename, 0700/0400
+  perms, concurrent install race, `verify`, 90-day `clean`, wired into
+  `src/pkg/project.zig`), `HTTPS_PROXY` TLS-over-CONNECT (`src/pkg_http.zig`),
+  NDJSON index parser (`src/pkg/index.zig`), credentials store (`0600`,
+  `src/pkg/credentials.zig`) + guest env stripping (`src/host_system.zig`),
+  ETag-cached registry client with `<= 16` concurrency (`src/pkg_registry.zig`),
+  and CLI commands (`src/pkg_cli.zig`, `src/main.zig`, `mahina ./add` verified).
 
 ### Outstanding
-- [ ] **Phase 4 — cache, download, `install`, `add`, `remove`, `update`,
-  `show`** against a local test registry (§7, §8).
 - [ ] **Phase 5 — `publish`** and the first real package, needing the gothab
   side (§9).
 - [ ] **Phase 6 — compiled packages** (§10). Waits for AOT to support
   `require`.
-- [ ] **Q1 — TLS.** Whether Zig's own client works against gothab.io and the
-  storage host its downloads redirect to (§13).
+- [ ] **Q1 — TLS (macOS/Windows runtime checks).** Direct HTTPS and
+  `HTTPS_PROXY` TLS-over-CONNECT (`src/pkg_http.zig`, `tools/tls_probe.zig`)
+  verified on `x86_64-linux`; `aarch64-macos`, `x86_64-macos`, and
+  `x86_64-windows` are cross-built only (runtime OS CA checks not yet run; §13).
 - [ ] **Q2 — the unit AOT compiles** (§13).
 - [ ] **Calls without parentheses** (`f"x"`, `f{...}`), last and optional.
   Packages don't need them; they would only ease porting Lua code (§11).
@@ -633,6 +644,54 @@ index to choose one version.
 - **Q1:** does Zig's `std.http` and TLS work against gothab.io and its storage
   host on Linux, macOS and Windows? Settled by a small download before Phase 4.
   If not, the choice of another client goes to Bart.
+  *Probe results (2026-12-28, Zig 0.17.0, `src/pkg_http.zig` + `tools/tls_probe.zig`, Debug build):*
+  - **Executed on `x86_64-linux` (12/12 direct checks passed, 0 leaks):**
+    - Live `gothab.io` v0.2.0 release (`mahina-v0.2.0-x86_64-linux.tar.gz`)
+      followed 1 redirect to Cloudflare R2
+      (`56fb8981aa9ab6006da6d34943c59f88.eu.r2.cloudflarestorage.com`), streamed
+      3,827,996 bytes with matching SHA-256 and 58 KiB peak heap delta;
+      `User-Agent: mahina` only (no user/project/contact info).
+    - Local TLS cert verification really on: valid cert signed by trusted test
+      CA accepted; wrong-hostname cert and untrusted self-signed cert (against
+      OS CA bundle) both refused with `error.TlsInitializationFailed`.
+    - Redirects and auth: cross-host redirect (`127.0.0.1` → `localhost`)
+      worked; `https` → `http` downgrade refused with
+      `error.HttpsDowngradeRedirect` without contacting the HTTP target;
+      `Authorization: Bearer` sent only on exact matching `https` origin,
+      stripped on cross-origin redirect, never sent on plain `http`.
+    - Truncation refused with exact errors: `Content-Length` truncation →
+      `error.TruncatedBody`; chunked truncation → `error.HttpChunkTruncated`.
+    - Timeouts and cleanup (`std.Io.Select` cancellation, 300 ms budget):
+      pre-header stall, mid-body stall, TLS handshake stall, and non-accepting
+      TCP host (`SYN_SENT`) all returned `error.TimedOut` in 300 ms. Five
+      consecutive 150 ms timeouts returned in ≤150 ms with zero fd/thread leaks
+      (`/proc/self/fd` 5→5, `/proc/self/task` 12→12).
+    - `HTTP_PROXY` routed plain HTTP requests through a local proxy; 16 MiB
+      local stream verified SHA-256 with 9 KiB peak heap.
+  - **Cross-built only (not executed on target OS):** `aarch64-macos`,
+    `x86_64-macos`, and `x86_64-windows` compiled cleanly via `zig build-exe`;
+    runtime OS CA bundle loading on macOS and Windows has not yet been run.
+  - **`HTTPS_PROXY` TLS-over-CONNECT workaround implemented in `src/pkg_http.zig`
+    (resolved 2026-12-28):** Zig 0.17.0's `std.http.Client.connectProxied`
+    (`std/http/Client.zig:1526-1627`) returns the raw TCP socket after
+    `CONNECT 200` without upgrading to TLS (and falls back to plaintext on
+    `CONNECT` failure). `src/pkg_http.zig` now handles `https://` requests over
+    `HTTPS_PROXY` directly with `CONNECT` + `std.crypto.tls.Client` verifying
+    the target host's certificate against the CA bundle, and treats any failed
+    `CONNECT` or TLS handshake as an immediate error (never falling back to
+    plaintext). Verified on `x86_64-linux` via `tools/tls_probe.zig` `[13a]`–`[13d]`:
+    valid cert + bearer token encrypted over tunnel (zero plaintext/token bytes
+    on wire, token received inside TLS); wrong-host cert and untrusted
+    self-signed cert (against OS CA bundle) both refused with
+    `error.TlsInitializationFailed` and zero plaintext/token leaked; `403`
+    `CONNECT` refused with `error.ProxyConnectFailed` and zero plaintext
+    fallback.
+  - **Remaining Zig 0.17.0 limitation:** bracketed IPv6 literal URLs
+    (`http://[::1]:port`) are rejected by `std.Io.net.HostName.fromUri`
+    (`std/Io/net/HostName.zig:35-80`, RFC 1123 validation rejects `:`) with
+    `error.InvalidHostName` (hostnames resolving to IPv6 work; literal `[::1]`
+    URLs do not). macOS and Windows runtime checks remain **not run**
+    (cross-built only).
 - **Q2:** compile each package to something the VM loads, or the whole program
   with its packages? Settled by measuring calls across the boundary once AOT
   supports `require`.
@@ -651,6 +710,31 @@ Not asked, decided by claude and open to review: minimal version selection
 (§5.2); custom searchers not applying inside packages (§5.2); the lockfile's
 name (§4); `.mah` files only, no data files (§9); requiring formatted source
 to publish (§9); `add csv` meaning `std/csv` (§8).
+
+Phase 4 implementation decisions (doc 92 vs gothab `mahina-registry.md`):
+- **`x.mah` beside `x/init.mah`:** enforced unconditionally in
+  `src/pkg/archive.zig` (`error.ModuleFileDirConflict`, case-insensitive at
+  root and subdirectories) per doc 92 §7/§9 even though gothab's `archive.rs`
+  does not check it yet.
+- **`[package].license` in installed archives:** archive validation uses
+  `manifest.Mode.installed_package` (doc 92 §3: `name`, `version`, `mahina`
+  required; `license` validated if present, not required at install time so
+  third-party registries aren't unnecessarily rejected; publish still requires
+  it in Phase 5).
+- **Index version shorthand:** `src/pkg/index.zig` requires full `X.Y.Z` for
+  row `version` and accepts 2- or 3-part shorthand (`ver.parse`) for `mahina`
+  and `deps` values (matching `mahina-registry.md` examples); `mahina add`
+  without `@ver` writes full `X.Y.Z` into `mahina.toml`.
+- **Credentials & project lock layout:** `credentials.toml` uses `version = 1`
+  + `[tokens]` keyed by canonical `https://` origin (mode `0600` on POSIX,
+  respecting `$XDG_CONFIG_HOME/mahina/credentials.toml` with
+  `~/.config/mahina/credentials.toml` fallback); per-project exclusive OS locks
+  live under `$XDG_CACHE_HOME/mahina/locks/<sha256(realpath(root))>.lock`
+  (`0700`) so atomic renames of `mahina.toml` / `mahina-packages.lock` never
+  break locks or drop untracked files in git trees.
+- **Kept archive & stamp placement (§7):** `<ver>-<sha256>.tar.gz` (`0400`) and
+  `<ver>-<sha256>.used` (`0600`) sit beside `<ver>-<sha256>/` in
+  `<cache_root>/<origin_dir>/<ns>/<name>/`, keeping the unpacked directory pure.
 
 ## Review
 

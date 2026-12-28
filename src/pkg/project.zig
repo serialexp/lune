@@ -16,6 +16,8 @@ const mio = @import("../io.zig");
 const pkg_map = @import("../pkg_map.zig");
 const manifest = @import("manifest.zig");
 const lockfile = @import("lockfile.zig");
+const pkg_resolve = @import("../pkg_resolve.zig");
+const cache = @import("cache.zig");
 
 const Io = std.Io;
 
@@ -30,6 +32,11 @@ pub const LoadOptions = struct {
     stop_dir: ?[]const u8 = null,
     /// Optional counter incremented on every file open attempt during load.
     stats: ?*LoadStats = null,
+    /// Shared per-user registry package cache root (`$XDG_CACHE_HOME/mahina/packages`,
+    /// doc 92 §7). When set, every `.registry` lockfile entry resolves to its
+    /// unpacked cache folder, fails if absent (directing to `mahina install`),
+    /// and touches its daily `.used` stamp file.
+    cache_root: ?[]const u8 = null,
 };
 
 /// A loaded CLI project: owns its `PackageMap` and per-owner filesystem roots
@@ -447,8 +454,33 @@ pub fn loadForDir(gpa: std.mem.Allocator, io: Io, start_dir: []const u8, opts: L
                     .shown_prefix = shown_prefix,
                     .deps = deps,
                 };
-                // Registry cache lands in Phase 4.
-                roots[owner_idx] = null;
+                if (opts.cache_root) |cache_root| {
+                    const pkg_dir = try pkg_resolve.packageCacheDir(
+                        a,
+                        cache_root,
+                        r.registry,
+                        r.id.namespace,
+                        r.id.name,
+                        ver_str,
+                        &r.sha256,
+                    );
+                    const dir_ok = if (Io.Dir.cwd().statFile(io, pkg_dir, .{})) |st|
+                        st.kind == .directory
+                    else |_|
+                        false;
+                    if (!dir_ok) {
+                        const msg = try std.fmt.allocPrint(
+                            gpa,
+                            "package '{s}/{s}@{s}' is not installed in the cache (run `mahina install`)",
+                            .{ r.id.namespace, r.id.name, ver_str },
+                        );
+                        return .{ .err = msg };
+                    }
+                    try cache.touchStampBestEffort(gpa, io, pkg_dir);
+                    roots[owner_idx] = pkg_dir;
+                } else {
+                    roots[owner_idx] = null;
+                }
             },
             .path => |p| {
                 const dup_path = try a.dupe(u8, p.path);

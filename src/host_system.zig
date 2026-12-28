@@ -131,20 +131,52 @@ pub const RealSystem = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
-    /// The environment programs and `getenv` see: the program's own copy once
-    /// it changed one, else the CLI's map; null reads the process's.
-    fn activeEnv(self: *RealSystem) ?*std.process.Environ.Map {
+    /// Package registry token env vars hidden from mahina programs (doc 92 §8).
+    fn isHiddenPackageEnv(name: []const u8) bool {
+        return std.mem.eql(u8, name, "MAHINA_TOKEN") or
+            std.mem.eql(u8, name, "MAHINA_TOKEN_ORIGIN");
+    }
+
+    fn stripHiddenPackageEnv(m: *std.process.Environ.Map) void {
+        _ = m.swapRemove("MAHINA_TOKEN");
+        _ = m.swapRemove("MAHINA_TOKEN_ORIGIN");
+    }
+
+    /// Sanitized environment map for spawned children (`proc.run` / `proc.spawn`).
+    /// Never fails open: if hidden package token variables are present and cloning
+    /// fails with `OutOfMemory`, returns `error.OutOfMemory` so the caller refuses
+    /// to spawn rather than leaking credentials to a child process.
+    fn activeEnvForProc(self: *RealSystem) std.mem.Allocator.Error!?*std.process.Environ.Map {
         if (self.owned_env) |*m| return m;
-        return self.env_map;
+        if (self.env_map) |m| {
+            if (m.get("MAHINA_TOKEN") != null or m.get("MAHINA_TOKEN_ORIGIN") != null) {
+                var cloned = try m.clone(self.gpa);
+                stripHiddenPackageEnv(&cloned);
+                self.owned_env = cloned;
+                return &self.owned_env.?;
+            }
+            return m;
+        }
+        if (comptime builtin.link_libc and builtin.os.tag != .windows) {
+            if (std.c.getenv("MAHINA_TOKEN") != null or std.c.getenv("MAHINA_TOKEN_ORIGIN") != null) {
+                var cloned = try proc_host.processEnviron(self.gpa);
+                stripHiddenPackageEnv(&cloned);
+                self.owned_env = cloned;
+                return &self.owned_env.?;
+            }
+        }
+        return null;
     }
 
     fn setenv(ctx: *anyopaque, name: []const u8, value: ?[]const u8) ?seam.ErrorClass {
         const self = of(ctx);
         if (self.owned_env == null) {
-            self.owned_env = if (self.env_map) |m|
+            var cloned = if (self.env_map) |m|
                 m.clone(self.gpa) catch return .other
             else
                 proc_host.processEnviron(self.gpa) catch return .other;
+            stripHiddenPackageEnv(&cloned);
+            self.owned_env = cloned;
         }
         const m = &self.owned_env.?;
         if (value) |v| {
@@ -713,9 +745,17 @@ pub const RealSystem = struct {
     /// has none yet (Phase 6).
     fn environ(ctx: *anyopaque, visit: seam.EnvVisitFn, visit_ctx: *anyopaque) void {
         const self = of(ctx);
-        if (self.activeEnv()) |m| {
+        if (self.owned_env) |*m| {
             var it = m.iterator();
             while (it.next()) |e| visit(visit_ctx, e.key_ptr.*, e.value_ptr.*);
+            return;
+        }
+        if (self.env_map) |m| {
+            var it = m.iterator();
+            while (it.next()) |e| {
+                if (isHiddenPackageEnv(e.key_ptr.*)) continue;
+                visit(visit_ctx, e.key_ptr.*, e.value_ptr.*);
+            }
             return;
         }
         if (comptime builtin.link_libc and builtin.os.tag != .windows) {
@@ -724,6 +764,7 @@ pub const RealSystem = struct {
                 const kv = std.mem.span(entry);
                 // A leading `=` has no name; skip it (a pair needs `NAME=`).
                 const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+                if (isHiddenPackageEnv(kv[0..eq])) continue;
                 visit(visit_ctx, kv[0..eq], kv[eq + 1 ..]);
             }
         }
@@ -733,23 +774,25 @@ pub const RealSystem = struct {
     /// when it has one, else the process environment.
     fn procRun(ctx: *anyopaque, req: seam.ProcRequest) seam.ProcResult {
         const self = of(ctx);
+        const child_env = self.activeEnvForProc() catch return .{ .fail = .{ .class = .other } };
         // Starting a child allocates through the Io's own allocator, which the
         // shared `io` (the C API passes the failing global one) may not have:
         // so the call runs on a private, threadless Io over this host's gpa.
         var threaded: std.Io.Threaded = .init(self.gpa, .{ .async_limit = .nothing });
         defer threaded.deinit();
-        return proc_host.run(self.gpa, threaded.io(), self.activeEnv(), req, &self.proc_capture);
+        return proc_host.run(self.gpa, threaded.io(), child_env, req, &self.proc_capture);
     }
 
     /// `proc.spawn` (doc 75 Phase 3): start the programs and keep the job.
     fn procSpawn(ctx: *anyopaque, req: seam.ProcRequest) seam.ProcSpawned {
         const self = of(ctx);
+        const child_env = self.activeEnvForProc() catch return .{ .fail = .{ .class = .other } };
         var threaded: std.Io.Threaded = .init(self.gpa, .{ .async_limit = .nothing });
         defer threaded.deinit();
         const box = self.gpa.create(JobBox) catch return .{ .fail = .{ .class = .other } };
         box.cap = .{};
         box.job = proc_host.Job.init(self.gpa, &box.cap);
-        if (proc_host.start(&box.job, threaded.io(), self.activeEnv(), req, true)) |fail| {
+        if (proc_host.start(&box.job, threaded.io(), child_env, req, true)) |fail| {
             box.job.deinit();
             box.cap.deinit(self.gpa);
             self.gpa.destroy(box);
@@ -790,7 +833,9 @@ pub const RealSystem = struct {
 
     fn getenv(ctx: *anyopaque, name: []const u8) ?[]const u8 {
         const self = of(ctx);
-        if (self.activeEnv()) |m| return m.get(name);
+        if (self.owned_env) |*m| return m.get(name);
+        if (isHiddenPackageEnv(name)) return null;
+        if (self.env_map) |m| return m.get(name);
         if (builtin.os.tag == .windows) {
             // libmahina on Windows: the process environment block, which has
             // no libc `getenv` behind it.
@@ -1200,5 +1245,91 @@ test "getcwd names an absolute directory, and chdir to it succeeds while a missi
     switch (RealSystem.getcwd(&sys)) {
         .ok => |d| try testing.expectEqualStrings(here, d),
         .fail => return error.TestUnexpectedResult,
+    }
+}
+
+test "doc 92 §8: MAHINA_TOKEN and MAHINA_TOKEN_ORIGIN are stripped from guest env" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("MAHINA_TOKEN", "super-secret-token");
+    try env.put("MAHINA_TOKEN_ORIGIN", "https://gothab.io");
+    try env.put("VISIBLE_VAR", "ok");
+
+    var sys = RealSystem.init(testing.allocator, mio.hostIo(), &env);
+    defer sys.deinit();
+
+    // os.getenv hides both token variables while exposing ordinary variables.
+    try testing.expectEqual(@as(?[]const u8, null), RealSystem.getenv(&sys, "MAHINA_TOKEN"));
+    try testing.expectEqual(@as(?[]const u8, null), RealSystem.getenv(&sys, "MAHINA_TOKEN_ORIGIN"));
+    try testing.expectEqualStrings("ok", RealSystem.getenv(&sys, "VISIBLE_VAR").?);
+
+    // os.environ() never visits either token variable.
+    const Visitor = struct {
+        saw_token: bool = false,
+        saw_origin: bool = false,
+        saw_visible: bool = false,
+
+        fn visit(ctx: *anyopaque, k: []const u8, v: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, k, "MAHINA_TOKEN")) self.saw_token = true;
+            if (std.mem.eql(u8, k, "MAHINA_TOKEN_ORIGIN")) self.saw_origin = true;
+            if (std.mem.eql(u8, k, "VISIBLE_VAR") and std.mem.eql(u8, v, "ok")) self.saw_visible = true;
+        }
+    };
+    var vis: Visitor = .{};
+    RealSystem.environ(&sys, Visitor.visit, &vis);
+    try testing.expect(!vis.saw_token);
+    try testing.expect(!vis.saw_origin);
+    try testing.expect(vis.saw_visible);
+
+    // Original CLI env map is left intact for host package commands.
+    try testing.expectEqualStrings("super-secret-token", env.get("MAHINA_TOKEN").?);
+}
+
+test "doc 92 §8: MAHINA_TOKEN hiding fails closed under OOM" {
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("MAHINA_TOKEN", "super-secret-token");
+    try env.put("MAHINA_TOKEN_ORIGIN", "https://gothab.io");
+    try env.put("VISIBLE_VAR", "ok");
+
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var sys = RealSystem.init(failing.allocator(), mio.hostIo(), &env);
+    defer sys.deinit();
+
+    // getenv and environ never allocate to hide tokens and never fail open.
+    try testing.expectEqual(@as(?[]const u8, null), RealSystem.getenv(&sys, "MAHINA_TOKEN"));
+    try testing.expectEqual(@as(?[]const u8, null), RealSystem.getenv(&sys, "MAHINA_TOKEN_ORIGIN"));
+    try testing.expectEqualStrings("ok", RealSystem.getenv(&sys, "VISIBLE_VAR").?);
+
+    const Visitor = struct {
+        saw_token: bool = false,
+        saw_origin: bool = false,
+        saw_visible: bool = false,
+
+        fn visit(ctx: *anyopaque, k: []const u8, v: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, k, "MAHINA_TOKEN")) self.saw_token = true;
+            if (std.mem.eql(u8, k, "MAHINA_TOKEN_ORIGIN")) self.saw_origin = true;
+            if (std.mem.eql(u8, k, "VISIBLE_VAR") and std.mem.eql(u8, v, "ok")) self.saw_visible = true;
+        }
+    };
+    var vis: Visitor = .{};
+    RealSystem.environ(&sys, Visitor.visit, &vis);
+    try testing.expect(!vis.saw_token);
+    try testing.expect(!vis.saw_origin);
+    try testing.expect(vis.saw_visible);
+
+    // proc.run and proc.spawn fail closed when cloning the sanitized env hits OOM.
+    const argv = [_][]const u8{"true"};
+    const stages = [_][]const []const u8{&argv};
+    const req: seam.ProcRequest = .{ .stages = &stages, .max_bytes = 1024 };
+    switch (RealSystem.procRun(&sys, req)) {
+        .fail => |f| try testing.expectEqual(seam.ErrorClass.other, f.class),
+        .done => return error.TestUnexpectedResult,
+    }
+    switch (RealSystem.procSpawn(&sys, req)) {
+        .fail => |f| try testing.expectEqual(seam.ErrorClass.other, f.class),
+        .job => return error.TestUnexpectedResult,
     }
 }

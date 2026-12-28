@@ -370,3 +370,25 @@ test "doc 86 P3: mahina dap serves a whole session on private descriptors" {
     try testing.expect(std.mem.indexOf(u8, all.items, "\"event\":\"terminated\"") != null);
     try testing.expect(std.mem.indexOf(u8, all.items, "\"command\":\"disconnect\"") != null);
 }
+
+test "cli: script named like a package subcommand runs as ./add (doc 92 §8)" {
+    try onlyLinux();
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // Create a script literally named `add` in the working directory (where
+    // `./mahina` lives), run `./mahina ./add`, and verify it executes the
+    // script rather than invoking the `add` subcommand.
+    const script_name = "add";
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, script_name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "print('script-named-add-ok')\n");
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, script_name) catch {};
+
+    const res = try runToFile(gpa, &.{"./add"});
+    defer res.deinit(gpa);
+    try testing.expectEqual(@as(u8, 0), res.status);
+    try testing.expectEqualStrings("script-named-add-ok\n", res.out);
+}
