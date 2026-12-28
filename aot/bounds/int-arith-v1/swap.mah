@@ -1,0 +1,89 @@
+-- Materialize operator controls only. The inputs stay sealed and immutable.
+local F = require("aot.blind.files")
+local record = F.read("aot/trials/records/int-arith-v1/synthesis.txt")
+local sha, src = record:match("^(%x+)\nentry%.S\n(.*)$")
+assert(
+    sha == "0c73d8a1e3b0dd7df2043b061b020f4fb58d3188718c8d1c707d39a903b57b18" and F.digest(src) == sha
+)
+local mode, path = arg[1], arg[2]
+assert(#arg == 2 and path:match("/entry%.S$"))
+
+local function swap(first, last, body)
+    local i = assert(src:find(first, 1, true))
+    local j = assert(src:find(last, i + #first, true))
+    src = src:sub(1, i - 1) .. body .. src:sub(j)
+end
+
+if mode == "witness" then
+    swap("    cmpl    $3, %edi", "    cmpl    $1, %eax", [[    cmpl $4, %edi
+    jae .Lhigh
+    cmpl $2, %edi
+    jae .Lproduct
+    testl %edi, %edi
+    jnz .Lsub
+]])
+    swap(".Lmul:\n", "    cmpl    $1, %eax", [[.Lproduct:
+    cmpl $3, %edi
+    je .Lneg
+]])
+    swap(".Lhigh:\n", "    /* FLOOR_DIV */", [[.Lhigh:
+    cmpl $6, %edi
+    jae .Lmod_or_floor
+    cmpl $4, %edi
+    je .Ldiv
+]])
+    swap(".Lmod:\n", "    cmpl    $1, %eax", [[.Lmod_or_floor:
+    cmpl $7, %edi
+    je .Lfloor
+]])
+elseif mode == "table" then
+    swap("    cmpl    $3, %edi", "    cmpl    $1, %eax", [[    movl %edi, %edi
+    leaq .Lops(%rip), %r9
+    movslq (%r9,%rdi,4), %r10
+    addq %r9, %r10
+    jmp *%r10
+    .section .rodata
+    .p2align 2
+.Lops:
+    .long .Ladd-.Lops, .Lsub-.Lops, .Lmul-.Lops, .Lneg-.Lops
+    .long .Ldiv-.Lops, .Lidiv-.Lops, .Lmod-.Lops, .Lfloor-.Lops
+    .text
+.Ladd:
+]])
+    swap(".Lhigh:\n", "    /* FLOOR_DIV */", ".Lidiv:\n")
+else
+    assert(mode == "power")
+    -- Guards have already handled type errors, 0 and minus one.
+    for _, op in ipairs({ "floordiv", "mod" }) do
+        local guard = "    jbe     .L" .. op .. "_int_special\n"
+        swap(guard, "    movq    %rsi, %rax", guard .. [[    movq %rcx, %r9
+    negq %r9
+    cmovsq %rcx, %r9
+    blsrq %r9, %r10
+    jz .Lpower_]] .. op .. "\n")
+    end
+    swap(".Lzero_divisor:\n", "    xorl    %eax, %eax", [[.Lpower_floordiv:
+    tzcntq %r9, %r10
+    sarxq %r10, %rsi, %rax
+    testq %rcx, %rcx
+    jns .Lpower_ret
+    decq %r9
+    andq %r9, %rsi
+    negq %rax
+    negq %rsi
+    sbbq $0, %rax
+    ret
+.Lpower_mod:
+    leaq -1(%r9), %rax
+    andq %rsi, %rax
+    jz .Lpower_ret
+    leaq (%rax,%rcx), %r10
+    testq %rcx, %rcx
+    cmovsq %r10, %rax
+.Lpower_ret:
+    ret
+.Lzero_divisor:
+]])
+end
+F.publish(path, src)
+print(mode, F.digest(src))
