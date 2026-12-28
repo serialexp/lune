@@ -1,0 +1,866 @@
+bd483ca55ecc6dd7f8597e2d0c28bc5d76de1e16aff612ba89a869ac15e6d458
+entry.c
+#include "number.h"
+#include <immintrin.h>
+
+typedef uint64_t u64;
+typedef unsigned __int128 U;
+typedef const unsigned char *Ptr;
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE __attribute__((noinline))
+#define SIGN (UINT64_C(1) << 63)
+#define INF UINT64_C(0x7ff0000000000000)
+#define TOP ((U)1 << 127)
+#define HI(x) ((u64)((x) >> 64))
+#define BAD ((Result){0,0})
+#define Z8 UINT64_C(0x3030303030303030)
+
+#define BAD4 "\377\377\377\377"
+#define BAD16 BAD4 BAD4 BAD4 BAD4
+#define BAD64 BAD16 BAD16 BAD16 BAD16
+#define LETTERS "\012\013\014\015\016\017\020\021\022\023\024\025\026" \
+                "\027\030\031\032\033\034\035\036\037\040\041\042\043"
+
+static const unsigned char digit[256] =
+    BAD16 BAD16 BAD16
+    "\000\001\002\003\004\005\006\007\010\011"
+    BAD4 "\377\377\377"
+    LETTERS
+    BAD4 "\377\377"
+    LETTERS
+    BAD4 "\377"
+    BAD64 BAD64;
+
+INLINE int space(unsigned c)
+{
+    return c == 32 || c - 9 < 5;
+}
+
+INLINE Result integer(u64 x, u64 neg)
+{
+    return (Result){(x ^ neg) - neg, 1};
+}
+
+INLINE Result real(u64 x, u64 neg)
+{
+    return (Result){x | (neg & SIGN), 2};
+}
+
+INLINE u64 double_bits(double x)
+{
+    u64 r;
+    __builtin_memcpy(&r, &x, 8);
+    return r;
+}
+
+INLINE u64 load8(Ptr p)
+{
+    u64 r;
+    __builtin_memcpy(&r, p, 8);
+    return r;
+}
+
+INLINE __m256i load32(Ptr p)
+{
+    return _mm256_loadu_si256((const __m256i_u *)p);
+}
+
+INLINE __m128i load16(Ptr p)
+{
+    return _mm_loadu_si128((const __m128i_u *)p);
+}
+
+/* x is eight characters xored with Z8. The lowest flag is exact. */
+INLINE u64 nondigit(u64 x)
+{
+    return ((x + UINT64_C(0x7676767676767676)) | x) &
+           UINT64_C(0x8080808080808080);
+}
+
+/* Eight digit values, first digit in the low byte. */
+INLINE u64 decimal8(u64 v)
+{
+    const u64 mask = UINT64_C(0x000000ff000000ff);
+    v = v * 10 + (v >> 8);
+    return (uint32_t)(((v & mask) * UINT64_C(0x000f424000000064) +
+                       ((v >> 16) & mask) * UINT64_C(0x0000271000000001))
+                      >> 32);
+}
+
+INLINE __m256i values(__m256i c, unsigned base)
+{
+    __m256i d = _mm256_sub_epi8(c, _mm256_set1_epi8('0'));
+    if (base > 10) {
+        __m256i numeric = _mm256_cmpeq_epi8(
+            d, _mm256_min_epu8(d, _mm256_set1_epi8(9)));
+        __m256i a = _mm256_sub_epi8(
+            _mm256_or_si256(c, _mm256_set1_epi8(32)),
+            _mm256_set1_epi8('a'));
+        a = _mm256_adds_epu8(a, _mm256_set1_epi8(10));
+        d = _mm256_blendv_epi8(a, d, numeric);
+    }
+    return d;
+}
+
+INLINE unsigned invalid_mask(__m256i d, unsigned base)
+{
+    __m256i limit = _mm256_set1_epi8((char)(base - 1));
+    return ~(unsigned)_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(d, _mm256_min_epu8(d, limit)));
+}
+
+INLINE __m128i hex_values(__m128i c)
+{
+    __m128i d = _mm_sub_epi8(c, _mm_set1_epi8('0'));
+    __m128i numeric = _mm_cmpeq_epi8(
+        d, _mm_min_epu8(d, _mm_set1_epi8(9)));
+    __m128i a = _mm_sub_epi8(
+        _mm_or_si128(c, _mm_set1_epi8(32)), _mm_set1_epi8('a'));
+    a = _mm_adds_epu8(a, _mm_set1_epi8(10));
+    return _mm_blendv_epi8(a, d, numeric);
+}
+
+INLINE u64 hex16(__m128i d)
+{
+    __m128i pairs = _mm_maddubs_epi16(d, _mm_set1_epi16(0x0110));
+    __m128i bytes = _mm_packus_epi16(pairs, pairs);
+    return __builtin_bswap64((u64)_mm_cvtsi128_si64(bytes));
+}
+
+/* Short explicit-base integers and the tail of long ones. */
+static NOINLINE Result finish_integer(Ptr p, Ptr end, unsigned base,
+                                      u64 neg, u64 x)
+{
+    if (base == 10) {
+        while (end - p >= 8) {
+            u64 v = load8(p) ^ Z8;
+            if (nondigit(v))
+                return BAD;
+            x = x * 100000000 + decimal8(v);
+            p += 8;
+        }
+    }
+
+    while (end - p >= 4) {
+        unsigned a = digit[p[0]], b = digit[p[1]];
+        unsigned c = digit[p[2]], d = digit[p[3]];
+        if (a >= base || b >= base || c >= base || d >= base)
+            return BAD;
+        unsigned b2 = base * base;
+        x = x * (b2 * b2) + (a * base + b) * b2 + c * base + d;
+        p += 4;
+    }
+
+    while (p != end) {
+        unsigned d = digit[*p++];
+        if (d >= base)
+            return BAD;
+        x = x * base + d;
+    }
+    return integer(x, neg);
+}
+
+/* Requires at least 32 characters. */
+static NOINLINE Result long_integer(Ptr p, Ptr end,
+                                    unsigned base, u64 neg)
+{
+    u64 x = 0;
+    unsigned b2 = base * base;
+    unsigned b4 = b2 * b2;
+    u64 b8 = (u64)b4 * b4;
+    u64 b16 = b8 * b8;
+    u64 b32 = b16 * b16;
+
+    __m256i w1 = _mm256_set1_epi16((short)(base | 256));
+    __m256i w2 = _mm256_set1_epi32((int)(b2 | 65536));
+    __m256i w4 = _mm256_set1_epi64x(b4);
+
+    /* For even bases, digits above the last 64 vanish modulo 2^64. */
+    if (!(base & 1)) {
+        while (end - p >= 96) {
+            __m256i d = values(load32(p), base);
+            if (invalid_mask(d, base))
+                return BAD;
+            p += 32;
+        }
+    }
+
+    do {
+        __m256i d = values(load32(p), base);
+        if (invalid_mask(d, base))
+            return BAD;
+
+        __m256i a = _mm256_maddubs_epi16(d, w1);
+        __m256i b = _mm256_madd_epi16(a, w2);
+        __m256i c = _mm256_add_epi64(
+            _mm256_mul_epu32(b, w4), _mm256_srli_epi64(b, 32));
+
+        u64 v0 = (u64)_mm256_extract_epi64(c, 0);
+        u64 v1 = (u64)_mm256_extract_epi64(c, 1);
+        u64 v2 = (u64)_mm256_extract_epi64(c, 2);
+        u64 v3 = (u64)_mm256_extract_epi64(c, 3);
+
+        x = x * b32 + (v0 * b8 + v1) * b16 + v2 * b8 + v3;
+        p += 32;
+    } while (end - p >= 32);
+
+    return finish_integer(p, end, base, neg, x);
+}
+
+/* Requires at least 32 readable characters at p. */
+static NOINLINE Ptr skip_zeroes(Ptr p, Ptr end)
+{
+    const __m256i z = _mm256_set1_epi8('0');
+
+    while (end - p >= 128) {
+        __m256i a = _mm256_xor_si256(load32(p), z);
+        __m256i b = _mm256_xor_si256(load32(p + 32), z);
+        __m256i c = _mm256_xor_si256(load32(p + 64), z);
+        __m256i d = _mm256_xor_si256(load32(p + 96), z);
+        __m256i t = _mm256_or_si256(_mm256_or_si256(a, b),
+                                    _mm256_or_si256(c, d));
+        if (!_mm256_testz_si256(t, t))
+            break;
+        p += 128;
+    }
+
+    while (end - p >= 32) {
+        unsigned mask = ~(unsigned)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(load32(p), z));
+        if (mask)
+            return p + __builtin_ctz(mask);
+        p += 32;
+    }
+
+    /* Everything before p is known zero, so an overlapping load works. */
+    unsigned mask = ~(unsigned)_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(load32(end - 32), z));
+    return mask ? end - 32 + __builtin_ctz(mask) : end;
+}
+
+INLINE Ptr zeroes(Ptr p, Ptr end)
+{
+    while (p != end && *p == '0') {
+        ++p;
+        if (end - p >= 32 && load8(p) == Z8)
+            return skip_zeroes(p, end);
+    }
+    return p;
+}
+
+typedef struct {
+    Ptr p;
+    u64 nonzero;
+} Tail;
+
+/*
+ * Scan discarded digits. At least sixteen bytes of the input span
+ * always precede p on entry, which makes the overlapping loads safe.
+ */
+static NOINLINE Tail scan_tail(Ptr p, Ptr end, unsigned base)
+{
+    __m256i acc = _mm256_setzero_si256();
+    const __m256i none = _mm256_setzero_si256();
+    unsigned bad, nz, k;
+
+    if (base == 10) {
+        __m256i zero = _mm256_set1_epi8('0');
+
+        while (end - p >= 128) {
+            __m256i a = _mm256_sub_epi8(load32(p), zero);
+            __m256i b = _mm256_sub_epi8(load32(p + 32), zero);
+            __m256i c = _mm256_sub_epi8(load32(p + 64), zero);
+            __m256i d = _mm256_sub_epi8(load32(p + 96), zero);
+            __m256i t = _mm256_max_epu8(_mm256_max_epu8(a, b),
+                                        _mm256_max_epu8(c, d));
+            if (invalid_mask(t, 10))
+                break;
+            acc = _mm256_max_epu8(acc, t);
+            p += 128;
+        }
+    }
+
+    for (;;) {
+        unsigned r = 32, s = 0;
+        __m256i c;
+        if (end - p >= 32) {
+            c = load32(p);
+        } else {
+            r = (unsigned)(end - p);
+            if (r >= 16) {
+                c = load32(end - 32);
+                s = 32 - r;
+            } else if (r) {
+                c = _mm256_zextsi128_si256(load16(end - 16));
+                s = 16 - r;
+            } else {
+                bad = 1;
+                nz = 0;
+                break;
+            }
+        }
+        __m256i d = values(c, base);
+        bad = invalid_mask(d, base) >> s;
+        nz = ~(unsigned)_mm256_movemask_epi8(
+            _mm256_cmpeq_epi8(d, none)) >> s;
+        if (r != 32) {
+            bad |= 1u << r;
+            break;
+        }
+        if (bad)
+            break;
+        acc = _mm256_max_epu8(acc, d);
+        p += 32;
+    }
+
+    k = (unsigned)__builtin_ctz(bad);
+    nz &= (1u << k) - 1;
+    return (Tail){p + k,
+                  (u64)(nz != 0) | (u64)!_mm256_testz_si256(acc, acc)};
+}
+
+/* All lanes must have already been converted to decimal digits. */
+INLINE u64 decimal16(__m128i d)
+{
+    __m128i a = _mm_maddubs_epi16(d, _mm_set1_epi16(0x010a));
+    __m128i b = _mm_madd_epi16(a, _mm_set1_epi32(0x00010064));
+    __m128i c = _mm_packs_epi32(b, b);
+    __m128i e = _mm_madd_epi16(c, _mm_set1_epi32(0x00012710));
+    u64 pair = (u64)_mm_cvtsi128_si64(e);
+    return (u64)(unsigned)pair * 100000000 + (pair >> 32);
+}
+
+INLINE unsigned decimal_mask(__m128i d)
+{
+    return (unsigned)_mm_movemask_epi8(
+        _mm_cmpeq_epi8(d, _mm_min_epu8(d, _mm_set1_epi8(9))));
+}
+
+static const uint32_t tens[8] = {
+    1, 10, 100, 1000, 10000, 100000, 1000000, 10000000
+};
+
+#define EXP_BAD 20000000
+
+INLINE int read_exponent(Ptr p, Ptr end)
+{
+    if (p == end)
+        return EXP_BAD;
+
+    int neg = *p == '-';
+    if (neg || *p == '+') {
+        if (++p == end)
+            return EXP_BAD;
+    }
+
+    if (end - p > 8)
+        p = zeroes(p, end);
+
+    unsigned v = 0;
+    while (p != end) {
+        unsigned d = (unsigned)*p++ - '0';
+        if (d > 9)
+            return EXP_BAD;
+        if (v < 1000000)
+            v = v * 10 + d;
+    }
+    return neg ? -(int)v : (int)v;
+}
+
+static const double ten[] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+#define P27 UINT64_C(7450580596923828125)
+
+static const u64 five[] = {
+    1, 5, 25, 125, 625, 3125, 15625, 78125, 390625,
+    1953125, 9765625, 48828125, 244140625, 1220703125,
+    UINT64_C(6103515625), UINT64_C(30517578125),
+    UINT64_C(152587890625), UINT64_C(762939453125),
+    UINT64_C(3814697265625), UINT64_C(19073486328125),
+    UINT64_C(95367431640625), UINT64_C(476837158203125),
+    UINT64_C(2384185791015625), UINT64_C(11920928955078125),
+    UINT64_C(59604644775390625), UINT64_C(298023223876953125),
+    UINT64_C(1490116119384765625), P27
+};
+
+/*
+ * Normalized lower bounds for 5^(27*k).
+ * The low halves of the cross products are deliberately discarded.
+ * All divisions here are compile-time constant expressions.
+ */
+#define NB(v) (64 - __builtin_clzll(v))
+#define POS(v) ((U)(v) << (128 - NB(v)))
+#define REC(v) (((TOP / (v)) << NB(v)) + \
+                (((TOP % (v)) << NB(v)) / (v)))
+#define MH(a,b) ((U)HI(a) * HI(b) + \
+                 HI((U)HI(a) * (u64)(b)) + \
+                 HI((U)(u64)(a) * HI(b)))
+#define SQ(a) ((U)HI(a) * HI(a) + \
+               (U)HI((U)HI(a) * (u64)(a)) * 2)
+
+#define P1 POS(P27)
+#define P2 SQ(P1)
+#define P4 (SQ(P2) << 1)
+#define P8 SQ(P4)
+
+#define N1 REC(P27)
+#define N2 (SQ(N1) << 1)
+#define N4 SQ(N2)
+#define N8 (SQ(N4) << 1)
+
+#define P3 MH(P2,P1)
+#define P5 MH(P4,P1)
+#define P6 MH(P4,P2)
+#define P7 (MH(P6,P1) << 1)
+#define P9 MH(P8,P1)
+#define P10 (MH(P8,P2) << 1)
+#define P11 (MH(P8,P3) << 1)
+
+#define N3 (MH(N2,N1) << 1)
+#define N5 (MH(N4,N1) << 1)
+#define N6 (MH(N4,N2) << 1)
+#define N7 MH(N6,N1)
+#define N9 (MH(N8,N1) << 1)
+#define N10 MH(N8,N2)
+#define N11 MH(N8,N3)
+#define N12 (MH(N8,N4) << 1)
+#define N13 (MH(N12,N1) << 1)
+
+static const U coarse[] = {
+    N13, N12, N11, N10, N9, N8, N7, N6, N5, N4, N3, N2, N1,
+    TOP,
+    P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11
+};
+
+static const int16_t coarse_exp[] = {
+    -815, -753, -690, -627, -565, -502, -439,
+    -377, -314, -251, -189, -126, -63,
+    0, 62, 125, 188, 250, 313, 376, 438, 501, 564, 626, 689
+};
+
+INLINE U mul_high_lower(U a, U b)
+{
+    u64 ah = HI(a), bh = HI(b);
+    return (U)ah * bh
+        + HI((U)ah * (u64)b)
+        + HI((U)(u64)a * bh);
+}
+
+/* Exact comparison is reserved for a narrow interval below a midpoint. */
+typedef struct {
+    u64 w[80];
+    unsigned n;
+} Big;
+
+static NOINLINE void multiply_add(Big *a, u64 factor, u64 add)
+{
+    u64 carry = add;
+    unsigned n = a->n;
+    for (unsigned i = 0; i < n; ++i) {
+        U v = (U)a->w[i] * factor + carry;
+        a->w[i] = (u64)v;
+        carry = HI(v);
+    }
+    if (carry) {
+        a->w[n] = carry;
+        a->n = n + 1;
+    }
+}
+
+static NOINLINE void multiply_fives(Big *a, unsigned n)
+{
+    while (n >= 27) {
+        multiply_add(a, P27, 0);
+        n -= 27;
+    }
+    if (n)
+        multiply_add(a, five[n], 0);
+}
+
+static NOINLINE int compare_midpoint(Ptr tail_start, Ptr last,
+                                     u64 m, int q, u64 midpoint,
+                                     int binary_exp)
+{
+    Big a, b;
+    a.n = b.n = 1;
+    a.w[0] = m;
+    b.w[0] = midpoint;
+    int sticky = 0;
+
+    if (tail_start) {
+        Ptr p = tail_start;
+        unsigned used = 0;
+
+        while (last - p >= 16 && used <= 768) {
+            __m128i c = load16(p);
+            __m128i d = _mm_sub_epi8(c, _mm_set1_epi8('0'));
+            if (decimal_mask(d) != 65535)
+                break;
+            multiply_add(&a, UINT64_C(10000000000000000),
+                         decimal16(d));
+            p += 16;
+            used += 16;
+        }
+
+        u64 chunk = 0, factor = 1;
+        unsigned count = 0;
+        while (p != last) {
+            unsigned c = *p++;
+            if (c == '.')
+                continue;
+            unsigned d = c - '0';
+            if (used >= 784) {
+                if (d) {
+                    sticky = 1;
+                    break;
+                }
+                continue;
+            }
+            chunk = chunk * 10 + d;
+            factor *= 10;
+            ++used;
+            if (++count == 19) {
+                multiply_add(&a, factor, chunk);
+                chunk = 0;
+                factor = 1;
+                count = 0;
+            }
+        }
+        if (count)
+            multiply_add(&a, factor, chunk);
+        q -= (int)used;
+    }
+
+    if (q >= 0)
+        multiply_fives(&a, (unsigned)q);
+    else
+        multiply_fives(&b, (unsigned)-q);
+
+    unsigned sa = 0, sb = 0;
+    if (q > binary_exp) {
+        unsigned n = (unsigned)(q - binary_exp);
+        sa = n >> 6;
+        if (n & 63)
+            multiply_add(&a, UINT64_C(1) << (n & 63), 0);
+    } else if (binary_exp > q) {
+        unsigned n = (unsigned)(binary_exp - q);
+        sb = n >> 6;
+        if (n & 63)
+            multiply_add(&b, UINT64_C(1) << (n & 63), 0);
+    }
+
+    unsigned na = a.n + sa, nb = b.n + sb;
+    if (na != nb)
+        return na > nb ? 1 : -1;
+
+    while (na) {
+        --na;
+        u64 x = na >= sa ? a.w[na - sa] : 0;
+        u64 y = na >= sb ? b.w[na - sb] : 0;
+        if (x != y)
+            return x > y ? 1 : -1;
+    }
+    return sticky;
+}
+
+static NOINLINE u64 decimal_float(u64 m, int q, Ptr tail_start, Ptr last)
+{
+    if (!m || q < -342)
+        return 0;
+    if (q > 308)
+        return INF;
+    if (!tail_start && !q)
+        return double_bits((double)m);
+
+    /*
+     * Split q into a multiple of 27 and a small nonnegative remainder.
+     * Both significand operands of the first product are exact.
+     */
+    unsigned index = (unsigned)(q + 351) / 27;
+    unsigned r = (unsigned)(q + 351) - index * 27;
+    u64 f = five[r];
+    int lm = __builtin_clzll(m);
+    int lf = __builtin_clzll(f);
+    U x = (U)(m << lm) * (f << lf);
+    int e = 127 - lm - lf + q;
+    int exact = index == 13;
+
+    if (!exact) {
+        x = mul_high_lower(x, coarse[index]);
+        e += coarse_exp[index] + 1;
+    }
+
+    unsigned shift = (unsigned)__builtin_clzll(HI(x));
+    x <<= shift;
+    e -= (int)shift;
+
+    if (e > 1023)
+        return INF;
+    if (e < -1076)
+        return 0;
+
+    u64 h = HI(x), l = (u64)x;
+
+    if (e == -1076) {
+        if (h < UINT64_MAX - 20 ||
+            (!tail_start && (exact || h != UINT64_MAX ||
+                             l < UINT64_MAX - 65536)))
+            return 0;
+        return compare_midpoint(tail_start, last, m, q, 1, -1075) > 0;
+    }
+
+    unsigned drop = e < -1022 ? (unsigned)(-1022 - e) + 11 : 11;
+    u64 half = UINT64_C(1) << (drop - 1);
+    u64 rem = h & (half | (half - 1));
+    u64 sig = (h >> (drop - 1)) >> 1;
+    u64 bits = sig;
+
+    if (e > -1022)
+        bits += (u64)(e + 1022) << 52;
+
+    if (rem > half)
+        return bits + 1;
+
+    if (rem == half) {
+        if (l || tail_start)
+            return bits + 1;
+        if (exact)
+            return bits + (bits & 1);
+    } else {
+        u64 distance = half - rem;
+        if (tail_start) {
+            if (distance > 20)
+                return bits;
+        } else if (exact || distance > 1 || l < UINT64_MAX - 65536) {
+            return bits;
+        }
+    }
+
+    int cmp = compare_midpoint(tail_start, last, m, q,
+                               sig * 2 + 1, e - 64 + (int)drop);
+    return bits + (cmp > 0 || (cmp == 0 && (bits & 1)));
+}
+
+INLINE u64 binary_float(u64 m, int q, u64 sticky)
+{
+    if (!m)
+        return 0;
+
+    unsigned lz = (unsigned)__builtin_clzll(m);
+    int e = q + 63 - (int)lz;
+    if (e > 1023)
+        return INF;
+    if (e < -1075)
+        return 0;
+
+    u64 h = m << lz;
+    unsigned drop = e < -1022 ? (unsigned)(-1022 - e) + 11 : 11;
+    u64 half = UINT64_C(1) << (drop - 1);
+    u64 rem = h & (half | (half - 1));
+    u64 bits = (h >> (drop - 1)) >> 1;
+
+    if (e > -1022)
+        bits += (u64)(e + 1022) << 52;
+
+    return bits + (rem > half ||
+                   (rem == half && (sticky || (bits & 1))));
+}
+
+static NOINLINE Result hexadecimal(Ptr p, Ptr end, u64 neg)
+{
+    Ptr first = p, point = 0;
+    unsigned n = 0;
+    int omitted = 0;
+    u64 m = 0, sticky = 0;
+
+    for (;;) {
+        if (!m)
+            p = zeroes(p, end);
+
+        /* Isolated digits, such as a leading 1., stay scalar. */
+        while (n < 16 && end - p >= 8 && digit[p[1]] < 16) {
+            unsigned width = end - p >= 16 ? 16 : 8;
+            __m128i c = width == 16
+                ? load16(p)
+                : _mm_loadl_epi64((const __m128i_u *)p);
+            __m128i d = hex_values(c);
+            unsigned mask = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(
+                d, _mm_min_epu8(d, _mm_set1_epi8(15))));
+            unsigned k = (unsigned)__builtin_ctz(~mask);
+            if (k > 16 - n)
+                k = 16 - n;
+            if (k != 16) {
+                __m128i indices = _mm_setr_epi8(
+                    0, 1, 2, 3, 4, 5, 6, 7,
+                    8, 9, 10, 11, 12, 13, 14, 15);
+                indices = _mm_add_epi8(
+                    indices, _mm_set1_epi8((char)((int)k - 16)));
+                d = _mm_shuffle_epi8(d, indices);
+            }
+            m = ((m << (2 * k)) << (2 * k)) | hex16(d);
+            n += k;
+            p += k;
+            if (k < width)
+                break;
+        }
+
+        while (n < 16 && p != end) {
+            unsigned d = digit[*p];
+            if (d >= 16)
+                break;
+            m = (m << 4) | d;
+            ++n;
+            ++p;
+        }
+
+        if (n == 16 && p != end && digit[*p] < 16) {
+            Tail t = scan_tail(p, end, 16);
+            omitted += (int)(t.p - p);
+            sticky |= t.nonzero;
+            p = t.p;
+        }
+
+        if (p == end || *p != '.' || point)
+            break;
+        point = ++p;
+    }
+
+    if (p - first == (point != 0))
+        return BAD;
+
+    int exponent = 0;
+    if (p == end) {
+        if (!point) {
+            if (omitted)
+                m = hex16(hex_values(load16(end - 16)));
+            return integer(m, neg);
+        }
+    } else {
+        if ((*p | 32) != 'p')
+            return BAD;
+        exponent = read_exponent(p + 1, end);
+        if (exponent == EXP_BAD)
+            return BAD;
+    }
+
+    int fraction = point ? (int)(p - point) : 0;
+    return real(binary_float(m, exponent + 4 * (omitted - fraction),
+                             sticky), neg);
+}
+
+/* Requires a nonempty span. */
+static NOINLINE Result decimal(Ptr p, Ptr end, u64 neg)
+{
+    Ptr first = p, point = 0, tail = 0;
+    unsigned n = 0;
+    int omitted = 0;
+    u64 m = 0, sticky = 0;
+
+    for (;;) {
+        if (!m)
+            p = zeroes(p, end);
+
+        while (n <= 11 && end - p >= 8 && (unsigned)p[1] - '0' < 10) {
+            u64 x = load8(p) ^ Z8;
+            u64 bad = nondigit(x);
+            if (bad) {
+                unsigned k = (unsigned)__builtin_ctzll(bad) >> 3;
+                m = m * tens[k] + decimal8((x << 8) << (56 - 8 * k));
+                n += k;
+                p += k;
+                break;
+            }
+            m = m * 100000000 + decimal8(x);
+            n += 8;
+            p += 8;
+        }
+
+        while (n < 19 && p != end) {
+            unsigned d = (unsigned)*p - '0';
+            if (d > 9)
+                break;
+            m = m * 10 + d;
+            ++n;
+            ++p;
+        }
+
+        if (n == 19 && p != end && (unsigned)*p - '0' < 10) {
+            if (!tail)
+                tail = p;
+            Tail t = scan_tail(p, end, 10);
+            omitted += (int)(t.p - p);
+            sticky |= t.nonzero;
+            p = t.p;
+        }
+
+        if (p == end) {
+            if (!point && !omitted &&
+                (n < 19 || m <= SIGN - 1 + (neg & 1)))
+                return integer(m, neg);
+            break;
+        }
+        if (*p != '.' || point)
+            break;
+        point = ++p;
+    }
+
+    if (p - first == (point != 0))
+        return BAD;
+
+    int q = 0;
+    if (p != end) {
+        if ((*p | 32) != 'e')
+            return BAD;
+        q = read_exponent(p + 1, end);
+        if (q == EXP_BAD)
+            return BAD;
+    }
+    q += omitted;
+    if (point)
+        q -= (int)(p - point);
+
+    if (!sticky && m <= (UINT64_C(1) << 53) &&
+        (unsigned)(q + 22) <= 44) {
+        double v = (double)(int64_t)m;
+        return real(double_bits(q < 0 ? v / ten[-q] : v * ten[q]), neg);
+    }
+
+    return real(decimal_float(m, q, sticky ? tail : 0, p), neg);
+}
+
+Result parse_number(const unsigned char *s, size_t length, unsigned base)
+{
+    if (!length)
+        return BAD;
+
+    Ptr p = s, end = s + length;
+    while (space(*p)) {
+        if (++p == end)
+            return BAD;
+    }
+    while (space(end[-1]))
+        --end;
+
+    u64 neg = 0;
+    if (*p == '-' || *p == '+') {
+        neg = 0 - (u64)(*p == '-');
+        if (++p == end)
+            return BAD;
+    }
+
+    if (base) {
+        if (end - p >= 32)
+            return long_integer(p, end, base, neg);
+        return finish_integer(p, end, base, neg, 0);
+    }
+
+    if (*p == '0' && end - p >= 2 && (p[1] | 32) == 'x')
+        return hexadecimal(p + 2, end, neg);
+
+    return decimal(p, end, neg);
+}
