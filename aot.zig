@@ -8,6 +8,7 @@ test {
     _ = @import("aot/whole/source_file.zig");
     _ = @import("aot/whole/cli_startup.zig");
     _ = @import("aot/whole/cli_print_test.zig");
+    _ = @import("aot/whole/cli_number_test.zig");
     _ = @import("aot/whole/power.zig");
     _ = @import("aot/whole/roots.zig");
     _ = @import("aot/whole/order_flow.zig");
