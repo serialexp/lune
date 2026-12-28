@@ -36,6 +36,7 @@ fn record(op: ir.Inst, f: []Source) void {
         .len => |l| f[l.dst] = .{ .length = l.owner },
         .load => |l| f[l.dst] = .unknown,
         .parse => |p| f[p.dst] = .unknown,
+        .get_field => |v| f[v.dst] = .unknown,
         .literal_string => |p| f[p.dst] = .unknown,
         else => {},
     }
@@ -116,7 +117,8 @@ pub fn plan(g: *ir.Graph) !void {
     }
     for (g.ops.items) |*op| if (op.* == .array) {
         const arr = &op.array;
-        if (!arr.dynamic and arr.size <= 251 and (arr.size != 0 or g.options.stress_gc)) {
+        if (arr.fields != 0 and (arr.dynamic or arr.size + arr.fields > 251)) return error.UnsupportedFieldLayout;
+        if (!arr.dynamic and arr.size <= 251 and (arr.size != 0 or arr.fields != 0 or g.options.stress_gc)) {
             arr.managed = true;
             arr.flags = false;
             arr.bytes = false;

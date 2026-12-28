@@ -71,11 +71,11 @@ pub const Heap = struct {
         try a.movMemReg(.rbp, h.base + root, .rax);
         try call(a, h.collect);
     }
-    pub fn create(h: *Heap, v: V, dst: ir.Id, capacity: u32, fail: Label) !void {
+    pub fn create(h: *Heap, v: V, dst: ir.Id, capacity: u32, fields: u32, fail: Label) !void {
         const a = v.a;
         const site = h.sites[h.cursor];
         h.cursor += 1;
-        const bytes = header + (capacity + 1) * 16;
+        const bytes = header + (capacity + fields + 1) * 16;
         var i: usize = 0;
         while (i < classes and h.class(i).stride < bytes) i += 1;
         if (i == classes) return error.UnsupportedLargeObject;
@@ -153,7 +153,7 @@ pub const Heap = struct {
         try v.write(dst, .rax);
         try v.tag(dst, tag);
         try a.xorRegReg(.rax, .rax);
-        try a.movRegImm32(.rcx, (capacity + 1) * 2);
+        try a.movRegImm32(.rcx, (capacity + fields + 1) * 2);
         try a.code.appendSlice(a.gpa, &.{ 0xf3, 0x48, 0xab }); // rep stosq
         try v.read(dst, .rax);
         try a.movMemReg(.rax, end, .rdi);

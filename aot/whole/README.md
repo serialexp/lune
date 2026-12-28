@@ -21,6 +21,9 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   `--slab-kib=N` selects a power of two from 8 to 1024 for experiments.
   No collector is emitted for graphs without managed sites. Large and
   dynamic packed arrays are still handled separately.
+- **Fixed fields.** Closed sets of literal field names use tagged slots
+  after the list storage, shared by aliases and inlined parameters. Slots
+  start as nil; changing a field's type does not change other offsets.
 - **Storage.** Track table allocation identities across calls. Sequential
   fills reserve their storage once, with Linux anonymous mappings rather
   than a generic table implementation. Missing reads produce nil. Guarded

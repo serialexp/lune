@@ -74,12 +74,28 @@ pub const Builder = struct {
     strings: std.ArrayList([]const u8) = .empty,
     formats: std.ArrayList([]const ir.Inst) = .empty,
     closures: std.ArrayList(Closure) = .empty,
-    cells: usize = 0,
     globals: @import("globals.zig").Globals = .{},
+    cells: usize = 0,
+    fields: std.ArrayList(ir.Graph.Field) = .empty,
+    shapes: std.AutoHashMapUnmanaged(Id, std.StringHashMapUnmanaged(Id)) = .empty,
+    fn field(self: *Builder, owner: Id, name: []const u8) !Id {
+        const g = &self.graph;
+        const shape = try self.shapes.getOrPut(g.arena, owner);
+        if (!shape.found_existing) shape.value_ptr.* = .empty;
+        const entry = try shape.value_ptr.getOrPut(g.arena, name);
+        if (!entry.found_existing) {
+            const arr = &g.ops.items[g.blocks.items[owner].first].array;
+            entry.value_ptr.* = @intCast(self.fields.items.len);
+            try self.fields.append(g.arena, .{ .owner = owner, .name = name, .slot = arr.fields });
+            arr.fields += 1;
+        }
+        return entry.value_ptr.*;
+    }
     pub fn build(self: *Builder, p: *const bc.Proto) !void {
         try self.globals.collect(&self.graph, p, 0);
         try self.globals.initialize(&self.graph);
         _ = try self.frame(p, &.{}, &.{}, null, 0);
+        self.graph.fields = self.fields.items;
     }
     fn comparisonOperand(self: *Builder, v: Value) !Op {
         if (!v.isHeap()) return operand(v);
@@ -309,7 +325,12 @@ pub const Builder = struct {
                 .set_global, .def_global => try self.globals.write(g, try text(p.constants[b]), dst, regs[a], ins.op == .def_global, depth == 0 and id >= skip_until, self.strings.items),
                 .get_field => {
                     const key = try text(p.constants[c]);
-                    regs[a] = if (is(regs[b], .io) and std.mem.eql(u8, key, "write")) builtin(.write) else if (is(regs[b], .math) and std.mem.eql(u8, key, "floor")) builtin(.floor) else if (is(regs[b], .string) and std.mem.eql(u8, key, "format")) builtin(.format) else return unsupported;
+                    if (regs[b].kind == .table) {
+                        const owner = regs[b].info;
+                        const field_id = try self.field(owner, key);
+                        try g.add(.{ .get_field = .{ .dst = dst, .table = base + b, .owner = owner, .field = field_id } });
+                        regs[a] = .{ .kind = .mixed };
+                    } else regs[a] = if (is(regs[b], .io) and std.mem.eql(u8, key, "write")) builtin(.write) else if (is(regs[b], .math) and std.mem.eql(u8, key, "floor")) builtin(.floor) else if (is(regs[b], .string) and std.mem.eql(u8, key, "format")) builtin(.format) else return unsupported;
                 },
                 .get_index => {
                     if (is(regs[b], .arg)) {
@@ -325,6 +346,16 @@ pub const Builder = struct {
                 .new_table => {
                     regs[a] = .{ .kind = .table, .info = id };
                     try g.add(.{ .array = .{ .dst = dst, .size = 0, .header = try g.regs(2) } });
+                },
+                .set_field => {
+                    if (regs[a].kind != .table) return unsupported;
+                    switch (regs[c].kind) {
+                        .nil, .int, .float, .boolean, .numeric, .optional, .mixed, .string => {},
+                        else => return unsupported,
+                    }
+                    const owner = regs[a].info;
+                    const field_id = try self.field(owner, try text(p.constants[b]));
+                    try g.add(.{ .set_field = .{ .table = dst, .owner = owner, .field = field_id, .src = base + c } });
                 },
                 .set_index => {
                     if (regs[a].kind != .table or (!regs[b].numeric() and regs[b].kind != .nil) or (!regs[c].numeric() and regs[c].kind != .boolean)) return unsupported;

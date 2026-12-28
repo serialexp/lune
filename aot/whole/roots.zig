@@ -48,6 +48,14 @@ const Stripe = struct {
                 s.use(v.table);
                 s.use(v.limit);
             },
+            .get_field => |v| {
+                s.def(v.dst);
+                s.use(v.table);
+            },
+            .set_field => |v| {
+                s.use(v.table);
+                s.use(v.src);
+            },
             .load => |v| {
                 s.def(v.dst);
                 s.use(v.table);

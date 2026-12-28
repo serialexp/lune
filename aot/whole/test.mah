@@ -205,6 +205,17 @@ print(x,msg)]], { n })
         [[local n=tonumber(arg[1]) or 0 io.write(string.format("(%8d)%d:%30d",n,n,n))]],
         { "-103.0" }
     )
+    program("fields", [=[local n=tonumber(arg[1]) or 5
+local t={x=n,12,24,label="abc"}
+local u=t
+local function step(a) a.x=a.x+1 return a.x end
+for i=1,n do step(u) end
+print(t.x,t.label,t[1],#t,t.missing)
+u.x=false print(t.x) t.x=nil print(u.x)]=], { "7" })
+    program("field-sites", [=[local n=tonumber(arg[1]) or 10 local s=0
+local p={x=2,y=4} local q={y=1,x=3}
+for i=1,n do local t={x=i} if i%2==0 then t.y=p.x else t.y=q.y end
+s=s+t.x*t.y end print(s,p.y,q.x)]=], { "10001" })
     local churn = [=[local n=tonumber(arg[1]) or 40
 local t={n,2}
 local s=0

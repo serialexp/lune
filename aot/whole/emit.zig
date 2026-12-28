@@ -365,8 +365,22 @@ const Code = struct {
                 try v.write(n.dst, .rax);
                 try v.tag(n.dst, 3);
             },
+            inline .get_field, .set_field => |f, op_tag| {
+                const arr = self.graph.ops.items[self.graph.blocks.items[f.owner].first].array;
+                const offset: i32 = @intCast(@import("heap.zig").header + 16 * (arr.size + 1 + self.graph.fields[f.field].slot));
+                try v.read(f.table, .rdx);
+                if (op_tag == .get_field) {
+                    try a.movRegMem(.rax, .rdx, offset);
+                    try a.movRegMem(.r8, .rdx, offset + 8);
+                    try v.save(f.dst, .rax, .r8);
+                } else {
+                    try v.load(.{ .reg = f.src }, .rax, .r8);
+                    try a.movMemReg(.rdx, offset, .rax);
+                    try a.movMemReg(.rdx, offset + 8, .r8);
+                }
+            },
             .array => |t| {
-                if (t.managed) return self.heap.?.create(v, t.dst, t.size, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
+                if (t.managed) return self.heap.?.create(v, t.dst, t.size, t.fields, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
                 try a.movRegReg(.rax, .rbp);
                 try a.addRegImm32(.rax, V.offset(t.header + 1));
                 try a.movMemImm32(.rax, 0, 0);
