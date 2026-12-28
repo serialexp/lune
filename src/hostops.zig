@@ -36,7 +36,6 @@ const function = @import("function.zig");
 const compiler = @import("compiler.zig");
 const parser = @import("parser.zig");
 const diag = @import("diag.zig");
-const key_order = @import("key_order.zig");
 const hostrec = @import("hostrec.zig");
 
 const Vm = interp.Vm;
@@ -257,7 +256,7 @@ pub const Iter = struct { tbl_ref: u64, keys_ref: u64, count: usize };
 
 /// Materialize `t`'s key order once (`mh_table_iter_new`, doc 59 §3.4):
 /// the array part ascending, skipping nil holes, then the hash keys in
-/// canonical order, exactly `next`'s order, into a fresh table held by a
+/// insertion order, exactly `next`'s order, into a fresh table held by a
 /// ref, so one ref keeps the whole order alive. `tv` is the table `t`,
 /// parked first, then deflated (the deflate is part of the operation, so it
 /// is not logged on its own).
@@ -282,14 +281,9 @@ pub fn iterNew(vm: *Vm, comptime mode: Mode, tv: Value, t: *Table) error{OutOfMe
         }
     }
     {
-        const keys = try gpa.alloc(Value, t.hash.count());
-        defer gpa.free(keys);
-        var it = t.hash.iterator();
-        var i: usize = 0;
-        while (it.next()) |e| : (i += 1) keys[i] = e.key;
-        std.mem.sort(Value, keys, {}, key_order.less);
-        for (keys) |k| {
-            try rawSet(vm, kt, Value.int(@intCast(count + 1)), k);
+        var it = t.hash.ordered();
+        while (it.next()) |e| {
+            try rawSet(vm, kt, Value.int(@intCast(count + 1)), e.key);
             count += 1;
         }
     }

@@ -14,7 +14,6 @@ const function = @import("function.zig");
 const bytecode = @import("bytecode.zig");
 const interp = @import("interp.zig");
 const gc = @import("gc.zig");
-const key_order = @import("key_order.zig");
 const parser = @import("parser.zig");
 const compiler = @import("compiler.zig");
 const diag = @import("diag.zig");
@@ -1071,8 +1070,8 @@ test "doc 24 c4 (arc-B acceptance): allocating snew/tostr loop — cross-tier fi
     // snapshot walk covers the live object graph, ids, and `next_obj_id` —
     // the total-allocation count is observable state (D2), so one extra or
     // one missing on-trace intern anywhere diverges the bytes. A pairs()
-    // fold over string keys interned AFTER the hot loop makes id-order
-    // divergence show in stdout too (hash iteration order is keyed on ids).
+    // fold separately checks insertion order. It is not an ID witness;
+    // the explicit allocation-count and snapshot checks below are.
     // The hot loop is MOD-FREE. That was load-bearing when authored (pre-
     // doc-25, `%` had no native lowering and the safety net would have
     // declined entry entirely, quietly reducing this to tier-0-vs-tier-0);
@@ -1775,6 +1774,28 @@ test "doc 73 §7: every cut through waiting tasks and the drain resumes after re
     var cut: u64 = 1;
     while (cut <= last) : (cut += 1) {
         gpa.free(try expectResumeWith(gpa, source, .{ .after_safepoints = cut }, ref, &installTaskGlobals));
+    }
+}
+
+test "v30: cut after deleting the current control, re-add and grow" {
+    const gpa = testing.allocator;
+    const source =
+        \\local t = { z = 1, a = 2, y = 3, m = 4 }
+        \\local k = next(t)
+        \\t[k] = nil
+        \\print(next(t,k))
+        \\t[k] = 5
+        \\t.a = 6
+        \\for i = 1, 40 do t["k" .. i] = i end
+        \\local s = 0
+        \\for _, v in pairs(t) do s = s * 3 + v end
+        \\print(s)
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    var cut: u64 = 1;
+    while (cut < ref.total_safepoints) : (cut += 1) {
+        gpa.free(try expectResume(gpa, source, .{ .after_safepoints = cut }, ref));
     }
 }
 

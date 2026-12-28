@@ -4,7 +4,7 @@
 tests), E3/E4 (the Rust crates + `just embed-test` gate) and E5 (boundary
 benchmark) landed; E6–E9 deferred by design.
 **Owner:** claude (fable)
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-28
 
 ## Implementation status
 
@@ -447,11 +447,9 @@ ref or the park they came from) — capi copies them into rooted VM storage
   through `Vm.indexGet`/`indexSet` (metamethods behave identically to guest
   code; raw variants deferred to E9), **plus** `mh_table_metatable_get/set`
   (antigravity #6 — table stakes for host object wrappers).
-- **Iteration:** NOT via the guest `next` (which allocates + sorts the full
-  key list **per step**, `stdlib/base.zig:98` — O(n² log n) traversal, codex
-  #14 / Rule #20). Instead an iterator handle: `mh_table_iter_new(vm, tbl,
-  *out_iter)` materializes the deterministic key order **once** (same
-  ordering source as `next`, `key_order.zig`), `mh_table_iter_next(vm, iter,
+- **Iteration:** unlike a live guest `next` walk, the host iterator snapshots
+  the keys. `mh_table_iter_new(vm, tbl, *out_iter)` materializes array keys
+  ascending, then hash keys in insertion order. `mh_table_iter_next(vm, iter,
   *key, *val)` walks it in O(1) amortized per step (keys that vanished
   mid-iteration are skipped; insertion during iteration is not observed —
   documented, deterministic), `mh_table_iter_free`. The iterator roots its
@@ -634,8 +632,9 @@ entry's fatal error, the free is still refused.
 Per crossing: one C call, tag translation, and for heap results one
 `parked_results` append (amortized). No per-call allocation on the scalar
 path; string in-traffic interns (same cost as guest string creation); string
-out-traffic is zero-copy borrowed. Table iteration is O(n log n) once +
-O(1)/step (§3.4), never `next`'s per-step re-sort. E5 pins: host→guest call
+out-traffic is zero-copy borrowed. Table iteration scans the array extent
+and hash order log once, then costs O(1) amortized per key (§3.4).
+E5 pins: host→guest call
 (int args), guest→host callback, table field get, **large-hash-table
 iteration, ref churn under GC pressure, repeated compilation** (codex #14's
 additions) — cargo bench, informational, not a gating test (Rule #22).

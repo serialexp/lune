@@ -14,7 +14,6 @@ const function = @import("function.zig");
 const bytecode = @import("bytecode.zig");
 const interp = @import("interp.zig");
 const gc = @import("gc.zig");
-const key_order = @import("key_order.zig");
 const parser = @import("parser.zig");
 const compiler = @import("compiler.zig");
 const diag = @import("diag.zig");
@@ -221,17 +220,9 @@ test "keyframe: a live grid round-trips physically and byte-identically (doc 14,
     );
 }
 
-test "doc 49 P2b: hash-part physical layout diverges across restore; snapshot artifacts are layout-independent" {
-    // The restore-boundary contract for the owned hash part (doc 49, codex
-    // round-2): the map's PHYSICAL geometry — dead nodes, probe displacement,
-    // `used` vs `live` — is deliberately NOT serialized. Capture walks live
-    // entries in canonical order; restore rebuilds by fresh insertion. So a
-    // history with deletions produces a pre-capture map with `used > live`,
-    // while the restored twin is dead-node-free (`used == live`) — a REAL
-    // layout divergence — yet the re-snapshot must be byte-identical, and a
-    // second restore of the same bytes must reproduce the restored layout
-    // slot-for-slot (artifacts and layout are pure functions of the logical
-    // state, never of addresses or the mutation history).
+test "v30: deleted controls retain successors across restore, independent of physical slots" {
+    // The logical sequence includes deleted controls but not probe geometry.
+    // Re-encoding and restoring twice must reproduce the same sequence.
     const gpa = testing.allocator;
     const source =
         \\t = { a1 = 1, a2 = 2, a3 = 3, a4 = 4, a5 = 5, a6 = 6 }
@@ -272,21 +263,20 @@ test "doc 49 P2b: hash-part physical layout diverges across restore; snapshot ar
     }
 
     // The serialized artifact must be UNCHANGED by the layout divergence:
-    // capture reads the logical map (live entries, canonical order), never
+    // capture reads the logical sequence (including resumable controls), never
     // the geometry. (Captured FIRST — probing keys below may intern strings
     // into vm2, which would legitimately change a later snapshot.)
     const b1 = try encodeSnapshot(gpa, vm2);
     defer gpa.free(b1);
     try testing.expectEqualSlices(u8, b0, b1);
 
-    // Restored twin: fresh insertion of the live entries only — no dead
-    // nodes. The physical layouts have genuinely diverged...
+    // The restored twin must resume immediately after a deleted key.
     const t2_val = vm2.globals.get(try vm2.heap.internValue("t"));
     try testing.expect(t2_val.isHeap() and t2_val.heapType() == .table);
     const t2 = table.Table.fromHeader(t2_val.asHeap());
     try testing.expectEqual(@as(u32, 4), t2.hash.live);
-    try testing.expectEqual(t2.hash.live, t2.hash.used);
-    try testing.expect(t2.hash.used != t1.hash.used);
+    const ctrl = try vm2.heap.internValue("a2");
+    try testing.expect(t2.hash.nextLive(ctrl).?.key.eql(try vm2.heap.internValue("a3")));
 
     // ...while the logical content is identical.
     for ([_]struct { k: []const u8, v: i64 }{
@@ -2490,4 +2480,37 @@ test "doc 86 v27: a host native restores through the resolver, by registration" 
     const b1 = try encodeSnapshot(gpa, vm2);
     defer gpa.free(b1);
     try testing.expectEqualSlices(u8, b0, b1);
+}
+test "restore: deleted controls allow swept IDs only below the frontier and reject duplicate normalized keys" {
+    const gpa = testing.allocator;
+    var rootp = Proto{ .code = &.{}, .name = "root", .id = 0 };
+    var obj: [1]schema.HeapObject = undefined;
+    var entries = [_]schema.TableEntry{
+        .{ .key = sRef(1), .val = sNil() },
+        .{ .key = sInt(-3), .val = sInt(5) },
+    };
+    var file = oneTableFile(&obj, .{
+        .array = &.{},
+        .entries = &entries,
+        .metatable_id = 0,
+        .lane = 0,
+        .flags = 0,
+        .rehash_threshold = 4,
+        .grid = &.{},
+    });
+    try expectRestoreError(file, .{ .image = &rootp }, error.UnresolvedHeapRef);
+    file.keyframe.next_obj_id = 2;
+    const vm = try restoreSnapshot(gpa, file, .{ .image = &rootp }, NativeRegistry.base());
+    defer {
+        vm.deinit();
+        gpa.destroy(vm);
+    }
+    var it = vm.globals.hash.ordered();
+    const dead = it.nextNode().?;
+    try testing.expect(dead.value.isNil() and dead.key_id == 1 and dead.key_payload.bits == 0);
+    try testing.expectEqual(@as(i64, -3), it.nextNode().?.key().asInt());
+    entries[0].val = sInt(1);
+    try expectRestoreError(file, .{ .image = &rootp }, error.UnresolvedHeapRef);
+    entries[0] = .{ .key = sFloat(-3), .val = sNil() };
+    try expectRestoreError(file, .{ .image = &rootp }, error.DuplicateTableKey);
 }

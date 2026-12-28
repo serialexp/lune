@@ -13647,7 +13647,7 @@ pub const Vm = struct {
     /// Doc 66 P1: the generic-`for` step, `itern a, c`. Its fast lane is
     /// `next` over a plain table, inline and call-free: the `nextStep` scan
     /// of the array part from the control key, and the hash part's usual
-    /// step once its view is built (`HashPart.isLastReturned`). The first
+    /// step after a live control (`HashPart.isLastReturned`). The first
     /// hash key, a `row_view`, a grid and a float-spelled control leave for
     /// `opIternSlow`; every other iterator for `opIternCall`.
     fn opItern(comptime mode: ExecMode) *const HandlerFn {
@@ -13684,9 +13684,7 @@ pub const Vm = struct {
                                 return dispatchTailFrom(mode, st, pc, instrNext(instr), vm, tags, payloads);
                             }
                         }
-                        // Past the array part, an empty hash part ends the
-                        // traversal, unless `nextLive` has a view to free.
-                        if (t.hash.live == 0 and t.hash.iter_keys == null) {
+                        if (t.hash.live == 0) {
                             writeIternStep(regs, a, instr.c, Value.nil(), Value.nil());
                             return dispatchTailFrom(mode, st, pc, instrNext(instr), vm, tags, payloads);
                         }
@@ -13708,9 +13706,9 @@ pub const Vm = struct {
     }
 
     /// `next`'s step off the call-free lane: the one `stdbase.iternStep`
-    /// takes without allocating, from a built hash view (its first key, or
+    /// takes without allocating, from hash insertion order (its first key, or
     /// after a key other than the one returned last), or a `row_view`. A
-    /// grid to deflate, a view to build or a bad argument leaves for
+    /// grid to deflate or a bad argument leaves for
     /// `opIternCall`.
     fn opIternSlow(comptime mode: ExecMode) *const HandlerFn {
         return struct {
@@ -13718,7 +13716,7 @@ pub const Vm = struct {
                 const regs: RegWindow = .{ .tags = tags, .payloads = payloads, .n = st.regs.n };
                 const a: usize = instr.a;
                 if (isNextNative(regs.get(a))) {
-                    if (stdbase.iternStep(vm.gpa, regs.get(a + 1), regs.get(a + 2))) |step| {
+                    if (stdbase.iternStep(regs.get(a + 1), regs.get(a + 2))) |step| {
                         if (step.found)
                             writeIternStep(regs, a, instr.c, step.key, step.val)
                         else

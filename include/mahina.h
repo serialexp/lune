@@ -331,7 +331,7 @@ mh_status mh_table_metatable_get(mh_vm *vm, mh_value tbl, mh_value *out); /* nil
 mh_status mh_table_metatable_set(mh_vm *vm, mh_value tbl, mh_value mt);   /* nil clears  */
 
 /* Iteration: the deterministic key order (array part ascending, then hash
- * keys in canonical order — next()'s order) is snapshotted at iter_new;
+ * keys in insertion order — next()'s order) is snapshotted at iter_new;
  * each step is O(1). Values are read live; keys deleted since iter_new are
  * skipped, insertions are not observed. */
 mh_status mh_table_iter_new(mh_vm *vm, mh_value tbl, mh_table_iter **out);

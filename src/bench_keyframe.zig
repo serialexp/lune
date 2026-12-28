@@ -3,13 +3,13 @@
 //!
 //! Keyframe capture and restore at the sizes that bound them. Phase K made
 //! capture carry every unswept object (sorted by id), each table's hash part
-//! (sorted by key), its array part cell by cell and a live grid whole, so its
-//! cost is O(H log H + E log E + C) in objects H, hash entries E and cells C,
+//! (in insertion order), its array part cell by cell and a live grid whole.
+//! Cost is O(H log H + E + C) in objects H, hash order positions E and cells C,
 //! and its bytes are linear in the same. Each scenario builds one heap shape
 //! at the top level, finishes, and then times `encodeSnapshot` and `restore`
 //! of that final state (best of `rounds`):
 //!   - objects: a million small tables, so H dominates;
-//!   - hash: one table with a million string keys, so E (and its sort) does;
+//!   - hash: one table with a million string keys, so E does;
 //!   - array: four million integers in one packed array part, plus a
 //!     1000 × 1000 integer grid, so C does;
 //!   - garbage: a million tables dropped just before the cut, so no

@@ -142,7 +142,7 @@ fn parseEnv(vm: *Vm, o: *Options, v: Value) anyerror!void {
     const t = io.asByteArray(v) orelse return optionError(vm, "'env' must be a table of names to strings, got {s}", .{v.typeName()});
     o.has_env = true;
     var ctrl = Value.nil();
-    while (try base.tableNext(vm.gpa, t, ctrl)) |kv| {
+    while (base.tableNext(t, ctrl)) |kv| {
         ctrl = kv.key;
         const name = interp.strBytes(kv.key) orelse return optionError(vm, "'env' has a key that is not a string", .{});
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, '=') != null or std.mem.indexOfScalar(u8, name, 0) != null)
@@ -161,7 +161,7 @@ fn parseArgv(vm: *Vm, o: *Options, t: *Table, label: []const u8, stage: ?i64) an
         return vm.badArgReason(1, "no program: the table needs the program name at [1]");
     }
     var ctrl = Value.nil();
-    while (try base.tableNext(vm.gpa, t, ctrl)) |kv| {
+    while (base.tableNext(t, ctrl)) |kv| {
         ctrl = kv.key;
         if (kv.key.isInt() and kv.key.asInt() >= 1 and kv.key.asInt() <= n) continue;
         if (stage != null) return optionError(vm, "stage {d} has an unexpected key; a stage is just its argv", .{stage.?});
@@ -181,7 +181,7 @@ fn parseArgv(vm: *Vm, o: *Options, t: *Table, label: []const u8, stage: ?i64) an
 /// `1..n`.
 fn parseCommon(vm: *Vm, o: *Options, t: *Table, n: i64) anyerror!void {
     var ctrl = Value.nil();
-    while (try base.tableNext(vm.gpa, t, ctrl)) |kv| {
+    while (base.tableNext(t, ctrl)) |kv| {
         ctrl = kv.key;
         if (kv.key.isInt() and kv.key.asInt() >= 1 and kv.key.asInt() <= n) continue;
         const key = interp.strBytes(kv.key) orelse return optionError(vm, "unexpected key of type {s}", .{kv.key.typeName()});

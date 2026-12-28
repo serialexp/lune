@@ -211,7 +211,7 @@ fn tables_from_rust_and_guest() {
 #[test]
 fn table_iteration_is_deterministic() {
     let vm = Vm::new().unwrap();
-    let out = vm.eval("return {10, 20, 30, a = 1, b = 2}", "t").unwrap();
+    let out = vm.eval("local a = 'a'; return {10, 20, 30, b = 2, [a] = 1}", "t").unwrap();
     let t = out[0].as_table().unwrap();
 
     let collect = |t: &mahina::Table| -> Vec<(String, i64)> {
@@ -233,10 +233,8 @@ fn table_iteration_is_deterministic() {
     assert_eq!(first.len(), 5);
     // Array part comes first, in order.
     assert_eq!(&first[..3], &[("1".into(), 10), ("2".into(), 20), ("3".into(), 30)]);
-    // Hash part: fixed membership, and the order must repeat exactly.
-    let mut tail: Vec<_> = first[3..].to_vec();
-    tail.sort();
-    assert_eq!(tail, vec![("a".into(), 1), ("b".into(), 2)]);
+    // 'a' was interned first, but inserted last.
+    assert_eq!(&first[3..], &[("b".into(), 2), ("a".into(), 1)]);
     assert_eq!(collect(t), first, "iteration order must be deterministic");
 }
 

@@ -260,9 +260,8 @@ test "determinism: two independent runs agree on output, traces, and snapshots" 
         ,
         // Generic-for over `pairs` — the deterministic-iteration core guarantee.
         // Two tables receive the SAME keys in OPPOSITE insertion order; both are
-        // traversed via `pairs` and accumulated into strings. Canonical key order
-        // (tag → heap id → bits) erases the insertion order, so the printed output
-        // is identical between p and q AND stable across the two independent runs.
+        // traversed via `pairs` and accumulated into strings. The results differ
+        // between p and q but must agree across the two independent runs.
         // The string keys also land in the heap, so the snapshot bytes only agree
         // if iteration is address-independent.
         \\local p = {}
@@ -277,6 +276,7 @@ test "determinism: two independent runs agree on output, traces, and snapshots" 
         \\for k, v in pairs(p) do sp = sp .. k .. v end
         \\local sq = ""
         \\for k, v in pairs(q) do sq = sq .. k .. v end
+        \\assert(sp == "a1b2c3" and sq == "c3b2a1")
         \\print(sp)
         \\print(sq)
         ,

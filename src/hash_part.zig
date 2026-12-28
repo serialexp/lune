@@ -29,7 +29,7 @@
 //! (heap keys hash by stable id, never address) and the guest's
 //! insertion/deletion history — identical in all 8 modes and across
 //! independent runs. Keyframe restore reconstructs the map logically
-//! (canonical order), so physical layout may differ across the restore
+//! (insertion order), so physical layout may differ across the restore
 //! boundary; that divergence is declared permissible (doc 49 §Determinism).
 //!
 //! Allocator-injected (Rule Z-4): every growing operation takes a `gpa`; the
@@ -74,7 +74,7 @@ fn mixHash(tag: value.Tag, payload: u64) u64 {
 }
 
 /// One slot: key + value, interleaved so a field access reads one cacheline.
-/// All-zero bytes are a FREE node (`Tag.nil == 0`, zero payload, zero pad), so
+/// A nil key tag means FREE regardless of order bytes, so
 /// a fresh array is a single `@memset`.
 ///
 /// The key is stored as a `Value`'s tag and payload, with the key's identity
@@ -85,7 +85,9 @@ fn mixHash(tag: value.Tag, payload: u64) u64 {
 /// probed slot.
 pub const Node = extern struct {
     key_tag: value.Tag,
-    _pad: [3]u8 = .{ 0, 0, 0 },
+    order_slot: u8 = 0,
+    order_pos: u8 = 0,
+    _pad: u8 = 0,
     /// Heap keys: `GcHeader.id`, live or dead. Scalar keys: 0.
     key_id: u32,
     /// Live heap keys: the object pointer (GC marks through it). Dead heap
@@ -104,7 +106,6 @@ pub const Node = extern struct {
 
     fn setKey(n: *Node, k: Value, ident: Ident) void {
         n.key_tag = k.tag;
-        n._pad = .{ 0, 0, 0 };
         n.key_id = ident.id;
         n.key_payload = k.payload;
     }
@@ -154,47 +155,12 @@ const Ident = struct {
     }
 };
 
-/// One key of `next`'s sorted view: its identity (as `Ident`) and its slot.
-/// Ordered exactly as `key_order.keyLessThan` orders keys (tag ordinal, then
-/// heap id, else payload bits), from the stored identity, so a dead heap key
-/// needs no pointer.
-pub const IterKey = extern struct {
-    tag: value.Tag,
-    _pad: [3]u8 = .{ 0, 0, 0 },
-    id: u32,
-    bits: u64,
-    /// The key's node; valid while the view is (`HashPart.nextLive`).
-    /// Unused (0) for a control value built by `of`.
-    slot: u32 = 0,
-
-    /// Any value, including one no table can hold as a key (a `row_view`
-    /// passed to `next` as the control): it still orders as `keyLessThan`
-    /// orders it.
-    fn of(k: Value) IterKey {
-        if (k.isHeap()) return .{ .tag = k.tag, .id = k.asHeap().id, .bits = 0 };
-        return .{ .tag = k.tag, .id = 0, .bits = k.payload.bits };
-    }
-
-    /// Does node `n` (live or dead) hold this key? The stable-slot invariant.
-    fn names(k: IterKey, n: *const Node) bool {
-        if (n.key_tag != k.tag) return false;
-        return if (k.tag == .heap_ref) n.key_id == k.id else n.key_payload.bits == k.bits;
-    }
-
-    /// Same key: the slot is not part of the identity.
-    fn eql(a: IterKey, b: IterKey) bool {
-        return a.tag == b.tag and a.id == b.id and a.bits == b.bits;
-    }
-
-    fn lessThan(a: IterKey, b: IterKey) bool {
-        if (a.tag != b.tag) return @intFromEnum(a.tag) < @intFromEnum(b.tag);
-        return if (a.tag == .heap_ref) a.id < b.id else a.bits < b.bits;
-    }
-
-    fn less(_: void, a: IterKey, b: IterKey) bool {
-        return a.lessThan(b);
-    }
-};
+/// Small maps use two independent bytes in the key word's padding. The
+/// forward byte of nodes[i] names the slot at insertion position i; the
+/// inverse byte of nodes[slot] gives that key's position. Never overwrite
+/// the forward byte when setting a key, even in an otherwise free slot.
+pub const inline_capacity = 128;
+pub const hole = 0xffffffff;
 
 /// The alignment of the node array: 32, so a 32-byte node never straddles a
 /// 64-byte cacheline.
@@ -213,22 +179,65 @@ pub const HashPart = extern struct {
     live: u32 = 0,
     /// Occupied slots: live + dead. Drives the load test.
     used: u32 = 0,
-    /// `next`'s view of the keys (`nextLive`): the identities and slots of
-    /// the live keys, sorted into the canonical order. Built on the first
-    /// step of a traversal, kept for later traversals of the unchanged
-    /// table, and dropped by a collection. No pointers, so the GC never
-    /// needs to mark it.
-    iter_keys: ?[*]IterKey = null,
+    /// Slots in insertion order, followed by inverse positions. Small maps
+    /// use node padding instead. No pointers to keys, no per-walk allocation.
+    order: ?[*]u32 = null,
     iter_len: u32 = 0,
-    iter_cap: u32 = 0,
-    /// Index in the view of the key `nextLive` returned last.
-    iter_pos: u32 = 0,
-    /// Cleared when a key becomes live. Removal leaves it set: a removed
-    /// key's node stays (dead) until a rehash, and a rehash only follows an
-    /// insertion, so `nextLive` skips it by its identity.
-    iter_valid: bool = false,
-    /// Sorts performed, so tests can count them.
-    iter_builds: u32 = 0,
+    iter_pos: u32 = hole,
+
+    fn blockLen(cap: usize) usize {
+        return if (cap <= inline_capacity) cap else cap + cap / 4;
+    }
+
+    inline fn slotAt(self: *const HashPart, pos: u32) u32 {
+        if (self.order) |slots| return slots[pos];
+        const idx = self.nodes.?[pos].order_slot;
+        return if (idx == 0xff) hole else idx;
+    }
+
+    inline fn position(self: *const HashPart, idx: u32) u32 {
+        return if (self.order) |slots| slots[self.mask + 1 + idx] else self.nodes.?[idx].order_pos;
+    }
+
+    inline fn record(self: *HashPart, pos: u32, idx: u32) void {
+        if (self.order) |slots| {
+            slots[pos] = idx;
+            slots[self.mask + 1 + idx] = pos;
+        } else {
+            self.nodes.?[pos].order_slot = @intCast(idx);
+            self.nodes.?[idx].order_pos = @intCast(pos);
+        }
+    }
+
+    // Filling the log requires at least capacity/4 slot reuses since the
+    // previous compaction (75% load). Compact in place without moving nodes.
+    noinline fn compact(self: *HashPart) void {
+        var len: u32 = 0;
+        for (0..self.iter_len) |i| {
+            const idx = self.slotAt(@intCast(i));
+            if (idx == hole) continue;
+            if (self.nodes.?[idx].value.isNil()) self.nodes.?[idx].value.payload.bits = 0;
+            self.record(len, idx);
+            len += 1;
+        }
+        self.iter_len = len;
+        self.iter_pos = hole;
+    }
+
+    inline fn append(self: *HashPart, idx: u32) void {
+        if (self.iter_len > self.mask) self.compact();
+        self.record(self.iter_len, idx);
+        self.iter_len += 1;
+    }
+
+    noinline fn reuse(self: *HashPart, idx: u32) void {
+        const pos = self.position(idx);
+        // Draining the hash into the array discards the whole log in O(1).
+        // A probe tombstone may still name an ordinal from before the drain.
+        if (pos >= self.iter_len or self.slotAt(pos) != idx) return;
+        if (self.order) |slots| slots[pos] = hole else self.nodes.?[pos].order_slot = 0xff;
+        if (self.iter_pos == pos) self.iter_pos = hole;
+    }
 
     pub const empty: HashPart = .{};
     pub const min_capacity: u32 = 4;
@@ -252,22 +261,21 @@ pub const HashPart = extern struct {
     }
 
     pub fn deinit(self: *HashPart, gpa: std.mem.Allocator) void {
-        if (self.nodes) |n| gpa.free(n[0 .. self.mask + 1]);
-        self.dropIterCache(gpa);
+        if (self.nodes) |n| gpa.free(n[0..blockLen(self.capacity())]);
         self.* = .empty;
     }
 
     /// A copy in its own node block: the same nodes in the same slots, dead
     /// ones included, so the copy probes, iterates (`next` order) and grows
-    /// exactly as this map would. The iteration cache is not copied; the
-    /// copy builds its own on its first traversal. `table.clone` (doc 76
-    /// §5.5): one allocation, no rehash.
+    /// exactly as this map would. Copy the order bytes, not the cursor.
     pub fn clone(self: *const HashPart, gpa: std.mem.Allocator) std.mem.Allocator.Error!HashPart {
         var out: HashPart = .{ .mask = self.mask, .live = self.live, .used = self.used };
         if (self.nodes) |n| {
-            const nodes = try gpa.alignedAlloc(Node, node_align, self.mask + 1);
-            @memcpy(nodes, n[0 .. self.mask + 1]);
+            const nodes = try gpa.alignedAlloc(Node, node_align, blockLen(self.capacity()));
+            @memcpy(nodes, n[0..nodes.len]);
             out.nodes = nodes.ptr;
+            if (self.order != null) out.order = @ptrCast(nodes.ptr + self.capacity());
+            out.iter_len = self.iter_len;
         }
         return out;
     }
@@ -381,61 +389,68 @@ pub const HashPart = extern struct {
     /// (its payload packs a parent POINTER, which would violate the
     /// dead-nodes-are-pointer-free contract; row views never persist in the
     /// heap — doc 49 codex round-2).
-    pub fn put(self: *HashPart, gpa: std.mem.Allocator, key: Value, val: Value) std.mem.Allocator.Error!void {
+    pub noinline fn put(self: *HashPart, gpa: std.mem.Allocator, key: Value, val: Value) std.mem.Allocator.Error!void {
         std.debug.assert(!val.isNil());
         std.debug.assert(!key.isNil());
         std.debug.assert(key.tag != .row_view);
         if (self.nodes == null) try self.rehashTo(gpa, min_capacity);
         const ident = Ident.of(key);
         while (true) {
-            switch (self.probeForPut(ident)) {
-                .live => |idx| {
-                    self.nodes.?[idx].value = val;
-                    return;
-                },
-                .resurrect => |idx| {
-                    // Same logical key, dead node: restore the REAL key Value
-                    // BEFORE publishing the non-nil value (contract: any node
-                    // with a non-nil value holds a valid live key). No load
-                    // test — occupancy does not grow, and slot stability
-                    // through delete/reinsert is the point (doc 49).
-                    const n = &self.nodes.?[idx];
-                    n.setKey(key, ident);
-                    n.value = val;
-                    self.live += 1;
-                    self.iter_valid = false;
-                    return;
-                },
-                .reuse_dead => |idx| {
-                    // New key, unrelated dead slot on its chain (scanned to
-                    // the chain's free end first, so no duplicate exists).
-                    // Occupancy does not grow → no load test.
-                    const n = &self.nodes.?[idx];
-                    n.setKey(key, ident);
-                    n.value = val;
-                    self.live += 1;
-                    self.iter_valid = false;
-                    return;
-                },
-                .free => |idx| {
-                    // Genuinely free slot — the only case that grows `used`,
-                    // so the only case that consults the load test (a
-                    // resurrection at the threshold must NOT rehash away its
-                    // slot — doc 49 codex round-2 item 3).
-                    if (@as(u64, self.used) + 1 > loadLimit(self.mask + 1)) {
-                        try self.grow(gpa);
-                        continue; // fresh layout — re-probe
-                    }
-                    const n = &self.nodes.?[idx];
-                    n.setKey(key, ident);
-                    n.value = val;
-                    self.live += 1;
-                    self.used += 1;
-                    self.iter_valid = false;
-                    return;
-                },
+            const nodes = self.nodes.?;
+            const home: u32 = @truncate(ident.hash() & self.mask);
+            // On the common empty home bucket there is no prior tombstone
+            // and no probe chain. Keep the node address and index together.
+            const idx = if (nodes[home].isFree()) home else self.probeForPut(ident);
+            const n = &nodes[idx];
+            if (n.isFree()) {
+                if (@as(u64, self.used) + 1 > loadLimit(self.mask + 1)) {
+                    try self.grow(gpa);
+                    continue;
+                }
+                self.used += 1;
+            } else if (!n.value.isNil()) {
+                n.value = val;
+                return;
+            } else {
+                // Resurrect in the same slot, or reuse an unrelated tombstone.
+                self.reuse(idx);
             }
+            // Keep a free ordinal for the following append. Only a log with
+            // holes can reach its capacity at the 75% load limit.
+            const pos = self.iter_len;
+            self.iter_len = pos + 1;
+            if (self.order) |slots| {
+                slots[pos] = idx;
+                slots[self.mask + 1 + idx] = pos;
+            } else {
+                nodes[pos].order_slot = @intCast(idx);
+                n.order_pos = @intCast(pos);
+            }
+            n.setKey(key, ident);
+            n.value = val;
+            self.live += 1;
+            if (self.iter_len > self.mask) self.compact();
+            return;
         }
+    }
+
+    /// Restore into an empty map pre-sized for exactly `total` records.
+    /// A deleted heap control has an ID but no pointer (possibly swept).
+    /// Never recycle earlier tombstones while rebuilding insertion order.
+    pub fn restoreOrdered(self: *HashPart, total: u32, key: Value, dead_id: ?u32, val: Value) error{DuplicateTableKey}!void {
+        const ident: Ident = if (dead_id) |id| .{ .tag = .heap_ref, .id = id, .bits = 0 } else Ident.of(key);
+        var idx: u32 = @truncate(ident.hash() & self.mask);
+        while (!self.nodes.?[idx].isFree()) : (idx = (idx + 1) & self.mask) {
+            if (ident.matches(&self.nodes.?[idx])) return error.DuplicateTableKey;
+        }
+        self.append(idx);
+        const n = &self.nodes.?[idx];
+        n.key_tag = ident.tag;
+        n.key_id = ident.id;
+        n.key_payload = key.payload;
+        n.value = val;
+        if (val.isNil()) n.value.payload.bits = total else self.live += 1;
+        self.used += 1;
     }
 
     /// Remove a key. Lua-style: the node stays (dead) until the next rehash;
@@ -448,9 +463,22 @@ pub const HashPart = extern struct {
         // Publication order (doc 49): value goes nil BEFORE the key loses its
         // pointer, so "non-nil value ⇒ valid live key" holds at every point.
         n.value = Value.nil();
+        // Length is monotonic between compactions. Compaction must expire
+        // tombstones explicitly before an old length can recur.
+        n.value.payload.bits = self.iter_len;
         if (n.key_tag == .heap_ref) n.key_payload = .{ .bits = 0 };
         self.live -= 1;
         return true;
+    }
+
+    /// An integer moved into the array resumes there, not here. Once the last
+    /// live key migrates no hash successor remains, even for deleted controls.
+    /// Discard the log without disturbing probe chains or clearing capacity.
+    pub fn migrated(self: *HashPart, key: Value) void {
+        if (self.remove(key) and self.live == 0) {
+            self.iter_len = 0;
+            self.iter_pos = hole;
+        }
     }
 
     /// Iterate LIVE entries (dead and free nodes are skipped), in slot order.
@@ -482,135 +510,83 @@ pub const HashPart = extern struct {
         return .{ .nodes = @constCast(nodes), .remaining = self.mask + 1 };
     }
 
-    /// The live entry after `ctrl` in the canonical key order (`key_order`:
-    /// tag, then heap id, then payload bits), or the first live entry when
-    /// `ctrl` is null; null past the last. This is `next`'s hash-part step.
-    /// The successor is the first key strictly greater than `ctrl`, so `ctrl`
-    /// need not be present: Lua lets a traversal delete the current key.
-    ///
-    /// Cost: one sort per key-set change (`buildIterCache`; also after a
-    /// collection dropped the view), then one node read
-    /// per step, plus a binary search when `ctrl` is not the key returned
-    /// last (`iter_pos`). Sorting on every step made a traversal
-    /// O(k² log k). The result never depends on the cache: it holds every
-    /// live key (it is rebuilt when one is added), and a key removed since
-    /// the build is skipped because its node is dead.
-    ///
-    /// The view records each key's slot. Slots don't move while the view is
-    /// valid: only an insertion can rehash, and every insertion of a key
-    /// invalidates the view (an overwrite neither rehashes nor invalidates).
-    /// Non-allocating step over an already-built view (`iter_valid and live != 0`),
-    /// returning the live `*Node` directly (zero copy; layout-identical to
-    /// `[2]Value`). Shared by `nextLive` and the JIT's `tnext` shim.
-    pub fn nextLiveBuilt(self: *HashPart, ctrl: ?Value) ?*Node {
-        if (std.debug.runtime_safety) std.debug.assert(self.iter_valid and self.live != 0);
-        const keys = self.iter_keys.?[0..self.iter_len];
-        var lo: usize = 0;
-        if (ctrl) |c| {
-            if (self.iter_pos < keys.len and self.isKeyAt(keys[self.iter_pos], c)) {
-                // The usual step: `ctrl` is the key returned last.
-                lo = self.iter_pos + 1;
-            } else {
-                const ck = IterKey.of(c);
-                var hi: usize = keys.len;
-                while (lo < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    if (ck.lessThan(keys[mid])) hi = mid else lo = mid + 1;
-                }
-            }
-        }
-        return self.liveFromNode(lo);
-    }
+    /// Also used by capture. Only deletions since the last new binding
+    /// can serve as continuation points; their nil values encode that fact.
+    pub const Ordered = struct {
+        map: *const HashPart,
+        i: u32 = 0,
 
-    pub fn nextLive(self: *HashPart, gpa: std.mem.Allocator, ctrl: ?Value) std.mem.Allocator.Error!?Entry {
-        if (self.live == 0) {
-            self.dropIterCache(gpa);
+        pub fn nextNode(it: *Ordered) ?*Node {
+            while (it.i < it.map.iter_len) {
+                const idx = it.map.slotAt(it.i);
+                it.i += 1;
+                if (idx == hole) continue;
+                const n = &it.map.nodes.?[idx];
+                if (n.value.isNil() and n.value.payload.bits != it.map.iter_len) continue;
+                return n;
+            }
             return null;
         }
-        if (!self.iter_valid) try self.buildIterCache(gpa);
-        const n = self.nextLiveBuilt(ctrl) orelse return null;
+
+        pub fn next(it: *Ordered) ?Entry {
+            while (it.nextNode()) |n| {
+                if (!n.value.isNil()) return .{ .key = n.key(), .value_ptr = &n.value };
+            }
+            return null;
+        }
+    };
+
+    pub fn ordered(self: *const HashPart) Ordered {
+        return .{ .map = self };
+    }
+
+    /// An absent hash control ends the walk. A deleted key still works
+    /// until the next insertion. Live controls survive rehash and nested
+    /// walks: probe for their slot and resume from its inverse position.
+    pub fn nextNode(self: *HashPart, ctrl: ?Value) ?*Node {
+        if (self.live == 0) return null;
+        if (ctrl) |c| {
+            if (self.isLastReturned(c)) return self.liveFromNode(self.iter_pos + 1);
+            if (c.tag == .row_view or c.isNil()) return null;
+            const ident = Ident.of(c);
+            const slot = self.probeForPut(ident);
+            const n = &self.nodes.?[slot];
+            if (!ident.matches(n)) return null;
+            const pos = self.position(slot);
+            if (n.value.isNil() and (n.value.payload.bits != self.iter_len or
+                pos >= self.iter_len or self.slotAt(pos) != slot)) return null;
+            return self.liveFromNode(pos + 1);
+        }
+        return self.liveFromNode(0);
+    }
+
+    pub fn nextLive(self: *HashPart, ctrl: ?Value) ?Entry {
+        const n = self.nextNode(ctrl) orelse return null;
         return .{ .key = n.key(), .value_ptr = &n.value };
     }
 
-    /// Is `nextLive`'s step after `c` its usual one, from a built view and
-    /// with `c` the live key it returned last, matched by raw bits? Then
-    /// `liveFrom(iter_pos + 1)` is that step (`itern`'s call-free lane).
     pub inline fn isLastReturned(self: *const HashPart, c: Value) bool {
-        if (!self.iter_valid or self.iter_pos >= self.iter_len) return false;
-        const n = &self.nodes.?[self.iter_keys.?[self.iter_pos].slot];
+        if (self.iter_pos >= self.iter_len) return false;
+        const n = &self.nodes.?[self.slotAt(self.iter_pos)];
         return n.key_tag == c.tag and n.key_payload.bits == c.payload.bits and !n.value.isNil();
     }
 
-    /// The first live node of the built view at or after position `first`.
-    pub inline fn liveFromNode(self: *HashPart, first: usize) ?*Node {
-        const keys = self.iter_keys.?[0..self.iter_len];
-        const nodes = self.nodes.?;
+    inline fn liveFromNode(self: *HashPart, first: u32) ?*Node {
         var lo = first;
-        while (lo < keys.len) : (lo += 1) {
-            const n = &nodes[keys[lo].slot];
-            if (std.debug.runtime_safety) std.debug.assert(keys[lo].names(n));
-            if (n.value.isNil()) continue; // removed since the build
-            self.iter_pos = @intCast(lo);
+        while (lo < self.iter_len) : (lo += 1) {
+            const idx = self.slotAt(lo);
+            if (idx == hole) continue;
+            const n = &self.nodes.?[idx];
+            if (n.value.isNil()) continue;
+            self.iter_pos = lo;
             return n;
         }
-        // Past the last key. The view stays for the next traversal; a
-        // collection drops it (`gc.zig`, `blacken`).
         return null;
     }
 
-    /// The first live entry of the built view at or after position `first`.
-    pub inline fn liveFrom(self: *HashPart, first: usize) ?Entry {
+    pub inline fn liveFrom(self: *HashPart, first: u32) ?Entry {
         const n = self.liveFromNode(first) orelse return null;
         return .{ .key = n.key(), .value_ptr = &n.value };
-    }
-
-    /// Is `c` the key of view entry `k`? First by the node's raw key bits,
-    /// which needs no load of `c`'s object header (for a heap key the bits
-    /// are its pointer). Then by identity, which also matches a dead node's
-    /// key, or another object with the same id.
-    inline fn isKeyAt(self: *const HashPart, k: IterKey, c: Value) bool {
-        const n = &self.nodes.?[k.slot];
-        if (n.key_tag == c.tag and n.key_payload.bits == c.payload.bits and !n.value.isNil()) return true;
-        return IterKey.of(c).eql(k);
-    }
-
-    fn buildIterCache(self: *HashPart, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
-        if (self.iter_cap < self.live) {
-            const keys = try gpa.alloc(IterKey, self.live);
-            if (self.iter_keys) |old| gpa.free(old[0..self.iter_cap]);
-            self.iter_keys = keys.ptr;
-            self.iter_cap = self.live;
-        }
-        const keys = self.iter_keys.?[0..self.live];
-        var i: usize = 0;
-        for (self.nodes.?[0 .. self.mask + 1], 0..) |*n, slot| {
-            if (n.isFree() or n.value.isNil()) continue;
-            keys[i] = .{
-                .tag = n.key_tag,
-                .id = n.key_id,
-                .bits = if (n.key_tag == .heap_ref) 0 else n.key_payload.bits,
-                .slot = @intCast(slot),
-            };
-            i += 1;
-        }
-        std.debug.assert(i == self.live);
-        // Keys are unique, so stability buys nothing (and the block sort
-        // was the walk's largest cost).
-        std.mem.sortUnstable(IterKey, keys, {}, IterKey.less);
-        self.iter_len = self.live;
-        self.iter_pos = 0;
-        self.iter_valid = true;
-        self.iter_builds +%= 1;
-    }
-
-    /// Free `next`'s view. Only the cost of the next traversal changes.
-    pub fn dropIterCache(self: *HashPart, gpa: std.mem.Allocator) void {
-        if (self.iter_keys) |keys| gpa.free(keys[0..self.iter_cap]);
-        self.iter_keys = null;
-        self.iter_len = 0;
-        self.iter_cap = 0;
-        self.iter_pos = 0;
-        self.iter_valid = false;
     }
 
     // ------------------------------------------------------------------
@@ -645,31 +621,20 @@ pub const HashPart = extern struct {
         return null;
     }
 
-    const PutSlot = union(enum) {
-        live: u32, // live node with this key — overwrite
-        resurrect: u32, // dead node with this key — resurrect in place
-        reuse_dead: u32, // no node with this key; first dead slot on the chain
-        free: u32, // no node with this key, no dead slot — genuinely free
-    };
-
-    /// Probe for `put`: scan the chain to its free end (so a live or dead
-    /// match anywhere on it is found before any insertion decision), tracking
-    /// the first dead slot for reuse. The chain always ends: `used` is capped
-    /// strictly below capacity by the load test, so a free slot exists.
-    fn probeForPut(self: *const HashPart, ident: Ident) PutSlot {
+    /// Find the unique matching live/dead node, or the first reusable
+    /// slot if absent. The node itself encodes the result: a non-nil value
+    /// is always a live match, a free tag needs a load check, and a dead
+    /// slot appends regardless of whether the same key is being re-added.
+    inline fn probeForPut(self: *const HashPart, ident: Ident) u32 {
         const nodes = self.nodes.?;
         const mask = self.mask;
         var idx: u32 = @truncate(ident.hash() & mask);
-        var first_dead: ?u32 = null;
-        while (true) {
+        var first_dead: u32 = hole;
+        while (true) : (idx = (idx + 1) & mask) {
             const n = &nodes[idx];
-            if (n.isFree()) {
-                return if (first_dead) |d| .{ .reuse_dead = d } else .{ .free = idx };
-            }
-            const dead = n.value.isNil();
-            if (ident.matches(n)) return if (dead) .{ .resurrect = idx } else .{ .live = idx };
-            if (dead and first_dead == null) first_dead = idx;
-            idx = (idx + 1) & mask;
+            if (n.isFree()) return if (first_dead == hole) idx else first_dead;
+            if (ident.matches(n)) return idx;
+            if (n.value.isNil() and first_dead == hole) first_dead = idx;
         }
     }
 
@@ -688,7 +653,13 @@ pub const HashPart = extern struct {
         if (n == 0) return;
         var cap: u64 = min_capacity;
         while (n > loadLimit(cap)) cap <<= 1;
-        try self.rehashTo(gpa, @intCast(cap));
+        // No old log to walk or free. Initialize only the node area; each
+        // order slot becomes readable when its binding is published.
+        const nodes = try gpa.alignedAlloc(Node, node_align, blockLen(@intCast(cap)));
+        @memset(std.mem.sliceAsBytes(nodes[0..@intCast(cap)]), 0);
+        self.nodes = nodes.ptr;
+        self.mask = @intCast(cap - 1);
+        if (cap > inline_capacity) self.order = @ptrCast(nodes.ptr + @as(usize, @intCast(cap)));
     }
 
     /// Grow (or shrink, after heavy deletion) to the smallest power-of-2
@@ -700,29 +671,31 @@ pub const HashPart = extern struct {
         try self.rehashTo(gpa, @intCast(cap));
     }
 
-    /// Rebuild into a fresh zeroed array of `new_cap` slots, reinserting live
-    /// nodes in old slot order (deterministic) and squeezing dead ones.
-    /// On OOM the map is untouched.
+    /// Re-probe in insertion order. Copying whole nodes would trample the
+    /// independent order bytes of the destination. Nothing changes on OOM.
     fn rehashTo(self: *HashPart, gpa: std.mem.Allocator, new_cap: u32) std.mem.Allocator.Error!void {
         std.debug.assert(std.math.isPowerOfTwo(new_cap));
         std.debug.assert(@as(u64, self.live) + 1 <= loadLimit(new_cap));
-        const new_nodes = try gpa.alignedAlloc(Node, node_align, new_cap);
-        @memset(std.mem.sliceAsBytes(new_nodes), 0); // all-free (nil == 0)
-        const new_mask: u32 = new_cap - 1;
+        const nodes = try gpa.alignedAlloc(Node, node_align, blockLen(new_cap));
+        @memset(std.mem.sliceAsBytes(nodes[0..new_cap]), 0);
+        var fresh: HashPart = .{ .nodes = nodes.ptr, .mask = new_cap - 1, .live = self.live, .used = self.live };
+        if (new_cap > inline_capacity) fresh.order = @ptrCast(nodes.ptr + new_cap);
         if (self.nodes) |old| {
-            for (old[0 .. self.mask + 1]) |*n| {
-                if (n.isFree() or n.value.isNil()) continue; // free/dead
-                // Fresh array has no dead nodes and no duplicates: plain
-                // probe to the first free slot.
-                var idx: u32 = @truncate(n.hash() & new_mask);
-                while (!new_nodes[idx].isFree()) idx = (idx + 1) & new_mask;
-                new_nodes[idx] = n.*;
+            var it = self.ordered();
+            while (it.nextNode()) |n| {
+                if (n.value.isNil()) continue;
+                var idx: u32 = @truncate(n.hash() & fresh.mask);
+                while (!nodes[idx].isFree()) idx = (idx + 1) & fresh.mask;
+                nodes[idx].key_tag = n.key_tag;
+                nodes[idx].key_id = n.key_id;
+                nodes[idx].key_payload = n.key_payload;
+                nodes[idx].value = n.value;
+                fresh.record(fresh.iter_len, idx);
+                fresh.iter_len += 1;
             }
-            gpa.free(old[0 .. self.mask + 1]);
+            gpa.free(old[0..blockLen(self.capacity())]);
         }
-        self.nodes = new_nodes.ptr;
-        self.mask = new_mask;
-        self.used = self.live;
+        self.* = fresh;
     }
 };
 
@@ -1148,258 +1121,99 @@ test "slot hints hit through another object with the same id" {
     try testing.expectEqual(@as(u32, 1), m.count());
 }
 
-// --- nextLive: `next`'s canonical-order traversal ---------------------------
-
-const key_order = @import("key_order.zig");
-
-/// The live keys sorted by `key_order`: what a walk must visit. Caller frees.
-fn canonicalKeys(gpa: std.mem.Allocator, m: *const HashPart) ![]Value {
-    const keys = try gpa.alloc(Value, m.count());
-    var it = m.iterator();
-    var i: usize = 0;
-    while (it.next()) |e| : (i += 1) keys[i] = e.key;
-    std.mem.sort(Value, keys, {}, key_order.less);
-    return keys;
-}
-
-fn expectSameKeys(want: []const Value, got: []const Value) !void {
-    try testing.expectEqual(want.len, got.len);
-    for (want, got) |w, g| try testing.expect(w.eql(g));
-}
-
-/// Mixed scalar and heap keys, so every ordering arm is exercised.
-fn putMixed(gpa: std.mem.Allocator, m: *HashPart, hs: []GcHeader) !void {
-    for (hs, 0..) |*h, i| {
-        // Ids out of insertion order, so slot order isn't already sorted.
-        h.* = .{ .type = .string, .id = @intCast(1000 - 7 * i) };
-        try m.put(gpa, Value.heap(h), Value.int(@intCast(i)));
+test "nextLive: inline and wide order survive overwrite, compaction, clone and nested walks" {
+    const gpa = testing.allocator;
+    for ([_]u32{ 3, 5, 10, 50, 96, 97, 5000 }) |count_keys| {
+        var m: HashPart = .empty;
+        defer m.deinit(gpa);
+        for (0..count_keys) |i| try m.put(gpa, Value.int(-@as(i64, @intCast(i))), Value.int(@intCast(i)));
+        try testing.expectEqual(count_keys > 96, m.order != null);
+        const first = m.nextLive(null).?.key;
+        try m.put(gpa, first, Value.int(999));
+        try testing.expect(m.nextLive(null).?.key.eql(first));
+        // Rotate the head more than twice through the entire slot log. Each
+        // resurrection must retain its physical slot but move to the tail.
+        for (0..count_keys * 4 + 1) |i| {
+            const k = Value.int(-@as(i64, @intCast(i % count_keys)));
+            try testing.expect(m.nextLive(null).?.key.eql(k));
+            const slot = m.liveSlotOf(k).?;
+            try testing.expect(m.remove(k));
+            try testing.expect(!m.isLastReturned(k));
+            try testing.expect(m.nextLive(k) != null);
+            try m.put(gpa, k, Value.boolean(false));
+            try testing.expectEqual(slot, m.liveSlotOf(k).?);
+            try testing.expect(m.nextLive(k) == null);
+        }
+        var copy = try m.clone(gpa);
+        defer copy.deinit(gpa);
+        var ctrl: ?Value = null;
+        for (0..count_keys) |i| {
+            const e = copy.nextLive(ctrl).?;
+            try testing.expectEqual(-@as(i64, @intCast((i + 1) % count_keys)), e.key.asInt());
+            try testing.expect(copy.isLastReturned(e.key));
+            ctrl = e.key;
+            _ = copy.nextLive(null);
+        }
+        try testing.expect(copy.nextLive(ctrl) == null);
     }
-    const scalars = [_]Value{
-        Value.int(5),       Value.int(-3),     Value.int(1 << 40), Value.float(2.5),
-        Value.float(-0.5),  Value.boolean(true), Value.boolean(false), Value.int(0),
-    };
-    for (scalars) |k| try m.put(gpa, k, Value.int(1));
 }
 
-test "nextLive walks the live keys in key_order and sorts once" {
+test "nextLive: a live control sees additions through rehash; unknown and expired controls stop" {
     const gpa = testing.allocator;
     var m: HashPart = .empty;
     defer m.deinit(gpa);
-    var hs: [12]GcHeader = undefined;
-    try putMixed(gpa, &m, &hs);
-
-    const want = try canonicalKeys(gpa, &m);
-    defer gpa.free(want);
-    var got: std.ArrayList(Value) = .empty;
-    defer got.deinit(gpa);
-    var ctrl: ?Value = null;
-    while (try m.nextLive(gpa, ctrl)) |e| {
-        try got.append(gpa, e.key);
-        ctrl = e.key;
+    var hs: [2]GcHeader = .{ .{ .type = .table, .id = 2 }, .{ .type = .table, .id = 1 } };
+    const keys = [_]Value{ Value.heap(&hs[0]), Value.float(-1.5), Value.boolean(false), Value.heap(&hs[1]), Value.int(70) };
+    for (keys[0..2]) |k| try m.put(gpa, k, Value.int(1));
+    const first = m.nextLive(null).?.key;
+    try testing.expect(first.eql(keys[0]));
+    for (keys[2..]) |k| try m.put(gpa, k, Value.int(1));
+    var prev = first;
+    for (keys[1..]) |want| {
+        const k = m.nextLive(prev).?.key;
+        try testing.expect(k.eql(want));
+        prev = k;
     }
-    try expectSameKeys(want, got.items);
-    try testing.expectEqual(@as(u32, 1), m.iter_builds);
-
-    // A second walk of the unchanged map reuses the view: no sort.
-    got.clearRetainingCapacity();
-    ctrl = null;
-    while (try m.nextLive(gpa, ctrl)) |e| {
-        try got.append(gpa, e.key);
-        ctrl = e.key;
-    }
-    try expectSameKeys(want, got.items);
-    try testing.expectEqual(@as(u32, 1), m.iter_builds);
-
-    // Dropping the view (as a collection does) costs one more sort only.
-    m.dropIterCache(gpa);
-    try testing.expect(m.iter_keys == null);
-    try testing.expect((try m.nextLive(gpa, null)).?.key.eql(want[0]));
-    try testing.expectEqual(@as(u32, 2), m.iter_builds);
+    try testing.expect(m.nextLive(Value.int(69)) == null);
+    try testing.expect(m.remove(first));
+    try testing.expect(m.remove(keys[1]));
+    try testing.expect(m.nextLive(first).?.key.eql(keys[2]));
+    try m.put(gpa, Value.int(12), Value.int(1));
+    try testing.expect(m.nextLive(first) == null);
+    try testing.expect(m.nextLive(prev).?.key.eql(Value.int(12)));
 }
 
-test "nextLive: deleting each key as it is visited sees every key once, with one sort" {
+test "nextLive: delete each current key with no allocation or slot movement" {
     const gpa = testing.allocator;
     var m: HashPart = .empty;
     defer m.deinit(gpa);
     var i: i64 = 0;
     while (i < 5000) : (i += 1) try m.put(gpa, Value.int(@mod(i * 7919, 100003)), Value.int(i));
-
-    const want = try canonicalKeys(gpa, &m);
-    defer gpa.free(want);
-    var got: std.ArrayList(Value) = .empty;
-    defer got.deinit(gpa);
     var ctrl: ?Value = null;
-    while (try m.nextLive(gpa, ctrl)) |e| {
-        const k = e.key;
-        try got.append(gpa, k);
-        try testing.expect(m.remove(k));
-        ctrl = k;
-    }
-    try expectSameKeys(want, got.items);
-    try testing.expectEqual(@as(u32, 0), m.count());
-    try testing.expectEqual(@as(u32, 1), m.iter_builds);
-}
-
-test "nextLive: a key added mid-walk rebuilds, and the walk resumes after ctrl" {
-    const gpa = testing.allocator;
-    var m: HashPart = .empty;
-    defer m.deinit(gpa);
-    var i: i64 = 0;
-    while (i < 20) : (i += 1) try m.put(gpa, Value.int(i * 10), Value.int(i));
-
-    // Walk to key 90, then add one key before it and two after.
-    var ctrl: ?Value = null;
-    while (try m.nextLive(gpa, ctrl)) |e| {
-        ctrl = e.key;
-        if (e.key.asInt() == 90) break;
-    }
-    try m.put(gpa, Value.int(45), Value.int(0));
-    try m.put(gpa, Value.int(95), Value.int(0));
-    try m.put(gpa, Value.int(1000), Value.int(0));
-    // An overwrite adds no key, so it does not invalidate.
-    try m.put(gpa, Value.int(100), Value.int(-1));
-
-    var rest: std.ArrayList(i64) = .empty;
-    defer rest.deinit(gpa);
-    while (try m.nextLive(gpa, ctrl)) |e| {
-        try rest.append(gpa, e.key.asInt());
-        ctrl = e.key;
-    }
-    // Every key strictly greater than 90, among the keys live now.
-    const want = [_]i64{ 95, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 1000 };
-    try testing.expectEqualSlices(i64, &want, rest.items);
-    try testing.expectEqual(@as(u32, 2), m.iter_builds);
-}
-
-test "nextLive: a key removed and re-added mid-walk is visited" {
-    const gpa = testing.allocator;
-    var m: HashPart = .empty;
-    defer m.deinit(gpa);
-    var hs: [12]GcHeader = undefined;
-    try putMixed(gpa, &m, &hs);
-    const want = try canonicalKeys(gpa, &m);
-    defer gpa.free(want);
-
-    // The last key in the order is dead when the view is built (first step)
-    // and resurrected after it, so the view must not be trusted.
-    const last = want[want.len - 1];
-    try testing.expect(m.remove(last));
-    const first = (try m.nextLive(gpa, null)).?.key;
-    try m.put(gpa, last, Value.int(7));
-
-    var got: std.ArrayList(Value) = .empty;
-    defer got.deinit(gpa);
-    try got.append(gpa, first);
-    var ctrl: ?Value = first;
-    while (try m.nextLive(gpa, ctrl)) |e| {
-        try got.append(gpa, e.key);
-        ctrl = e.key;
-    }
-    try expectSameKeys(want, got.items);
-    try testing.expectEqual(@as(u32, 2), m.iter_builds);
-}
-
-test "nextLive: a new key landing in a dead slot mid-walk is visited" {
-    const gpa = testing.allocator;
-    var m: HashPart = .empty;
-    defer m.deinit(gpa);
-    var i: i64 = 0;
-    while (i < 40) : (i += 1) try m.put(gpa, Value.int(i), Value.int(i));
     i = 0;
-    while (i < 40) : (i += 2) try testing.expect(m.remove(Value.int(i)));
-
-    const first = (try m.nextLive(gpa, null)).?.key;
-    // One new key that takes a dead slot. Only that kind of insertion, since
-    // a free-slot one would invalidate the view by itself.
-    i = 100;
-    while (m.probeForPut(Ident.of(Value.int(i))) != .reuse_dead) i += 1;
-    try m.put(gpa, Value.int(i), Value.int(i));
-
-    var got: std.ArrayList(Value) = .empty;
-    defer got.deinit(gpa);
-    var ctrl: ?Value = first;
-    while (try m.nextLive(gpa, ctrl)) |e| {
-        try got.append(gpa, e.key);
+    while (m.nextLive(ctrl)) |e| : (i += 1) {
+        try testing.expectEqual(i, e.value_ptr.asInt());
+        try testing.expect(m.remove(e.key));
         ctrl = e.key;
     }
-    // Every live key after the first.
-    const all = try canonicalKeys(gpa, &m);
-    defer gpa.free(all);
-    try testing.expect(all[0].eql(first));
-    try expectSameKeys(all[1..], got.items);
+    try testing.expectEqual(@as(i64, 5000), i);
+    try testing.expectEqual(@as(u32, 0), m.count());
 }
 
-test "isLastReturned + liveFrom step exactly as nextLive, and only from the key returned last" {
-    // `itern`'s hash lane: after the key `nextLive` returned last, step
-    // with `liveFrom(iter_pos + 1)`; anything else goes through `nextLive`.
+test "nextLive: unrelated reuse of a dead slot appends and invalidates the old cursor" {
     const gpa = testing.allocator;
     var m: HashPart = .empty;
     defer m.deinit(gpa);
-    var hs: [12]GcHeader = undefined;
-    try putMixed(gpa, &m, &hs);
-    try testing.expect(!m.isLastReturned(Value.int(5))); // no view yet
-
-    const want = try canonicalKeys(gpa, &m);
-    defer gpa.free(want);
-    var got: std.ArrayList(Value) = .empty;
-    defer got.deinit(gpa);
-    var fast_steps: usize = 0;
-    var e = try m.nextLive(gpa, null);
-    while (e) |cur| {
-        try got.append(gpa, cur.key);
-        try testing.expect(m.isLastReturned(cur.key));
-        e = m.liveFrom(m.iter_pos + 1);
-        fast_steps += 1;
-    }
-    try expectSameKeys(want, got.items);
-    try testing.expectEqual(want.len, fast_steps);
-
-    // Another key, a removed one, or any key once an insertion dropped the
-    // view, is not the usual step.
-    const a = (try m.nextLive(gpa, null)).?;
-    const b = (try m.nextLive(gpa, a.key)).?;
-    try testing.expect(!m.isLastReturned(a.key));
-    _ = m.remove(b.key);
-    try testing.expect(!m.isLastReturned(b.key));
-    const c = (try m.nextLive(gpa, b.key)).?;
-    try testing.expect(m.isLastReturned(c.key));
-    try m.put(gpa, Value.int(77), Value.int(7));
-    try testing.expect(!m.isLastReturned(c.key));
-}
-
-test "nextLive: a control that is not a key resumes at the next greater key" {
-    const gpa = testing.allocator;
-    var m: HashPart = .empty;
-    defer m.deinit(gpa);
-    try m.put(gpa, Value.int(10), Value.int(1));
-    try m.put(gpa, Value.int(30), Value.int(3));
-    try m.put(gpa, Value.boolean(true), Value.int(2));
-
-    try testing.expectEqual(@as(i64, 30), (try m.nextLive(gpa, Value.int(20))).?.key.asInt());
-    // Tag order: booleans sort before ints, so the first int follows `true`,
-    // and `true` follows `false`.
-    try testing.expect((try m.nextLive(gpa, Value.boolean(false))).?.key.eql(Value.boolean(true)));
-    try testing.expectEqual(@as(i64, 10), (try m.nextLive(gpa, Value.boolean(true))).?.key.asInt());
-    // Past every int key: nothing of a later tag is present.
-    try testing.expect((try m.nextLive(gpa, Value.int(31))) == null);
-    try testing.expectEqual(@as(u32, 1), m.iter_builds);
-    // Empty map: no view is built.
-    var e: HashPart = .empty;
-    try testing.expect((try e.nextLive(gpa, null)) == null);
-    try testing.expectEqual(@as(u32, 0), e.iter_builds);
-}
-
-test "nextLive under allocator failure leaves the map unchanged and retryable" {
-    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-    var m: HashPart = .empty;
-    defer m.deinit(testing.allocator);
-    try m.put(testing.allocator, Value.int(1), Value.int(1));
-    try m.put(testing.allocator, Value.int(2), Value.int(2));
-    // The view's allocation is the failing allocator's first.
-    try testing.expectError(error.OutOfMemory, m.nextLive(fa.allocator(), null));
-    try testing.expectEqual(@as(u32, 2), m.count());
-    try testing.expect(!m.iter_valid);
-    try testing.expectEqual(@as(i64, 1), (try m.nextLive(testing.allocator, null)).?.key.asInt());
+    try m.put(gpa, Value.int(1), Value.int(1));
+    try m.put(gpa, Value.int(2), Value.int(2));
+    const first = m.nextLive(null).?.key;
+    try testing.expect(m.remove(first));
+    var i: i64 = 3;
+    while (m.probeForPut(Ident.of(Value.int(i))) != m.probeForPut(Ident.of(first))) i += 1;
+    try m.put(gpa, Value.int(i), Value.int(i));
+    try testing.expect(m.nextLive(first) == null);
+    try testing.expectEqual(@as(i64, 2), m.nextLive(null).?.key.asInt());
+    try testing.expectEqual(i, m.liveFrom(m.iter_pos + 1).?.key.asInt());
 }
 
 test "heapHash spreads strided runs of heap ids over the slots" {
@@ -1423,5 +1237,63 @@ test "heapHash spreads strided runs of heap ids over the slots" {
         }
         try std.testing.expect(distinct >= 44);
         try std.testing.expect(distinct_top >= 44);
+    }
+}
+
+test "nextLive: seeded mutation histories match an independent ordered list" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x737563636573736f);
+    const random = prng.random();
+    for ([_]usize{ 7, 96, 257 }) |limit| {
+        var m: HashPart = .empty;
+        defer m.deinit(gpa);
+        // A packed reference list, deliberately independent of hashing, slots,
+        // tombstones and cursors. Negative integer keys never enter an array.
+        var keys: [257]i64 = undefined;
+        var values: [257]i64 = undefined;
+        var len: usize = 0;
+        for (0..6000) |step| {
+            const k = -1 - @as(i64, @intCast(random.uintLessThan(usize, limit)));
+            var at: usize = 0;
+            while (at < len and keys[at] != k) at += 1;
+            const op = random.uintLessThan(u8, 5);
+            if (op < 2) {
+                try testing.expectEqual(at < len, m.remove(Value.int(k)));
+                if (at < len) {
+                    len -= 1;
+                    for (at..len) |i| {
+                        keys[i] = keys[i + 1];
+                        values[i] = values[i + 1];
+                    }
+                    const successor = m.nextLive(Value.int(k));
+                    if (at == len) {
+                        try testing.expect(successor == null);
+                    } else {
+                        try testing.expectEqual(keys[at], successor.?.key.asInt());
+                    }
+                }
+            }
+            if (op != 0) {
+                const v: i64 = @intCast(step);
+                try m.put(gpa, Value.int(k), Value.int(v));
+                if (at == len or op == 1) {
+                    keys[len] = k;
+                    values[len] = v;
+                    len += 1;
+                } else values[at] = v;
+            }
+            try testing.expectEqual(len, m.count());
+            if (step % 23 != 0 and step != 5999) continue;
+            var ctrl: ?Value = null;
+            for (0..len) |i| {
+                const entry = m.nextLive(ctrl).?;
+                try testing.expectEqual(keys[i], entry.key.asInt());
+                try testing.expectEqual(values[i], entry.value_ptr.asInt());
+                ctrl = entry.key;
+                if (i % 5 == 0) _ = m.nextLive(null); // disturb the cursor
+            }
+            try testing.expect(m.nextLive(ctrl) == null);
+        }
+        if (limit > 96) try testing.expect(m.order != null);
     }
 }

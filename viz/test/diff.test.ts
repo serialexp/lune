@@ -68,6 +68,7 @@ function runWasm(source: string): RunArtifacts {
 const integerCorpus: { name: string; src: string }[] = [
   { name: "counting loop", src: "local s = 0\nfor i = 1, 100 do s = s + i end\nprint(s)\n" },
   { name: "hot loop (traced)", src: "local s = 0\nfor i = 1, 2000 do s = s + i end\nprint(s)\n" },
+  { name: "insertion order with deleted control", src: "m = {z=1,a=2,b=3}; m.a=nil; print(next(m,'a'))\n" },
   { name: "table of ints", src: "local t = {a = 1, b = 2, c = 3}\nprint(t.a + t.b + t.c)\n" },
   { name: "nested arithmetic", src: "local x = 7\nlocal y = (x * 3 + 1) % 5\nprint(y)\n" },
   { name: "string interning", src: 'local a = "mahina"\nlocal b = "mahina"\nprint(a)\nprint(b)\n' },

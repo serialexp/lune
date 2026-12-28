@@ -2,7 +2,7 @@
 
 Status: complete — P1–P5 landed and green (P1–P4: nbody 23.3× → 13.4× LJ; P5: 13.9× → 11.6×, resolveHashCell callouts eliminated from nbody); defers recorded below
 Owner: mahina JIT campaign (nbody arc, task #32; P5: task #41)
-Last updated: 2026-10-23
+Last updated: 2026-12-28
 
 ## Implementation status
 
@@ -290,10 +290,16 @@ soundly proves every hash lookup yields nil even when `used > 0`.
   `ArrLayout.hash_size` re-points at `live` (guard_hash and
   guard_absent keep their one-instruction `cmp dword [tbl+off], imm`
   shape).
-- **Iteration order** is internal-only at runtime: `pairs`/`next` and
-  `keyframeser.sortedHashEntries` impose the canonical `key_order`
-  sort (doc 02), so probe layout never leaks into observable guest
-  order.
+- **Probe order** remains private. Since v30, `pairs`/`next` and capture
+  walk a separate insertion sequence (doc 02). For capacity ≤128, each
+  32-byte node stores two independent bytes in its key padding: the slot
+  for this ordinal and the ordinal for this slot. Larger maps append two
+  capacity-sized u32 vectors to the node allocation. Reusing a slot leaves
+  a hole at its old ordinal; log compaction updates ordinals, not slots.
+  At ≤75% load it takes at least capacity/4 reuses to fill the log again.
+  When integer migration drains the hash, discard the entire sequence in
+  O(1). Probe tombstones survive; check that the recorded ordinal still
+  points back to the slot before using it, even if the old length recurs.
 
 Follow-up (2026-10-23): the splitmix avalanche cost every string-key
 lookup about 16 instructions, a fifth of a tier-0 `t.x`. A heap key's
@@ -446,27 +452,13 @@ function of the deterministic id-based hash and the guest's
 insertion/deletion sequence, identical in all 8 modes and across
 independent runs, on both engine targets (u64 math, width-independent).
 
-**Keyframe restore is the subtle case** (codex round-1 item 5,
-resolved round-2): today's keyframe serializes live entries in
-canonical sorted order, so a restored table's physical layout differs
-from the uninterrupted run's — a trace recorded post-restore can
-carry different `(slot, mask)` than the same recording in the
-original timeline. **This divergence is declared permissible.** It
-matches the established snapshot model: keyframes preserve *semantic*
-state and reconstruct private runtime-optimization state (array lanes
-are recomputed on restore, `keyframeser.zig:723`; `no_grid` is reset,
-`gc.zig:403`; `rehash_threshold` is not serialized either, so
-physical shaping already diverges after restore today). The
-guarantees that DO hold, and are asserted by tests: identical
-full executions from source produce byte-identical trace artifacts
-(the harness's actual comparison); a restored VM is deterministic
-from its restored state; nothing address-shaped enters trace IR on
-either side of the boundary; and canonical *observable* order
-(pairs/next, sortedHashEntries) is unaffected — it was always a
-runtime sort, not a storage order. Preserving every JIT-visible
-physical input (slots, dead payloads, counters, `rehash_threshold`,
-home-bucket reachability validation) was considered and rejected as
-scope without a consumer.
+**Keyframe restore** preserves the split, rehash trigger, array lanes,
+logical insertion order and still-resumable deleted controls (docs 02/04).
+It does not preserve hash slots or capacity. The same keyframe restores to
+reproducible geometry, but a later recording can carry different `(slot,
+mask)` than one on the uninterrupted timeline. This is permissible: a
+native pin checks geometry, key identity and liveness before use. Identical
+full executions still produce byte-identical artifacts.
 
 The recorded hrefk immediates are `(slot, mask, tag, id)` — no
 address enters the IR (the old callout's imm64 payload embedding

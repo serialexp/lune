@@ -114,13 +114,14 @@ division or modulo by zero".
 ## Tables
 
 - `pairs` and `next` visit the array part in order, then the other keys
-  in the order they were first inserted. Lua's order depends on hashing;
-  mahina's is the same on every run and every platform
-  (`docs/design/02-determinism.md`).
-- `next(t, k)` with a `k` that is not in `t` returns the key after it
-  rather than raising "invalid key to 'next'": a traversal may delete
-  the current key, and mahina does not keep deleted keys around to tell
-  the two apart.
+  in insertion order. Overwriting keeps a key in place; deleting and
+  reinserting appends it. Each step uses the current array extent, so
+  growing the array during a walk may skip or revisit keys. Lua's order
+  depends on hashing (`docs/design/02-determinism.md`).
+- `next(t, k)` resumes after an array index even at a hole. A deleted
+  hash key can still be used until a new hash binding is inserted.
+  Unknown or expired hash keys end the walk rather than raising
+  "invalid key to 'next'".
 - `#t` on a table with holes may pick a different border than Lua does
   (both are valid): `#{1, 2, nil, 4}` is 2, where Lua gives 4. Everything
   that uses `#t` follows it: `table.sort({3, nil, 1})` sorts only the

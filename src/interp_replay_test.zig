@@ -1023,7 +1023,7 @@ test "e2e: table library — unpack/pack/insert/remove/concat/move" {
 test "e2e: generic-for + pairs/ipairs/next" {
     // Drives `compileGenericFor` + `stdlib/base.zig` through all five modes +
     // stress GC. Covers: ipairs (array, ascending), ipairs stops at the first nil
-    // hole, pairs over a string-keyed hash (canonical interning-id order),
+    // hole, pairs over a string-keyed hash (insertion order),
     // n=1 `for k in pairs` (the `func` primary-projection path), mixed array+hash,
     // `false` values continue (only nil stops), break, empty table (zero
     // iterations), and a user-defined stateless 3-value iterator (`tri, nil, 0`).
@@ -1072,8 +1072,8 @@ test "e2e: generic-for + pairs/ipairs/next" {
 }
 
 test "e2e: generic-for delete current key during traversal (Lua-legal)" {
-    // Deleting the key currently being visited is allowed; the strictly-greater
-    // successor search in `next` continues correctly without crash or repeat.
+    // Deleting the key currently being visited is allowed; the deleted control
+    // retained in `next` continues correctly without crash or repeat.
     // Build a 3-key hash, delete each key as we visit it, assert all three are
     // seen exactly once and the table ends empty.
     try expectProgram(
@@ -1332,4 +1332,48 @@ test "e2e: while loop with a table accumulator" {
         \\end
         \\print(t[1], t[2], t[3], #t)
     , "1\t4\t9\t3\n");
+}
+
+test "hash order: re-interning, duplicate fields, json and direct next follow successful writes" {
+    try expectProgram(
+        \\local function check(n)
+        \\  local t = { z = 1, a = 2, z = 3, b = 4 }
+        \\  local key = "key" .. 1
+        \\  t["key" .. 2] = 5
+        \\  key = nil
+        \\  for i = 1, n do key = "junk" .. i end
+        \\  t["key" .. 1] = 6
+        \\  t.a = nil
+        \\  assert(next(t, "a") == "b")
+        \\  t.a = 7
+        \\  local s = ""
+        \\  for k in pairs(t) do s = s .. k end
+        \\  print(s, json.encode(t))
+        \\end
+        \\check(100)
+        \\check(1000)
+    , "zbkey2key1a\t{\"z\":3,\"b\":4,\"key2\":5,\"key1\":6,\"a\":7}\n" ++
+        "zbkey2key1a\t{\"z\":3,\"b\":4,\"key2\":5,\"key1\":6,\"a\":7}\n");
+}
+
+test "hash order: a growing walk sees appended keys, including after migration and rehash" {
+    try expectProgram(
+        \\local t = { [0] = 1, [1] = 2, z = 3, [false] = 4, [2.5] = 5, [-3] = 6 }
+        \\local a, b = {}, {}
+        \\t[b] = 7
+        \\t[a] = 8
+        \\local n = 0
+        \\for k, v in pairs(t) do
+        \\  n = n + 1
+        \\  assert(v == n)
+        \\  if n < 300 then t[-1000 - n] = n + 8 end
+        \\end
+        \\print(n)
+        \\local m = {z=1}
+        \\m[10] = 10
+        \\for i = 1, 9 do m[i] = i end
+        \\local j = 0
+        \\for k in pairs(m) do j = j + 1; assert(k == j or (j == 11 and k == 'z')) end
+        \\print(j)
+    , "307\n11\n");
 }

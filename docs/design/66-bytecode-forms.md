@@ -6,7 +6,7 @@ Round-1 review findings
 (codex and antigravity, §10) are folded in. Bart answered Q1–Q5 (§9) on
 2026-10-22.
 Owner: claude (coral-marten)
-Last updated: 2026-10-23
+Last updated: 2026-12-28
 
 ## Implementation status
 
@@ -267,9 +267,8 @@ land; move whole phases to Done once everything inside them is checked.
   accepts only that test block.
   - Lanes: `opItern` steps `next` over a non-grid table's array part
     call-free, and ends the traversal at an empty hash part. `opIternSlow`
-    takes the hash part, once its view is built, and a `row_view` through
-    `stdbase.iternStep` (`nextStep(.no_alloc)`, which declines with
-    `error.WouldAllocate` while `live != 0 and !iter_valid`). Anything else
+    takes the hash part and a `row_view` through `stdbase.iternStep`.
+    Since v30 stepping never allocates or builds a view. Anything else
     runs the moves, then `callTail`, `.call`'s body shared through
     `inline`.
   - The recorder aborts on the `next` lane (`.itern_next`). Otherwise it
@@ -757,10 +756,10 @@ that the iterator is the real `next` over a table with a nil control. If
 not, it despecializes the bytecode in place to `JMP` + `ITERC`. `ITERN`
 keeps a slot index in the hidden control variable, so a step never hashes.
 
-Mahina doesn't need the slot index. Once its view is built, the hash part
-resumes in O(1) from `iter_pos`, and the array part steps by index. Building
-the view allocates, scans and sorts. An insertion invalidates it, and a
-collection drops it. In the steady state, the cost is all protocol.
+Mahina doesn't need the slot index. The array part steps by index. Since
+v30 the hash part resumes at the next order position from `iter_pos`,
+skipping holes, or probes for the control's inverse position. The old view
+needed allocation and sorting after insertion or collection.
 LuaJIT's `ITERN` is more than a shortcut around a call: it owns hot-loop
 accounting, and `rec_itern` does its own loop detection
 (`vm_x64.dasc` ~4185, `lj_record.c` ~675).
@@ -829,22 +828,14 @@ What (b2) must keep (most also apply to (a) and (c)):
   `stdlib/base.zig` ~74–84), which allocates. The fast lane declines a
   grid, and the fallback's real `next` deflates as today (codex blocker 4,
   antigravity S1).
-- **Allocation and OOM.** `HashPart.nextLive` allocates when the view
-  must be (re)built. Two options:
-  - the fast lane declines whenever `!iter_valid`, so it never allocates
-    and the generic `next` builds the view once;
-  - the fast lane builds it and parks `OutOfMemory`, which must then
-    match the generic path's error outcome exactly.
-
-  The first keeps every error path identical and costs one generic step
-  per view build, which an unchanged table keeps across traversals.
-- **Errors.** In the fast lane `f` is `next` and `s` is a valid table, so
-  the only failure is OOM (above). Every other case goes through the
-  fallback and raises as today.
-- **Absent control key.** Mahina does not raise "invalid key to next": it
-  resumes at the first greater canonical key, including after a deletion
-  (`hash_part.zig` ~460). The fast lane calls the same core, so this is
-  preserved.
+- **Allocation and errors.** Since v30, `HashPart.nextLive` uses the
+  existing insertion index. It cannot allocate or fail. Invalid containers
+  and operations requiring grid deflation still go through the
+  fallback and raise as today.
+- **Absent control key.** Mahina does not raise "invalid key to next".
+  An array hole resumes at the following index. A deleted hash control
+  works until the next hash insertion; other absent controls end the walk.
+  The fast lane calls the same core.
 - **Mutation during traversal.** It is the same core (`nextStepAny` after
   the `iterableArg` checks), so assigning to existing fields, clearing
   them, or inserting keys behaves exactly as `next` does.

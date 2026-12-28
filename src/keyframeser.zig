@@ -30,7 +30,6 @@ const function = @import("function.zig");
 const bytecode = @import("bytecode.zig");
 const interp = @import("interp.zig");
 const gc = @import("gc.zig");
-const key_order = @import("key_order.zig");
 const parser = @import("parser.zig");
 const compiler = @import("compiler.zig");
 const diag = @import("diag.zig");
@@ -195,7 +194,9 @@ pub const schema = @import("gen/trace_schema.zig");
 /// entry's base, above the entry's arguments for a vararg callee.
 /// v29: `Keyframe` carries the next display number and a sparse list of
 /// numbered heap objects. These numbers are independent of `GcHeader.id`.
-pub const snapshot_format_version: u32 = 29;
+/// v30: hash entries are in insertion order. Nil values mark still-valid
+/// deleted controls. Their heap IDs are identities, not strong edges.
+pub const snapshot_format_version: u32 = 30;
 
 /// `HeapObject.obj_type` of a `HeapHostNative`. Every other value mirrors
 /// `object.ObjectType`; a host native's ObjectType is `native`, but its body
@@ -271,34 +272,29 @@ fn fromSchemaGrid(gpa: std.mem.Allocator, g: schema.GridPart) RestoreError!arr.A
     return ap;
 }
 
-/// A table hash-part (key, value) pair, used to serialize in a canonical order.
-/// Ordered by the shared `key_order.keyLessThan` — the same comparator the
-/// `pairs`/`next` iterator uses, so snapshot bytes and live iteration agree.
-const HashKV = struct {
-    key: Value,
-    val: Value,
-    fn lessThan(_: void, x: HashKV, y: HashKV) bool {
-        return key_order.keyLessThan(x.key, y.key);
+/// Preserve only observable order: live keys and controls still usable
+/// after deletion. A migrated integer resumes via the array, not the hash.
+fn orderedEntries(a: std.mem.Allocator, t: *const table.Table) ![]schema.TableEntry {
+    var it = t.hash.ordered();
+    var count: usize = 0;
+    while (it.nextNode()) |node| {
+        if (node.key_tag == .int and arr.ArrayPart.inArray(node.key().asInt(), t.array.asize)) continue;
+        count += 1;
     }
-};
-
-/// Collect a table's hash-part entries into `a`-owned scratch, sorted by
-/// `key_order.keyLessThan`. Serializing the hash part in this **canonical** order (rather
-/// than `std.HashMap`'s internal slot order) makes the snapshot byte layout a
-/// function of the key *set* and their ids alone — never of insertion history.
-/// This is what keeps capture→restore→recapture byte-identical: a restored table,
-/// rebuilt by re-inserting entries one by one, can land collided keys in a
-/// different probe slot than the original (so its raw iteration order differs),
-/// but the canonical sort erases that difference. It also decouples the wire
-/// format from `std.HashMap`'s implementation details across Zig versions.
-fn sortedHashEntries(a: std.mem.Allocator, t: *const table.Table) ![]HashKV {
-    const kvs = try a.alloc(HashKV, t.hash.count());
-    var it = t.hash.iterator();
+    const entries = try a.alloc(schema.TableEntry, count);
+    it.i = 0;
     var i: usize = 0;
-    while (it.next()) |e| : (i += 1) kvs[i] = .{ .key = e.key, .val = e.value_ptr.* };
-    // Keys are distinct, so the order is total and an unstable sort is exact.
-    std.mem.sortUnstable(HashKV, kvs, {}, HashKV.lessThan);
-    return kvs;
+    while (it.nextNode()) |node| {
+        if (node.key_tag == .int and arr.ArrayPart.inArray(node.key().asInt(), t.array.asize)) continue;
+        entries[i] = .{
+            .key = if (node.value.isNil() and node.key_tag == .heap_ref)
+                .{ .tag = @intFromEnum(value.Tag.heap_ref), .body = .{ .HeapRef = .{ .id = node.key_id } } }
+            else toSchemaValue(node.key()),
+            .val = toSchemaValue(node.value),
+        };
+        i += 1;
+    }
+    return entries;
 }
 
 /// Map one heap object to its `HeapObject` schema struct, switching on its type.
@@ -337,11 +333,7 @@ pub fn toSchemaHeapObject(a: std.mem.Allocator, vm: *Vm, h: *GcHeader, live: ?sy
             if (t.array.frozen) flags |= table_flag_frozen;
             if (t.no_grid) flags |= table_flag_no_grid;
             if (t.isReadonly()) flags |= table_flag_readonly;
-            const kvs = try sortedHashEntries(a, t);
-            const entries = try a.alloc(schema.TableEntry, kvs.len);
-            for (kvs, 0..) |kv, i| {
-                entries[i] = .{ .key = toSchemaValue(kv.key), .val = toSchemaValue(kv.val) };
-            }
+            const entries = try orderedEntries(a, t);
             // The metatable is a heap edge, encoded as a **1-based** optional id:
             // `header.id + 1` when present, `0` when absent. Id 0 IS a live object
             // (the first allocation — `globals` — gets id 0; see `gc.zig`), so a
@@ -716,8 +708,8 @@ fn captureHostRoots(a: std.mem.Allocator, vm: *const Vm) !schema.HostRoots {
 // Restore (F2b) — rebuild a live VM from a decoded snapshot.
 //
 // The inverse of the encoder above. Restoring re-stamps each object with its
-// ORIGINAL id (`gc.Heap.linkRestored`), because a table's hash-iteration order is
-// keyed on `GcHeader.id` — preserving ids is what lets a restored VM re-serialize
+// ORIGINAL id (`gc.Heap.linkRestored`) to preserve object identity and
+// references, including deleted hash controls. This lets the VM re-serialize
 // to the identical bytes. Reconstruction is two-pass: pass 1 creates every object
 // shell and records id→header, pass 2 wires the inter-object edges (so cycles and
 // forward references resolve). Roots (globals, stack, frames, open upvalues) are
@@ -730,6 +722,7 @@ fn captureHostRoots(a: std.mem.Allocator, vm: *const Vm) !schema.HostRoots {
 pub const RestoreError = error{
     UnsupportedVersion, // SnapshotFile.version != snapshot_format_version
     HeapNotEmpty, // restoring into a non-bare VM would collide ids/interning
+    DuplicateTableKey, // two hash entries name the same normalized control
     DuplicateId, // two HeapObjects share an id (corrupt snapshot)
     InvalidDisplayNumber, // malformed number or reference in the display map
     DuplicateInternedString, // two HeapStrings carry identical bytes (corrupt snapshot — breaks interning)
@@ -1565,13 +1558,21 @@ fn restoreImpl(
                 // split — but never an array-covered key (v7 validation): such an
                 // entry would be permanently shadowed by the array slot on every
                 // read, a state no capture can produce.
+                const total: u32 = @intCast(ht.entries.len);
+                try t.hash.reserve(gpa, total);
                 for (ht.entries) |e| {
-                    const k = try fromSchemaValue(e.key, &idmap);
                     const v = try fromSchemaValue(e.val, &idmap);
-                    const nk = table.normalizeKey(k);
+                    if (v.isNil() and e.key.body == .HeapRef) {
+                        const id = e.key.body.HeapRef.id;
+                        if (id >= kf.next_obj_id) return error.UnresolvedHeapRef;
+                        try t.hash.restoreOrdered(total, Value.nil(), id, v);
+                        continue;
+                    }
+                    const nk = table.normalizeKey(try fromSchemaValue(e.key, &idmap));
+                    if (nk.isNil() or (nk.isFloat() and std.math.isNan(nk.asFloat()))) return error.TypeError;
                     if (nk.isInt() and arr.ArrayPart.inArray(nk.asInt(), t.array.asize))
                         return error.ArrayResidentKeyInHash;
-                    try t.restoreEntry(gpa, k, v);
+                    try t.hash.restoreOrdered(total, nk, null, v);
                 }
                 // Metatable edge (chunk 2a): 1-based optional id — 0 = none,
                 // otherwise rebind `id - 1` → *Table.

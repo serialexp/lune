@@ -7,7 +7,19 @@ format chain, and `upper`/`lower` remain future arcs. Implementation notes at
 the end of this doc record where the build deviated from or sharpened the
 design.
 Owner: Bart
-Last updated: 2026-08-28
+Last updated: 2026-12-28
+
+## Implementation status
+
+### Done
+
+- [x] **Arc B v1.** Allocation-budget guard, interned-string producers and
+      array-length flush as recorded below. Keyframe v30 tests allocation
+      identity separately from insertion order.
+
+### Outstanding
+
+- [ ] **D3v2.** Continuation exits remain outside the v1 protocol.
 
 Prerequisite reading: `23-builtin-recording-breadth.md` (arc A, and the arc-B
 commitment this doc discharges), `02-determinism.md` (the mode matrix),
@@ -50,11 +62,12 @@ Everything in this doc exists because of two facts (constraint inventory,
    a pure-tier-0 final snapshot byte-for-byte against a traced+native one
    (`keyframeser_resume_test.zig:649`). An allocation tier-0 performs that a
    trace elides — or vice versa — diverges the bytes.
-2. **Object ids are program-visible.** `table.ValueContext.hash` keys heap
-   values by `GcHeader.id`, so an id divergence changes `pairs`/`next` order —
-   real stdout, caught by the ten-leg matrix as a hard failure. Ids are
-   assigned monotonically at the single `Heap.link` chokepoint
-   (`gc.zig:145-150`).
+2. **Identity survives replay.** `Heap.link` assigns monotonic IDs used by
+   table probes, snapshot edges and trace guards. At the time of arc B they
+   also determined hash iteration order. Since v30 `pairs`/`next` instead
+   depend on insertion history, and since v29 default rendering uses separate
+   display numbers. Neither is a witness for string lifetime. Tests now read
+   internal IDs explicitly; the snapshot obligation above is unchanged.
 
 Together: **the JIT modes must reproduce tier-0's allocation event stream
 exactly** — same events, same order, same interleaving with collections. Not
@@ -389,7 +402,8 @@ allocation-boundary flush rule belongs to v2's continuation exits.)
 - **Partial-iteration replay:** id-neutral by the D2 corollary; premise
   (no intervening collection) guaranteed by the budget arithmetic rather
   than by scheduling.
-- **`next_obj_id` / §T-A.2, `pairs` order:** follow from the two streams.
+- **`next_obj_id` / §T-A.2:** follow from the two streams. `pairs` additionally
+  requires preserving the program order of successful binding changes.
 - **Mode matrix:** `record_only` performs the recorder's stack rendering +
   `internedLookup` only (the arc-A recorder-never-interns invariant is
   UNCHANGED — the new arms emit ops; the *executor* allocates).

@@ -294,6 +294,14 @@ test("replay: stepping advances the line and grows stdout; the full replay match
   expect(view!.globals.some((g) => g.label === "print")).toBe(true);
 });
 
+test("deleted hash controls do not appear as globals in the snapshot", () => {
+  const run = mod.runSource("gone = 1; kept = 2; gone = nil; print(next(_G, 'gone'))");
+  const view = decodeSnapshot(run.keyframe)!;
+  expect(run.stdout).toBe("kept\t2\n");
+  expect(view.globals.some((g) => g.label === "gone")).toBe(false);
+  expect(view.globals.some((g) => g.label === "kept")).toBe(true);
+});
+
 test("replay shows display numbers only after program conversion", () => {
   const src = "shown = {}\nunseen = {}\nprint(shown)\nprint(shown)\n";
   const run = mod.runSource(src);

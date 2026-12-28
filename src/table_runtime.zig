@@ -17,8 +17,6 @@ comptime {
     std.debug.assert(@offsetOf(hash_part.Node, "key_tag") == @offsetOf(Value, "tag"));
     std.debug.assert(@offsetOf(hash_part.Node, "key_payload") == @offsetOf(Value, "payload"));
     std.debug.assert(@offsetOf(hash_part.Node, "value") == @sizeOf(Value));
-    std.debug.assert(@sizeOf(hash_part.IterKey) == 24);
-    std.debug.assert(@offsetOf(hash_part.IterKey, "slot") == 16);
 }
 
 /// C-ABI status for the Doc 45 D5 effect shims and the doc 63 host-call shim.
@@ -469,9 +467,7 @@ pub noinline fn absentString(header: *object.GcHeader, key: *object.GcHeader) ca
 /// `irinterp` and tier-1b native fallback).
 ///
 /// Return value:
-/// - `0`: decline / must side-exit (non-table, grid to deflate, or hash view
-///        needs building or freeing: `live != 0 and !iter_valid`, or
-///        `live == 0 and iter_keys != null`).
+/// - `0`: decline / must side-exit (non-table or grid to deflate).
 /// - `1`: clean EOF (no next entry, no allocation/free needed).
 /// - `>= 2`: aligned pointer (`*const [2]Value` / `*const HashPart.Node`) where
 ///        `[0]` is key and `[1]` is value. Hash entries return `&nodes[slot]`
@@ -504,17 +500,13 @@ pub fn tnextStep(pair_buf: *[2]Value, header: *object.GcHeader, ctrl: Value) usi
                 return @intFromPtr(pair_buf);
             }
         }
-        return hashNextBuilt(t, null);
+        return hashNext(t, null);
     }
-    return hashNextBuilt(t, nctrl);
+    return hashNext(t, nctrl);
 }
 
-inline fn hashNextBuilt(t: *table.Table, ctrl: ?Value) usize {
-    if (t.hash.live == 0) {
-        return if (t.hash.iter_keys == null) 1 else 0;
-    }
-    if (!t.hash.iter_valid) return 0;
-    const node = t.hash.nextLiveBuilt(ctrl) orelse return 1;
+inline fn hashNext(t: *table.Table, ctrl: ?Value) usize {
+    const node = t.hash.nextNode(ctrl) orelse return 1;
     return @intFromPtr(node);
 }
 

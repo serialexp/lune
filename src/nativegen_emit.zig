@@ -3224,20 +3224,38 @@ pub fn emitGuardAbsent(
     a.bind(pass);
 }
 
-/// `tnext` (`next(t, ctrl)` / `for k, v in pairs(t)`): advance one step over
-/// table `a` after control key `b`.
-///
-/// Fast path (inline, zero callout, zero spills — uses only rax/rcx):
-/// when `a` and `b` live in GP register homes and `b` is a non-nil, non-float
-/// key outside the array part (`b >=u asize` for ints), check `t.hash.iter_valid`
-/// and `isLastReturned(b)` inline, scan `iter_keys[pos+1..]` skipping dead
-/// nodes, store `t.hash.iter_pos`, and yield `&nodes[slot]` directly (or exit
-/// immediately on EOF with zero callout).
-///
-/// Cold fallback (`callout`): calls `table_runtime.tnextRuntime(heap, tbl,
-/// ctrl_tag, ctrl_payload)` for array-part steps, `ctrl == nil`, float/spilled
-/// controls, binary-search resync after delete/out-of-order `ctrl`, or unbuilt
-/// views (returns 0 = must-exit, 1 = EOF, >= 2 = `*const [2]Value`).
+/// Read the forward order index without touching the guarded probe slot.
+/// Small maps store it in the key padding of node[pos]; wide maps use u32s.
+/// An invalidated position is possible only when scanning, not at iter_pos.
+fn orderNode(a: *x64.Assembler, treg: x64.Reg, scan: ?x64.Label) !void {
+    const wide = try a.label();
+    const found = try a.label();
+    try a.movRegMem(.rcx, treg, layout.HASH_ORDER_FROM_HEADER);
+    try a.cmpRegImm32(.rcx, 0);
+    try a.jcc(.ne, wide);
+    try a.movRegReg(.rcx, .rax);
+    try a.shlRegImm8(.rcx, 5);
+    try a.addRegMem(.rcx, treg, layout.HASH_NODES_FROM_HEADER);
+    try a.movzxRegMem8(.rcx, .rcx, layout.NODE_ORDER_SLOT_OFF);
+    if (scan) |skip| {
+        try a.cmpRegImm32(.rcx, 0xff);
+        try a.jcc(.e, skip);
+    }
+    try a.jmp(found);
+    a.bind(wide);
+    try a.loadRegMemSib(.rcx, .rcx, .rax, 4, true, 0);
+    if (scan) |skip| {
+        try a.cmpRegImm32(.rcx, -1);
+        try a.jcc(.e, skip);
+    }
+    a.bind(found);
+    try a.shlRegImm8(.rcx, 5);
+    try a.addRegMem(.rcx, treg, layout.HASH_NODES_FROM_HEADER);
+}
+
+/// `tnext` uses the last returned slot for non-floating GP controls outside
+/// the array. The shared shim handles other controls, nested walks, deletions
+/// and migration. Both paths read the current order, never a frozen end.
 pub fn emitTnext(
     a: *x64.Assembler,
     alloc: *const Alloc,
@@ -3274,21 +3292,12 @@ pub fn emitTnext(
                 try a.cmpRegMem(creg, treg, layout.ArrLayout.array_base + layout.ArrLayout.asize);
                 try a.jcc(.b, callout);
             }
-            // Require a built sorted view (`iter_valid != 0`).
-            try a.cmpByteMemImm(treg, layout.HASH_ITER_VALID_FROM_HEADER, 0);
-            try a.jcc(.e, callout);
             // pos = t.hash.iter_pos; require pos < iter_len.
             try a.movRegMem32(.rax, treg, layout.HASH_ITER_POS_FROM_HEADER);
             try a.movRegMem32(.rcx, treg, layout.HASH_ITER_LEN_FROM_HEADER);
             try a.cmpRegReg(.rax, .rcx);
             try a.jcc(.ae, callout);
-            // n = &nodes[iter_keys[pos].slot]  (IterKey is 24 bytes, Node is 32 bytes).
-            try a.leaRegMemSib(.rcx, .rax, .rax, 2, 0);
-            try a.shlRegImm8(.rcx, 3);
-            try a.addRegMem(.rcx, treg, layout.HASH_ITER_KEYS_FROM_HEADER);
-            try a.movRegMem32(.rcx, .rcx, layout.ITER_KEY_SLOT_OFF);
-            try a.shlRegImm8(.rcx, 5);
-            try a.addRegMem(.rcx, treg, layout.HASH_NODES_FROM_HEADER);
+            try orderNode(a, treg, null);
             // Verify `isLastReturned(ctrl)`: key_tag == ctrl_tag, live value, key_payload == ctrl.
             try a.cmpByteMemImm(.rcx, layout.NODE_KEY_TAG_OFF, ctrl_tag);
             try a.jcc(.ne, callout);
@@ -3308,12 +3317,7 @@ pub fn emitTnext(
             } else {
                 try jccNativeExit(a, exit_labels, i, .ae);
             }
-            try a.leaRegMemSib(.rcx, .rax, .rax, 2, 0);
-            try a.shlRegImm8(.rcx, 3);
-            try a.addRegMem(.rcx, treg, layout.HASH_ITER_KEYS_FROM_HEADER);
-            try a.movRegMem32(.rcx, .rcx, layout.ITER_KEY_SLOT_OFF);
-            try a.shlRegImm8(.rcx, 5);
-            try a.addRegMem(.rcx, treg, layout.HASH_NODES_FROM_HEADER);
+            try orderNode(a, treg, scan);
             try a.cmpByteMemImm(.rcx, layout.NODE_VALUE_OFF + layout.VALUE_TAG_OFF, layout.TAG_NIL);
             try a.jcc(.e, scan);
 

@@ -121,13 +121,11 @@ pub const PROTO_ID_OFF: i32 = @offsetOf(bytecode.Proto, "id");
 /// offsets, like `HASH_SIZE_FROM_HEADER` (header is `Table`'s first field).
 pub const HASH_MASK_FROM_HEADER: i32 = table.Table.hash_off + @offsetOf(table.Table.Map, "mask") - @as(i32, @intCast(@offsetOf(table.Table, "header")));
 pub const HASH_NODES_FROM_HEADER: i32 = table.Table.hash_off + @offsetOf(table.Table.Map, "nodes") - @as(i32, @intCast(@offsetOf(table.Table, "header")));
-pub const HASH_ITER_KEYS_FROM_HEADER: i32 = table.Table.hash_off + @offsetOf(table.Table.Map, "iter_keys") - @as(i32, @intCast(@offsetOf(table.Table, "header")));
+pub const HASH_ORDER_FROM_HEADER: i32 = table.Table.hash_off + @offsetOf(table.Table.Map, "order") - @as(i32, @intCast(@offsetOf(table.Table, "header")));
 pub const HASH_ITER_LEN_FROM_HEADER: i32 = table.Table.hash_off + @offsetOf(table.Table.Map, "iter_len") - @as(i32, @intCast(@offsetOf(table.Table, "header")));
 pub const HASH_ITER_POS_FROM_HEADER: i32 = table.Table.hash_off + @offsetOf(table.Table.Map, "iter_pos") - @as(i32, @intCast(@offsetOf(table.Table, "header")));
-pub const HASH_ITER_VALID_FROM_HEADER: i32 = table.Table.hash_off + @offsetOf(table.Table.Map, "iter_valid") - @as(i32, @intCast(@offsetOf(table.Table, "header")));
-pub const ITER_KEY_SIZE: i32 = @sizeOf(hash_part.IterKey);
-pub const ITER_KEY_SLOT_OFF: i32 = @offsetOf(hash_part.IterKey, "slot");
-/// Node geometry: `hash_part.Node` is `extern { key_tag, _pad, key_id,
+pub const NODE_ORDER_SLOT_OFF: i32 = @offsetOf(hash_part.Node, "order_slot");
+/// Node geometry: `hash_part.Node` is `extern { key_tag, order bytes, key_id,
 /// key_payload, value }`, 32 bytes. Comptime-pinned so a Node change
 /// recomputes the JIT's address math or fails the build, never miscompiles.
 pub const NODE_SIZE: i32 = @sizeOf(hash_part.Node);
@@ -143,9 +141,8 @@ pub const NODE_VALUE_OFF: i32 = @offsetOf(hash_part.Node, "value");
 pub const GCHEADER_ID_OFF: i32 = @offsetOf(object.GcHeader, "id");
 comptime {
     std.debug.assert(NODE_SIZE == 32);
-    std.debug.assert(ITER_KEY_SIZE == 24 and ITER_KEY_SLOT_OFF == 16);
     std.debug.assert(HASH_MASK_FROM_HEADER >= 0 and HASH_NODES_FROM_HEADER >= 0);
-    std.debug.assert(HASH_ITER_KEYS_FROM_HEADER >= 0 and HASH_ITER_LEN_FROM_HEADER >= 0 and HASH_ITER_POS_FROM_HEADER >= 0 and HASH_ITER_VALID_FROM_HEADER >= 0);
+    std.debug.assert(HASH_ORDER_FROM_HEADER >= 0 and HASH_ITER_LEN_FROM_HEADER >= 0 and HASH_ITER_POS_FROM_HEADER >= 0);
 }
 
 /// `ObjectType.native` ordinal — the byte at `GcHeader.type` for a host native.
