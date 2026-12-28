@@ -67,7 +67,12 @@ local function exercise(id, reference, wrong, count)
             end
         end)
     end
-    check(F.read(reference))
+    local source = F.read(reference)
+    if spec.judge == "aot/blind/float_judge.zig" then
+        source = F.read("aot/whole/digits.zig")
+            .. source:gsub('^const digits = @import%("digits%.zig"%);', "const digits = @This();")
+    end
+    check(source)
     local ok, err = pcall(check, wrong)
     assert(not ok and tostring(err):find("WrongResult", 1, true), tostring(err))
 end
@@ -85,5 +90,17 @@ exercise(
     18
 )
 exercise("utf8-v1", "aot/whole/utf8.zig", "export fn utf8(_:[*]const u8)u32{return 1;}", 18)
+exercise(
+    "shortest-v1",
+    "aot/whole/shortest.zig",
+    "export fn shortest(_:u64,_:[*]u8)u32{return 0;}",
+    16
+)
+exercise(
+    "significant-v1",
+    "aot/whole/significant.zig",
+    "export fn significant(_:u64,_:u8,_:[*]u8)u32{return 0;}",
+    272
+)
 F.cmd({ "rm", "-r", "--", root })
 print("Text leaves: mock Neon routing, sandboxed reference, coverage and refusal: OK")

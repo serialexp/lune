@@ -11,7 +11,48 @@ for _, width in ipairs({ "8", "mixed" }) do
         decimalRegions[#decimalRegions + 1] = "anchor=" .. i .. "/" .. width
     end
 end
+
+local function floatSpec(name, taskHash, headerHash)
+    local id = name .. "-v1"
+    local header = name .. ".h"
+    local coverage = {
+        axes = {
+            { "exponent", 0, 2047 },
+        },
+        mixed = { "mixed", "powers", "halfway", "subnormal", "special", "ordinary" },
+    }
+    if name == "significant" then
+        coverage.precisions = 17
+    end
+    return {
+        packet = root .. id,
+        header = header,
+        hashes = { ["TASK.md"] = taskHash, [header] = headerHash },
+        zig = true,
+        pic = true,
+        text_leaf = true,
+        rejection_feedback = true,
+        judge = root .. "float_judge.zig",
+        object = ".zig-cache/trial-" .. id .. ".o",
+        exports = { name },
+        sizes = { 64 },
+        unit = "call",
+        archive = id .. "-trial-runs",
+        coverage = coverage,
+    }
+end
+
 local specs = {
+    ["significant-v1"] = floatSpec(
+        "significant",
+        "b1a88d0fd3120cdc7c9b07d26e8d1164c6fe99f5eb0d826f35c7f43855af5183",
+        "d5f5ad0f26adffcb97ecb0788e8763a56982e729af2e988914c677ae675c7198"
+    ),
+    ["shortest-v1"] = floatSpec(
+        "shortest",
+        "fd19ab81bdf8038298c7b6602ed40da8dbd76ddd316db97df2aa1c8fb0ed0638",
+        "3f76f1cc02474b1e44cc81aadc64196f8ac273c05197b24b5d25cf1fa920429d"
+    ),
     ["utf8-v1"] = {
         packet = root .. "utf8-v1",
         header = "utf8.h",

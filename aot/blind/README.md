@@ -8,6 +8,8 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
+| `shortest-v1` | [round trip](shortest-v1/TASK.md) | 16 regions, ns/call | `shortest-v1-trial-runs` |
+| `significant-v1` | [general format](significant-v1/TASK.md) | 272 regions, ns/call | `significant-v1-trial-runs` |
 | `utf8-v1` | [argument validation](utf8-v1/TASK.md) | 18 regions, ns/call | `utf8-v1-trial-runs` |
 | `number-v1` | [argument conversion](number-v1/TASK.md) | 18 regions, ns/call | `number-v1-trial-runs` |
 | `decimal-v1` | [signed decimal](decimal-v1/TASK.md) | 52 regions, ns/call | `decimal-v1-trial-runs` |

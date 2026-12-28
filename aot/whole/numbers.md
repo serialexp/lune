@@ -44,3 +44,16 @@ Isolated CPU 3, five process medians (`~/Projects/number-v1-trial-runs/own/resul
 short 11.91 ns, signed edges 56.66, hex 98.63, fractions 36.63, exponents
 725.75, rounding 552.91, invalid 9.41, mixed 78940.06. Endpoint 131071
 bytes 142255.50 ns, empty 8.13. All ten lengths retained separately.
+## Float contracts before invitations
+
+Distinct ABIs, independent scoring: [shortest](../blind/shortest-v1/TASK.md)
+selects the nearest minimum digit sequence in the exact binary midpoint
+interval. [Significant](../blind/significant-v1/TASK.md) rounds the exact
+digits once at precision P. Both use the operator's bounded base-10^9
+expansion, with no calls outside their own image. The trusted judge uses
+Zig's shortest renderer and the language decimal oracle, respectively.
+CPU 3, five process medians, 13 batches of 64 per region. Shortest: ordinary
+321.06 ns, mixed 2964.63, subnormal 14737.77. P=15: ordinary 72.95 ns,
+mixed 892.28, subnormal 4920.16. Private results in
+`~/Projects/{shortest,significant}-v1-trial-runs/own/results.json`; 16 and
+272 separate regions. Both are references to improve, not optimality claims.

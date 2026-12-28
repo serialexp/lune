@@ -25,6 +25,15 @@ function M.modes(plan)
             end
         end
     end
+    if plan.precisions then
+        local base = modes
+        modes = {}
+        for p = 1, plan.precisions do
+            for _, name in ipairs(base) do
+                add("p=" .. p .. "/" .. name)
+            end
+        end
+    end
     return modes
 end
 

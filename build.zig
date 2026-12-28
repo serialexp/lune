@@ -316,7 +316,7 @@ pub fn build(b: *std.Build) void {
         });
         trial_tools.dependOn(&b.addInstallFile(lab.getEmittedBin(), "trial-lab.o").step);
         const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
-        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "decimal-v1", "number-v1", "utf8-v1" }) |id| {
+        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
             const judge_module = b.createModule(.{
                 .root_source_file = b.path("aot/blind/" ++ id ++ "/judge.zig"),
                 .target = target,
@@ -331,6 +331,15 @@ pub fn build(b: *std.Build) void {
             }
             if (comptime std.mem.eql(u8, id, "number-v1")) {
                 judge_module.addImport("numeral", b.createModule(.{ .root_source_file = b.path("src/numeral.zig") }));
+            }
+            if (comptime std.mem.eql(u8, id, "shortest-v1") or std.mem.eql(u8, id, "significant-v1")) {
+                const options = b.addOptions();
+                options.addOption(bool, "shortest_mode", std.mem.eql(u8, id, "shortest-v1"));
+                const float_judge = b.createModule(.{ .root_source_file = b.path("aot/blind/float_judge.zig") });
+                float_judge.addOptions("options", options);
+                float_judge.addImport("ring_common", b.createModule(.{ .root_source_file = b.path("aot/blind/ring/common.zig") }));
+                float_judge.addImport("exact", b.createModule(.{ .root_source_file = b.path("src/stdlib/decimal.zig") }));
+                judge_module.addImport("float_judge", float_judge);
             }
             runner.addImports(judge_module);
             const judge = b.addObject(.{ .name = "trial-" ++ id, .root_module = judge_module });
