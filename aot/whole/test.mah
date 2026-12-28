@@ -94,6 +94,22 @@ local k=0 for i=9007199254740993,n do k=k+1 end print(k)]], { "9007199254740992.
 local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
     program("pass", [[local function ident(x) return x end print(ident(arg[1]))]], { "dynamic" })
     program("empty-return", [[local function f() end print("one",f())]], {})
+    -- argv strings in Mahina are always valid. xargs transports raw bytes
+    -- and maps a child's nonzero exit to 123. The bad final arg is unused.
+    for _, name in ipairs({ "direct", "chain" }) do
+        local r = proc.run({
+            "/usr/bin/xargs",
+            "-0",
+            root .. "/" .. name,
+            "42",
+            stdin = { 237, 160, 128, 0 },
+            check = false,
+        })
+        assert(r.code == 123 and #r.stdout == 0)
+        assert(
+            string.decode(r.stderr) == "mahina: error: command-line argument is not valid UTF-8\n"
+        )
+    end
     local file = root .. "/unsupported.mah"
     for _, source in ipairs({
         "print('before')\nlocal t = {}; print(t)",

@@ -14,7 +14,7 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
 }
 
 fn addTextLeaves(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
-    inline for (.{ "decimal", "number" }) |name| {
+    inline for (.{ "decimal", "number", "utf8" }) |name| {
         const obj = b.addObject(.{ .name = name, .use_llvm = true, .root_module = b.createModule(.{
             .root_source_file = b.path("aot/whole/" ++ name ++ ".zig"),
             .target = target,

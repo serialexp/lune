@@ -243,6 +243,7 @@ fn exit(a: *Asm, status: u32) !void {
 pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph) ![]u8 {
     var a = Asm.init(gpa);
     defer a.deinit();
+    try @import("startup.zig").emit(&a);
     const homes = try @import("allocation.zig").Homes.init(g);
     var c = Code{ .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .write = try a.label(), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label() };
     defer c.pool.deinit(gpa);

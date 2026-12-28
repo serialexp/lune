@@ -39,6 +39,7 @@ pub const Output = struct {
     pub fn emit(self: *const Output) ![]u8 {
         var a = Asm.init(self.gpa);
         defer a.deinit();
+        try @import("startup.zig").emit(&a);
         const write = try a.label();
         const fail = try a.label();
         const literals = try self.gpa.alloc(x64.Label, self.pieces.items.len);
