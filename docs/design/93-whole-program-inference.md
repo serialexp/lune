@@ -1,6 +1,6 @@
 # 93 — Whole-program inference before representation selection
 
-Status: partial — Phase 1 sealed (dense-alloc-v1 + dense-loop-v1); Phase 2+ outstanding
+Status: partial — Phase 1 sealed + Phase 2 prerequisite measured; Phase 2+ trials outstanding
 Owner: Bart + AOT team
 Last updated: 2026-12-29
 
@@ -11,9 +11,9 @@ Last updated: 2026-12-29
 - [x] **Diagnosis.** [Six whole processes](../../aot/diagnosis/assembly.md), assembly controls and public differential checks on experiment/aot. Not trial evidence.
 - [x] **Review.** Round 1 of 1 completed; all 13 findings addressed in the design.
 - [x] **Phase 1.** Sealed jointly via `dense-alloc-v1` (14 deltas, 23/23 unseen private) and `dense-loop-v1` (324 deltas, 67/67 unseen private) in `1c6c19c0` (90/90 private pass, 0 JIT losses, 0 private regressions; 93 legacy operations/leaves remain untrialed).
+- [x] **Before Phase 2 trials.** Measured retained keyed records (`retained_records`) and short-lived table churn (`churn`, plus stack-struct control `churn_stack`) against handwritten x86-64 whole programs in [assembly.md](../../aot/diagnosis/assembly.md) ([phase2-prereq.tsv](../../aot/diagnosis/phase2-prereq.tsv), [phase2-effects.tsv](../../aot/diagnosis/phase2-effects.tsv)). Not trial evidence.
 
 ### Outstanding
-- [ ] **Before Phase 2 trials.** Measure retained keyed records and short-lived table churn against two new handwritten x86-64 whole programs.
 - [ ] **Phase 2.** Trial shape, alias, lifetime and call specialization, including generic object recovery.
 - [ ] **Phase 3.** Trial loop and instruction selection across calls; measure compile time to the same image and document JIT candidates.
 - [ ] **Outside validation.** At every phase bind unseen results and non-wins to the candidate manifest; never promote a fixture-specific win.

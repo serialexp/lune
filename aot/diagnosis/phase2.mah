@@ -1,0 +1,409 @@
+-- Phase 2 prerequisite diagnostic runner (not trial evidence).
+-- Assembles, differential-checks, measures CPU/RSS (CPU 3, 5 rotations) and
+-- collects executable size + strace syscall counts for retained_records and churn.
+local corpus = "../aot-open-corpus/"
+local h = dofile(corpus .. "capability/host.lua")
+local metrics = dofile(corpus .. "memory/metrics.lua")
+
+local function abs(p)
+    return h.command({ "realpath", "-e", p })
+end
+
+local root = abs(arg[1])
+local vm = abs(arg[2])
+local compiler = abs(arg[3])
+local rounds = tonumber(arg[4]) or 5
+
+local measure = root .. "/measure"
+local usage = root .. "/usage"
+h.command({
+    "cc",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-o",
+    measure,
+    corpus .. "memory/measure.c",
+})
+
+local function assemble(dir, src_name, out_name)
+    local obj = dir .. "/" .. out_name .. ".o"
+    h.command({
+        "as",
+        "--64",
+        "-I",
+        "aot/diagnosis/asm",
+        "-o",
+        obj,
+        "aot/diagnosis/asm/" .. src_name .. ".s",
+    })
+    h.command({
+        "ld",
+        "-s",
+        "-static",
+        "-z",
+        "noexecstack",
+        "-z",
+        "noseparate-code",
+        "-o",
+        dir .. "/" .. out_name,
+        obj,
+    })
+end
+
+local function parse_cases()
+    local out = {}
+    local text = h.text(h.read(corpus .. "memory/cases.tsv"))
+    for line in text:gmatch("[^\n]+") do
+        local id, small, medium, large = line:match("^([^\t]+)\t(%d+)\t(%d+)\t(%d+)\t")
+        if id then
+            out[id] = {
+                { label = "small", n = small },
+                { label = "medium", n = medium },
+                { label = "large", n = large },
+            }
+        end
+    end
+    return out
+end
+
+local function clean_err(r)
+    local msg = h.text(r.stderr):gsub("%s+$", ""):gsub("[\r\n\t]+", " ")
+    if #msg == 0 then
+        msg = "exit:" .. tostring(r.code)
+    end
+    return msg
+end
+
+local function try_aot(dir, name)
+    h.command({ "rm", "-f", dir .. "/program", dir .. "/aot" })
+    local r = h.run(
+        dir,
+        { "--ro-bind", compiler, "/tools/compiler" },
+        { "/tools/compiler", "program.lua" },
+        nil,
+        { cpu = "--cpu=10:10", wall = 30 }
+    )
+    if r.ok and not h.fault(r) then
+        h.command({ "mv", dir .. "/program", dir .. "/aot" })
+        print("AOT\t" .. name .. "\tcompiled\tok")
+        return true
+    end
+    print("AOT\t" .. name .. "\trefused\t" .. clean_err(r))
+    return false
+end
+
+local function run_bwrap(exe, prog, engine, arg1)
+    local interp = engine == "tier0" or engine == "jit"
+    local cmd = { "/work/program" }
+    if interp then
+        cmd = { "/work/program", "--system", "none", "/work/program.lua" }
+        if engine == "jit" then
+            cmd = {
+                "/work/program",
+                "--system",
+                "files,stdio,env,time,clock,random",
+                "--jit-native",
+                "/work/program.lua",
+            }
+        end
+    end
+    if arg1 ~= nil then
+        cmd[#cmd + 1] = arg1
+    end
+    local r = h.run(
+        nil,
+        {
+            "--ro-bind",
+            exe,
+            "/work/program",
+            "--ro-bind",
+            prog,
+            "/work/program.lua",
+        },
+        cmd,
+        nil,
+        { cpu = "--cpu=10:10", wall = 30 }
+    )
+    local ok = r.ok and not h.fault(r) and #r.stderr == 0
+    return ok, r.stdout, ok and "ok" or clean_err(r)
+end
+
+local function measure_one(exe, prog, engine, arg1)
+    local interp = engine == "tier0" or engine == "jit"
+    local cmd = {
+        "/usr/bin/taskset",
+        "-c",
+        "3",
+        "/tools/measure",
+        "/tmp/usage",
+        "/work/program",
+    }
+    if interp then
+        cmd[#cmd + 1] = "--system"
+        cmd[#cmd + 1] = "files,stdio,env,time,clock,random"
+        if engine == "jit" then
+            cmd[#cmd + 1] = "--jit-native"
+        end
+        cmd[#cmd + 1] = "/work/program.lua"
+    end
+    if arg1 ~= nil then
+        cmd[#cmd + 1] = arg1
+    end
+    h.write(usage, "")
+    local r = h.run(
+        nil,
+        {
+            "--ro-bind",
+            measure,
+            "/tools/measure",
+            "--bind",
+            usage,
+            "/tmp/usage",
+            "--ro-bind",
+            exe,
+            "/work/program",
+            "--ro-bind",
+            prog,
+            "/work/program.lua",
+        },
+        cmd,
+        nil,
+        { cpu = "--cpu=10:10", wall = 30 }
+    )
+    local us, kb, sig = h.text(h.read(usage)):match("^(%d+) (%d+) (%d+)\n$")
+    local ok = r.ok and not h.fault(r) and #r.stderr == 0 and sig == "0"
+    return ok, r.stdout, us or "-", kb or "-", ok and "ok" or clean_err(r)
+end
+
+local function trace_one(exe, prog, engine, arg1)
+    local interp = engine == "tier0" or engine == "jit"
+    local cmd = { "/usr/bin/strace", "-c", "--", "/work/program" }
+    if interp then
+        cmd[#cmd + 1] = "--system"
+        cmd[#cmd + 1] = "files,stdio,env,time,clock,random"
+        if engine == "jit" then
+            cmd[#cmd + 1] = "--jit-native"
+        end
+        cmd[#cmd + 1] = "/work/program.lua"
+    end
+    if arg1 ~= nil then
+        cmd[#cmd + 1] = arg1
+    end
+    local r = h.run(
+        nil,
+        {
+            "--ro-bind",
+            exe,
+            "/work/program",
+            "--ro-bind",
+            prog,
+            "/work/program.lua",
+        },
+        cmd,
+        nil,
+        { cpu = "--cpu=10:10", wall = 30 }
+    )
+    local text = h.text(r.stderr)
+    local total = text:match("100%.00%s+[%d%.]+%s+%d+%s+(%d+)%s+%d*%s*total")
+    local counts = metrics.trace(text)
+    local bytes = h.command({ "stat", "-c", "%s", exe })
+    local ok = r.ok and not h.fault(r)
+    local status = ok and "ok" or ("fail:" .. tostring(r.code))
+    return ok,
+        r.stdout,
+        bytes,
+        total or "-",
+        counts and tostring(counts.mmap) or "-",
+        counts and tostring(counts.munmap) or "-",
+        status
+end
+
+local cases = parse_cases()
+
+local specs = {
+    {
+        name = "retained_records",
+        variants = {
+            { name = "asm", src = "retained_records" },
+        },
+        parity = { false, "0", "1", "10.5", "16", "17", "18", "1024", "32768", "250000", "262144" },
+    },
+    {
+        name = "churn",
+        variants = {
+            { name = "asm", src = "churn" },
+            { name = "churn_stack", src = "churn_stack" },
+        },
+        parity = { false, "0", "1", "10.5", "30", "31", "32", "4096", "65536", "524288" },
+    },
+}
+
+for _, spec in ipairs(specs) do
+    local dir = root .. "/" .. spec.name
+    h.command({ "mkdir", "-p", dir })
+    local prog = dir .. "/program.lua"
+    h.write(prog, h.read(corpus .. "memory/workloads/" .. spec.name .. ".lua"))
+    for _, v in ipairs(spec.variants) do
+        assemble(dir, v.src, v.name)
+    end
+    local has_aot = try_aot(dir, spec.name)
+
+    -- Differential parity against tier-0 on all edge and published inputs.
+    local checked = 0
+    local aot_checked = 0
+    for _, raw in ipairs(spec.parity) do
+        local arg1 = raw or nil
+        local tok, expected, terr = run_bwrap(vm, prog, "tier0", arg1)
+        assert(tok, spec.name .. ":tier0:" .. tostring(raw) .. ":" .. terr)
+        for _, v in ipairs(spec.variants) do
+            local ok, got, err = run_bwrap(dir .. "/" .. v.name, prog, v.name, arg1)
+            assert(ok, spec.name .. ":" .. v.name .. ":" .. tostring(raw) .. ":" .. err)
+            assert(
+                h.same(expected, got),
+                spec.name .. ":" .. v.name .. ":" .. tostring(raw) .. ":" .. h.text(got)
+            )
+            checked = checked + 1
+        end
+        if has_aot then
+            local ok, got, err = run_bwrap(dir .. "/aot", prog, "aot", arg1)
+            if ok then
+                assert(h.same(expected, got), spec.name .. ":aot:" .. tostring(raw))
+                aot_checked = aot_checked + 1
+            else
+                print(
+                    "AOT_PARITY_FAIL\t" .. spec.name .. "\t" .. tostring(raw or "missing") .. "\t" .. err
+                )
+            end
+        end
+    end
+    print("PARITY\t" .. spec.name .. "\t" .. tostring(checked) .. "\t" .. tostring(aot_checked))
+
+    -- Build engine list for timed + RSS measurements.
+    local engines = { "tier0", "jit" }
+    for _, v in ipairs(spec.variants) do
+        engines[#engines + 1] = v.name
+    end
+    if has_aot then
+        engines[#engines + 1] = "aot"
+    end
+
+    local function exe_for(engine)
+        if engine == "tier0" or engine == "jit" then
+            return vm
+        end
+        return dir .. "/" .. engine
+    end
+
+    for _, sz in ipairs(cases[spec.name]) do
+        local expected
+        for rep = 1, rounds do
+            for k = 0, #engines - 1 do
+                local engine = engines[((rep + k - 1) % #engines) + 1]
+                local ok, out, us, kb, status = measure_one(exe_for(engine), prog, engine, sz.n)
+                if engine ~= "aot" then
+                    assert(ok, spec.name .. ":" .. engine .. ":" .. sz.n .. ":" .. status)
+                    assert(
+                        not expected or h.same(expected, out),
+                        spec.name .. ":" .. engine .. ":" .. sz.n
+                    )
+                    expected = out
+                elseif ok then
+                    assert(not expected or h.same(expected, out), spec.name .. ":aot:" .. sz.n)
+                    expected = out
+                end
+                print(
+                    "SAMPLE\t"
+                        .. spec.name
+                        .. "\t"
+                        .. sz.label
+                        .. "\t"
+                        .. sz.n
+                        .. "\t"
+                        .. tostring(rep)
+                        .. "\t"
+                        .. engine
+                        .. "\t"
+                        .. us
+                        .. "\t"
+                        .. kb
+                        .. "\t"
+                        .. status
+                )
+            end
+        end
+    end
+
+    -- Syscalls + image size at small and large.
+    for _, idx in ipairs({ 1, 3 }) do
+        local sz = cases[spec.name][idx]
+        local expected
+        for _, engine in ipairs(engines) do
+            local ok, out, bytes, total, mmaps, munmaps, status = trace_one(
+                exe_for(engine),
+                prog,
+                engine,
+                sz.n
+            )
+            if engine ~= "aot" then
+                assert(ok, spec.name .. ":trace:" .. engine .. ":" .. status)
+                assert(not expected or h.same(expected, out), spec.name .. ":trace:" .. engine)
+                expected = out
+            elseif ok then
+                assert(not expected or h.same(expected, out), spec.name .. ":trace:aot")
+                expected = out
+            end
+            print(
+                "EFFECT\t"
+                    .. spec.name
+                    .. "\t"
+                    .. sz.label
+                    .. "\t"
+                    .. sz.n
+                    .. "\t"
+                    .. engine
+                    .. "\t"
+                    .. bytes
+                    .. "\t"
+                    .. total
+                    .. "\t"
+                    .. mmaps
+                    .. "\t"
+                    .. munmaps
+                    .. "\t"
+                    .. status
+            )
+        end
+    end
+end
+
+-- Also measure repro-retained-records.lua (fixed n = 250000) on tier0/jit/aot.
+local rdir = root .. "/repro_retained_records"
+h.command({ "mkdir", "-p", rdir })
+local rprog = rdir .. "/program.lua"
+h.write(rprog, h.read(corpus .. "capability/repro-retained-records.lua"))
+local r_has_aot = try_aot(rdir, "repro_retained_records")
+local rengines = { "tier0", "jit" }
+if r_has_aot then
+    rengines[#rengines + 1] = "aot"
+end
+local rexpected
+for rep = 1, rounds do
+    for k = 0, #rengines - 1 do
+        local engine = rengines[((rep + k - 1) % #rengines) + 1]
+        local exe = (engine == "tier0" or engine == "jit") and vm or (rdir .. "/aot")
+        local ok, out, us, kb, status = measure_one(exe, rprog, engine, nil)
+        if engine ~= "aot" then
+            assert(ok, "repro:" .. engine .. ":" .. status)
+            assert(not rexpected or h.same(rexpected, out), "repro:" .. engine)
+            rexpected = out
+        elseif ok then
+            assert(not rexpected or h.same(rexpected, out), "repro:aot")
+            rexpected = out
+        end
+        print(
+            "REPRO\t250000\t" .. tostring(rep) .. "\t" .. engine .. "\t" .. us .. "\t" .. kb .. "\t" .. status
+        )
+    end
+end

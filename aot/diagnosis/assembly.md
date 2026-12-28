@@ -105,6 +105,101 @@ must retain full numeric/error behavior. No observed timing licenses a guard.
   byte indexing equals codepoint indexing here only. Keep runtime selection and
   index, hash recurrence (<98M before modulus), length total ≤13n. Scalar.
 
+## Phase 2 prerequisite: retained keyed records and short-lived table churn
+
+Diagnostic references only — **not** trial evidence, no compiler or ledger
+changes, and neither reference admits code (Rule Z-0). Measured on CPU 3 over
+five rotated orders inside Bubblewrap (`../aot-open-corpus/capability/host.lua`,
+1 GiB address-space cap, `wait4` user+system CPU median and peak RSS max) using
+the sealed Phase 1 Safe compiler (`bc671477…`) and `ReleaseFast` host VM
+(`96bb7f46…`, `40,640,584` bytes). Raw samples: [phase2-prereq.tsv](phase2-prereq.tsv);
+image sizes and `strace -c` calls: [phase2-effects.tsv](phase2-effects.tsv).
+
+### Published memory sizes: CPU ms (median) / peak RSS KiB (max)
+
+| workload (size) | assembly | stack control | AOT (Phase 1) | JIT | tier 0 |
+|---|---:|---:|---:|---:|---:|
+| `retained_records` small (1,024) | 0.060 / 192 | — | 1.407 / 4,416 | 0.579 / 6,212 | 0.402 / 4,108 |
+| `retained_records` medium (32,768) | 0.193 / 768 | — | 56.438 / 141,212 | 5.107 / 19,844 | 6.370 / 17,932 |
+| `retained_records` large (262,144) | 1.512 / 6,144 | — | OOM (`481.7 ms / 1,048,148`) | 62.653 / 118,340 | 69.621 / 116,428 |
+| `repro-retained-records` (250,000) | — | — | OOM (`496.3 ms / 1,048,152`) | 46.884 / 108,356 | 51.200 / 106,444 |
+| `churn` small (4,096) | 0.054 / 192 | 0.053 / 192 | 0.069 / 192 | 0.848 / 5,704 | 0.681 / 3,916 |
+| `churn` medium (65,536) | 0.092 / 192 | 0.093 / 192 | 0.339 / 192 | 6.374 / 5,704 | 6.611 / 3,916 |
+| `churn` large (524,288) | 0.363 / 192 | 0.378 / 192 | 2.300 / 192 | 48.482 / 5,704 | 51.486 / 3,916 |
+
+### Bytes per live record, executable size, and syscalls at `large`
+
+| workload / engine | gross B/record | marginal B/record | exe bytes | total syscalls | `mmap` / `munmap` | status |
+|---|---:|---:|---:|---:|---:|---|
+| `retained_records` `asm` (262,144) | 24.0 | 24.0 (`L-M`) | 736 | 3 | 1 / 0 | ok |
+| `retained_records` `tier0` (262,144) | 454.8 | 439.7 (`L-M`) | 40,640,584 | 3,247 | 1,611 / 1,611 | ok |
+| `retained_records` `jit` (262,144) | 462.3 | 439.7 (`L-M`) | 40,640,584 | 3,326 | 1,647 / 1,646 | ok |
+| `retained_records` `aot` (32,768 / 262,144) | 4,412.9 (`M`) | 4,412.8 (`M-S`) | 152,768 | 243,253 (`L`) | 243,232 / 16 (`L`) | OOM at `large` |
+| `churn` `asm` (524,288) | — (192 KiB) | 0 | 648 | 2 | 0 / 0 | ok |
+| `churn` `churn_stack` (524,288) | — (192 KiB) | 0 | 672 | 2 | 0 / 0 | ok |
+| `churn` `aot` (524,288) | — (192 KiB) | 0 | 10,544 | 3 | 0 / 0 | ok |
+| `churn` `jit` (524,288) | — (5,704 KiB) | 0 | 40,640,584 | 227 | 101 / 101 | ok |
+| `churn` `tier0` (524,288) | — (3,916 KiB) | 0 | 40,640,584 | 167 | 74 / 74 | ok |
+
+`retained_records` AOT fails with `mahina: runtime error: out of memory at
+program.lua:4` at `n = 250000` and `n = 262144` (and `repro-retained-records.lua`
+fails at `program.lua:3`) after hitting the 1 GiB sandbox address-space limit.
+At `small = 1024`, `retained_records` AOT already issues `1,048` syscalls
+(`1,036 mmap`, `8 munmap`) — roughly one 4 KiB mapping per record.
+
+### Proofs and honest boundaries for the two new references
+
+Both references keep `process.inc` (`DEFAULT_N = 0`, `MAX_N = 16777216`,
+fractional floor, stdout decimal formatting, short-write retry) and pass 100%
+differential checks against tier-0 across missing arg, `0`, `1`, `10.5`,
+wrap boundaries (`16/17/18` and `30/31/32`), `small`, `medium`, `large`, and
+`250000` (31 assembly checks total). Neither collapses loops to closed-form
+polynomials or fuses passes.
+
+- **`retained_records` ([retained_records.s](asm/retained_records.s)):**
+  Honest two-loop contiguous unboxed array-of-structs
+  (`{i64 sequence, i64 weight, i64 balance}` = 24 bytes/record, no table
+  headers, no hash buckets, no value tags). For `n > 0`, allocates `24 * n`
+  bytes with one anonymous `mmap` (reclaimed at exit, matching
+  `delivery_merge_sort.s`), Loop 1 writes every field of all `n` records to
+  memory using a branchless cyclic counter (`0..16`) equivalent to `i % 17` for
+  `i = 1..n`, and Loop 2 reads all three fields back from memory to accumulate
+  `sum`. At `MAX_N = 2^24`, `sum < 4.7e15 < 2^53 < 2^63` and `24 * n = 384 MiB`.
+- **`churn` ([churn.s](asm/churn.s) and [churn_stack.s](asm/churn_stack.s)):**
+  Honest `1..n` loop computing `i + (i % 31) * (i + 5)` with a branchless
+  cyclic counter (`0..30`). `churn.s` inlines `contribution(i)` and scalar-replaces
+  the non-escaping record in registers; `churn_stack.s` constructs the 24-byte
+  `{first, second, third}` struct on the stack (`[rsp+0/8/16]`) every iteration
+  and reads the fields back from memory. At `MAX_N = 2^24`, `sum < 4.4e15 < 2^63`.
+
+### What this implies for Phase 2 trials
+
+1. **Retained keyed records are a 184× memory cliff in current AOT and an 18×
+   memory / 41× CPU gap vs JIT.** Current AOT compiles `retained_records` via
+   untrialed legacy table leaves (`152,768` bytes) that issue one `mmap` per
+   escaping table (`4,413 B/record`), crashing with OOM before `large = 262,144`.
+   Even the VM/JIT uses `440 B/record` marginal (`118 MiB`, `3,326` syscalls,
+   `62.7 ms`). A closed-shape unboxed AoS representation cuts retained records
+   to **24 B/record** (`6,144 KiB` exact, `1 mmap`, `1.51 ms` — **41.4× faster**
+   and **19.3× less peak RSS** than JIT) without loop fusion. Phase 2 therefore
+   needs **shape + alias + container-element specialization** (packing homogeneous
+   escaping records into flat unboxed storage) alongside a **packed slab/arena
+   generic-table fallback** so even dynamic/escaping tables never pay one `mmap`
+   per object.
+2. **Escape analysis eliminates heap churn, but tagged frames and helper calls
+   still cost 6.3×.** On `churn`, legacy untrialed AOT already inlines
+   `contribution(i)` and keeps the non-escaping 3-field record on the stack
+   (`10,544` bytes, `0 mmap`, `192 KiB`, `2.30 ms` — `21.1×` faster than JIT).
+   Yet `churn_stack.s` (`0.378 ms`) is within **4.1%** of pure register scalar
+   replacement (`churn.s`, `0.363 ms`), proving that **stack-vs-register
+   materialization is a tiny second-order difference once fields are unboxed**,
+   whereas Phase 1's remaining **6.3×** gap (`2.300 ms` vs `0.363 ms`) comes
+   from 16-byte tagged frame slot traffic and calling an out-of-line `% 31`
+   helper inside the loop. Phase 2's escape/lifetime + unboxed scalar/record
+   lowering should prioritize **unboxed field representation and inline
+   arithmetic** (whether register-promoted or unboxed on stack) over chasing
+   fragile stack-store elimination alone.
+
 ## Repeat
 
 Use the first two build commands and V/C/D convention in [README](README.md).
@@ -116,3 +211,6 @@ pass all six names as separate arguments after `V aot/diagnosis/assemble.mah D`;
 Use an AVX-512F host. check.mah compares 224 runs including all scalar variants
 against tier 0. Exact sample order: split first two, four others (labels used four
 rotations in the recorded run). Profile and count before interpreting audit.mah.
+To repeat the Phase 2 prerequisite measurements, run `V aot/diagnosis/phase2.mah
+D V C 5` with `D` on the project disk (never `/tmp`), `V` a saved host
+`ReleaseFast` VM, and `C` the Safe `aot-compile` binary.
