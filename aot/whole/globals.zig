@@ -7,7 +7,7 @@ const ir = @import("ir.zig");
 // Checked against the CLI's _G by test.mah. Importing the VM's native
 // registry here would drag host functions and the JIT into the compiler.
 pub const reserved = [_][]const u8{
-    "print", "warn", "math", "table", "next", "pairs", "ipairs", "type", "tostring", "tonumber", "select", "rawequal", "rawget", "rawset", "rawlen", "setmetatable", "getmetatable", "os", "string", "pcall", "xpcall", "error", "assert", "debug", "load", "loadfile", "dofile", "require", "package", "io", "coroutine", "arg", "_VERSION", "_G", "proc", "aio",
+    "print", "warn", "math", "table", "next", "pairs", "ipairs", "type", "tostring", "tonumber", "select", "rawequal", "rawget", "rawset", "rawlen", "setmetatable", "getmetatable", "os", "string", "pcall", "xpcall", "error", "assert", "debug", "load", "loadfile", "dofile", "require", "package", "io", "coroutine", "json", "arg", "_VERSION", "_G", "proc", "aio",
 };
 const Binding = struct { id: ir.Id, writes: usize = 0, direct: ?ir.Type = null, scalar: bool = false };
 pub const Globals = struct {

@@ -38,6 +38,9 @@ return function(root, compiler, invoke)
             ""
         )
     end
+    check("display", [=[local t={} local f=function(...) return ... end
+    local a={t,f} print(f(f,t,a,t)) for i=1,15 do print({}) end print(a[1],a[2])]=], "")
+    check("display-capture", [[local x=0 local function f() x={} end f() x[1]=x print(x,x[1])]], "")
     check("mutual", [[local even,odd
     even=function(n) if n==0 then return true end return odd(n-1) end
     odd=function(n) if n==0 then return false end return even(n-1) end
