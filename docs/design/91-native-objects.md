@@ -1,0 +1,138 @@
+# 91 — Objects in standalone native programs
+
+Status: reviewed — representation and collection not implemented
+Owner: Bart + agents
+Last updated: 2026-12-28
+
+## Implementation status
+
+### Done
+
+- [x] **Shared lowering.** Mutable payload/tag homes, CFG type joins and disjoint inlined calls exist on experiment/aot. These are not yet GC maps.
+
+### Outstanding
+
+- [ ] **Globals.** Lower scalar globals first, with no emitted heap or collector.
+- [ ] **Baseline.** Measure allocation, field lookup, hashing and iterative marking on small and large heaps before choosing layout constants.
+- [ ] **Values and roots.** Add precise safe points, emitted allocation and tracing; verify stress mode.
+- [ ] **Tables.** Generate checked growth, mixed layouts, nested constructors, canonical next/pairs and ipairs.
+- [ ] **Calls.** Add environments, shared captured cells, indirect calls and methods.
+- [ ] **Errors and metatables.** Add protected call edges and metamethod dispatch.
+- [ ] **Text.** Add dynamic strings, conversions, comparisons, patterns and string/table library operations.
+- [ ] **Input.** Generate file operations, reads, line iterators and close paths.
+
+## Why this exists
+
+A proof can remove a check, not define which tables the language accepts.
+One generated object model must survive aliasing, shape changes and cycles.
+The compiler emits only reachable operations through its own IR and x64
+emitter. No interpreter, copied VM routines, host library or support binary.
+
+## Values and layouts
+
+Keep a 16-byte value (64-bit payload, tag) at dynamic joins, in globals and
+in general table slots. A pointer payload identifies a nonmoving header
+(kind, mark state, size class, semantic ID, metatable and intrusive mark link). Static
+name resolution assigns one initialized-to-nil global cell per binding;
+reads see the last write, including changes of type. Direct calls require a
+proved binding; otherwise a closure holds a relative entry and environment
+of shared mutable cells. The native ABI passes actual count, argument and
+result spans, environment and caller frame; fixed calls pad/truncate and
+open calls preserve count. Methods pass the receiver exactly once.
+
+Use stack slots for proved bounded, nonescaping objects; omit allocation
+and GC code entirely where possible. A potentially escaping object starts
+on the heap. Keep a stable table header across transitions. A private
+packed array or fixed field layout is legal only with an exact descriptor;
+a miss builds general tagged storage, copies existing live keys and swaps
+the descriptor and payload together. Keep both old and replacement storage
+rooted until commit. Never retain an interior pointer over growth or a
+collection. No stale field cache survives a descriptor change.
+
+The general table tracks tier-zero logical array size separately from
+physical capacity. Reproduce its density decisions, migration, normalization
+(including -0), deletion and border search. Geometric backing growth and a
+bounded-load hash index give amortized constant-time insertion. Build an
+ordered index only at first traversal; record mutations thereafter in a
+coalesced delta by key. Apply the delta to a balanced index on the next
+traversal, charging logarithmic work per changed key. Count comparisons
+under alternating insertion and next; never re-sort per mutation. `next` resumes from the normalized control in the *current* table:
+array indices from zero skipping holes, then tag ordinal and unsigned bits
+or stable object ID. `ipairs` starts at one and stops at nil. Hashing never
+uses addresses. Reads of absent keys yield nil; invalid stores raise located
+errors. Compare against `src/table.zig`, `src/stdlib/base.zig:111` and
+`src/key_order.zig`, including insertion and deletion during traversal.
+
+Strings are immutable interned UTF-8 bytes with byte and codepoint lengths;
+the weak intern index does not keep objects alive. File handles carry a
+logical ID, descriptor, buffer and closed state. Reads and pattern matching
+root input and partial results, never interior cursors alone. Generate
+ordered effects and explicit close; reject unsupported host and metatable
+operations at compilation, including collection controls, weak tables and
+finalizers. The current VM has no weak references or finalizers (`src/gc.zig`).
+
+## Identity is not a pointer
+
+Keep ID assignment and key comparison behind separate replaceable operations.
+Preserve relative creation order of objects, including stack objects. Check
+constant string interning order against CLI startup names and bytecode constants.
+No simulation of GC timing: a dynamic key dying and being re-interned can
+change its tier-zero order. Pending Bart's decision refuse traversal that may
+see runtime string keys and refuse table, function and file identity output.
+Test remaining traversals under ASLR, stress and ordinary collection.
+
+## Native control transfers
+
+Use an explicit bounded value stack and check register capacity and the
+200-frame limit (`src/interp.zig:185`) before pushing even an inlined call.
+Reserve checked machine-stack headroom for slow paths and separately cap
+native reentry at 200. Raise tier-zero StackOverflow, not a signal. No
+unbounded host recursion. Each call has a normal and exceptional return.
+A raise roots its value before unlinking frames. On the exceptional edge
+close open captures into shared cells, discard pending result spans and
+restore the caller root map before propagating. A protected call consumes
+that edge as false plus the error; xpcall invokes its rooted handler under
+its own error boundary. With no handler flush output, emit the located
+tier-zero diagnostic and exit 1. Until implemented, reject protected calls.
+
+Reserve a traced nullable metatable reference. Missing reads, absent-key
+writes, non-function calls and failed primitive arithmetic enter checked
+slow paths for __index, __newindex, __call and operator hooks respectively;
+use ordinary native call and unwind edges, with the same chain limits as
+tier zero. Reject metatable installation until those paths exist.
+
+## Precise collection
+
+The allocator computes backwards live-in sets over every successor. At each
+allocating instruction or call, spill live pointer-capable registers and
+record exact offsets and tag tests in a compact map. Link suspended frames
+with the appropriate map; trace global cells, environments, open result
+spans, temporary owners and live stack objects by descriptor. Initialize
+slots before publishing a root. A partially built object exposes only its
+initialized prefix. No arbitrary stack scan and no recursive marking.
+
+Inline a size-class free-list pop or slab bump with byte accounting. Large
+objects get dedicated mappings. On exhaustion replenish a slab; collect
+before allocation when charged bytes since the last sweep reach
+`max(64 KiB, live bytes + live root-map bytes)`, or at every allocation in
+stress mode. Trace with an intrusive grey list, sweep allocated slots,
+rebuild weak intern links, release empty slabs and reclaim large mappings.
+Charge actual class and backing sizes. Scan allocated slots, not address
+space or unused slab capacity. This amortizes full traversals over newly
+allocated bytes. On mapping failure collect once and retry, then emit a
+located allocation failure; OS overcommit kills are outside the contract.
+
+## Decisions and checks
+
+Steering, 2026-12-28: nonmoving generated collector, no paid rounds, one
+review. The checklist is the landing order. Compare time and peak memory
+with tier zero and JIT for unrelated workloads, including cyclic graphs,
+deep lists, resizing during iteration, type changes and escaping siblings
+sharing cells. Use countable work and root-map assertions in tests, not
+wall-clock thresholds. Choose slab sizes and load factors by matched native
+measurements, not by a single script.
+## Review
+
+2026-12-28, steering review: accepted all six changes. Globals precede
+collection, traversal indexing is lazy, ID policy is replaceable, and
+unwinding, the metatable field and bounded recursion are part of the ABI.
