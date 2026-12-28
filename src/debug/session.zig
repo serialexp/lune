@@ -433,6 +433,12 @@ pub const Session = struct {
         self.vm.shareEffectLog(&self.hist.?.log);
         self.vm.effect_mode = .record;
         self.vm.effect_log_limit = 0;
+        self.vm.pkg_map_locked = true;
+        // Borrow the now-immutable map into the session's shared log so
+        // time-travel replays (`driveHost` / `beginTopLevelEpoch`) see the
+        // same package map as the live run (session outlives `hist`, VM
+        // outlives session).
+        self.hist.?.log.pkg_map = self.vm.pkg_map;
         self.armHistory();
     }
 

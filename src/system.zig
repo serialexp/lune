@@ -221,6 +221,9 @@ pub const HostSystem = struct {
         // ---- whole-file read: `loadfile`/`dofile`/`require` (any group) ----
         /// The whole file, or null if it can't be read (any reason).
         readFile: ?*const fn (ctx: *anyopaque, path: []const u8) ?[]const u8 = null,
+        /// Whether a readable non-directory file exists at `path`, without reading
+        /// its contents. When null, the VM falls back to `readFile(...) != null`.
+        fileExists: ?*const fn (ctx: *anyopaque, path: []const u8) bool = null,
 
         // ---- files and stdin (doc 65 §5.1) ----
         /// Open `path` as file `id`.

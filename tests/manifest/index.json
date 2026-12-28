@@ -1,0 +1,692 @@
+{
+  "cases": [
+    {
+      "expect": "ok",
+      "expected": {},
+      "file": "valid/01_minimal.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "error",
+      "file": "valid/01_minimal.toml",
+      "line": 1,
+      "mode": "installed_package",
+      "reason": "installed package requires [package]"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "csv": "serialexp/csv@2.1.0",
+          "time": "std/time@1.0.0",
+          "util": "path:../util"
+        },
+        "diagnostics": {
+          "suppress": [
+            "unused-local"
+          ]
+        },
+        "globals": {
+          "spawn": "starts a host process"
+        },
+        "native": [
+          "csv"
+        ],
+        "package": {
+          "description": "Splitting, trimming and padding",
+          "license": "MIT",
+          "mahina": "0.2.0",
+          "name": "serialexp/strings",
+          "version": "1.2.0"
+        },
+        "registries": {
+          "acme": "https://git.acme.dev"
+        },
+        "runtime": {
+          "cwd": "src",
+          "package_path": [
+            "./?.mah",
+            "./?/init.mah"
+          ],
+          "system": [
+            "files",
+            "stdio"
+          ]
+        }
+      },
+      "file": "valid/02_full_project.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "error",
+      "file": "valid/02_full_project.toml",
+      "line": 14,
+      "mode": "installed_package",
+      "reason": "installed package forbids path: dependencies"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "time": "std/time@1.0.0"
+        },
+        "package": {
+          "description": "CSV reader and writer",
+          "license": "MIT",
+          "mahina": "0.2.0",
+          "name": "serialexp/csv",
+          "version": "2.1.4"
+        }
+      },
+      "file": "valid/03_installed_package.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "time": "std/time@1.0.0"
+        },
+        "package": {
+          "description": "CSV reader and writer",
+          "license": "MIT",
+          "mahina": "0.2.0",
+          "name": "serialexp/csv",
+          "version": "2.1.4"
+        }
+      },
+      "file": "valid/03_installed_package.toml",
+      "mode": "installed_package"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "time": "std/time@1.0.0"
+        },
+        "package": {
+          "license": "MIT",
+          "mahina": "0.2.0",
+          "name": "serialexp/csv",
+          "version": "2.1.4"
+        }
+      },
+      "file": "valid/04_installed_ignores_other_tables.toml",
+      "mode": "installed_package"
+    },
+    {
+      "expect": "error",
+      "file": "valid/04_installed_ignores_other_tables.toml",
+      "line": 14,
+      "mode": "project",
+      "reason": "project mode validates [runtime].system group names"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "a": "std/a@1.0.0",
+          "b": "std/b@2.1.3",
+          "c": "std/c@1.0.0-alpha.1-beta",
+          "d": "std/d@1.0.0-0a"
+        },
+        "package": {
+          "mahina": "0.2.0-rc.1",
+          "name": "serialexp/vers",
+          "version": "0.0.0"
+        }
+      },
+      "file": "valid/05_version_forms.toml",
+      "mode": "installed_package"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "globals": {
+          "greet": "say \"hi\""
+        },
+        "package": {
+          "description": "quote:\" slash:\\ tab:\t line:\n café 日本語",
+          "mahina": "0.2.0",
+          "name": "serialexp/utf8",
+          "version": "1.0.0"
+        }
+      },
+      "file": "valid/06_escapes_and_utf8.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "time": "std/time@1.0.0"
+        },
+        "package": {
+          "mahina": "0.2.0",
+          "name": "serialexp/crlf",
+          "version": "1.0.0"
+        }
+      },
+      "file": "valid/07_crlf.toml",
+      "mode": "installed_package"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "csv": "serialexp/csv@2.1.0",
+          "time": "std/time@1.0.0"
+        },
+        "native": [
+          "csv",
+          "time"
+        ],
+        "runtime": {
+          "package_path": [
+            "./?.mah",
+            "./?/init.mah"
+          ]
+        }
+      },
+      "file": "valid/08_arrays_multiline_trailing_comma.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "csv": "serialexp/csv@2.1.0"
+        },
+        "native": [
+          "csv"
+        ]
+      },
+      "file": "valid/09_native_before_deps.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "ok",
+      "expected": {},
+      "file": "valid/10_empty_tables_and_no_final_newline.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "std/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@1.0.0"
+        },
+        "package": {
+          "mahina": "0.2.0",
+          "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "version": "1.0.0"
+        }
+      },
+      "file": "valid/11_ident_boundary_64.toml",
+      "mode": "installed_package"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "registries": {
+          "local": "http://127.0.0.1:8080",
+          "v6": "https://[::1]:8443"
+        }
+      },
+      "file": "valid/12_http_and_ipv6_registries.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/01_missing_version.toml",
+      "line": 1,
+      "mode": "project",
+      "reason": "missing version = 1"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/02_wrong_version.toml",
+      "line": 1,
+      "mode": "project",
+      "reason": "unsupported manifest version"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/03_version_leading_zero.toml",
+      "line": 1,
+      "mode": "project",
+      "reason": "leading zero in integer"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/04_unknown_table.toml",
+      "line": 2,
+      "mode": "project",
+      "reason": "unknown table"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/05_unknown_key_root.toml",
+      "line": 2,
+      "mode": "project",
+      "reason": "unknown top-level key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/06_unknown_key_package.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "unknown key in [package]"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/07_unknown_key_runtime.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "unknown key in [runtime]"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/08_unknown_key_diagnostics.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "unknown key in [diagnostics]"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/09_unknown_key_native.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "unknown key in [native]"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/10_repeated_table_header.toml",
+      "line": 4,
+      "mode": "project",
+      "reason": "repeated table header"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/11_duplicate_key.toml",
+      "line": 4,
+      "mode": "project",
+      "reason": "duplicate key in table"
+    },
+    {
+      "encoding": "hex",
+      "expect": "error",
+      "file": "invalid/12_bad_utf8.hex",
+      "line": 2,
+      "mode": "project",
+      "reason": "invalid UTF-8"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/13_control_char_in_string.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "raw BEL control char in string"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/14_nul_in_string.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "raw NUL byte in string"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/15_del_in_string.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "raw DEL byte in string"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/16_lone_cr.toml",
+      "line": 1,
+      "mode": "project",
+      "reason": "bare carriage return without LF"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/17_unterminated_string.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "unterminated string"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/18_unknown_escape.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "unknown escape sequence"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/19_inline_table.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "inline table outside subset"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/20_dotted_key.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "dotted key outside subset"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/21_array_of_tables.toml",
+      "line": 2,
+      "mode": "project",
+      "reason": "array of tables outside subset"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/22_single_quoted_string.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "literal single-quoted string outside subset"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/23_dep_key_uppercase.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "uppercase in dependency key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/24_dep_key_underscore.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "underscore in dependency key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/25_dep_key_leading_digit.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "leading digit in dependency key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/26_dep_key_too_long.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "dependency key exceeds 64 chars"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/27_dep_key_builtin_json.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "built-in module 'json' as dependency key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/28_dep_key_builtin_string.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "built-in module 'string' as dependency key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/29_dep_value_no_at.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "dependency missing @version"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/30_dep_value_no_slash.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "dependency missing namespace/"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/31_dep_value_build_meta.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "build metadata refused in version"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/32_dep_value_prerelease_xy.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "pre-release requires X.Y.Z"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/33_dep_value_leading_zero_ver.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "leading zero in version component"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/34_dep_value_prerelease_leading_zero.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "leading zero in numeric pre-release identifier"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/35_dep_value_empty_path.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "empty path: dependency"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/36_dep_value_abs_path.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "absolute path: dependency"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/37_dep_value_backslash_path.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "backslash in path: dependency"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/38_package_name_uppercase.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "uppercase in [package].name"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/39_package_name_dot.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "dot in [package].name"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/40_package_version_build_meta.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "build metadata in [package].version"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/41_package_mahina_invalid.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "invalid [package].mahina version"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/42_registry_std_forbidden.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "std cannot be redirected in [registries]"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/43_registry_trailing_slash.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "trailing slash in registry origin"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/44_registry_with_path.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "path component in registry origin"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/45_registry_bad_scheme.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "non-http(s) registry scheme"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/46_native_unknown_dep.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "[native].packages names undeclared dependency"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/47_native_duplicate_dep.toml",
+      "line": 5,
+      "mode": "project",
+      "reason": "duplicate entry in [native].packages"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "package": {
+          "name": "serialexp/csv",
+          "version": "1.0.0"
+        }
+      },
+      "file": "invalid/48_installed_missing_mahina.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/48_installed_missing_mahina.toml",
+      "line": 2,
+      "mode": "installed_package",
+      "reason": "installed package [package] requires mahina"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/49_registry_uppercase_host.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "uppercase hostname in registry origin"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/50_registry_uppercase_scheme.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "uppercase scheme in registry origin"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/51_registry_default_port_https.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "default port 443 on https registry origin"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/52_registry_default_port_http.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "default port 80 on http registry origin"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/53_registry_ipv6_noncanonical_zeros.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "uncompressed IPv6 zeros (violates RFC 5952)"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/54_registry_ipv6_uppercase.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "uppercase hex in IPv6 registry origin"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/55_registry_ipv6_single_zero_compressed.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "single zero group compressed with :: in IPv6 (violates RFC 5952)"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/56_registry_ipv6_default_port.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "default port 80 on IPv6 http registry origin"
+    },
+    {
+      "expect": "ok",
+      "expected": {
+        "dependencies": {
+          "a": "path:util",
+          "b": "path:sub/dir",
+          "c": "path:y"
+        }
+      },
+      "file": "valid/13_path_normalization.toml",
+      "mode": "project"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/57_dep_path_dot.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "path dependency cannot refer to its own folder (.)"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/58_dep_path_normalizes_to_dot.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "path dependency normalizing to . cannot refer to its own folder"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/59_dep_key_builtin_proc.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "built-in module 'proc' as dependency key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/60_dep_key_builtin_aio.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "built-in module 'aio' as dependency key"
+    },
+    {
+      "expect": "error",
+      "file": "invalid/61_dep_key_builtin_debug.toml",
+      "line": 3,
+      "mode": "project",
+      "reason": "built-in module 'debug' as dependency key"
+    }
+  ],
+  "version": 1
+}

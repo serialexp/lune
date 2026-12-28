@@ -145,6 +145,38 @@ pub type mh_host_fn_destroy = unsafe extern "C" fn(userdata: *mut c_void);
 
 pub type mh_wait_fn = unsafe extern "C" fn(vm: *mut mh_vm, userdata: *mut c_void) -> mh_status;
 
+pub type mh_pkg_kind = c_int;
+pub const MH_PKG_PROJECT: mh_pkg_kind = 0;
+pub const MH_PKG_REGISTRY: mh_pkg_kind = 1;
+pub const MH_PKG_PATH: mh_pkg_kind = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mh_pkg_dep {
+    pub key: mh_str,
+    pub owner: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mh_pkg_owner {
+    pub kind: mh_pkg_kind,
+    pub key_prefix: mh_str,
+    pub shown_prefix: mh_str,
+    pub deps: *const mh_pkg_dep,
+    pub ndeps: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mh_pkg_map {
+    pub has_project_root: c_int,
+    pub owners: *const mh_pkg_owner,
+    pub nowners: usize,
+}
+
+pub type mh_pkg_read_fn = unsafe extern "C" fn(userdata: *mut c_void, shown_name: mh_str, out: *mut mh_str) -> c_int;
+
 /// Doc 86 §9.4: block until bytes were fed or the connection closed;
 /// nonzero when the client is gone.
 pub type mh_debug_wait_fn = unsafe extern "C" fn(userdata: *mut c_void) -> c_int;
@@ -207,6 +239,7 @@ extern "C" {
     ) -> mh_status;
 
     pub fn mh_set_wait_fn(vm: *mut mh_vm, f: Option<mh_wait_fn>, userdata: *mut c_void) -> mh_status;
+    pub fn mh_set_packages(vm: *mut mh_vm, map: *const mh_pkg_map, read_fn: Option<mh_pkg_read_fn>, userdata: *mut c_void) -> mh_status;
     pub fn mh_pending_new(vm: *mut mh_vm, out: *mut mh_value) -> mh_status;
     pub fn mh_pending_settle(
         vm: *mut mh_vm,

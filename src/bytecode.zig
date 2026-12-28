@@ -1333,6 +1333,9 @@ pub const Proto = struct {
     /// `chunk:line:`, as Lua's `short_src`. Every proto of one compile shares
     /// it (`compiler.Options.chunk_name`).
     chunk: []const u8 = "?",
+    /// Doc 92 §5.1: the owner id (0 = project, >=1 = package) of the chunk
+    /// this proto was compiled in. Never derived from `chunk`.
+    owner: u32 = 0,
     /// True for a chunk's top-level proto (Lua's `what == "main"`): a
     /// traceback calls its frame "main chunk".
     main_chunk: bool = false,

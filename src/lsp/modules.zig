@@ -1,9 +1,10 @@
-//! `require` resolution (doc 74 §7.4). Pure: a resolver takes a probe that says
-//! whether a file exists, and the server supplies the real one. The search
-//! mirrors `package.searchpath` with the default searchers: a built-in module
-//! short-circuits, then each `package.path` template is tried in order with
-//! `?` replaced by the module name (dots become `/`), relative to the runtime
-//! working directory.
+//! `require` resolution for the language server (doc 74 §7.4, doc 92 §5.6).
+//!
+//! All resolution rules — built-in module list, rule order (§5.2), candidate
+//! paths, path normalisation, and ambiguity detection — live in `pkg_resolve.zig`,
+//! shared verbatim with the runtime (`stdlib/package.zig`). This module adds
+//! only AST/token `require` site extraction and per-document diagnostic
+//! collection over that shared resolver.
 //!
 //! Only a plain string-literal argument to an unshadowed `require` names a
 //! module. Anything else is a dynamic site, which is reported as such, never as
@@ -14,73 +15,47 @@ const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const lexer = @import("../lexer.zig");
 const token = @import("../token.zig");
+const pkg_map = @import("../pkg_map.zig");
+const pkg_resolve = @import("../pkg_resolve.zig");
 const analysis_mod = @import("analysis.zig");
 const library = @import("library.zig");
 
 const Analysis = analysis_mod.Analysis;
 pub const Span = ast.Span;
 
-/// Modules the runtime already has loaded, so `require` never searches for them
-/// (`stdlib/package.zig`, plus `_G`).
-pub const builtin_modules = [_][]const u8{ "_G", "package", "coroutine", "string", "table", "math", "os", "io" };
+/// Re-exported from `pkg_resolve`: the runtime's own built-in module list
+/// (including `json`; doc 92 §5.6).
+pub const builtin_modules = pkg_resolve.builtin_modules;
+pub const Probe = pkg_resolve.Probe;
+pub const Resolution = pkg_resolve.Resolution;
+pub const Request = pkg_resolve.Request;
+pub const LockStatus = pkg_resolve.LockStatus;
 
-/// Whether `path` names an existing file. The server answers from disk or from
-/// an open document.
-pub const Probe = struct {
-    context: *anyopaque,
-    exists: *const fn (context: *anyopaque, path: []const u8) bool,
-};
-
-pub const Resolution = union(enum) {
-    /// A built-in module; no file.
-    builtin,
-    /// The first candidate that exists, joined with the working directory.
-    file: []const u8,
-    /// Every candidate tried, in order, for "no file 'x'" messages.
-    missing: []const []const u8,
-};
-
-/// `a.b` as the path it searches: `a/b`.
-pub fn mappedName(a: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.mem.replaceOwned(u8, a, name, ".", "/");
-}
-
-/// The candidate paths for `name`, one per template, with `cwd` joined in and
-/// `.`/`..` resolved, `/`-separated on every OS so they compare equal to an open
-/// document's path. A `.` cwd is left out, so the paths read as the templates
-/// do (`./a/b.mah`).
-pub fn candidates(
-    a: std.mem.Allocator,
+/// Shared resolution context for a single document.
+pub const Context = struct {
+    map: pkg_map.PackageMap = .{},
+    owner_roots: []const ?[]const u8 = &.{},
+    lock_status: LockStatus = .ok,
+    declared_deps: []const []const u8 = &.{},
+    owner: pkg_map.OwnerId = pkg_map.project_owner,
     cwd: []const u8,
-    templates: []const []const u8,
-    name: []const u8,
-) std.mem.Allocator.Error![]const []const u8 {
-    const mapped = try mappedName(a, name);
-    const out = try a.alloc([]const u8, templates.len);
-    for (templates, out) |t, *slot| {
-        const sub = try std.mem.replaceOwned(u8, a, t, "?", mapped);
-        slot.* = if (std.mem.eql(u8, cwd, ".")) sub else try std.fs.path.resolveAllocPosix(a, &.{ cwd, sub });
-    }
-    return out;
-}
-
-/// Resolve `name`. A built-in wins without a probe; otherwise the first existing
-/// candidate wins, in template order.
-pub fn resolve(
-    a: std.mem.Allocator,
-    name: []const u8,
-    cwd: []const u8,
-    templates: []const []const u8,
+    package_path: []const []const u8,
     probe: Probe,
-) std.mem.Allocator.Error!Resolution {
-    for (builtin_modules) |b| {
-        if (std.mem.eql(u8, b, name)) return .builtin;
-    }
-    const cands = try candidates(a, cwd, templates, name);
-    for (cands) |path| {
-        if (probe.exists(probe.context, path)) return .{ .file = path };
-    }
-    return .{ .missing = cands };
+};
+
+/// Resolve `name` in `ctx` through the shared runtime/LSP resolver (`pkg_resolve.resolve`).
+pub fn resolve(a: std.mem.Allocator, ctx: Context, name: []const u8) std.mem.Allocator.Error!Resolution {
+    return pkg_resolve.resolve(a, .{
+        .map = ctx.map,
+        .owner_roots = ctx.owner_roots,
+        .lock_status = ctx.lock_status,
+        .declared_deps = ctx.declared_deps,
+        .owner = ctx.owner,
+        .name = name,
+        .cwd = ctx.cwd,
+        .package_path = ctx.package_path,
+        .probe = ctx.probe,
+    });
 }
 
 /// One `require` in a file. `name` is null for a dynamic site: a non-literal
@@ -136,32 +111,32 @@ pub fn siteAt(all: []const Site, offset: u32) ?Site {
     return null;
 }
 
-/// A literal `require` that names no built-in module and no existing file.
-pub const Missing = struct {
+/// A literal `require` site that produced a diagnostic (missing, ambiguous,
+/// invalid path, uninstalled dependency, or missing/stale lockfile).
+pub const Problem = struct {
     span: Span,
     name: []const u8,
-    /// The candidates tried, in order.
-    tried: []const []const u8,
+    resolution: Resolution,
 };
 
-/// Every literal `require` in the source that does not resolve.
-pub fn unresolved(
+/// Every literal `require` in the source that does not resolve cleanly.
+/// Each distinct module name is resolved once per analysis.
+pub fn problems(
     a: std.mem.Allocator,
     an: *const Analysis,
-    cwd: []const u8,
-    templates: []const []const u8,
-    probe: Probe,
-) std.mem.Allocator.Error![]const Missing {
-    var out: std.ArrayList(Missing) = .empty;
-    // A module required twice is looked for once.
+    ctx: Context,
+) std.mem.Allocator.Error![]const Problem {
+    var out: std.ArrayList(Problem) = .empty;
     var seen: std.StringHashMapUnmanaged(Resolution) = .empty;
     for (try sites(a, an)) |s| {
         const name = s.name orelse continue;
         const got = try seen.getOrPut(a, name);
-        if (!got.found_existing) got.value_ptr.* = try resolve(a, name, cwd, templates, probe);
+        if (!got.found_existing) got.value_ptr.* = try resolve(a, ctx, name);
         switch (got.value_ptr.*) {
-            .missing => |tried| try out.append(a, .{ .span = s.span, .name = name, .tried = tried }),
             .builtin, .file => {},
+            .missing, .ambiguous, .invalid_path, .uninstalled_dep, .lockfile_problem => {
+                try out.append(a, .{ .span = s.span, .name = name, .resolution = got.value_ptr.* });
+            },
         }
     }
     return out.toOwnedSlice(a);
@@ -209,36 +184,40 @@ const FakeFs = struct {
 
 const default_templates = [_][]const u8{ "./?.mah", "./?/init.mah" };
 
-test "modules: a dotted name maps to a path, and templates are tried in order" {
+test "modules: a dotted name maps to a path, and ambiguity fails instead of silently picking first" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("a/b/c", try mappedName(a, "a.b.c"));
 
-    const cands = try candidates(a, "src", &default_templates, "a.b");
-    try testing.expectEqualStrings("src/a/b.mah", cands[0]);
-    try testing.expectEqualStrings("src/a/b/init.mah", cands[1]);
+    // Only init.mah exists -> resolves cleanly.
+    var fs1: FakeFs = .{ .files = &.{"src/a/b/init.mah"} };
+    const r = try resolve(a, .{ .cwd = "src", .package_path = &default_templates, .probe = fs1.probe() }, "a.b");
+    try testing.expectEqualStrings("src/a/b/init.mah", r.file.path);
 
-    // The init file exists and the plain one does not: the second template wins.
-    var fs: FakeFs = .{ .files = &.{"src/a/b/init.mah"} };
-    const r = try resolve(a, "a.b", "src", &default_templates, fs.probe());
-    try testing.expectEqualStrings("src/a/b/init.mah", r.file);
+    // Both a/b.mah and a/b/init.mah exist -> ambiguous (Bart's 2026-12-28 rule).
+    var fs2: FakeFs = .{ .files = &.{ "src/a/b.mah", "src/a/b/init.mah" } };
+    const amb = try resolve(a, .{ .cwd = "src", .package_path = &default_templates, .probe = fs2.probe() }, "a.b");
+    try testing.expectEqual(@as(usize, 2), amb.ambiguous.matches.len);
+    try testing.expectEqualStrings("src/a/b.mah", amb.ambiguous.matches[0]);
+    try testing.expectEqualStrings("src/a/b/init.mah", amb.ambiguous.matches[1]);
+
     // An absolute cwd, and `..` in a template, resolve.
-    const up = try candidates(a, "/p/src", &.{"../lib/?.mah"}, "x");
-    try testing.expectEqualStrings("/p/lib/x.mah", up[0]);
+    var fs3: FakeFs = .{ .files = &.{"/p/lib/x.mah"} };
+    const up = try resolve(a, .{ .cwd = "/p/src", .package_path = &.{"../lib/?.mah"}, .probe = fs3.probe() }, "x");
+    try testing.expectEqualStrings("/p/lib/x.mah", up.file.path);
 }
 
-test "modules: a built-in short-circuits, and a miss lists every candidate" {
+test "modules: built-ins (including json) short-circuit, and a miss lists every candidate" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var fs: FakeFs = .{ .files = &.{"./string.mah"} };
-    // `string` is built in, so the file next to it is never looked at.
-    try testing.expectEqual(Resolution.builtin, try resolve(a, "string", ".", &default_templates, fs.probe()));
+    var fs: FakeFs = .{ .files = &.{ "./string.mah", "./json.mah" } };
+    try testing.expectEqual(Resolution.builtin, try resolve(a, .{ .cwd = ".", .package_path = &default_templates, .probe = fs.probe() }, "string"));
+    try testing.expectEqual(Resolution.builtin, try resolve(a, .{ .cwd = ".", .package_path = &default_templates, .probe = fs.probe() }, "json"));
 
-    const miss = try resolve(a, "nope.x", ".", &default_templates, fs.probe());
-    try testing.expectEqual(@as(usize, 2), miss.missing.len);
-    try testing.expectEqualStrings("./nope/x.mah", miss.missing[0]);
+    const miss = try resolve(a, .{ .cwd = ".", .package_path = &default_templates, .probe = fs.probe() }, "nope.x");
+    try testing.expectEqual(@as(usize, 2), miss.missing.tried.len);
+    try testing.expectEqualStrings("./nope/x.mah", miss.missing.tried[0]);
 }
 
 fn sitesOf(arena: std.mem.Allocator, src: [:0]const u8) ![]const Site {
@@ -294,23 +273,24 @@ test "modules: a shadowed or field require is not the global one" {
     try testing.expectEqualStrings("global", s[0].name.?);
 }
 
-test "modules: only literal requires that resolve nowhere are unresolved" {
+test "modules: only literal requires that fail to resolve produce problems" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var an = try analysis_mod.analyse(testing.allocator,
         \\local s = require("string")
+        \\local j = require("json")
         \\local h = require("here")
         \\local g = require("gone")
         \\local d = require(name)
     , &.{}, .{});
     defer an.deinit();
     var fs: FakeFs = .{ .files = &.{"/p/here.mah"} };
-    const miss = try unresolved(a, &an, "/p", &default_templates, fs.probe());
-    try testing.expectEqual(@as(usize, 1), miss.len);
-    try testing.expectEqualStrings("gone", miss[0].name);
-    try testing.expectEqualStrings("/p/gone.mah", miss[0].tried[0]);
-    try testing.expectEqualStrings("\"gone\"", an.source[miss[0].span.start..miss[0].span.end]);
+    const probs = try problems(a, &an, .{ .cwd = "/p", .package_path = &default_templates, .probe = fs.probe() });
+    try testing.expectEqual(@as(usize, 1), probs.len);
+    try testing.expectEqualStrings("gone", probs[0].name);
+    try testing.expectEqualStrings("/p/gone.mah", probs[0].resolution.missing.tried[0]);
+    try testing.expectEqualStrings("\"gone\"", an.source[probs[0].span.start..probs[0].span.end]);
 
     const all = try sites(a, &an);
     const here: u32 = @intCast(std.mem.find(u8, an.source, "\"here\"").?);

@@ -156,6 +156,8 @@ pub struct VmInner {
     /// The wait callback's state (doc 73 §7.5); the VM holds only a raw
     /// pointer to it, so it lives here and drops after `mh_vm_free`.
     wait: RefCell<Option<Box<WaitData>>>,
+    /// Package reader callback state (doc 92 §5.5); lives until replaced/dropped.
+    pkg_reader: RefCell<Option<Box<PkgReaderData>>>,
 }
 
 /// A scratch call's number. 32 bits keep a [`Handle`] at 32 bytes (it sits
@@ -179,6 +181,7 @@ impl VmInner {
             epochs: Cell::new(0),
             deferred: RefCell::new(Deferred::default()),
             wait: RefCell::new(None),
+            pkg_reader: RefCell::new(None),
         }
     }
 
@@ -1802,6 +1805,71 @@ impl Vm {
         Ok(())
     }
 
+    /// Install a package map and file reader for `require` (doc 92 §5.5).
+    ///
+    /// May be called at most once per VM, before any guest code runs or
+    /// recording starts, and cannot be cleared or replaced afterwards.
+    ///
+    /// The VM stores the closure for its lifetime, so the closure should not
+    /// own a cloned `Vm` (which would form an `Rc` cycle).
+    ///
+    /// The reader receives the shown name (e.g. `"serialexp/csv@2.1.0/write.mah"`)
+    /// and returns `Some(bytes)` when the file exists or `None` otherwise
+    /// (ordinary I/O read failures other than not-found behave as `None`,
+    /// matching project files). Panics or re-entrant calls into the reader are
+    /// contained and raised as guest runtime errors rather than "no file".
+    pub fn set_packages<F>(&self, map: &PackageMap, reader: F) -> Result<()>
+    where
+        F: FnMut(&str) -> Option<Vec<u8>> + 'static,
+    {
+        let data = Box::new(PkgReaderData {
+            state: Rc::new(PkgReaderState {
+                f: RefCell::new(Box::new(reader)),
+                last: RefCell::new(Vec::new()),
+            }),
+            inner: Rc::downgrade(&self.inner),
+        });
+        let raw_deps: Vec<Vec<sys::mh_pkg_dep>> = map
+            .owners
+            .iter()
+            .map(|o| {
+                o.deps
+                    .iter()
+                    .map(|d| sys::mh_pkg_dep {
+                        key: sys::mh_str::from_slice(d.key.as_bytes()),
+                        owner: d.owner,
+                    })
+                    .collect()
+            })
+            .collect();
+        let raw_owners: Vec<sys::mh_pkg_owner> = map
+            .owners
+            .iter()
+            .zip(raw_deps.iter())
+            .map(|(o, deps)| sys::mh_pkg_owner {
+                kind: match o.kind {
+                    PackageKind::Project => sys::MH_PKG_PROJECT,
+                    PackageKind::Registry => sys::MH_PKG_REGISTRY,
+                    PackageKind::Path => sys::MH_PKG_PATH,
+                },
+                key_prefix: sys::mh_str::from_slice(o.key_prefix.as_bytes()),
+                shown_prefix: sys::mh_str::from_slice(o.shown_prefix.as_bytes()),
+                deps: if deps.is_empty() { std::ptr::null() } else { deps.as_ptr() },
+                ndeps: deps.len(),
+            })
+            .collect();
+        let raw_map = sys::mh_pkg_map {
+            has_project_root: i32::from(map.has_project_root),
+            owners: if raw_owners.is_empty() { std::ptr::null() } else { raw_owners.as_ptr() },
+            nowners: raw_owners.len(),
+        };
+        let ptr = &*data as *const PkgReaderData as *mut c_void;
+        let st = unsafe { sys::mh_set_packages(self.inner.vm(), &raw_map, Some(pkg_read_trampoline), ptr) };
+        self.inner.status(st)?;
+        *self.inner.pkg_reader.borrow_mut() = Some(data);
+        Ok(())
+    }
+
     /// [`Vm::eval`] for a VM without a wait function: a chunk that awaits an
     /// unsettled operation comes back as [`Step::Waiting`].
     pub fn eval_step(&self, src: &str, name: &str) -> Result<Step> {
@@ -2044,6 +2112,88 @@ unsafe extern "C" fn debug_write_trampoline(userdata: *mut c_void, bytes: *const
 
 /// Tiny convenience for callbacks that mutate captured state: a
 /// `Rc<RefCell<T>>` you can clone into the closure.
+/// Kind of owner in a [`PackageMap`] (doc 92 §5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageKind {
+    Project,
+    Registry,
+    Path,
+}
+
+/// One direct dependency edge (`short_name -> owner_id`) in a [`PackageOwner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageDep {
+    pub key: String,
+    pub owner: u32,
+}
+
+/// One owner entry in a [`PackageMap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageOwner {
+    pub kind: PackageKind,
+    pub key_prefix: String,
+    pub shown_prefix: String,
+    pub deps: Vec<PackageDep>,
+}
+
+/// Package map passed to [`Vm::set_packages`] (doc 92 §5.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageMap {
+    pub has_project_root: bool,
+    pub owners: Vec<PackageOwner>,
+}
+
+struct PkgReaderState {
+    f: RefCell<Box<dyn FnMut(&str) -> Option<Vec<u8>>>>,
+    last: RefCell<Vec<u8>>,
+}
+
+struct PkgReaderData {
+    state: Rc<PkgReaderState>,
+    inner: std::rc::Weak<VmInner>,
+}
+
+unsafe extern "C" fn pkg_read_trampoline(
+    userdata: *mut c_void,
+    shown_name: sys::mh_str,
+    out: *mut sys::mh_str,
+) -> c_int {
+    // Clone the Rc and upgrade the VM handle before invoking user code so
+    // nothing the callback does can drop the running closure or alias `&mut`.
+    let (state, inner) = {
+        let data = &*(userdata as *const PkgReaderData);
+        (data.state.clone(), data.inner.upgrade())
+    };
+    *out = sys::mh_str::empty();
+    let Some(inner) = inner else {
+        return -1;
+    };
+    let fail = |msg: &str| {
+        sys::mh_error_set(inner.vm(), sys::mh_str::from_slice(msg.as_bytes()));
+        -1
+    };
+    let Ok(mut f) = state.f.try_borrow_mut() else {
+        return fail("re-entrant package reader call");
+    };
+    let shown = std::str::from_utf8(shown_name.as_slice()).unwrap_or("");
+    match catch_unwind(AssertUnwindSafe(|| (*f)(shown))) {
+        Ok(Some(bytes)) => {
+            let mut last = state.last.borrow_mut();
+            *last = bytes;
+            *out = sys::mh_str::from_slice(&last);
+            1
+        }
+        Ok(None) => {
+            state.last.borrow_mut().clear();
+            0
+        }
+        Err(_) => {
+            state.last.borrow_mut().clear();
+            fail("panic in package reader")
+        }
+    }
+}
+
 pub fn shared<T>(value: T) -> Rc<RefCell<T>> {
     Rc::new(RefCell::new(value))
 }

@@ -2317,7 +2317,7 @@ fn gsubCore(vm: *Vm, args: []const Value, buf: *ResultBuf) anyerror!usize {
             st.pending_end = -1;
             const bb = try vm.heap.newByteBuf(out);
             out = .empty; // the buffer owns it now
-            vm.act_seed = .{ .kind = .gsub, .words = st.toWords(), .values = .{ Value.heap(&bb.header), Value.nil() } };
+            vm.act_seed = .{ .kind = .gsub, .words = st.toWords(), .values = .{ Value.heap(&bb.header), Value.nil(), Value.nil() } };
             return error.ActivateNative;
         }
         buf[0] = try vm.heap.internValue(out.items);

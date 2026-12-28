@@ -683,18 +683,40 @@ Inventory tier alone is not availability: natives are installed by group
 
 ### 7.4 P6 — cross-file
 
-`require("a.b")` resolves the way `package.searchpath`
-(`stdlib/package.zig:102`) does with the default searchers: preload and
-already-loaded built-in modules first (`package.zig:424`), then each
-`package.path` template with `?` substituted, relative to the **runtime
-working directory** the project config names (native lookup is
-cwd-relative, `host_system.zig:84`), not implicitly the workspace root.
+`require("a.b")` resolves through the shared runtime/LSP resolver
+(`src/pkg_resolve.zig`, doc 92 §5.2 & §5.6) over the folder's `PackageMap`
+built from `mahina.toml`, `mahina-packages.lock`, and transitive path
+dependency manifests:
+- Rule 1 (`.mah`/`.lua`): relative to the caller's root (project root when
+  `mahina.toml` exists, else `[runtime].cwd`; package root inside a package).
+- Rule 2: the runtime's own built-in module list (`_G`, `package`, `coroutine`,
+  `string`, `table`, `math`, `os`, `io`, `json`, `debug`, `proc`, `aio` —
+  single source of truth).
+- Rule 3: direct dependencies of the file's owning package (path dependencies
+  and cached registry packages under `$XDG_CACHE_HOME/mahina/packages/`), with
+  no fall-through once a dependency prefix matches.
+- Rule 4: for the project, all deduplicated `package.path` templates relative
+  to `[runtime].cwd`; for a package, its own root only (`<mod>.mah` and
+  `<mod>/init.mah`).
+
+Two or more distinct matching files produce an `ambiguous-require` error
+diagnostic (listing all matches) and return no target for go-to-definition,
+hover, or completion. An uninstalled registry dependency produces
+`uninstalled-dependency` and a missing or stale lockfile produces
+`lockfile-out-of-date` (both naming `run \`mahina install\`` instead of
+`unresolved-require`). Two intentional differences remain from the runtime:
+the server honours `[runtime].cwd` and `package_path` from `mahina.toml`, and
+it cannot see searchers or `package.preload` entries installed at run time.
+
 Only string-literal arguments to an unshadowed `require` resolve; anything
-else, or a host-installed searcher, is reported as "unresolved
-(dynamic)", never as an error. Open documents shadow their files on disk.
-Resolution runs again on every request, so a new file that shadows an earlier
-candidate is seen at once; the module cache checks each module's text on
-every lookup (P6d, below), so it needs no invalidation.
+else is dynamic and never an error. Open documents shadow their files on disk.
+Manifests and `mahina-packages.lock` (including transitive path dependency
+manifests) are loaded once per folder and reloaded only when watched file
+events (`workspace/didChangeWatchedFiles`, `textDocument/didSave`) or
+non-watching stamp checks detect a change — never per keystroke or per file.
+The module exports cache checks each module's text on every lookup (P6d, below)
+and feeds go-to-definition, completion, and hover on `m.f` / `m:f` across both
+project files and packages.
 
 Module exports: P6 includes one bounded piece of shape tracking — fields
 assigned to a local table that the chunk's top-level `return` returns
@@ -702,7 +724,8 @@ assigned to a local table that the chunk's top-level `return` returns
 more is tier 5.
 
 **Project config: `mahina.toml`** at the project root (Q5, decided
-2026-10-27). The Zig stdlib has no TOML reader, so `src/lsp/config.zig`
+2026-10-27). The Zig stdlib has no TOML reader, so `src/pkg/manifest.zig`
+(shared with the CLI, moved out of `src/lsp/` in doc 92 Phase 0)
 parses the subset the config needs (tables, strings, integers, booleans,
 string arrays) and rejects anything else with a located error, published
 as a diagnostic on `mahina.toml` itself. Versioned (`version = 1`), never executed,

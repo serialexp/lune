@@ -2630,7 +2630,7 @@ export class StackValueDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One key/value pair from a table's hash part. Array-part entries are stored positionally in HeapTable.array; everything else lands here.
+ * Hash binding in insertion order (v30). Nil val denotes a deleted next control valid until the next hash insertion; its key's heap ID is weak and need not resolve. Array entries are positional in HeapTable.array.
  */
 export interface TableEntryInput {
   /**
@@ -2644,7 +2644,7 @@ export interface TableEntryInput {
 }
 
 /**
- * One key/value pair from a table's hash part. Array-part entries are stored positionally in HeapTable.array; everything else lands here.
+ * Hash binding in insertion order (v30). Nil val denotes a deleted next control valid until the next hash insertion; its key's heap ID is weak and need not resolve. Array entries are positional in HeapTable.array.
  */
 export interface TableEntryOutput {
   /**
@@ -5339,7 +5339,509 @@ export class FrameRefDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One runtime-`load`ed chunk's recompile inputs (L-2): its source text and the chunk name it was loaded under. Restore re-parses + re-compiles `source` (compile is deterministic) and renames the root proto to `name`, so a live `load` closure — and any post-restore fault it raises — is byte-identical to the pre-snapshot VM.
+ * Doc 92 §5.5: one direct dependency edge in a PackageMap owner (short name from [dependencies] → target owner id).
+ */
+export interface PkgDepEdgeInput {
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  key: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  owner: number;
+}
+
+/**
+ * Doc 92 §5.5: one direct dependency edge in a PackageMap owner (short name from [dependencies] → target owner id).
+ */
+export interface PkgDepEdgeOutput {
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  key: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  owner: number;
+}
+
+export type PkgDepEdge = PkgDepEdgeOutput;
+
+export class PkgDepEdgeEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: PkgDepEdgeInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint32(value.key.length, "little_endian");
+    for (let value_key__iter_index = 0; value_key__iter_index < value.key.length; value_key__iter_index++) {
+      const value_key__iter = value.key[value_key__iter_index];
+      this.writeUint8(value_key__iter);
+    }
+    this.writeUint32(value.owner, "little_endian");
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a PkgDepEdge value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: PkgDepEdge): number {
+    let size = 0;
+    // key: bytes (kind: length_prefixed)
+    size += value.key.length;
+    size += 8; // length prefix (uint32) + owner
+    return size;
+  }
+}
+
+export class PkgDepEdgeDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): PkgDepEdgeOutput {
+    const value: any = {};
+
+    value.key = [];
+    const key_length = this.readUint32("little_endian");
+    for (let i = 0; i < key_length; i++) {
+      let key__iter: any;
+      key__iter = this.readUint8();
+      value.key.push(key__iter);
+    }
+    value.owner = this.readUint32("little_endian");
+    return value;
+  }
+}
+
+/**
+ * Doc 92 §5.5: one owner in a PackageMap (kind: 0=project, 1=registry, 2=path; key_prefix for package.loaded keys, shown_prefix for diagnostics/tracebacks, and direct dependencies).
+ */
+export interface PkgOwnerInput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  kind: number;
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  key_prefix: number[];
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  shown_prefix: number[];
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  deps: PkgDepEdgeInput[];
+}
+
+/**
+ * Doc 92 §5.5: one owner in a PackageMap (kind: 0=project, 1=registry, 2=path; key_prefix for package.loaded keys, shown_prefix for diagnostics/tracebacks, and direct dependencies).
+ */
+export interface PkgOwnerOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  kind: number;
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  key_prefix: number[];
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  shown_prefix: number[];
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  deps: PkgDepEdgeOutput[];
+}
+
+export type PkgOwner = PkgOwnerOutput;
+
+export class PkgOwnerEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: PkgOwnerInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint8(value.kind);
+    this.writeUint32(value.key_prefix.length, "little_endian");
+    for (let value_key_prefix__iter_index = 0; value_key_prefix__iter_index < value.key_prefix.length; value_key_prefix__iter_index++) {
+      const value_key_prefix__iter = value.key_prefix[value_key_prefix__iter_index];
+      this.writeUint8(value_key_prefix__iter);
+    }
+    this.writeUint32(value.shown_prefix.length, "little_endian");
+    for (let value_shown_prefix__iter_index = 0; value_shown_prefix__iter_index < value.shown_prefix.length; value_shown_prefix__iter_index++) {
+      const value_shown_prefix__iter = value.shown_prefix[value_shown_prefix__iter_index];
+      this.writeUint8(value_shown_prefix__iter);
+    }
+    this.writeUint32(value.deps.length, "little_endian");
+    for (let value_deps__iter_index = 0; value_deps__iter_index < value.deps.length; value_deps__iter_index++) {
+      const value_deps__iter = value.deps[value_deps__iter_index];
+      const encoder_value_deps__iter = new PkgDepEdgeEncoder();
+      const encoded_value_deps__iter = encoder_value_deps__iter.encode(value_deps__iter);
+      for (const byte of encoded_value_deps__iter) {
+        this.writeUint8(byte);
+      }
+    }
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a PkgOwner value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: PkgOwner): number {
+    let size = 0;
+    size += 1; // kind
+    // key_prefix: bytes (kind: length_prefixed)
+    size += value.key_prefix.length;
+    size += 4; // length prefix (uint32)
+    // shown_prefix: bytes (kind: length_prefixed)
+    size += value.shown_prefix.length;
+    size += 4; // length prefix (uint32)
+    // deps: array (kind: length_prefixed)
+    for (const item of value.deps) {
+      const deps_itemEncoder = new PkgDepEdgeEncoder();
+      size += deps_itemEncoder.calculateSize(item);
+    }
+    size += 4; // length prefix (uint32)
+    return size;
+  }
+}
+
+export class PkgOwnerDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): PkgOwnerOutput {
+    const value: any = {};
+
+    value.kind = this.readUint8();
+    value.key_prefix = [];
+    const key_prefix_length = this.readUint32("little_endian");
+    for (let i = 0; i < key_prefix_length; i++) {
+      let key_prefix__iter: any;
+      key_prefix__iter = this.readUint8();
+      value.key_prefix.push(key_prefix__iter);
+    }
+    value.shown_prefix = [];
+    const shown_prefix_length = this.readUint32("little_endian");
+    for (let i = 0; i < shown_prefix_length; i++) {
+      let shown_prefix__iter: any;
+      shown_prefix__iter = this.readUint8();
+      value.shown_prefix.push(shown_prefix__iter);
+    }
+    value.deps = [];
+    const deps_length = this.readUint32("little_endian");
+    for (let i = 0; i < deps_length; i++) {
+      let deps__iter: any;
+      deps__iter = {};
+      deps__iter.key = [];
+      const deps__iter_key_length = this.readUint32("little_endian");
+      for (let i = 0; i < deps__iter_key_length; i++) {
+        let deps__iter_key__iter: any;
+        deps__iter_key__iter = this.readUint8();
+        deps__iter.key.push(deps__iter_key__iter);
+      }
+      deps__iter.owner = this.readUint32("little_endian");
+      value.deps.push(deps__iter);
+    }
+    return value;
+  }
+}
+
+/**
+ * Doc 92 §5.5: the VM's immutable package graph, carried in both EffectFile and Keyframe so replay resolves require() without reading mahina.toml, mahina-packages.lock, or the packages folder.
+ */
+export interface PkgMapInput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  has_project_root: number;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  owners: PkgOwnerInput[];
+}
+
+/**
+ * Doc 92 §5.5: the VM's immutable package graph, carried in both EffectFile and Keyframe so replay resolves require() without reading mahina.toml, mahina-packages.lock, or the packages folder.
+ */
+export interface PkgMapOutput {
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  has_project_root: number;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  owners: PkgOwnerOutput[];
+}
+
+export type PkgMap = PkgMapOutput;
+
+export class PkgMapEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: PkgMapInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint8(value.has_project_root);
+    this.writeUint32(value.owners.length, "little_endian");
+    for (let value_owners__iter_index = 0; value_owners__iter_index < value.owners.length; value_owners__iter_index++) {
+      const value_owners__iter = value.owners[value_owners__iter_index];
+      const encoder_value_owners__iter = new PkgOwnerEncoder();
+      const encoded_value_owners__iter = encoder_value_owners__iter.encode(value_owners__iter);
+      for (const byte of encoded_value_owners__iter) {
+        this.writeUint8(byte);
+      }
+    }
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a PkgMap value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: PkgMap): number {
+    let size = 0;
+    size += 1; // has_project_root
+    // owners: array (kind: length_prefixed)
+    for (const item of value.owners) {
+      const owners_itemEncoder = new PkgOwnerEncoder();
+      size += owners_itemEncoder.calculateSize(item);
+    }
+    size += 4; // length prefix (uint32)
+    return size;
+  }
+}
+
+export class PkgMapDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): PkgMapOutput {
+    const value: any = {};
+
+    value.has_project_root = this.readUint8();
+    value.owners = [];
+    const owners_length = this.readUint32("little_endian");
+    for (let i = 0; i < owners_length; i++) {
+      let owners__iter: any;
+      owners__iter = {};
+      owners__iter.kind = this.readUint8();
+      owners__iter.key_prefix = [];
+      const owners__iter_key_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < owners__iter_key_prefix_length; i++) {
+        let owners__iter_key_prefix__iter: any;
+        owners__iter_key_prefix__iter = this.readUint8();
+        owners__iter.key_prefix.push(owners__iter_key_prefix__iter);
+      }
+      owners__iter.shown_prefix = [];
+      const owners__iter_shown_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < owners__iter_shown_prefix_length; i++) {
+        let owners__iter_shown_prefix__iter: any;
+        owners__iter_shown_prefix__iter = this.readUint8();
+        owners__iter.shown_prefix.push(owners__iter_shown_prefix__iter);
+      }
+      owners__iter.deps = [];
+      const owners__iter_deps_length = this.readUint32("little_endian");
+      for (let i = 0; i < owners__iter_deps_length; i++) {
+        let owners__iter_deps__iter: any;
+        owners__iter_deps__iter = {};
+        owners__iter_deps__iter.key = [];
+        const owners__iter_deps__iter_key_length = this.readUint32("little_endian");
+        for (let i = 0; i < owners__iter_deps__iter_key_length; i++) {
+          let owners__iter_deps__iter_key__iter: any;
+          owners__iter_deps__iter_key__iter = this.readUint8();
+          owners__iter_deps__iter.key.push(owners__iter_deps__iter_key__iter);
+        }
+        owners__iter_deps__iter.owner = this.readUint32("little_endian");
+        owners__iter.deps.push(owners__iter_deps__iter);
+      }
+      value.owners.push(owners__iter);
+    }
+    return value;
+  }
+}
+
+/**
+ * Doc 92 §5.3/§5.5: one remembered (owner, name) -> package.loaded key resolution for a package or dependency module, carried in Keyframe so a resumed run skips repeat disk probes identically to the original run.
+ */
+export interface PkgResolvedEntryInput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  owner: number;
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  name: number[];
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  key: number[];
+}
+
+/**
+ * Doc 92 §5.3/§5.5: one remembered (owner, name) -> package.loaded key resolution for a package or dependency module, carried in Keyframe so a resumed run skips repeat disk probes identically to the original run.
+ */
+export interface PkgResolvedEntryOutput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  owner: number;
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  name: number[];
+  /**
+   * Bytes
+   * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
+   */
+  key: number[];
+}
+
+export type PkgResolvedEntry = PkgResolvedEntryOutput;
+
+export class PkgResolvedEntryEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: PkgResolvedEntryInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint32(value.owner, "little_endian");
+    this.writeUint32(value.name.length, "little_endian");
+    for (let value_name__iter_index = 0; value_name__iter_index < value.name.length; value_name__iter_index++) {
+      const value_name__iter = value.name[value_name__iter_index];
+      this.writeUint8(value_name__iter);
+    }
+    this.writeUint32(value.key.length, "little_endian");
+    for (let value_key__iter_index = 0; value_key__iter_index < value.key.length; value_key__iter_index++) {
+      const value_key__iter = value.key[value_key__iter_index];
+      this.writeUint8(value_key__iter);
+    }
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a PkgResolvedEntry value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: PkgResolvedEntry): number {
+    let size = 0;
+    size += 4; // owner
+    // name: bytes (kind: length_prefixed)
+    size += value.name.length;
+    size += 4; // length prefix (uint32)
+    // key: bytes (kind: length_prefixed)
+    size += value.key.length;
+    size += 4; // length prefix (uint32)
+    return size;
+  }
+}
+
+export class PkgResolvedEntryDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): PkgResolvedEntryOutput {
+    const value: any = {};
+
+    value.owner = this.readUint32("little_endian");
+    value.name = [];
+    const name_length = this.readUint32("little_endian");
+    for (let i = 0; i < name_length; i++) {
+      let name__iter: any;
+      name__iter = this.readUint8();
+      value.name.push(name__iter);
+    }
+    value.key = [];
+    const key_length = this.readUint32("little_endian");
+    for (let i = 0; i < key_length; i++) {
+      let key__iter: any;
+      key__iter = this.readUint8();
+      value.key.push(key__iter);
+    }
+    return value;
+  }
+}
+
+/**
+ * One runtime-`load`ed chunk's recompile inputs (L-2, doc 92 §5.5): its source text, the chunk name it was loaded under, and its package owner id (`Proto.owner`, 0 = project). Restore range-checks `owner` against `Keyframe.pkg_map`, re-parses + re-compiles `source` (compile is deterministic) with `.owner = owner`, and renames the root proto to `name`.
  */
 export interface LoadedChunkInput {
   /**
@@ -5352,10 +5854,15 @@ export interface LoadedChunkInput {
    * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
    */
   name: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  owner: number;
 }
 
 /**
- * One runtime-`load`ed chunk's recompile inputs (L-2): its source text and the chunk name it was loaded under. Restore re-parses + re-compiles `source` (compile is deterministic) and renames the root proto to `name`, so a live `load` closure — and any post-restore fault it raises — is byte-identical to the pre-snapshot VM.
+ * One runtime-`load`ed chunk's recompile inputs (L-2, doc 92 §5.5): its source text, the chunk name it was loaded under, and its package owner id (`Proto.owner`, 0 = project). Restore range-checks `owner` against `Keyframe.pkg_map`, re-parses + re-compiles `source` (compile is deterministic) with `.owner = owner`, and renames the root proto to `name`.
  */
 export interface LoadedChunkOutput {
   /**
@@ -5368,6 +5875,11 @@ export interface LoadedChunkOutput {
    * Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.
    */
   name: number[];
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  owner: number;
 }
 
 export type LoadedChunk = LoadedChunkOutput;
@@ -5393,6 +5905,7 @@ export class LoadedChunkEncoder extends BitStreamEncoder {
       const value_name__iter = value.name[value_name__iter_index];
       this.writeUint8(value_name__iter);
     }
+    this.writeUint32(value.owner, "little_endian");
     return this.finish();
   }
 
@@ -5407,7 +5920,7 @@ export class LoadedChunkEncoder extends BitStreamEncoder {
     size += 4; // length prefix (uint32)
     // name: bytes (kind: length_prefixed)
     size += value.name.length;
-    size += 4; // length prefix (uint32)
+    size += 8; // length prefix (uint32) + owner
     return size;
   }
 }
@@ -5435,6 +5948,7 @@ export class LoadedChunkDecoder extends SeekableBitStreamDecoder {
       name__iter = this.readUint8();
       value.name.push(name__iter);
     }
+    value.owner = this.readUint32("little_endian");
     return value;
   }
 }
@@ -5596,6 +6110,20 @@ export interface KeyframeInput {
    * Length prefix type: uint32
    */
   display_numbers: DisplayNumberInput[];
+  /**
+   * Doc 92 §5.5: the VM's immutable package graph, carried in both EffectFile and Keyframe so replay resolves require() without reading mahina.toml, mahina-packages.lock, or the packages folder.
+   */
+  pkg_map: PkgMapInput;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  pkg_resolved: PkgResolvedEntryInput[];
 }
 
 /**
@@ -5755,6 +6283,20 @@ export interface KeyframeOutput {
    * Length prefix type: uint32
    */
   display_numbers: DisplayNumberOutput[];
+  /**
+   * Doc 92 §5.5: the VM's immutable package graph, carried in both EffectFile and Keyframe so replay resolves require() without reading mahina.toml, mahina-packages.lock, or the packages folder.
+   */
+  pkg_map: PkgMapOutput;
+  /**
+   * Array
+   * Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.
+   *
+   * @remarks
+   *
+   * Array kind: length_prefixed
+   * Length prefix type: uint32
+   */
+  pkg_resolved: PkgResolvedEntryOutput[];
 }
 
 export type Keyframe = KeyframeOutput;
@@ -5865,6 +6407,20 @@ export class KeyframeEncoder extends BitStreamEncoder {
         this.writeUint8(byte);
       }
     }
+    const encoder_pkg_map = new PkgMapEncoder();
+    const encoded_pkg_map = encoder_pkg_map.encode(value.pkg_map);
+    for (const byte of encoded_pkg_map) {
+      this.writeUint8(byte);
+    }
+    this.writeUint32(value.pkg_resolved.length, "little_endian");
+    for (let value_pkg_resolved__iter_index = 0; value_pkg_resolved__iter_index < value.pkg_resolved.length; value_pkg_resolved__iter_index++) {
+      const value_pkg_resolved__iter = value.pkg_resolved[value_pkg_resolved__iter_index];
+      const encoder_value_pkg_resolved__iter = new PkgResolvedEntryEncoder();
+      const encoded_value_pkg_resolved__iter = encoder_value_pkg_resolved__iter.encode(value_pkg_resolved__iter);
+      for (const byte of encoded_value_pkg_resolved__iter) {
+        this.writeUint8(byte);
+      }
+    }
     return this.finish();
   }
 
@@ -5927,6 +6483,15 @@ export class KeyframeEncoder extends BitStreamEncoder {
     for (const item of value.display_numbers) {
       const display_numbers_itemEncoder = new DisplayNumberEncoder();
       size += display_numbers_itemEncoder.calculateSize(item);
+    }
+    size += 4; // length prefix (uint32)
+    // pkg_map: custom type (PkgMap)
+    const pkg_map_encoder = new PkgMapEncoder();
+    size += pkg_map_encoder.calculateSize(value.pkg_map);
+    // pkg_resolved: array (kind: length_prefixed)
+    for (const item of value.pkg_resolved) {
+      const pkg_resolved_itemEncoder = new PkgResolvedEntryEncoder();
+      size += pkg_resolved_itemEncoder.calculateSize(item);
     }
     size += 4; // length prefix (uint32)
     return size;
@@ -6105,6 +6670,7 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
         loaded_chunks__iter_name__iter = this.readUint8();
         loaded_chunks__iter.name.push(loaded_chunks__iter_name__iter);
       }
+      loaded_chunks__iter.owner = this.readUint32("little_endian");
       value.loaded_chunks.push(loaded_chunks__iter);
     }
     value.current_id = this.readUint32("little_endian");
@@ -6317,6 +6883,67 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
       display_numbers__iter.object_id = this.readUint32("little_endian");
       display_numbers__iter.number = this.readUint64("little_endian");
       value.display_numbers.push(display_numbers__iter);
+    }
+    value.pkg_map = {};
+    value.pkg_map.has_project_root = this.readUint8();
+    value.pkg_map.owners = [];
+    const pkg_map_owners_length = this.readUint32("little_endian");
+    for (let i = 0; i < pkg_map_owners_length; i++) {
+      let pkg_map_owners__iter: any;
+      pkg_map_owners__iter = {};
+      pkg_map_owners__iter.kind = this.readUint8();
+      pkg_map_owners__iter.key_prefix = [];
+      const pkg_map_owners__iter_key_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_map_owners__iter_key_prefix_length; i++) {
+        let pkg_map_owners__iter_key_prefix__iter: any;
+        pkg_map_owners__iter_key_prefix__iter = this.readUint8();
+        pkg_map_owners__iter.key_prefix.push(pkg_map_owners__iter_key_prefix__iter);
+      }
+      pkg_map_owners__iter.shown_prefix = [];
+      const pkg_map_owners__iter_shown_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_map_owners__iter_shown_prefix_length; i++) {
+        let pkg_map_owners__iter_shown_prefix__iter: any;
+        pkg_map_owners__iter_shown_prefix__iter = this.readUint8();
+        pkg_map_owners__iter.shown_prefix.push(pkg_map_owners__iter_shown_prefix__iter);
+      }
+      pkg_map_owners__iter.deps = [];
+      const pkg_map_owners__iter_deps_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_map_owners__iter_deps_length; i++) {
+        let pkg_map_owners__iter_deps__iter: any;
+        pkg_map_owners__iter_deps__iter = {};
+        pkg_map_owners__iter_deps__iter.key = [];
+        const pkg_map_owners__iter_deps__iter_key_length = this.readUint32("little_endian");
+        for (let i = 0; i < pkg_map_owners__iter_deps__iter_key_length; i++) {
+          let pkg_map_owners__iter_deps__iter_key__iter: any;
+          pkg_map_owners__iter_deps__iter_key__iter = this.readUint8();
+          pkg_map_owners__iter_deps__iter.key.push(pkg_map_owners__iter_deps__iter_key__iter);
+        }
+        pkg_map_owners__iter_deps__iter.owner = this.readUint32("little_endian");
+        pkg_map_owners__iter.deps.push(pkg_map_owners__iter_deps__iter);
+      }
+      value.pkg_map.owners.push(pkg_map_owners__iter);
+    }
+    value.pkg_resolved = [];
+    const pkg_resolved_length = this.readUint32("little_endian");
+    for (let i = 0; i < pkg_resolved_length; i++) {
+      let pkg_resolved__iter: any;
+      pkg_resolved__iter = {};
+      pkg_resolved__iter.owner = this.readUint32("little_endian");
+      pkg_resolved__iter.name = [];
+      const pkg_resolved__iter_name_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_resolved__iter_name_length; i++) {
+        let pkg_resolved__iter_name__iter: any;
+        pkg_resolved__iter_name__iter = this.readUint8();
+        pkg_resolved__iter.name.push(pkg_resolved__iter_name__iter);
+      }
+      pkg_resolved__iter.key = [];
+      const pkg_resolved__iter_key_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_resolved__iter_key_length; i++) {
+        let pkg_resolved__iter_key__iter: any;
+        pkg_resolved__iter_key__iter = this.readUint8();
+        pkg_resolved__iter.key.push(pkg_resolved__iter_key__iter);
+      }
+      value.pkg_resolved.push(pkg_resolved__iter);
     }
     return value;
   }
@@ -7296,6 +7923,7 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
         keyframe_loaded_chunks__iter_name__iter = this.readUint8();
         keyframe_loaded_chunks__iter.name.push(keyframe_loaded_chunks__iter_name__iter);
       }
+      keyframe_loaded_chunks__iter.owner = this.readUint32("little_endian");
       value.keyframe.loaded_chunks.push(keyframe_loaded_chunks__iter);
     }
     value.keyframe.current_id = this.readUint32("little_endian");
@@ -7508,6 +8136,67 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
       keyframe_display_numbers__iter.object_id = this.readUint32("little_endian");
       keyframe_display_numbers__iter.number = this.readUint64("little_endian");
       value.keyframe.display_numbers.push(keyframe_display_numbers__iter);
+    }
+    value.keyframe.pkg_map = {};
+    value.keyframe.pkg_map.has_project_root = this.readUint8();
+    value.keyframe.pkg_map.owners = [];
+    const keyframe_pkg_map_owners_length = this.readUint32("little_endian");
+    for (let i = 0; i < keyframe_pkg_map_owners_length; i++) {
+      let keyframe_pkg_map_owners__iter: any;
+      keyframe_pkg_map_owners__iter = {};
+      keyframe_pkg_map_owners__iter.kind = this.readUint8();
+      keyframe_pkg_map_owners__iter.key_prefix = [];
+      const keyframe_pkg_map_owners__iter_key_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < keyframe_pkg_map_owners__iter_key_prefix_length; i++) {
+        let keyframe_pkg_map_owners__iter_key_prefix__iter: any;
+        keyframe_pkg_map_owners__iter_key_prefix__iter = this.readUint8();
+        keyframe_pkg_map_owners__iter.key_prefix.push(keyframe_pkg_map_owners__iter_key_prefix__iter);
+      }
+      keyframe_pkg_map_owners__iter.shown_prefix = [];
+      const keyframe_pkg_map_owners__iter_shown_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < keyframe_pkg_map_owners__iter_shown_prefix_length; i++) {
+        let keyframe_pkg_map_owners__iter_shown_prefix__iter: any;
+        keyframe_pkg_map_owners__iter_shown_prefix__iter = this.readUint8();
+        keyframe_pkg_map_owners__iter.shown_prefix.push(keyframe_pkg_map_owners__iter_shown_prefix__iter);
+      }
+      keyframe_pkg_map_owners__iter.deps = [];
+      const keyframe_pkg_map_owners__iter_deps_length = this.readUint32("little_endian");
+      for (let i = 0; i < keyframe_pkg_map_owners__iter_deps_length; i++) {
+        let keyframe_pkg_map_owners__iter_deps__iter: any;
+        keyframe_pkg_map_owners__iter_deps__iter = {};
+        keyframe_pkg_map_owners__iter_deps__iter.key = [];
+        const keyframe_pkg_map_owners__iter_deps__iter_key_length = this.readUint32("little_endian");
+        for (let i = 0; i < keyframe_pkg_map_owners__iter_deps__iter_key_length; i++) {
+          let keyframe_pkg_map_owners__iter_deps__iter_key__iter: any;
+          keyframe_pkg_map_owners__iter_deps__iter_key__iter = this.readUint8();
+          keyframe_pkg_map_owners__iter_deps__iter.key.push(keyframe_pkg_map_owners__iter_deps__iter_key__iter);
+        }
+        keyframe_pkg_map_owners__iter_deps__iter.owner = this.readUint32("little_endian");
+        keyframe_pkg_map_owners__iter.deps.push(keyframe_pkg_map_owners__iter_deps__iter);
+      }
+      value.keyframe.pkg_map.owners.push(keyframe_pkg_map_owners__iter);
+    }
+    value.keyframe.pkg_resolved = [];
+    const keyframe_pkg_resolved_length = this.readUint32("little_endian");
+    for (let i = 0; i < keyframe_pkg_resolved_length; i++) {
+      let keyframe_pkg_resolved__iter: any;
+      keyframe_pkg_resolved__iter = {};
+      keyframe_pkg_resolved__iter.owner = this.readUint32("little_endian");
+      keyframe_pkg_resolved__iter.name = [];
+      const keyframe_pkg_resolved__iter_name_length = this.readUint32("little_endian");
+      for (let i = 0; i < keyframe_pkg_resolved__iter_name_length; i++) {
+        let keyframe_pkg_resolved__iter_name__iter: any;
+        keyframe_pkg_resolved__iter_name__iter = this.readUint8();
+        keyframe_pkg_resolved__iter.name.push(keyframe_pkg_resolved__iter_name__iter);
+      }
+      keyframe_pkg_resolved__iter.key = [];
+      const keyframe_pkg_resolved__iter_key_length = this.readUint32("little_endian");
+      for (let i = 0; i < keyframe_pkg_resolved__iter_key_length; i++) {
+        let keyframe_pkg_resolved__iter_key__iter: any;
+        keyframe_pkg_resolved__iter_key__iter = this.readUint8();
+        keyframe_pkg_resolved__iter.key.push(keyframe_pkg_resolved__iter_key__iter);
+      }
+      value.keyframe.pkg_resolved.push(keyframe_pkg_resolved__iter);
     }
     return value;
   }
@@ -7889,7 +8578,7 @@ export class HostFailDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * One recorded nondeterministic INPUT: the host effect that produced it and what it returned. `kind` mirrors mahina's function.EffectKind enum (clock=0, random_seed=1, getenv=2, file_read=5, unicode_version=6, file_open=7, file_read_op=8, file_write=9, file_seek=10, file_control=11, fs_mutate=12, fs_tmpname=13, wall_clock=14, local_zone=15, io_error_mode=16, aio_complete=17, aio_result=18; 3 and 4 are retired). The log is consumed in call order on replay; kind + result fully describe each entry (effect args are re-supplied by re-executing the same instruction stream). `result` is an EffectResult — scalars, inline string bytes, inline byte-array bytes, or a host failure class, never a heap_ref.
+ * One recorded nondeterministic INPUT: the host effect that produced it and what it returned. `kind` mirrors mahina's function.EffectKind enum (clock=0, random_seed=1, getenv=2, file_read=5, unicode_version=6, file_open=7, file_read_op=8, file_write=9, file_seek=10, file_control=11, fs_mutate=12, fs_tmpname=13, wall_clock=14, local_zone=15, io_error_mode=16, aio_complete=17, aio_result=18, environ=19, proc_run=20, getcwd=21, host=22 (session-only), file_exists=23; 3 and 4 are retired). The log is consumed in call order on replay; kind + result fully describe each entry (effect args are re-supplied by re-executing the same instruction stream). `result` is an EffectResult — scalars, inline string bytes, inline byte-array bytes, or a host failure class, never a heap_ref.
  */
 export interface EffectInput {
   /**
@@ -7904,7 +8593,7 @@ export interface EffectInput {
 }
 
 /**
- * One recorded nondeterministic INPUT: the host effect that produced it and what it returned. `kind` mirrors mahina's function.EffectKind enum (clock=0, random_seed=1, getenv=2, file_read=5, unicode_version=6, file_open=7, file_read_op=8, file_write=9, file_seek=10, file_control=11, fs_mutate=12, fs_tmpname=13, wall_clock=14, local_zone=15, io_error_mode=16, aio_complete=17, aio_result=18; 3 and 4 are retired). The log is consumed in call order on replay; kind + result fully describe each entry (effect args are re-supplied by re-executing the same instruction stream). `result` is an EffectResult — scalars, inline string bytes, inline byte-array bytes, or a host failure class, never a heap_ref.
+ * One recorded nondeterministic INPUT: the host effect that produced it and what it returned. `kind` mirrors mahina's function.EffectKind enum (clock=0, random_seed=1, getenv=2, file_read=5, unicode_version=6, file_open=7, file_read_op=8, file_write=9, file_seek=10, file_control=11, fs_mutate=12, fs_tmpname=13, wall_clock=14, local_zone=15, io_error_mode=16, aio_complete=17, aio_result=18, environ=19, proc_run=20, getcwd=21, host=22 (session-only), file_exists=23; 3 and 4 are retired). The log is consumed in call order on replay; kind + result fully describe each entry (effect args are re-supplied by re-executing the same instruction stream). `result` is an EffectResult — scalars, inline string bytes, inline byte-array bytes, or a host failure class, never a heap_ref.
  */
 export interface EffectOutput {
   /**
@@ -8015,7 +8704,7 @@ export class EffectDecoder extends SeekableBitStreamDecoder {
 }
 
 /**
- * The top-level effect-log artifact (F2d): the ordered list of recorded nondeterministic inputs for one run. Its own `version` word — a third record family sharing the binschema encoding with the trace and keyframe artifacts, never fused (docs/design/04 'two artifacts, one substrate'). Replay restores a keyframe and feeds these back in order so re-execution past an effect is reproducible.
+ * The top-level effect-log artifact (F2d, doc 92 §5.5): the ordered list of recorded nondeterministic inputs for one run, plus the VM's package map (`pkg_map`, placed after `effects` so byte 4 remains `effects.length`). Its own `version` word — a third record family sharing the binschema encoding with the trace and keyframe artifacts, never fused (docs/design/04 'two artifacts, one substrate'). Replay restores a keyframe and feeds these back in order so re-execution past an effect is reproducible.
  */
 export interface EffectFileInput {
   /**
@@ -8033,10 +8722,14 @@ export interface EffectFileInput {
    * Length prefix type: uint32
    */
   effects: EffectInput[];
+  /**
+   * Doc 92 §5.5: the VM's immutable package graph, carried in both EffectFile and Keyframe so replay resolves require() without reading mahina.toml, mahina-packages.lock, or the packages folder.
+   */
+  pkg_map: PkgMapInput;
 }
 
 /**
- * The top-level effect-log artifact (F2d): the ordered list of recorded nondeterministic inputs for one run. Its own `version` word — a third record family sharing the binschema encoding with the trace and keyframe artifacts, never fused (docs/design/04 'two artifacts, one substrate'). Replay restores a keyframe and feeds these back in order so re-execution past an effect is reproducible.
+ * The top-level effect-log artifact (F2d, doc 92 §5.5): the ordered list of recorded nondeterministic inputs for one run, plus the VM's package map (`pkg_map`, placed after `effects` so byte 4 remains `effects.length`). Its own `version` word — a third record family sharing the binschema encoding with the trace and keyframe artifacts, never fused (docs/design/04 'two artifacts, one substrate'). Replay restores a keyframe and feeds these back in order so re-execution past an effect is reproducible.
  */
 export interface EffectFileOutput {
   /**
@@ -8054,6 +8747,10 @@ export interface EffectFileOutput {
    * Length prefix type: uint32
    */
   effects: EffectOutput[];
+  /**
+   * Doc 92 §5.5: the VM's immutable package graph, carried in both EffectFile and Keyframe so replay resolves require() without reading mahina.toml, mahina-packages.lock, or the packages folder.
+   */
+  pkg_map: PkgMapOutput;
 }
 
 export type EffectFile = EffectFileOutput;
@@ -8079,6 +8776,11 @@ export class EffectFileEncoder extends BitStreamEncoder {
         this.writeUint8(byte);
       }
     }
+    const encoder_pkg_map = new PkgMapEncoder();
+    const encoded_pkg_map = encoder_pkg_map.encode(value.pkg_map);
+    for (const byte of encoded_pkg_map) {
+      this.writeUint8(byte);
+    }
     return this.finish();
   }
 
@@ -8095,6 +8797,9 @@ export class EffectFileEncoder extends BitStreamEncoder {
       size += effects_itemEncoder.calculateSize(item);
     }
     size += 4; // length prefix (uint32)
+    // pkg_map: custom type (PkgMap)
+    const pkg_map_encoder = new PkgMapEncoder();
+    size += pkg_map_encoder.calculateSize(value.pkg_map);
     return size;
   }
 }
@@ -8162,6 +8867,45 @@ export class EffectFileDecoder extends SeekableBitStreamDecoder {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${effects__iter.result.tag}`);
       }
       value.effects.push(effects__iter);
+    }
+    value.pkg_map = {};
+    value.pkg_map.has_project_root = this.readUint8();
+    value.pkg_map.owners = [];
+    const pkg_map_owners_length = this.readUint32("little_endian");
+    for (let i = 0; i < pkg_map_owners_length; i++) {
+      let pkg_map_owners__iter: any;
+      pkg_map_owners__iter = {};
+      pkg_map_owners__iter.kind = this.readUint8();
+      pkg_map_owners__iter.key_prefix = [];
+      const pkg_map_owners__iter_key_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_map_owners__iter_key_prefix_length; i++) {
+        let pkg_map_owners__iter_key_prefix__iter: any;
+        pkg_map_owners__iter_key_prefix__iter = this.readUint8();
+        pkg_map_owners__iter.key_prefix.push(pkg_map_owners__iter_key_prefix__iter);
+      }
+      pkg_map_owners__iter.shown_prefix = [];
+      const pkg_map_owners__iter_shown_prefix_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_map_owners__iter_shown_prefix_length; i++) {
+        let pkg_map_owners__iter_shown_prefix__iter: any;
+        pkg_map_owners__iter_shown_prefix__iter = this.readUint8();
+        pkg_map_owners__iter.shown_prefix.push(pkg_map_owners__iter_shown_prefix__iter);
+      }
+      pkg_map_owners__iter.deps = [];
+      const pkg_map_owners__iter_deps_length = this.readUint32("little_endian");
+      for (let i = 0; i < pkg_map_owners__iter_deps_length; i++) {
+        let pkg_map_owners__iter_deps__iter: any;
+        pkg_map_owners__iter_deps__iter = {};
+        pkg_map_owners__iter_deps__iter.key = [];
+        const pkg_map_owners__iter_deps__iter_key_length = this.readUint32("little_endian");
+        for (let i = 0; i < pkg_map_owners__iter_deps__iter_key_length; i++) {
+          let pkg_map_owners__iter_deps__iter_key__iter: any;
+          pkg_map_owners__iter_deps__iter_key__iter = this.readUint8();
+          pkg_map_owners__iter_deps__iter.key.push(pkg_map_owners__iter_deps__iter_key__iter);
+        }
+        pkg_map_owners__iter_deps__iter.owner = this.readUint32("little_endian");
+        pkg_map_owners__iter.deps.push(pkg_map_owners__iter_deps__iter);
+      }
+      value.pkg_map.owners.push(pkg_map_owners__iter);
     }
     return value;
   }

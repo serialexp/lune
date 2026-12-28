@@ -41,6 +41,7 @@ const execlog = @import("execlog.zig");
 const compiler = @import("compiler.zig");
 const io = @import("io.zig");
 const system = @import("system.zig");
+const pkg_map = @import("pkg_map.zig");
 const effectlog = @import("effectlog.zig");
 const hostrec = @import("hostrec.zig");
 const effectser = @import("effectser.zig");
@@ -146,6 +147,9 @@ pub const Error = error{
     /// so the same logged results would be observed differently. Fatal like
     /// `UnicodeVersionMismatch`.
     IoErrorModeMismatch,
+    /// Doc 92 §5.5 (L1): replay was started with a `PackageMap` installed on
+    /// the VM that differs from the effect log's recorded `pkg_map`.
+    PackageMapMismatch,
     /// Doc 75 §5: a `proc.run` that no recording could replay (stdio the
     /// program inherits) was called while recording or replaying. Fatal: a
     /// recording never holds what it cannot replay, and a program that
@@ -1483,6 +1487,12 @@ pub const Vm = struct {
     /// into `loaded_chunks`.
     /// Null in a VM that never ran async code. A VM-level root.
     task_lib: ?*table.Table = null,
+    /// Doc 92 §5.5: the VM's package map (owned clone) and optional host reader.
+    pkg_map_owned: ?pkg_map.OwnedPackageMap = null,
+    pkg_map: pkg_map.PackageMap = .{},
+    package_reader: ?pkg_map.PackageReader = null,
+    /// Doc 92 §5.3: off-heap remembered `(owner, name) -> pkg:...` resolutions.
+    pkg_resolved: pkg_map.ResolvedCache = .{},
     /// Doc 73 §7.5: the host's way to wait for its operations, if it has
     /// one (the C API's `mh_set_wait_fn`). The host owns it.
     host_wait: ?*const HostWait = null,
@@ -1564,6 +1574,13 @@ pub const Vm = struct {
     /// offsets file (doc 60 §3.2) must hold for test and library builds
     /// alike, so no `Vm` field's type may depend on the build.
     reference_dispatch: bool = false,
+    /// Doc 92 §5.5 (M3/M4/L3/L4): a VM's package map may be set at most once
+    /// before guest code runs or recording starts, and never replaced or
+    /// cleared. Exception: a VM restored from a keyframe (`pkg_map_restored`)
+    /// may attach a reader once with an equal map.
+    pkg_map_set: bool = false,
+    pkg_map_restored: bool = false,
+    pkg_map_locked: bool = false,
 
     /// One `safepoint_lines` entry: the 1-based source line of a safepoint's
     /// pending instruction (0 = no span) and the `Proto.id` it is in, which
@@ -1739,7 +1756,7 @@ pub const Vm = struct {
     fn loadTaskLib(self: *Vm) Error!*table.Table {
         @branchHint(.cold);
         var chunk_out: [2]Value = undefined;
-        const n = stdload.compileToClosure(self, task_source, task_chunk_name, &chunk_out) catch |e| switch (e) {
+        const n = stdload.compileToClosure(self, task_source, task_chunk_name, pkg_map.project_owner, &chunk_out) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => unreachable, // a constant source that compiles
         };
@@ -2056,6 +2073,8 @@ pub const Vm = struct {
             self.current = null;
         }
         self.clearUncaughtFault();
+        self.pkg_resolved.deinit(self.gpa);
+        if (self.pkg_map_owned) |*pm| pm.deinit();
         self.trace.deinit();
         self.open_upvalues.deinit(self.gpa);
         if (self.effect_log_owned) {
@@ -2810,6 +2829,7 @@ pub const Vm = struct {
             self.io_input = try self.newStdStream(system.stdin_id, .stdin, .read, "stdin");
         }
         self.system_groups = self.system_groups.unite(groups);
+        try stdpackage.syncLoaded(self);
     }
 
     /// Doc 73 §7.6: install `aio`, run by `host`, for the groups already
@@ -2821,6 +2841,7 @@ pub const Vm = struct {
         for (base_natives, &base_templates) |bn, *template| {
             if (bn.aio and bn.groups.overlaps(self.system_groups)) try self.defineNative(bn, template);
         }
+        try stdpackage.syncLoaded(self);
     }
 
     /// Reopen the files a keyframe restore left detached (doc 65 §4.1, Q7),
@@ -2985,6 +3006,16 @@ pub const Vm = struct {
         // `disarmAllLinks` (which empties `armed_links`) so no inbound native link
         // touches a freed trace. A no-op for the common single-`run` case (empty cache).
         self.trace.clearCache();
+        if (self.effect_mode == .replay) {
+            if (self.pkg_map_set) {
+                if (!pkg_map.eql(self.pkg_map, self.effect_log.pkg_map)) {
+                    return error.PackageMapMismatch;
+                }
+            } else if (!self.effect_log.pkg_map.isEmpty()) {
+                try self.adoptValidatedPackageMap(self.effect_log.pkg_map);
+            }
+        }
+        self.pkg_map_locked = true;
     }
 
     pub fn run(self: *Vm, proto: *const Proto) Error!Value {
@@ -3897,6 +3928,111 @@ pub const Vm = struct {
         return o.name;
     }
 
+    pub const SetPackageMapError = pkg_map.ValidateError || error{
+        PackageMapAlreadySet,
+        PackageMapLocked,
+        PackageMapMismatch,
+        OutOfMemory,
+    };
+
+    /// Doc 92 §5.5: install a validated, VM-owned copy of `map` and optional
+    /// package file `reader`. May be called at most once, before any guest code
+    /// runs or recording starts, and can never be replaced or cleared.
+    ///
+    /// Exception (L4): a VM restored from a keyframe already carries its
+    /// package map with no reader; the host may call `setPackageMap` once with
+    /// an equal map and a non-null `reader` to attach it (a different map fails
+    /// with `error.PackageMapMismatch`).
+    pub fn setPackageMap(self: *Vm, map: pkg_map.PackageMap, reader: ?pkg_map.PackageReader) SetPackageMapError!void {
+        if (self.pkg_map_restored and self.package_reader == null) {
+            try pkg_map.validate(self.gpa, map);
+            var owned = try pkg_map.clone(self.gpa, map);
+            defer owned.deinit();
+            if (!pkg_map.eql(self.pkg_map, owned.map)) return error.PackageMapMismatch;
+            const r = reader orelse return error.PackageMapAlreadySet;
+            self.package_reader = r;
+            self.pkg_map_restored = false;
+            return;
+        }
+        if (self.pkg_map_set) return error.PackageMapAlreadySet;
+        if (self.pkg_map_locked or self.safepoint_seq > 0 or self.depth > 0 or
+            self.loaded_chunks.items.len > 0 or self.effect_log.entries.items.len > 0)
+        {
+            return error.PackageMapLocked;
+        }
+        try pkg_map.validate(self.gpa, map);
+        var owned = try pkg_map.clone(self.gpa, map);
+        errdefer owned.deinit();
+        if (self.effect_mode != .replay) {
+            try self.effect_log.setPackageMap(self.gpa, owned.map);
+        }
+        self.pkg_map_owned = owned;
+        self.pkg_map = self.pkg_map_owned.?.map;
+        self.package_reader = reader;
+        self.pkg_map_set = true;
+        self.pkg_resolved.clear(self.gpa);
+    }
+
+    /// Internal: install a keyframe's validated `PackageMap` during restore.
+    /// Marks the map as restored so the host may attach a reader once with an
+    /// equal map (L4), and locks against installing a different map.
+    pub fn installRestoredPackageMap(self: *Vm, map: pkg_map.PackageMap) (pkg_map.ValidateError || std.mem.Allocator.Error)!void {
+        try pkg_map.validate(self.gpa, map);
+        var owned = try pkg_map.clone(self.gpa, map);
+        errdefer owned.deinit();
+        if (self.effect_mode != .replay) {
+            try self.effect_log.setPackageMap(self.gpa, owned.map);
+        }
+        if (self.pkg_map_owned) |*old| old.deinit();
+        self.pkg_map_owned = owned;
+        self.pkg_map = self.pkg_map_owned.?.map;
+        self.package_reader = null;
+        self.pkg_map_set = true;
+        self.pkg_map_restored = true;
+        self.pkg_map_locked = true;
+        self.pkg_resolved.clear(self.gpa);
+    }
+
+    fn adoptValidatedPackageMap(self: *Vm, map: pkg_map.PackageMap) std.mem.Allocator.Error!void {
+        if (std.debug.runtime_safety) pkg_map.validate(self.gpa, map) catch unreachable;
+        const owned = try pkg_map.clone(self.gpa, map);
+        if (self.pkg_map_owned) |*old| old.deinit();
+        self.pkg_map_owned = owned;
+        self.pkg_map = self.pkg_map_owned.?.map;
+        self.package_reader = null;
+        self.pkg_map_set = true;
+        self.pkg_resolved.clear(self.gpa);
+    }
+
+    /// Doc 92 §5.1: owner id of the nearest mahina function on the active call
+    /// stack (walking past builtins, native activations, system protos, and
+    /// coroutine native-body frames, and continuing into enclosing resumers).
+    /// Returns `pkg_map.project_owner` (0) when no mahina function is present.
+    pub fn callerOwner(self: *const Vm) pkg_map.OwnerId {
+        if (findMahinaOwner(self.frames[0..self.depth])) |o| return o;
+        if (self.current) |cur| {
+            var t: ?*const coroutine.Thread = cur;
+            while (t) |x| : (t = x.resumer) {
+                const saved = if (x.resumer) |r| &r.saved else &self.main_saved;
+                if (findMahinaOwner(saved.frames[0..saved.depth])) |o| return o;
+            }
+        }
+        return pkg_map.project_owner;
+    }
+
+    fn findMahinaOwner(frames: []const CallFrame) ?pkg_map.OwnerId {
+        var i: usize = frames.len;
+        while (i > 0) {
+            i -= 1;
+            const fp = frames[i].closure.proto;
+            if (fp.id == coroutine.native_body_proto_id) continue;
+            if (native_act.kindOf(fp) != null) continue;
+            if (fp.system) continue;
+            return fp.owner;
+        }
+        return null;
+    }
+
     pub fn contextFrames(self: *const Vm, out: []FaultFrame, frames: []const CallFrame, live: bool, thread: ?*const coroutine.Thread) usize {
         const tid: u32 = if (thread) |t| t.header.id else 0;
         for (frames, 0..) |*f, i| {
@@ -4493,6 +4629,7 @@ pub const Vm = struct {
         // Doc 63 §5.6: re-entry, including metamethod dispatch (`indexGet`'s
         // `__index`), can change anything a trace relies on. A closure
         // callee bumps again in `execWithEntry`; a native callee only here.
+        self.pkg_map_locked = true;
         self.heap.bumpHostEpoch();
 
         // Doc 61 §4.2: the current frame is in flight inside its instruction
@@ -5453,6 +5590,7 @@ pub const Vm = struct {
         const draining = main_depth >= 1 and self.isTaskDrain(main_frames[0].closure);
         // Doc 63 §5.6: every guest execution moves the epoch. `run`, `start`
         // and a resume reach the dispatch loop here, not via `execWithEntry`.
+        self.pkg_map_locked = true;
         self.heap.bumpHostEpoch();
         // After a stop inside a coroutine, the dispatch resumes it; the main
         // stack is the context this dispatch belongs to either way.
@@ -16779,6 +16917,7 @@ pub fn catchable(e: Error) bool {
         Error.UnicodeVersionMismatch,
         Error.EffectLogLimit,
         Error.IoErrorModeMismatch,
+        Error.PackageMapMismatch,
         Error.ProcNotRecordable,
         Error.Exit,
         Error.Interrupted,
@@ -17139,10 +17278,113 @@ pub fn obtainFileRead(self: *Vm, path: []const u8) Error!Value {
     return result;
 }
 
+/// Read a package (or project-root) file through the `file_read` record/replay
+/// boundary (doc 92 §5.5). In `off`/`record` it calls `self.package_reader`
+/// (missing reader ⇒ file not found) and logs the content as `.file_read`; in
+/// `replay` it consumes the logged `.file_read` without touching disk.
+pub fn obtainPackageFileRead(self: *Vm, owner: pkg_map.OwnerId, shown_name: []const u8, rel_path: []const u8) Error!Value {
+    const result = switch (self.effect_mode) {
+        .off, .record => blk: {
+            const reader = self.package_reader orelse break :blk try logFileRead(self, Value.nil());
+            const r = switch (reader.read(reader.ctx, owner, shown_name, rel_path)) {
+                .found => |bytes| try self.heap.internValue(bytes),
+                .not_found => Value.nil(),
+                .err => |msg| return self.raiseLocatedError(msg, 0),
+            };
+            break :blk try logFileRead(self, r);
+        },
+        .replay => try nextLoggedEffect(self, .file_read),
+    };
+    try self.validateHostText(result);
+    onEffectCommitted(self);
+    return result;
+}
+
+/// Check whether a readable non-directory file exists at `path` through the
+/// `file_exists` record/replay boundary (doc 92 §5.2). Avoids reading file
+/// contents while letting replay reach the same ambiguity verdict with files gone.
+pub fn obtainFileExists(self: *Vm, path: []const u8) Error!bool {
+    const exists: bool = switch (self.effect_mode) {
+        .off, .record => blk: {
+            const sys = self.system orelse break :blk try logFileExists(self, false);
+            const ex = if (sys.vtable.fileExists) |f|
+                f(sys.ctx, path)
+            else if (sys.vtable.readFile) |r|
+                r(sys.ctx, path) != null
+            else
+                false;
+            break :blk try logFileExists(self, ex);
+        },
+        .replay => (try nextLoggedEffect(self, .file_exists)).asBool(),
+    };
+    onEffectCommitted(self);
+    return exists;
+}
+
+/// Check whether a package (or project-root) file exists through the
+/// `file_exists` record/replay boundary (doc 92 §5.2).
+pub fn obtainPackageFileExists(self: *Vm, owner: pkg_map.OwnerId, shown_name: []const u8, rel_path: []const u8) Error!bool {
+    const exists: bool = switch (self.effect_mode) {
+        .off, .record => blk: {
+            const reader = self.package_reader orelse break :blk try logFileExists(self, false);
+            const ex = if (reader.exists) |f|
+                f(reader.ctx, owner, shown_name, rel_path)
+            else switch (reader.read(reader.ctx, owner, shown_name, rel_path)) {
+                .found => true,
+                .not_found => false,
+                .err => |msg| return self.raiseLocatedError(msg, 0),
+            };
+            break :blk try logFileExists(self, ex);
+        },
+        .replay => (try nextLoggedEffect(self, .file_exists)).asBool(),
+    };
+    onEffectCommitted(self);
+    return exists;
+}
+
 /// Log a `file_read` result in `record` mode; returns it.
 fn logFileRead(self: *Vm, r: Value) Error!Value {
     if (self.effect_mode == .record) try logValue(self, .file_read, r);
     return r;
+}
+
+/// Query the process working directory through the existing `.getcwd` effect
+/// boundary for lazy deduplication of mixed absolute/relative `package.path`
+/// matches (doc 92 §5.2). Only available when both `env` and `files` system
+/// groups are enabled and the host supplies `vtable.getcwd`; otherwise records
+/// `.fail = .other` and returns `null` so the ambiguity error stands without
+/// crashing or guessing.
+pub fn obtainGetcwdForPathDedup(self: *Vm) Error!?Value {
+    return switch (self.effect_mode) {
+        .replay => switch (try replayHost(self, .getcwd)) {
+            .value => |v| if (strBytes(v) != null) v else return Error.EffectKindMismatch,
+            .fail => null,
+            .bytes => return Error.EffectKindMismatch,
+        },
+        .off, .record => blk: {
+            const r: system.Result([]const u8) = if (self.system_groups.env and self.system_groups.files) blk2: {
+                const sys = self.system orelse break :blk2 .{ .fail = .other };
+                const get = sys.vtable.getcwd orelse break :blk2 .{ .fail = .other };
+                break :blk2 get(sys.ctx);
+            } else .{ .fail = .other };
+            const ok: ?[]const u8 = switch (r) {
+                .ok => |s| if (std.unicode.utf8ValidateSlice(s)) s else null,
+                .fail => null,
+            };
+            const v: ?Value = if (ok) |s| try self.heap.internValue(s) else null;
+            try recordHost(self, .getcwd, if (v) |vv| .{ .value = vv } else .{ .fail = switch (r) {
+                .fail => |c| c,
+                .ok => .not_utf8,
+            } });
+            break :blk v;
+        },
+    };
+}
+
+/// Log a `file_exists` result in `record` mode; returns it.
+fn logFileExists(self: *Vm, ex: bool) Error!bool {
+    if (self.effect_mode == .record) try logValue(self, .file_exists, Value.boolean(ex));
+    return ex;
 }
 
 /// `os.clock()` — the canonical first nondeterministic *input* (doc 02). Returns

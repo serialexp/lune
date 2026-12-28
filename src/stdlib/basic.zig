@@ -74,7 +74,7 @@ fn bToString(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const h = vm.tostringHandler(v);
     if (!h.isNil()) {
         if (interp.isLuaFunction(h)) {
-            vm.act_seed = .{ .kind = .tostring, .words = @splat(0), .values = .{ h, Value.nil() } };
+            vm.act_seed = .{ .kind = .tostring, .words = @splat(0), .values = .{ h, Value.nil(), Value.nil() } };
             return error.ActivateNative;
         }
         return vm.callToString(h, v);

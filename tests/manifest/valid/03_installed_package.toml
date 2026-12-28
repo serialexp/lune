@@ -1,0 +1,11 @@
+version = 1
+
+[package]
+name = "serialexp/csv"
+version = "2.1.4"
+mahina = "0.2"
+description = "CSV reader and writer"
+license = "MIT"
+
+[dependencies]
+time = "std/time@1.0"

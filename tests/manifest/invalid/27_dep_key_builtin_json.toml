@@ -1,0 +1,3 @@
+version = 1
+[dependencies]
+json = "serialexp/json@1.0"

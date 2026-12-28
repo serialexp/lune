@@ -43,7 +43,7 @@ class Kf {
     });
     return i;
   }
-  encode(globalsId: number, loaded: { source: string; name: string }[] = []): Uint8Array {
+  encode(globalsId: number, loaded: { source: string; name: string; owner?: number }[] = []): Uint8Array {
     return new SnapshotFileEncoder().encode({
       version: 1,
       keyframe: {
@@ -61,7 +61,7 @@ class Kf {
         stack: [],
         frames: [],
         open_upvalues: [],
-        loaded_chunks: loaded.map((l) => ({ source: enc(l.source), name: enc(l.name) })),
+        loaded_chunks: loaded.map((l) => ({ source: enc(l.source), name: enc(l.name), owner: l.owner ?? 0 })),
         current_id: 0,
         main_context: [],
         task_lib_id: 0,
@@ -82,13 +82,15 @@ class Kf {
         },
         host_roots: { refs: [], free: [], parked: [] },
         host_entry: [],
+        pkg_map: { has_project_root: 0, owners: [] },
+        pkg_resolved: [],
       },
     });
   }
 }
 
 /** globals = { name: val } — one scalar global under a string key. */
-function scalarGlobal(name: string, val: SnapValueInput, loaded: { source: string; name: string }[] = []): Uint8Array {
+function scalarGlobal(name: string, val: SnapValueInput, loaded: { source: string; name: string; owner?: number }[] = []): Uint8Array {
   const kf = new Kf();
   const keyId = kf.str(name);
   const gid = kf.tbl([], [{ key: sRef(keyId), val }]);
@@ -121,14 +123,16 @@ test("float64 specials are distinguished (JSON would fold them)", () => {
 });
 
 test("loaded_chunks differences are not masked", () => {
-  const base = scalarGlobal("n", sInt(1n), [{ source: "return 1", name: "=c" }]);
-  const diffSource = scalarGlobal("n", sInt(1n), [{ source: "return 2", name: "=c" }]);
-  const diffName = scalarGlobal("n", sInt(1n), [{ source: "return 1", name: "=d" }]);
+  const base = scalarGlobal("n", sInt(1n), [{ source: "return 1", name: "=c", owner: 0 }]);
+  const diffSource = scalarGlobal("n", sInt(1n), [{ source: "return 2", name: "=c", owner: 0 }]);
+  const diffName = scalarGlobal("n", sInt(1n), [{ source: "return 1", name: "=d", owner: 0 }]);
+  const diffOwner = scalarGlobal("n", sInt(1n), [{ source: "return 1", name: "=c", owner: 1 }]);
   const none = scalarGlobal("n", sInt(1n), []);
   expect(keyframeSansArg(base)).not.toBe(keyframeSansArg(diffSource));
   expect(keyframeSansArg(base)).not.toBe(keyframeSansArg(diffName));
+  expect(keyframeSansArg(base)).not.toBe(keyframeSansArg(diffOwner));
   expect(keyframeSansArg(base)).not.toBe(keyframeSansArg(none));
-  expect(keyframeSansArg(base)).toBe(keyframeSansArg(scalarGlobal("n", sInt(1n), [{ source: "return 1", name: "=c" }])));
+  expect(keyframeSansArg(base)).toBe(keyframeSansArg(scalarGlobal("n", sInt(1n), [{ source: "return 1", name: "=c", owner: 0 }])));
 });
 
 /** globals = { m = <table with the given physical array part> }. */

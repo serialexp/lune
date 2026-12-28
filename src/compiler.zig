@@ -105,6 +105,8 @@ pub const Options = struct {
     /// runtime error's `chunk:line:` names. The CLI passes the script path,
     /// `load` its chunkname. Copied, so it may borrow a transient string.
     chunk_name: []const u8 = "main",
+    /// Doc 92 §5.1: owner id stamped on every proto in this chunk (0 = project).
+    owner: u32 = 0,
     /// Compile as a REPL line; see `Repl`.
     repl: ?Repl = null,
 };
@@ -199,7 +201,7 @@ pub fn compileWithOptions(
     // within-a-compile matter. (Source lines need no pass: every span already
     // carries its line in this chunk.)
     var next_id: u32 = opts.id_base;
-    assignProtoIds(proto, &next_id, try c.arena.dupe(u8, opts.chunk_name));
+    assignProtoIds(proto, &next_id, try c.arena.dupe(u8, opts.chunk_name), opts.owner);
 
     // Moving `arena` is safe: code/constants/proto live in arena *heap* buffers,
     // not in the struct, so the pointers stay valid; only the `c.arena` handle
@@ -375,11 +377,12 @@ const LineTable = struct {
 /// children were created as mutable `*Proto` in the compile arena (see
 /// `compileFunction`); the `[]const *const Proto` field type is only a
 /// downstream immutability contract, not the original allocation's constness.
-fn assignProtoIds(proto: *Proto, next: *u32, chunk: []const u8) void {
+fn assignProtoIds(proto: *Proto, next: *u32, chunk: []const u8, owner: u32) void {
     proto.id = next.*;
     proto.chunk = chunk;
+    proto.owner = owner;
     next.* += 1;
-    for (proto.protos) |child| assignProtoIds(@constCast(child), next, chunk);
+    for (proto.protos) |child| assignProtoIds(@constCast(child), next, chunk, owner);
 }
 
 /// One `get_global` site recorded during compilation, for the unknown-global

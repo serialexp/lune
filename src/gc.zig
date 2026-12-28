@@ -960,6 +960,13 @@ pub const Heap = struct {
         return self.internImpl(content, known);
     }
 
+    /// Read-only lookup in the string intern table (doc 92 §5.3).
+    /// Never allocates and never mutates the table; returns null if absent.
+    pub fn lookupInterned(self: *const Heap, content: []const u8) ?*String {
+        const h0 = self.strtabHash(content);
+        return self.strtabFind(content, h0).s;
+    }
+
     /// The ONE intern body (doc 28 §6 [MF]: centralized so the doc-24 D5
     /// transactional shape — every fallible step before any heap mutation,
     /// at most one `Heap.link` — cannot fork between the plain and known-facts

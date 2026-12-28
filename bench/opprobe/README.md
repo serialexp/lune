@@ -2,7 +2,7 @@
 
 Microprobes for the tier-0 interpreter: what one construct costs in
 instructions, against LuaJIT `-joff`. These are not `@bench` programs, so
-`bench/run.py` and hashgate don't run them.
+`bench/run.mah` and hashgate don't run them.
 
 - `ops.lua`: compare, `eq`, `mod`, arithmetic, field and array access,
   calls, `#`, table construction and concatenation. LuaJIT-compatible.

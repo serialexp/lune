@@ -278,6 +278,26 @@ pub fn build(b: *std.Build) void {
     junitReport(run_dap_tests, test_junit);
     test_step.dependOn(&run_dap_tests.step);
 
+    // Shared `mahina.toml` manifest corpus (tests/manifest, doc 92 §3).
+    const manifest_corpus_opts = b.addOptions();
+    manifest_corpus_opts.addOption([]const u8, "dir", b.root.joinString(b.allocator, "tests/manifest") catch @panic("OOM"));
+    const manifest_corpus_mod = b.createModule(.{
+        .root_source_file = b.path("tests/manifest_corpus_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mahina", .module = mod },
+            .{ .name = "manifest_corpus_options", .module = manifest_corpus_opts.createModule() },
+        },
+    });
+    runner.addImports(manifest_corpus_mod);
+    const manifest_corpus_tests = b.addTest(.{ .root_module = manifest_corpus_mod, .filters = test_filters, .test_runner = runner.config() });
+    manifest_corpus_tests.use_llvm = true;
+    const run_manifest_corpus_tests = b.addRunArtifact(manifest_corpus_tests);
+    run_manifest_corpus_tests.has_side_effects = true;
+    junitReport(run_manifest_corpus_tests, test_junit);
+    test_step.dependOn(&run_manifest_corpus_tests.step);
+
     // --- embedding C ABI (doc 59) -------------------------------------------
     //
     // `zig build lib` — `libmahina.a` + `include/mahina.h`: the C-ABI embedding

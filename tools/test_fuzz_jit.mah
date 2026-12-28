@@ -62,9 +62,26 @@ local function repeat_byte(b, count)
     return out
 end
 
--- Build a synthetic SnapshotFile byte array with `version`, `payload`,
--- `safepoint_seq`, `next_display_number`, and `display_entries` (`{ { id, num }, ... }`).
-local function make_keyframe_blob(version, payload_bytes, safepoint_seq, next_disp, display_entries)
+local function make_str_bytes(s)
+    local raw = string.encode(s)
+    local out = make_u32_le(#raw)
+    for i = 1, #raw do
+        out[#out + 1] = raw[i]
+    end
+    return out
+end
+
+-- Build a synthetic v32 SnapshotFile byte array with `version`, `payload`,
+-- `safepoint_seq`, `next_display_number`, `display_entries`, and optional
+-- `pkg_spec` (`{ has_root = 0|1, owners = {...}, resolved = {...} }`).
+local function make_keyframe_blob(
+    version,
+    payload_bytes,
+    safepoint_seq,
+    next_disp,
+    display_entries,
+    pkg_spec
+)
     local chunks = {
         make_u32_le(version), -- SnapshotFile.version
         payload_bytes,
@@ -78,6 +95,30 @@ local function make_keyframe_blob(version, payload_bytes, safepoint_seq, next_di
         local e = display_entries[i]
         chunks[#chunks + 1] = make_u32_le(e[1])
         chunks[#chunks + 1] = make_u64_le(e[2])
+    end
+    local has_root = (pkg_spec and pkg_spec.has_root) or 0
+    local owners = (pkg_spec and pkg_spec.owners) or {}
+    local resolved = (pkg_spec and pkg_spec.resolved) or {}
+    chunks[#chunks + 1] = { has_root }
+    chunks[#chunks + 1] = make_u32_le(#owners)
+    for i = 1, #owners do
+        local o = owners[i]
+        chunks[#chunks + 1] = { o.kind }
+        chunks[#chunks + 1] = make_str_bytes(o.key_prefix)
+        chunks[#chunks + 1] = make_str_bytes(o.shown_prefix)
+        local deps = o.deps or {}
+        chunks[#chunks + 1] = make_u32_le(#deps)
+        for j = 1, #deps do
+            chunks[#chunks + 1] = make_str_bytes(deps[j].key)
+            chunks[#chunks + 1] = make_u32_le(deps[j].owner)
+        end
+    end
+    chunks[#chunks + 1] = make_u32_le(#resolved)
+    for i = 1, #resolved do
+        local r = resolved[i]
+        chunks[#chunks + 1] = make_u32_le(r.owner)
+        chunks[#chunks + 1] = make_str_bytes(r.name)
+        chunks[#chunks + 1] = make_str_bytes(r.key)
     end
     local out = {}
     local n = 0
@@ -715,27 +756,27 @@ echo 1
 end)
 
 T.test(
-    "keyframe normalization checks current version (v30) strictly and catches payload diffs",
+    "keyframe normalization checks current version (v32) strictly and catches payload diffs",
     function()
         local cur = fuzz_jit.SNAPSHOT_VERSION
-        T.eq(cur, 30)
+        T.eq(cur, 32)
 
-        -- Pure unit check on synthetic v30 keyframes with K=0 and K=3 DisplayNumbers.
+        -- Pure unit check on synthetic v32 keyframes with K=0 and K=3 DisplayNumbers.
         local pay_a = repeat_byte(0x41, 24)
         local pay_b = repeat_byte(0x42, 24)
-        local v30_k0_s1 = make_keyframe_blob(cur, pay_a, 11, 1, {})
-        local v30_k0_s2 = make_keyframe_blob(cur, pay_a, 99999, 1, {})
-        local v30_k0_diff = make_keyframe_blob(cur, pay_b, 11, 1, {})
+        local v32_k0_s1 = make_keyframe_blob(cur, pay_a, 11, 1, {})
+        local v32_k0_s2 = make_keyframe_blob(cur, pay_a, 99999, 1, {})
+        local v32_k0_diff = make_keyframe_blob(cur, pay_b, 11, 1, {})
         T.ok(
             bytes.equal(
-                fuzz_jit.normalize_keyframe(v30_k0_s1),
-                fuzz_jit.normalize_keyframe(v30_k0_s2)
+                fuzz_jit.normalize_keyframe(v32_k0_s1),
+                fuzz_jit.normalize_keyframe(v32_k0_s2)
             )
         )
         T.ok(
             not bytes.equal(
-                fuzz_jit.normalize_keyframe(v30_k0_s1),
-                fuzz_jit.normalize_keyframe(v30_k0_diff)
+                fuzz_jit.normalize_keyframe(v32_k0_s1),
+                fuzz_jit.normalize_keyframe(v32_k0_diff)
             )
         )
 
@@ -744,28 +785,74 @@ T.test(
             { 42, 2 },
             { 99, 5 },
         }
-        local v30_k3_s1 = make_keyframe_blob(cur, pay_a, 123, 6, disps)
-        local v30_k3_s2 = make_keyframe_blob(cur, pay_a, 456789, 6, disps)
-        local v30_k3_diff_disp = make_keyframe_blob(cur, pay_a, 123, 6, {
+        local v32_k3_s1 = make_keyframe_blob(cur, pay_a, 123, 6, disps)
+        local v32_k3_s2 = make_keyframe_blob(cur, pay_a, 456789, 6, disps)
+        local v32_k3_diff_disp = make_keyframe_blob(cur, pay_a, 123, 6, {
             { 10, 1 },
             { 43, 2 },
             { 99, 5 },
         })
         T.ok(
             bytes.equal(
-                fuzz_jit.normalize_keyframe(v30_k3_s1),
-                fuzz_jit.normalize_keyframe(v30_k3_s2)
+                fuzz_jit.normalize_keyframe(v32_k3_s1),
+                fuzz_jit.normalize_keyframe(v32_k3_s2)
             )
         )
         T.ok(
             not bytes.equal(
-                fuzz_jit.normalize_keyframe(v30_k3_s1),
-                fuzz_jit.normalize_keyframe(v30_k3_diff_disp)
+                fuzz_jit.normalize_keyframe(v32_k3_s1),
+                fuzz_jit.normalize_keyframe(v32_k3_diff_disp)
             )
         )
 
-        -- Any other snapshot format version (v28, v29, v32) must raise an error naming both versions.
-        for _, bad_ver in ipairs({ 28, 29, 32 }) do
+        -- Non-empty pkg_map and pkg_resolved are parsed properly and diffs in them are caught.
+        local pkg_a = {
+            has_root = 1,
+            owners = {
+                {
+                    kind = 0,
+                    key_prefix = "",
+                    shown_prefix = "",
+                    deps = {
+                        { key = "csv", owner = 1 },
+                    },
+                },
+                {
+                    kind = 1,
+                    key_prefix = "acme/csv",
+                    shown_prefix = "acme/csv@1.0.0",
+                    deps = {},
+                },
+            },
+            resolved = {
+                { owner = 0, name = "csv", key = "pkg:acme/csv/init.mah" },
+            },
+        }
+        local pkg_b = {
+            has_root = 1,
+            owners = pkg_a.owners,
+            resolved = {
+                { owner = 0, name = "csv", key = "pkg:acme/csv/other.mah" },
+            },
+        }
+        local v32_pkg_s1 = make_keyframe_blob(cur, pay_a, 77, 6, disps, pkg_a)
+        local v32_pkg_s2 = make_keyframe_blob(cur, pay_a, 8888, 6, disps, pkg_a)
+        local v32_pkg_diff = make_keyframe_blob(cur, pay_a, 77, 6, disps, pkg_b)
+        T.ok(
+            bytes.equal(
+                fuzz_jit.normalize_keyframe(v32_pkg_s1),
+                fuzz_jit.normalize_keyframe(v32_pkg_s2)
+            )
+        )
+        T.ok(
+            not bytes.equal(
+                fuzz_jit.normalize_keyframe(v32_pkg_s1),
+                fuzz_jit.normalize_keyframe(v32_pkg_diff)
+            )
+        )
+
+        -- Any other snapshot format version (v28, v29, v30, v31, v33) must raise an error naming both versions.
+        for _, bad_ver in ipairs({ 28, 29, 30, 31, 33 }) do
             local bad_blob = make_keyframe_blob(bad_ver, pay_a, 11, 1, {})
             local ok, err = pcall(fuzz_jit.normalize_keyframe, bad_blob)
             T.eq(ok, false, "expected error for snapshot version " .. tostring(bad_ver))
@@ -780,9 +867,10 @@ T.test(
             )
         end
 
-        -- Stand-in binary check (POSIX sh + printf): v30 blob, payload diff vs seq-only diff.
-        -- v30 header: version=30 (0x1e = \036 LE), 20-byte payload, 8-byte safepoint_seq,
-        -- 46 zero bytes (33 vm_state tail + 13 host zeros), next_display_number=1, display_numbers.len=0.
+        -- Stand-in binary check (POSIX sh + printf): v32 blob, payload diff vs seq-only diff.
+        -- v32 header: version=32 (0x20 = \040 LE), 20-byte payload, 8-byte safepoint_seq,
+        -- 46 zero bytes (33 vm_state tail + 13 host zeros), next_display_number=1,
+        -- display_numbers.len=0, empty pkg_map (5 zeros) + empty pkg_resolved (4 zeros).
         with_tmp(function(tmp)
             local kf_diff = make_sh_binary(tmp, "kf_diff", [[
 echo ok
@@ -799,12 +887,13 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_trace" -eq 1 ] && [ "$is_jit" -eq 0 ]; then
-        printf '\036\000\000\000BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\040\000\000\000BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
     else
-        printf '\036\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\040\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
-    printf '\001\000\000\000\000\000\000\000\000\000\000\000' >> "$kf"
+    printf '\001\000\000\000\000\000\000\000' >> "$kf"
+    dd if=/dev/zero bs=13 count=1 >> "$kf" 2>/dev/null
 fi
 ]])
             local path, _, diffs = fuzz_jit.check(
@@ -832,12 +921,13 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_jit" -eq 1 ]; then
-        printf '\036\000\000\000AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
+        printf '\040\000\000\000AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
     else
-        printf '\036\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\040\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
-    printf '\001\000\000\000\000\000\000\000\000\000\000\000' >> "$kf"
+    printf '\001\000\000\000\000\000\000\000' >> "$kf"
+    dd if=/dev/zero bs=13 count=1 >> "$kf" 2>/dev/null
 fi
 ]])
             local path2, _, diffs2 = fuzz_jit.check(
@@ -851,7 +941,7 @@ fi
             T.ok(not fs.exists(path2))
 
             -- Real mahina binary check: a program that loops (creating distinct safepoint_seq
-            -- across t0 vs jit) AND calls tostring({}) (populating v30 display_numbers).
+            -- across t0 vs jit) AND calls tostring({}) (populating v32 display_numbers).
             if fs.exists(MAHINA) then
                 local real_prog = fs.join(tmp, "real_kf.lua")
                 fs.write_text(real_prog, [[
@@ -875,7 +965,7 @@ print(s)
                     { with_variants = false, timeout = 60, check_keyframes = true, source_file = real_prog }
                 )
                 T.eq(want3.rc, 0)
-                T.eq(#diffs3, 0, "real v30 keyframe differed across tiers")
+                T.eq(#diffs3, 0, "real v32 keyframe differed across tiers")
                 T.ok(fs.exists(real_prog), "--file source_file must never be deleted")
             end
         end)

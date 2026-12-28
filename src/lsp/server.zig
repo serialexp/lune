@@ -33,7 +33,8 @@ const module_cache = @import("module_cache.zig");
 const symbol_index = @import("symbol_index.zig");
 const uri_mod = @import("uri.zig");
 const workspace = @import("workspace.zig");
-const config = @import("config.zig");
+const config = @import("../pkg/manifest.zig");
+const pkg_resolve = @import("../pkg_resolve.zig");
 
 /// Analysis runs this long after the last change...
 pub const debounce_ms: u64 = 50;
@@ -145,8 +146,12 @@ pub const Server = struct {
 
     pub const Error = error{OutOfMemory};
 
-    /// The diagnostic code of a literal `require` that resolves nowhere.
+    /// Diagnostic codes for `require` resolution (doc 74 §7.4, doc 92 §5.6).
     pub const unresolved_require_code = "unresolved-require";
+    pub const ambiguous_require_code = "ambiguous-require";
+    pub const invalid_require_path_code = "invalid-require-path";
+    pub const uninstalled_dependency_code = "uninstalled-dependency";
+    pub const lockfile_out_of_date_code = "lockfile-out-of-date";
 
     pub fn init(gpa: std.mem.Allocator, hooks: Hooks) Server {
         return .{
@@ -282,6 +287,7 @@ pub const Server = struct {
             try out.fail(id, .invalid_params, "the document is not open");
             return null;
         };
+        try self.ensureFoldersCurrent(out.arena.allocator(), out);
         if (doc.currentAnalysis() == null) try self.analyse(doc, out);
         const an = doc.currentAnalysis() orelse {
             // Newer input is waiting, or there is no tree; the client asks again.
@@ -310,15 +316,29 @@ pub const Server = struct {
         return .{ .open_paths = paths.items, .files = self.files };
     }
 
+    fn resolveContext(settings: workspace.Settings, cwd: []const u8, ov: *workspace.Overlay) modules.Context {
+        return .{
+            .map = settings.pkg_map,
+            .owner_roots = settings.owner_roots,
+            .lock_status = settings.lock_status,
+            .declared_deps = settings.declared_deps,
+            .owner = settings.owner,
+            .cwd = cwd,
+            .package_path = settings.package_path,
+            .probe = ov.probe(),
+        };
+    }
+
     /// The file a literal `require` at the cursor loads, as a URI.
+    /// Ambiguous, missing, invalid, or uninstalled targets return null (no silent choice).
     fn requireTarget(self: *const Server, a: std.mem.Allocator, c: Cursor) Error!?[]const u8 {
         const cwd = c.settings.cwd orelse return null;
         const site = modules.siteAt(try modules.sites(a, c.an), c.offset) orelse return null;
         const name = site.name orelse return null;
         var ov = try self.overlay(a);
-        return switch (try modules.resolve(a, name, cwd, c.settings.package_path, ov.probe())) {
-            .file => |path| try uri_mod.fromPath(a, path),
-            .builtin, .missing => null,
+        return switch (try modules.resolve(a, resolveContext(c.settings, cwd, &ov), name)) {
+            .file => |f| try uri_mod.fromPath(a, f.path),
+            .builtin, .missing, .ambiguous, .invalid_path, .uninstalled_dep, .lockfile_problem => null,
         };
     }
 
@@ -346,9 +366,9 @@ pub const Server = struct {
         const access = (try exports.accessAt(a, c.an, c.offset)) orelse return null;
         const cwd = c.settings.cwd orelse return null;
         var ov = try self.overlay(a);
-        const path = switch (try modules.resolve(a, access.module, cwd, c.settings.package_path, ov.probe())) {
-            .file => |file| file,
-            .builtin, .missing => return null,
+        const path = switch (try modules.resolve(a, resolveContext(c.settings, cwd, &ov), access.module)) {
+            .file => |file| file.path,
+            .builtin, .missing, .ambiguous, .invalid_path, .uninstalled_dep, .lockfile_problem => return null,
         };
         const text = if (try self.openAt(a, path)) |d| d.source() else blk: {
             const fs = self.files orelse return null;
@@ -699,6 +719,40 @@ pub const Server = struct {
                 .contents = .{ .kind = protocol.MarkupKind.markdown, .value = try library.markdown(oa, named.entry, c.settings.system) },
                 .range = c.index.toRange(c.an.source, named.span.start, named.span.end, self.encoding),
             });
+        }
+        // On a member of a required module (`m.f` / `m:f`): show its exported signature/kind.
+        if (try self.moduleAccess(a, c)) |m| {
+            const name = c.an.source[m.access.member.start..m.access.member.end];
+            for (m.members) |x| {
+                if (!std.mem.eql(u8, x.name, name)) continue;
+                const md = switch (x.kind) {
+                    .function => try std.fmt.allocPrint(oa, "```mahina\nfunction {s}\n```", .{x.signature orelse x.name}),
+                    .method => try std.fmt.allocPrint(oa, "```mahina\nmethod {s}\n```", .{x.signature orelse x.name}),
+                    .value => try std.fmt.allocPrint(oa, "```mahina\n(field) {s}\n```", .{x.name}),
+                };
+                return out.result(id, protocol.Hover{
+                    .contents = .{ .kind = protocol.MarkupKind.markdown, .value = md },
+                    .range = c.index.toRange(c.an.source, m.access.member.start, m.access.member.end, self.encoding),
+                });
+            }
+        }
+        // On a literal `require("...")`: show the resolved module's shown name.
+        if (c.settings.cwd) |cwd| {
+            if (modules.siteAt(try modules.sites(a, c.an), c.offset)) |site| {
+                if (site.name) |req_name| {
+                    var ov = try self.overlay(a);
+                    switch (try modules.resolve(a, resolveContext(c.settings, cwd, &ov), req_name)) {
+                        .file => |f| {
+                            const md = try std.fmt.allocPrint(oa, "`{s}`", .{f.shown});
+                            return out.result(id, protocol.Hover{
+                                .contents = .{ .kind = protocol.MarkupKind.markdown, .value = md },
+                                .range = c.index.toRange(c.an.source, site.span.start, site.span.end, self.encoding),
+                            });
+                        },
+                        else => {},
+                    }
+                }
+            }
         }
         // A variable: its kind and attributes (doc 76 §7). The implicit
         // `self` has no text to hover.
@@ -1086,6 +1140,15 @@ pub const Server = struct {
                 var it = self.docs.map.valueIterator();
                 while (it.next()) |d| markDirty(d.*, now_ms);
             }
+        } else if (std.mem.eql(u8, method, "textDocument/didSave")) {
+            const p = jsonrpc.decodeParams(protocol.DidCloseTextDocumentParams, a, params) catch |e|
+                return self.badNotification(a, method, e, out);
+            const ev = [_]protocol.FileEvent{.{ .uri = p.textDocument.uri, .type = protocol.FileChangeType.changed }};
+            if (try self.reloadConfigs(a, &ev, out)) {
+                try self.syncSymbolRoots(a);
+                var it = self.docs.map.valueIterator();
+                while (it.next()) |d| markDirty(d.*, now_ms);
+            }
         } else if (std.mem.eql(u8, method, "textDocument/didClose")) {
             const p = jsonrpc.decodeParams(protocol.DidCloseTextDocumentParams, a, params) catch |e|
                 return self.badNotification(a, method, e, out);
@@ -1209,6 +1272,7 @@ pub const Server = struct {
         const watchers = [_]protocol.FileSystemWatcher{
             .{ .globPattern = "**/" ++ workspace.config_name },
             .{ .globPattern = "**/*" },
+            .{ .globPattern = "**/" ++ workspace.lock_name },
         };
         const registrations = [_]protocol.Registration{.{
             .id = watch_registration,
@@ -1231,23 +1295,44 @@ pub const Server = struct {
         }
     }
 
-    /// Read again the config of every folder whose `mahina.toml` changed,
-    /// appeared or went. Returns whether any did, so documents are analysed
-    /// again under the new settings.
+    /// Read again the config and package graph of every folder whose
+    /// `mahina.toml`, `mahina-packages.lock`, or path dependency `mahina.toml`
+    /// changed, appeared or went. Returns whether any did, so documents are
+    /// analysed again under the new settings.
     fn reloadConfigs(self: *Server, a: std.mem.Allocator, changes: []const protocol.FileEvent, out: *Outbox) Error!bool {
         var uris: std.ArrayList([]const u8) = .empty;
         for (changes) |c| {
             const path = (try uri_mod.toPath(a, c.uri)) orelse continue;
-            if (!std.mem.eql(u8, std.fs.path.basenamePosix(path), workspace.config_name)) continue;
+            const base = std.fs.path.basenamePosix(path);
+            if (!std.mem.eql(u8, base, workspace.config_name) and !std.mem.eql(u8, base, workspace.lock_name)) continue;
             const resolved = try std.fs.path.resolveAllocPosix(a, &.{path});
             for (self.ws.folders.items) |f| {
-                if (!std.mem.eql(u8, try f.configPath(a), resolved)) continue;
-                // `addFolder` replaces the folder, so its uri is copied first.
-                try uris.append(a, try a.dupe(u8, f.uri));
+                if (!f.isWatchedPath(resolved) and
+                    !std.mem.eql(u8, try f.configPath(a), resolved) and
+                    !std.mem.eql(u8, try f.lockPath(a), resolved)) continue;
+                const already = for (uris.items) |u| {
+                    if (std.mem.eql(u8, u, f.uri)) break true;
+                } else false;
+                if (!already) try uris.append(a, try a.dupe(u8, f.uri));
             }
         }
         for (uris.items) |u| try self.addFolder(a, u, out);
         return uris.items.len > 0;
+    }
+
+    /// For clients that do not register file watchers, check the stamps of each
+    /// folder's watched manifests/lockfile (zero file reads when unchanged) and
+    /// reload any folder whose manifest or lockfile changed on disk.
+    fn ensureFoldersCurrent(self: *Server, a: std.mem.Allocator, out: *Outbox) Error!void {
+        if (self.watches_files) return;
+        const fs = self.files orelse return;
+        var uris: std.ArrayList([]const u8) = .empty;
+        for (self.ws.folders.items) |f| {
+            if (f.stampsChanged(fs)) try uris.append(a, try a.dupe(u8, f.uri));
+        }
+        if (uris.items.len == 0) return;
+        for (uris.items) |u| try self.addFolder(a, u, out);
+        try self.syncSymbolRoots(a);
     }
 
     fn refuseOptions(a: std.mem.Allocator, why: []const u8, out: *Outbox) Error!void {
@@ -1368,6 +1453,7 @@ pub const Server = struct {
     /// between phases and the document stays dirty if it says yes.
     fn analyse(self: *Server, doc: *documents.Document, out: *Outbox) Error!void {
         const a = out.arena.allocator();
+        try self.ensureFoldersCurrent(a, out);
         const settings = try self.settingsOf(a, doc.uri);
         const abandon: analysis_mod.Abandon = .{ .ctx = self.hooks.ctx, .stale = self.hooks.input_pending };
         const result = analysis_mod.analyse(self.gpa, doc.source(), settings.known_globals, abandon) catch |e| switch (e) {
@@ -1438,19 +1524,77 @@ pub const Server = struct {
     ) Error!void {
         if (self.files == null) return;
         const cwd = settings.cwd orelse return;
-        if (suppressed(settings, unresolved_require_code)) return;
         var ov = try self.overlay(a);
-        for (try modules.unresolved(a, an, cwd, settings.package_path, ov.probe())) |m| {
-            var msg: std.ArrayList(u8) = .empty;
-            try msg.print(a, "module '{s}' not found:", .{m.name});
-            for (m.tried) |t| try msg.print(a, "\n\tno file '{s}'", .{t});
-            try list.append(a, .{
-                .range = index.toRange(an.source, m.span.start, m.span.end, self.encoding),
-                .severity = protocol.DiagnosticSeverity.information,
-                .code = unresolved_require_code,
-                .source = server_name,
-                .message = msg.items,
-            });
+        for (try modules.problems(a, an, resolveContext(settings, cwd, &ov))) |p| {
+            const range = index.toRange(an.source, p.span.start, p.span.end, self.encoding);
+            switch (p.resolution) {
+                .builtin, .file => unreachable,
+                .missing => |m| {
+                    if (suppressed(settings, unresolved_require_code)) continue;
+                    var msg: std.ArrayList(u8) = .empty;
+                    if (m.pkg_shown) |ps| {
+                        try msg.print(a, "module '{s}' not found in package '{s}':", .{ p.name, ps });
+                    } else {
+                        try msg.print(a, "module '{s}' not found:", .{p.name});
+                    }
+                    for (m.tried) |t| try msg.print(a, "\n\tno file '{s}'", .{t});
+                    try list.append(a, .{
+                        .range = range,
+                        .severity = protocol.DiagnosticSeverity.information,
+                        .code = unresolved_require_code,
+                        .source = server_name,
+                        .message = msg.items,
+                    });
+                },
+                .ambiguous => |amb| {
+                    if (suppressed(settings, ambiguous_require_code)) continue;
+                    const msg = try pkg_resolve.formatAmbiguityError(a, p.name, amb.matches, amb.norms, amb.pkg_shown, amb.is_own_package);
+                    try list.append(a, .{
+                        .range = range,
+                        .severity = protocol.DiagnosticSeverity.@"error",
+                        .code = ambiguous_require_code,
+                        .source = server_name,
+                        .message = msg,
+                    });
+                },
+                .invalid_path => |reason| {
+                    if (suppressed(settings, invalid_require_path_code)) continue;
+                    const msg = try std.fmt.allocPrint(a, "invalid module path '{s}': {s}", .{ p.name, reason });
+                    try list.append(a, .{
+                        .range = range,
+                        .severity = protocol.DiagnosticSeverity.@"error",
+                        .code = invalid_require_path_code,
+                        .source = server_name,
+                        .message = msg,
+                    });
+                },
+                .uninstalled_dep => |u| {
+                    if (suppressed(settings, uninstalled_dependency_code)) continue;
+                    const msg = try std.fmt.allocPrint(a, "dependency '{s}' ({s}) is not installed; run `mahina install`", .{ u.dep_key, u.pkg_shown });
+                    try list.append(a, .{
+                        .range = range,
+                        .severity = protocol.DiagnosticSeverity.@"error",
+                        .code = uninstalled_dependency_code,
+                        .source = server_name,
+                        .message = msg,
+                    });
+                },
+                .lockfile_problem => |lp| {
+                    if (suppressed(settings, lockfile_out_of_date_code)) continue;
+                    const msg = switch (lp.kind) {
+                        .missing => try std.fmt.allocPrint(a, "cannot resolve dependency '{s}': mahina-packages.lock not found; run `mahina install`", .{lp.dep_key}),
+                        .stale => try std.fmt.allocPrint(a, "cannot resolve dependency '{s}': mahina-packages.lock is out of date; run `mahina install`", .{lp.dep_key}),
+                        .invalid => try std.fmt.allocPrint(a, "cannot resolve dependency '{s}': {s}; run `mahina install`", .{ lp.dep_key, lp.detail }),
+                    };
+                    try list.append(a, .{
+                        .range = range,
+                        .severity = protocol.DiagnosticSeverity.@"error",
+                        .code = lockfile_out_of_date_code,
+                        .source = server_name,
+                        .message = msg,
+                    });
+                },
+            }
         }
     }
 
@@ -2903,3 +3047,431 @@ test "workspace symbols: a watching client's changes are the only paths looked a
     const polled = try h.send(later, delta);
     try testing.expectEqual(@as(usize, 1), polled[polled.len - 1].object.get("result").?.array.items.len);
 }
+
+fn testSha256Hex(data: []const u8) [64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(data);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+test "packages(§5.6): go-to-def, hover, completion through path & cached registry deps and inside packages" {
+    const gpa = testing.allocator;
+    const sha_reg = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const inputs_hash = testSha256Hex(
+        "mahina-lock-inputs-v1\nproject\n" ++
+            "D 3:csv path 8:deps/csv\n" ++
+            "D 3:reg reg 4:acme/3:reg@5:1.0.0\n" ++
+            "P 8:deps/csv\n" ++
+            "D 6:helper path 11:deps/helper\n" ++
+            "P 11:deps/helper\n",
+    );
+    const lock_text = try std.fmt.allocPrint(gpa,
+        \\version = 1
+        \\inputs = "{s}"
+        \\
+        \\[[package]]
+        \\name = "acme/reg"
+        \\version = "1.0.0"
+        \\registry = "https://gothab.io"
+        \\sha256 = "{s}"
+        \\mahina = "0.1"
+        \\
+        \\[[package]]
+        \\path = "deps/csv"
+        \\[package.deps]
+        \\helper = "path:deps/helper"
+        \\
+        \\[[package]]
+        \\path = "deps/helper"
+        \\
+    , .{ inputs_hash, sha_reg });
+    defer gpa.free(lock_text);
+
+    const cache_reg_init = "/cache/https_gothab.io/acme/reg/1.0.0-" ++ sha_reg ++ "/init.mah";
+    const cache_reg_sub = "/cache/https_gothab.io/acme/reg/1.0.0-" ++ sha_reg ++ "/encode.mah";
+
+    const entries = [_][2][]const u8{
+        .{ "/w/mahina.toml", "version = 1\n\n[dependencies]\ncsv = \"path:deps/csv\"\nreg = \"acme/reg@1.0.0\"\n" },
+        .{ "/w/mahina-packages.lock", lock_text },
+        .{ "/w/deps/csv/mahina.toml", "version = 1\n\n[dependencies]\nhelper = \"path:../helper\"\n" },
+        .{ "/w/deps/csv/init.mah", "local w = require(\"write\")\nlocal h = require(\"helper\")\nlocal M = {}\nfunction M.parse(text)\n  return w.emit(h.trim(text))\nend\nreturn M\n" },
+        .{ "/w/deps/csv/write.mah", "local M = {}\nfunction M.emit(s) return s end\nreturn M\n" },
+        .{ "/w/deps/helper/mahina.toml", "version = 1\n" },
+        .{ "/w/deps/helper/init.mah", "local M = {}\nfunction M.trim(s) return s end\nreturn M\n" },
+        .{ "/w/helper.mah", "local M = {}\nfunction M.proj_only() return 1 end\nreturn M\n" },
+        .{ cache_reg_init, "local enc = require(\"encode\")\nlocal M = {}\nfunction M.run(v) return enc.pack(v) end\nreturn M\n" },
+        .{ cache_reg_sub, "local M = {}\nfunction M.pack(v) return v end\nreturn M\n" },
+    };
+    var mem: MemoryFiles = .{ .entries = &entries };
+    var h = Harness.init(.{});
+    defer h.deinit();
+    h.server.files = mem.files();
+    h.server.ws.pkg_cache_dir = "/cache";
+    h.server.known_globals = &.{ "require", "print" };
+    _ = try initWith(&h,
+        \\"rootUri":"file:///w"
+    );
+
+    // 1. Project file: go-to-def, hover, and completion through path dep `csv`,
+    // cached registry dep `reg`, and built-in `json` (no diagnostic).
+    const main_src =
+        \\local json = require("json")
+        \\local csv = require("csv")
+        \\local reg = require("reg")
+        \\local x = csv.parse("a")
+        \\local y = reg.run(x)
+        \\local z = csv.
+        \\
+    ;
+    _ = try openDoc(&h, 0, "file:///w/main.mah", main_src);
+    const diags = try h.tick(debounce_ms);
+    const main_diags = diagnosticsFor(diags, "file:///w/main.mah").?;
+    // Only syntax/incomplete diagnostic on `csv.` — zero `unresolved-require`!
+    for (main_diags) |d| {
+        if (d.object.get("code")) |c| {
+            try testing.expect(!std.mem.eql(u8, c.string, Server.unresolved_require_code));
+        }
+    }
+
+    // Go-to-def on `require("csv")` -> `/w/deps/csv/init.mah`
+    const def_csv = try requestAt(&h, 1, "file:///w/main.mah", "textDocument/definition", 1, 22);
+    try testing.expectEqualStrings("file:///w/deps/csv/init.mah", def_csv.object.get("result").?.object.get("uri").?.string);
+
+    // Go-to-def on `require("reg")` -> cached registry source
+    const def_reg = try requestAt(&h, 2, "file:///w/main.mah", "textDocument/definition", 2, 22);
+    try testing.expectEqualStrings("file://" ++ cache_reg_init, def_reg.object.get("result").?.object.get("uri").?.string);
+
+    // Go-to-def on `csv.parse` -> line 3 of `/w/deps/csv/init.mah`
+    const def_parse = try requestAt(&h, 3, "file:///w/main.mah", "textDocument/definition", 3, 15);
+    try testing.expectEqualStrings("file:///w/deps/csv/init.mah", def_parse.object.get("result").?.object.get("uri").?.string);
+    try testing.expectEqual(@as(i64, 3), def_parse.object.get("result").?.object.get("range").?.object.get("start").?.object.get("line").?.integer);
+
+    // Hover on `csv.parse` -> shows `function parse(text)`
+    const hov_parse = try requestAt(&h, 4, "file:///w/main.mah", "textDocument/hover", 3, 15);
+    const hov_parse_val = hov_parse.object.get("result").?.object.get("contents").?.object.get("value").?.string;
+    try testing.expect(std.mem.indexOf(u8, hov_parse_val, "function parse(text)") != null);
+
+    // Hover on `reg.run` -> shows `function run(v)` from cached registry package
+    const hov_run = try requestAt(&h, 5, "file:///w/main.mah", "textDocument/hover", 4, 15);
+    const hov_run_val = hov_run.object.get("result").?.object.get("contents").?.object.get("value").?.string;
+    try testing.expect(std.mem.indexOf(u8, hov_run_val, "function run(v)") != null);
+
+    // Hover on `require("reg")` -> shows shown name `acme/reg@1.0.0/init.mah` (never cache path!)
+    const hov_req = try requestAt(&h, 6, "file:///w/main.mah", "textDocument/hover", 2, 22);
+    const hov_req_val = hov_req.object.get("result").?.object.get("contents").?.object.get("value").?.string;
+    try testing.expectEqualStrings("`acme/reg@1.0.0/init.mah`", hov_req_val);
+
+    // Completion on `csv.` -> offers `parse`
+    const comp_csv = try requestAt(&h, 7, "file:///w/main.mah", "textDocument/completion", 5, 14);
+    try testing.expect(itemNamed(comp_csv, "parse") != null);
+
+    // 2. Inside path package `/w/deps/csv/init.mah`:
+    //    `require("write")` resolves `/w/deps/csv/write.mah` (own root),
+    //    `require("helper")` resolves `/w/deps/helper/init.mah` (its dep, NOT `/w/helper.mah`!).
+    _ = try openDoc(&h, 10, "file:///w/deps/csv/init.mah", entries[3][1]);
+    const def_own = try requestAt(&h, 11, "file:///w/deps/csv/init.mah", "textDocument/definition", 0, 20);
+    try testing.expectEqualStrings("file:///w/deps/csv/write.mah", def_own.object.get("result").?.object.get("uri").?.string);
+
+    const def_pkg_dep = try requestAt(&h, 12, "file:///w/deps/csv/init.mah", "textDocument/definition", 1, 20);
+    try testing.expectEqualStrings("file:///w/deps/helper/init.mah", def_pkg_dep.object.get("result").?.object.get("uri").?.string);
+
+    const hov_trim = try requestAt(&h, 13, "file:///w/deps/csv/init.mah", "textDocument/hover", 4, 19);
+    const hov_trim_val = hov_trim.object.get("result").?.object.get("contents").?.object.get("value").?.string;
+    try testing.expect(std.mem.indexOf(u8, hov_trim_val, "function trim(s)") != null);
+
+    // 3. Inside cached registry package `/cache/.../init.mah`:
+    //    `require("encode")` resolves `/cache/.../encode.mah`, hover on `enc.pack` works!
+    _ = try openDoc(&h, 20, "file://" ++ cache_reg_init, entries[8][1]);
+    const def_cache_own = try requestAt(&h, 21, "file://" ++ cache_reg_init, "textDocument/definition", 0, 22);
+    try testing.expectEqualStrings("file://" ++ cache_reg_sub, def_cache_own.object.get("result").?.object.get("uri").?.string);
+    const hov_pack = try requestAt(&h, 22, "file://" ++ cache_reg_init, "textDocument/hover", 2, 31);
+    const hov_pack_val = hov_pack.object.get("result").?.object.get("contents").?.object.get("value").?.string;
+    try testing.expect(std.mem.indexOf(u8, hov_pack_val, "function pack(v)") != null);
+}
+
+test "packages(§5.6): uninstalled dep, missing/stale lockfile, and ambiguous require diagnostics (no silent go-to-def)" {
+    const gpa = testing.allocator;
+    const sha_reg = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const inputs_hash = testSha256Hex("mahina-lock-inputs-v1\nproject\nD 3:reg reg 4:acme/3:reg@5:1.0.0\n");
+    const valid_lock = try std.fmt.allocPrint(gpa,
+        \\version = 1
+        \\inputs = "{s}"
+        \\
+        \\[[package]]
+        \\name = "acme/reg"
+        \\version = "1.0.0"
+        \\registry = "https://gothab.io"
+        \\sha256 = "{s}"
+        \\mahina = "0.1"
+        \\
+    , .{ inputs_hash, sha_reg });
+    defer gpa.free(valid_lock);
+
+    // A. Valid lockfile, but registry package `reg` is NOT unpacked in `/cache` -> `uninstalled-dependency`.
+    //    Also `dup.mah` + `dup/init.mah` both exist -> `ambiguous-require` + go-to-def returns null.
+    {
+        const entries = [_][2][]const u8{
+            .{ "/w/mahina.toml", "version = 1\n\n[dependencies]\nreg = \"acme/reg@1.0.0\"\n" },
+            .{ "/w/mahina-packages.lock", valid_lock },
+            .{ "/w/dup.mah", "return 1\n" },
+            .{ "/w/dup/init.mah", "return 2\n" },
+        };
+        var mem: MemoryFiles = .{ .entries = &entries };
+        var h = Harness.init(.{});
+        defer h.deinit();
+        h.server.files = mem.files();
+        h.server.ws.pkg_cache_dir = "/cache";
+        h.server.known_globals = &.{"require"};
+        _ = try initWith(&h,
+            \\"rootUri":"file:///w"
+        );
+        _ = try openDoc(&h, 0, "file:///w/main.mah", "local a = require(\"reg\")\nlocal b = require(\"dup\")\n");
+        const msgs = try h.tick(debounce_ms);
+        const ds = diagnosticsFor(msgs, "file:///w/main.mah").?;
+        var saw_uninstalled = false;
+        var saw_ambiguous = false;
+        for (ds) |d| {
+            const code = (d.object.get("code") orelse continue).string;
+            const msg = d.object.get("message").?.string;
+            if (std.mem.eql(u8, code, Server.uninstalled_dependency_code)) {
+                try testing.expect(std.mem.indexOf(u8, msg, "run `mahina install`") != null);
+                saw_uninstalled = true;
+            }
+            if (std.mem.eql(u8, code, Server.ambiguous_require_code)) {
+                try testing.expect(std.mem.indexOf(u8, msg, "/w/dup.mah") != null);
+                try testing.expect(std.mem.indexOf(u8, msg, "/w/dup/init.mah") != null);
+                saw_ambiguous = true;
+            }
+            try testing.expect(!std.mem.eql(u8, code, Server.unresolved_require_code));
+        }
+        try testing.expect(saw_uninstalled);
+        try testing.expect(saw_ambiguous);
+
+        // No silent choice on go-to-definition for ambiguous require!
+        const def_amb = try requestAt(&h, 1, "file:///w/main.mah", "textDocument/definition", 1, 20);
+        try testing.expect(def_amb.object.get("result").? == .null);
+    }
+
+    // B. Missing lockfile -> `lockfile-out-of-date` with "run `mahina install`".
+    {
+        const entries = [_][2][]const u8{
+            .{ "/w/mahina.toml", "version = 1\n\n[dependencies]\nreg = \"acme/reg@1.0.0\"\n" },
+        };
+        var mem: MemoryFiles = .{ .entries = &entries };
+        var h = Harness.init(.{});
+        defer h.deinit();
+        h.server.files = mem.files();
+        h.server.known_globals = &.{"require"};
+        _ = try initWith(&h,
+            \\"rootUri":"file:///w"
+        );
+        _ = try openDoc(&h, 0, "file:///w/main.mah", "local a = require(\"reg\")\n");
+        const msgs = try h.tick(debounce_ms);
+        const ds = diagnosticsFor(msgs, "file:///w/main.mah").?;
+        var saw_lock = false;
+        for (ds) |d| {
+            const code = (d.object.get("code") orelse continue).string;
+            if (std.mem.eql(u8, code, Server.lockfile_out_of_date_code)) {
+                const msg = d.object.get("message").?.string;
+                try testing.expect(std.mem.indexOf(u8, msg, "run `mahina install`") != null);
+                saw_lock = true;
+            }
+            try testing.expect(!std.mem.eql(u8, code, Server.unresolved_require_code));
+        }
+        try testing.expect(saw_lock);
+    }
+
+    // C. Stale lockfile -> `lockfile-out-of-date` with "run `mahina install`".
+    {
+        const stale_lock = try std.fmt.allocPrint(gpa,
+            \\version = 1
+            \\inputs = "{s}"
+            \\
+            \\[[package]]
+            \\name = "acme/reg"
+            \\version = "1.0.0"
+            \\registry = "https://gothab.io"
+            \\sha256 = "{s}"
+            \\mahina = "0.1"
+            \\
+        , .{ "0000000000000000000000000000000000000000000000000000000000000000", sha_reg });
+        defer gpa.free(stale_lock);
+
+        const entries = [_][2][]const u8{
+            .{ "/w/mahina.toml", "version = 1\n\n[dependencies]\nreg = \"acme/reg@1.0.0\"\n" },
+            .{ "/w/mahina-packages.lock", stale_lock },
+        };
+        var mem: MemoryFiles = .{ .entries = &entries };
+        var h = Harness.init(.{});
+        defer h.deinit();
+        h.server.files = mem.files();
+        h.server.known_globals = &.{"require"};
+        _ = try initWith(&h,
+            \\"rootUri":"file:///w"
+        );
+        _ = try openDoc(&h, 0, "file:///w/main.mah", "local a = require(\"reg\")\n");
+        const msgs = try h.tick(debounce_ms);
+        const ds = diagnosticsFor(msgs, "file:///w/main.mah").?;
+        var saw_stale = false;
+        for (ds) |d| {
+            const code = (d.object.get("code") orelse continue).string;
+            if (std.mem.eql(u8, code, Server.lockfile_out_of_date_code)) {
+                const msg = d.object.get("message").?.string;
+                try testing.expect(std.mem.indexOf(u8, msg, "out of date") != null);
+                try testing.expect(std.mem.indexOf(u8, msg, "run `mahina install`") != null);
+                saw_stale = true;
+            }
+        }
+        try testing.expect(saw_stale);
+    }
+}
+
+test "packages(§5.6): hot-reload on mahina.toml, lockfile, and path dep manifest; zero rereads per keystroke or file" {
+    const gpa = testing.allocator;
+
+    const hash_v1 = testSha256Hex("mahina-lock-inputs-v1\nproject\nD 1:a path 6:deps/a\nP 6:deps/a\n");
+    const lock_v1 = try std.fmt.allocPrint(gpa,
+        \\version = 1
+        \\inputs = "{s}"
+        \\
+        \\[[package]]
+        \\path = "deps/a"
+        \\
+    , .{hash_v1});
+    defer gpa.free(lock_v1);
+
+    const hash_v2 = testSha256Hex("mahina-lock-inputs-v1\nproject\nD 1:a path 6:deps/a\nP 6:deps/a\nD 1:b path 6:deps/b\nP 6:deps/b\n");
+    const lock_v2 = try std.fmt.allocPrint(gpa,
+        \\version = 1
+        \\inputs = "{s}"
+        \\
+        \\[[package]]
+        \\path = "deps/a"
+        \\[package.deps]
+        \\b = "path:deps/b"
+        \\
+        \\[[package]]
+        \\path = "deps/b"
+        \\
+    , .{hash_v2});
+    defer gpa.free(lock_v2);
+
+    // Track per-path read counts for manifests & lockfiles.
+    const CountingFiles = struct {
+        entries: [][2][]const u8,
+        manifest_reads: usize = 0,
+        lock_reads: usize = 0,
+        dep_manifest_reads: usize = 0,
+
+        fn files(self: *@This()) workspace.Files {
+            return .{ .ctx = self, .read = read, .exists = exists, .stamp = stamp };
+        }
+        fn find(self: *const @This(), path: []const u8) ?[]const u8 {
+            for (self.entries) |e| if (std.mem.eql(u8, e[0], path)) return e[1];
+            return null;
+        }
+        fn read(ctx: ?*anyopaque, a: std.mem.Allocator, path: []const u8) ?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const bytes = self.find(path) orelse return null;
+            if (std.mem.eql(u8, path, "/w/mahina.toml")) self.manifest_reads += 1;
+            if (std.mem.eql(u8, path, "/w/mahina-packages.lock")) self.lock_reads += 1;
+            if (std.mem.eql(u8, path, "/w/deps/a/mahina.toml")) self.dep_manifest_reads += 1;
+            return a.dupe(u8, bytes) catch null;
+        }
+        fn exists(ctx: ?*anyopaque, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.find(path) != null;
+        }
+        fn stamp(ctx: ?*anyopaque, path: []const u8) ?workspace.Files.Stamp {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const bytes = self.find(path) orelse return null;
+            return .{ .size = bytes.len, .mtime_ns = @as(u64, @truncate(std.hash.Wyhash.hash(0, bytes))) };
+        }
+    };
+
+    var entries = [_][2][]const u8{
+        .{ "/w/mahina.toml", "version = 1\n\n[dependencies]\na = \"path:deps/a\"\n" },
+        .{ "/w/mahina-packages.lock", lock_v1 },
+        .{ "/w/deps/a/mahina.toml", "version = 1\n" },
+        .{ "/w/deps/a/init.mah", "local b = require(\"b\")\nreturn b\n" },
+        .{ "/w/deps/b/mahina.toml", "version = 1\n" },
+        .{ "/w/deps/b/init.mah", "return { val = 42 }\n" },
+    };
+    var cf = CountingFiles{ .entries = &entries };
+    var h = Harness.init(.{});
+    defer h.deinit();
+    h.server.files = cf.files();
+    h.server.known_globals = &.{"require"};
+    _ = try h.send(0,
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}},"workspaceFolders":[{"uri":"file:///w","name":"w"}]}}
+    );
+    _ = try h.send(0,
+        \\{"jsonrpc":"2.0","method":"initialized","params":{}}
+    );
+
+    // Initial load reads each manifest/lockfile exactly once.
+    try testing.expectEqual(@as(usize, 1), cf.manifest_reads);
+    try testing.expectEqual(@as(usize, 1), cf.lock_reads);
+    try testing.expectEqual(@as(usize, 1), cf.dep_manifest_reads);
+
+    // Open multiple files and simulate 20 keystrokes + navigation requests:
+    // ZERO additional manifest or lockfile reads!
+    _ = try openDoc(&h, 1, "file:///w/f1.mah", "local a = require(\"a\")\nreturn a\n");
+    _ = try openDoc(&h, 2, "file:///w/f2.mah", "local a = require(\"a\")\nreturn a\n");
+    _ = try openDoc(&h, 3, "file:///w/deps/a/init.mah", entries[3][1]);
+    var t: u64 = 10;
+    var ver: usize = 2;
+    while (ver <= 21) : (ver += 1) {
+        const change = try std.fmt.allocPrint(gpa,
+            \\{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"file:///w/f1.mah","version":{d}}},"contentChanges":[{{"text":"local a = require(\"a\")\nreturn a -- {d}\n"}}]}}}}
+        , .{ ver, ver });
+        defer gpa.free(change);
+        _ = try h.send(t, change);
+        t += 60;
+        _ = try h.tick(t);
+        _ = try requestAt(&h, t, "file:///w/f1.mah", "textDocument/definition", 0, 20);
+        t += 10;
+    }
+    try testing.expectEqual(@as(usize, 1), cf.manifest_reads);
+    try testing.expectEqual(@as(usize, 1), cf.lock_reads);
+    try testing.expectEqual(@as(usize, 1), cf.dep_manifest_reads);
+
+    // Before edit, inside `deps/a/init.mah`, `require("b")` does not resolve yet.
+    const def_before = try requestAt(&h, t, "file:///w/deps/a/init.mah", "textDocument/definition", 0, 20);
+    try testing.expect(def_before.object.get("result").? == .null);
+
+    // Edit path dep's `mahina.toml` AND update `mahina-packages.lock` (without restart!),
+    // reported via `didChangeWatchedFiles`: `deps/a/init.mah` now resolves `require("b")`!
+    entries[2][1] = "version = 1\n\n[dependencies]\nb = \"path:../b\"\n";
+    entries[1][1] = lock_v2;
+    _ = try h.send(t + 1,
+        \\{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"file:///w/deps/a/mahina.toml","type":2},{"uri":"file:///w/mahina-packages.lock","type":2}]}}
+    );
+    t += 70;
+    _ = try h.tick(t);
+    const def_after = try requestAt(&h, t + 1, "file:///w/deps/a/init.mah", "textDocument/definition", 0, 20);
+    try testing.expectEqualStrings("file:///w/deps/b/init.mah", def_after.object.get("result").?.object.get("uri").?.string);
+    // One reload, not two (deduplicated per folder within the change batch)!
+    try testing.expectEqual(@as(usize, 2), cf.manifest_reads);
+    try testing.expectEqual(@as(usize, 2), cf.lock_reads);
+    try testing.expectEqual(@as(usize, 2), cf.dep_manifest_reads);
+
+    // Non-watching client fallback: revert lockfile & dep manifest on disk without
+    // sending `didChangeWatchedFiles` -> stamp check catches it once and does
+    // not re-read on subsequent requests.
+    h.server.watches_files = false;
+    entries[2][1] = "version = 1\n";
+    entries[1][1] = lock_v1;
+    const def_reverted = try requestAt(&h, t + 10, "file:///w/deps/a/init.mah", "textDocument/definition", 0, 20);
+    try testing.expect(def_reverted.object.get("result").? == .null);
+    try testing.expectEqual(@as(usize, 3), cf.manifest_reads);
+    try testing.expectEqual(@as(usize, 3), cf.lock_reads);
+    try testing.expectEqual(@as(usize, 3), cf.dep_manifest_reads);
+    _ = try requestAt(&h, t + 20, "file:///w/f1.mah", "textDocument/definition", 0, 20);
+    try testing.expectEqual(@as(usize, 3), cf.manifest_reads);
+    try testing.expectEqual(@as(usize, 3), cf.lock_reads);
+    try testing.expectEqual(@as(usize, 3), cf.dep_manifest_reads);
+}
+

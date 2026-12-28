@@ -354,11 +354,47 @@
       ]
     },
 
+    "PkgDepEdge": {
+      "description": "Doc 92 §5.5: one direct dependency edge in a PackageMap owner (short name from [dependencies] → target owner id).",
+      "sequence": [
+        { "name": "key",   "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" },
+        { "name": "owner", "type": "uint32" }
+      ]
+    },
+
+    "PkgOwner": {
+      "description": "Doc 92 §5.5: one owner in a PackageMap (kind: 0=project, 1=registry, 2=path; key_prefix for package.loaded keys, shown_prefix for diagnostics/tracebacks, and direct dependencies).",
+      "sequence": [
+        { "name": "kind",         "type": "uint8" },
+        { "name": "key_prefix",   "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" },
+        { "name": "shown_prefix", "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" },
+        { "name": "deps",         "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "PkgDepEdge" } }
+      ]
+    },
+
+    "PkgMap": {
+      "description": "Doc 92 §5.5: the VM's immutable package graph, carried in both EffectFile and Keyframe so replay resolves require() without reading mahina.toml, mahina-packages.lock, or the packages folder.",
+      "sequence": [
+        { "name": "has_project_root", "type": "uint8" },
+        { "name": "owners",           "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "PkgOwner" } }
+      ]
+    },
+
+    "PkgResolvedEntry": {
+      "description": "Doc 92 §5.3/§5.5: one remembered (owner, name) -> package.loaded key resolution for a package or dependency module, carried in Keyframe so a resumed run skips repeat disk probes identically to the original run.",
+      "sequence": [
+        { "name": "owner", "type": "uint32" },
+        { "name": "name",  "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" },
+        { "name": "key",   "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" }
+      ]
+    },
+
     "LoadedChunk": {
-      "description": "One runtime-`load`ed chunk's recompile inputs (L-2): its source text and the chunk name it was loaded under. Restore re-parses + re-compiles `source` (compile is deterministic) and renames the root proto to `name`, so a live `load` closure — and any post-restore fault it raises — is byte-identical to the pre-snapshot VM.",
+      "description": "One runtime-`load`ed chunk's recompile inputs (L-2, doc 92 §5.5): its source text, the chunk name it was loaded under, and its package owner id (`Proto.owner`, 0 = project). Restore range-checks `owner` against `Keyframe.pkg_map`, re-parses + re-compiles `source` (compile is deterministic) with `.owner = owner`, and renames the root proto to `name`.",
       "sequence": [
         { "name": "source", "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" },
-        { "name": "name",   "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" }
+        { "name": "name",   "type": "bytes", "kind": "length_prefixed", "length_type": "uint32" },
+        { "name": "owner",  "type": "uint32" }
       ]
     },
 
@@ -387,7 +423,9 @@
         { "name": "host_roots",    "type": "HostRoots" },
         { "name": "host_entry",    "type": "array", "kind": "length_prefixed", "length_type": "uint8", "items": { "type": "HostEntry" } },
         { "name": "next_display_number", "type": "uint64" },
-        { "name": "display_numbers", "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "DisplayNumber" } }
+        { "name": "display_numbers", "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "DisplayNumber" } },
+        { "name": "pkg_map",         "type": "PkgMap" },
+        { "name": "pkg_resolved",    "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "PkgResolvedEntry" } }
       ]
     },
 
@@ -483,7 +521,7 @@
     },
 
     "Effect": {
-      "description": "One recorded nondeterministic INPUT: the host effect that produced it and what it returned. `kind` mirrors mahina's function.EffectKind enum (clock=0, random_seed=1, getenv=2, file_read=5, unicode_version=6, file_open=7, file_read_op=8, file_write=9, file_seek=10, file_control=11, fs_mutate=12, fs_tmpname=13, wall_clock=14, local_zone=15, io_error_mode=16, aio_complete=17, aio_result=18; 3 and 4 are retired). The log is consumed in call order on replay; kind + result fully describe each entry (effect args are re-supplied by re-executing the same instruction stream). `result` is an EffectResult — scalars, inline string bytes, inline byte-array bytes, or a host failure class, never a heap_ref.",
+      "description": "One recorded nondeterministic INPUT: the host effect that produced it and what it returned. `kind` mirrors mahina's function.EffectKind enum (clock=0, random_seed=1, getenv=2, file_read=5, unicode_version=6, file_open=7, file_read_op=8, file_write=9, file_seek=10, file_control=11, fs_mutate=12, fs_tmpname=13, wall_clock=14, local_zone=15, io_error_mode=16, aio_complete=17, aio_result=18, environ=19, proc_run=20, getcwd=21, host=22 (session-only), file_exists=23; 3 and 4 are retired). The log is consumed in call order on replay; kind + result fully describe each entry (effect args are re-supplied by re-executing the same instruction stream). `result` is an EffectResult — scalars, inline string bytes, inline byte-array bytes, or a host failure class, never a heap_ref.",
       "sequence": [
         { "name": "kind",   "type": "uint8" },
         { "name": "result", "type": "EffectResult" }
@@ -491,10 +529,11 @@
     },
 
     "EffectFile": {
-      "description": "The top-level effect-log artifact (F2d): the ordered list of recorded nondeterministic inputs for one run. Its own `version` word — a third record family sharing the binschema encoding with the trace and keyframe artifacts, never fused (docs/design/04 'two artifacts, one substrate'). Replay restores a keyframe and feeds these back in order so re-execution past an effect is reproducible.",
+      "description": "The top-level effect-log artifact (F2d, doc 92 §5.5): the ordered list of recorded nondeterministic inputs for one run, plus the VM's package map (`pkg_map`, placed after `effects` so byte 4 remains `effects.length`). Its own `version` word — a third record family sharing the binschema encoding with the trace and keyframe artifacts, never fused (docs/design/04 'two artifacts, one substrate'). Replay restores a keyframe and feeds these back in order so re-execution past an effect is reproducible.",
       "sequence": [
         { "name": "version", "type": "uint32" },
-        { "name": "effects", "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "Effect" } }
+        { "name": "effects", "type": "array", "kind": "length_prefixed", "length_type": "uint32", "items": { "type": "Effect" } },
+        { "name": "pkg_map", "type": "PkgMap" }
       ]
     },
 

@@ -304,13 +304,23 @@ pub fn compileRun(gpa: std.mem.Allocator, vm: *Vm, source: [:0]const u8) !void {
 /// path → content. Any unknown path reads as `null` (couldn't open). Injected as a
 /// host system with only `readFile`, so tests never touch the real disk.
 pub const FakeFs = struct {
-    entries: []const struct { path: []const u8, content: []const u8 },
+    pub const Entry = struct { path: []const u8, content: []const u8 };
+    entries: []const Entry,
+    read_calls: usize = 0,
+    exists_calls: usize = 0,
     pub fn readFn(ctx: *anyopaque, path: []const u8) ?[]const u8 {
         const self: *FakeFs = @ptrCast(@alignCast(ctx));
+        self.read_calls += 1;
         for (self.entries) |e| if (std.mem.eql(u8, e.path, path)) return e.content;
         return null;
     }
-    const vtable: HostSystem.VTable = .{ .readFile = &FakeFs.readFn };
+    pub fn existsFn(ctx: *anyopaque, path: []const u8) bool {
+        const self: *FakeFs = @ptrCast(@alignCast(ctx));
+        self.exists_calls += 1;
+        for (self.entries) |e| if (std.mem.eql(u8, e.path, path)) return true;
+        return false;
+    }
+    const vtable: HostSystem.VTable = .{ .readFile = &FakeFs.readFn, .fileExists = &FakeFs.existsFn };
     pub fn system(self: *FakeFs) HostSystem {
         return .{ .ctx = self, .vtable = &vtable };
     }

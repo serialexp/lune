@@ -1085,3 +1085,215 @@ fn a_debugger_dropped_inside_a_callback_is_detached() {
     let (dbg, _) = Debugger::attach_tcp(&vm, 0, "").unwrap();
     drop(dbg);
 }
+
+#[test]
+fn host_supplied_package_map_and_reader_resolves_registry_packages() {
+    use mahina::{PackageDep, PackageKind, PackageMap, PackageOwner};
+    use std::collections::HashMap;
+
+    let vm = Vm::new().unwrap();
+    let map = PackageMap {
+        has_project_root: true,
+        owners: vec![
+            PackageOwner {
+                kind: PackageKind::Project,
+                key_prefix: String::new(),
+                shown_prefix: String::new(),
+                deps: vec![
+                    PackageDep { key: "csv".into(), owner: 1 },
+                    PackageDep { key: "app".into(), owner: 2 },
+                ],
+            },
+            PackageOwner {
+                kind: PackageKind::Registry,
+                key_prefix: "serialexp/csv".into(),
+                shown_prefix: "serialexp/csv@2.1.0".into(),
+                deps: vec![],
+            },
+            PackageOwner {
+                kind: PackageKind::Registry,
+                key_prefix: "acme/app".into(),
+                shown_prefix: "acme/app@1.0.0".into(),
+                deps: vec![PackageDep { key: "tables".into(), owner: 1 }],
+            },
+        ],
+    };
+
+    let mut files: HashMap<&'static str, &'static [u8]> = HashMap::new();
+    files.insert("serialexp/csv@2.1.0/write.mah", b"n = (n or 0) + 1; return { count = n }");
+    files.insert("acme/app@1.0.0/init.mah", b"return { w = require('tables.write') }");
+
+    vm.set_packages(&map, move |shown| files.get(shown).map(|b| b.to_vec())).unwrap();
+
+    let out = vm
+        .eval(
+            r#"
+            local w1, d1 = require("csv.write")
+            local app = require("app")
+            return (w1 == app.w), w1.count, d1
+            "#,
+            "main.mah",
+        )
+        .unwrap();
+    assert_eq!(out.len(), 3);
+    assert!(out[0].truthy());
+    assert_eq!(out[1].as_int().unwrap(), 1);
+    assert_eq!(out[2].as_str().unwrap().to_string_lossy(), "serialexp/csv@2.1.0/write.mah");
+
+    // Once set, calling set_packages again is refused with Error::Api.
+    assert!(matches!(vm.set_packages(&map, |_| None), Err(Error::Api(_))));
+
+    // Malformed package map (dep target out of range) is rejected with Api error on a fresh VM.
+    let vm_bad = Vm::new().unwrap();
+    let bad = PackageMap {
+        has_project_root: true,
+        owners: vec![PackageOwner {
+            kind: PackageKind::Project,
+            key_prefix: String::new(),
+            shown_prefix: String::new(),
+            deps: vec![PackageDep { key: "x".into(), owner: 99 }],
+        }],
+    };
+    assert!(matches!(vm_bad.set_packages(&bad, |_| None), Err(Error::Api(_))));
+
+    // Setting packages after guest code has run is also refused with Error::Api.
+    let vm_ran = Vm::new().unwrap();
+    vm_ran.eval("return 1 + 1", "main.mah").unwrap();
+    assert!(matches!(vm_ran.set_packages(&map, |_| None), Err(Error::Api(_))));
+}
+
+#[test]
+fn package_reader_self_replace_reentrancy_and_panic_are_safe() {
+    use mahina::{PackageDep, PackageKind, PackageMap, PackageOwner};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn sample_map() -> PackageMap {
+        PackageMap {
+            has_project_root: true,
+            owners: vec![
+                PackageOwner {
+                    kind: PackageKind::Project,
+                    key_prefix: String::new(),
+                    shown_prefix: String::new(),
+                    deps: vec![
+                        PackageDep { key: "a".into(), owner: 1 },
+                        PackageDep { key: "b".into(), owner: 2 },
+                    ],
+                },
+                PackageOwner {
+                    kind: PackageKind::Registry,
+                    key_prefix: "x/a".into(),
+                    shown_prefix: "x/a@1.0.0".into(),
+                    deps: vec![],
+                },
+                PackageOwner {
+                    kind: PackageKind::Registry,
+                    key_prefix: "x/b".into(),
+                    shown_prefix: "x/b@1.0.0".into(),
+                    deps: vec![],
+                },
+            ],
+        }
+    }
+
+    // R1 / H2: a reader trying to call set_packages on a cloned Vm gets Err(Error::Api)
+    // and its captured state is NOT dropped while running.
+    {
+        struct Sentinel(Rc<Cell<bool>>);
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let dropped = Rc::new(Cell::new(false));
+        let sentinel = Sentinel(dropped.clone());
+        let vm = Vm::new().unwrap();
+        let v2 = vm.clone();
+        let m = sample_map();
+        let m2 = m.clone();
+        vm.set_packages(&m, move |shown| {
+            let _keep = &sentinel;
+            assert!(matches!(v2.set_packages(&m2, |_| None), Err(Error::Api(_))));
+            assert!(!sentinel.0.get(), "reader closure must not be dropped while running");
+            if shown == "x/a@1.0.0/init.mah" {
+                Some(b"return 'ALIVE'".to_vec())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        let out = vm.eval("return require('a')", "main.mah").unwrap();
+        assert_eq!(out[0].as_str().unwrap().to_string_lossy(), "ALIVE");
+        assert!(!dropped.get());
+    }
+
+    // A non-cycling reader closure is dropped when the Vm drops.
+    {
+        struct Sentinel(Rc<Cell<bool>>);
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let dropped = Rc::new(Cell::new(false));
+        let sentinel = Sentinel(dropped.clone());
+        let vm = Vm::new().unwrap();
+        vm.set_packages(&sample_map(), move |shown| {
+            let _keep = &sentinel;
+            (shown == "x/a@1.0.0/init.mah").then(|| b"return 'OK'".to_vec())
+        })
+        .unwrap();
+        {
+            let out = vm.eval("return require('a')", "main.mah").unwrap();
+            assert_eq!(out[0].as_str().unwrap().to_string_lossy(), "OK");
+        }
+        assert!(!dropped.get());
+        drop(vm);
+        assert!(dropped.get());
+    }
+
+    // H2: a reader that re-entrantly triggers another `require` via eval must
+    // NOT create a second `&mut` to the FnMut; it returns a clean runtime error.
+    {
+        let vm = Vm::new().unwrap();
+        let v2 = vm.clone();
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_in = calls.clone();
+        vm.set_packages(&sample_map(), move |shown| {
+            calls_in.set(calls_in.get() + 1);
+            if shown == "x/a@1.0.0/init.mah" {
+                let inner = v2.eval("local ok, e = pcall(require, 'b'); return ok, e", "re.mah").unwrap();
+                assert!(!inner[0].truthy());
+                assert!(inner[1].as_str().unwrap().to_string_lossy().contains("re-entrant"));
+                Some(b"return 'REENTRY_SAFE'".to_vec())
+            } else {
+                Some(b"return 'B'".to_vec())
+            }
+        })
+        .unwrap();
+        let out = vm.eval("return require('a')", "main.mah").unwrap();
+        assert_eq!(out[0].as_str().unwrap().to_string_lossy(), "REENTRY_SAFE");
+    }
+
+    // L8: a panic inside the Rust package reader must NOT turn into "no file";
+    // it raises a catchable guest runtime error mentioning "panic", and the VM survives.
+    {
+        let vm = Vm::new().unwrap();
+        vm.set_packages(&sample_map(), move |shown| {
+            if shown == "x/a@1.0.0/init.mah" {
+                panic!("rust reader exploded");
+            }
+            Some(b"return 'SURVIVED'".to_vec())
+        })
+        .unwrap();
+        let out = vm
+            .eval("local ok, err = pcall(require, 'a'); return ok, err, require('b')", "main.mah")
+            .unwrap();
+        assert!(!out[0].truthy());
+        let msg = out[1].as_str().unwrap().to_string_lossy();
+        assert!(msg.contains("panic"), "expected panic message, got: {msg}");
+        assert!(!msg.contains("no file"), "panic must not turn into 'no file': {msg}");
+        assert_eq!(out[2].as_str().unwrap().to_string_lossy(), "SURVIVED");
+    }
+}

@@ -1,0 +1,3 @@
+version = 1
+[registries]
+acme = "https://Git.Acme.dev"

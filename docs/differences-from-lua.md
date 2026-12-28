@@ -217,10 +217,26 @@ What follows from that:
 - **`tostring`** ignores `__name` (**not yet supported**).
 - **`warn`** is on from the start and prints `mahina warning: …`; the Lua
   interpreter starts with warnings off.
-- **`require`** searches `package.path`, which starts with
-  `./?.mah;./?/init.mah;./?.lua;./?/init.lua`. There are two searchers
-  (`package.preload` and the path); C modules are not supported, so
-  `package.cpath` is empty and `package.loadlib` is absent.
+- **`require`** is caller-owned (doc 92 §5). It resolves what a name means
+  before looking in `package.loaded`, in four steps: (1) names ending in
+  `.mah` or `.lua` are direct file paths relative to the caller's root (dots
+  are not mapped; `..`, absolute paths, and `:` are errors, including without
+  a `mahina.toml`); (2) built-ins (`_G`, `package`, `coroutine`, `string`, `table`, `math`, `os`, `io`, `json`, `debug`, `proc`, `aio`; `proc` and `aio` are seeded when enabled and never fall through to local files when disabled) and `package.preload`; (3) the caller's
+  declared package dependencies (short names; no fall-through on miss);
+  (4) `package.searchers` for the project (default `package.path`:
+  `./?.mah;./?/init.mah;./?.lua;./?/init.lua`), or the package's own root
+  only for a package. Whenever a bare name resolves to two or more distinct
+  files (through `package.path` in a project, or `x.mah` beside `x/init.mah`
+  in a package or dependency), `require` raises an ambiguity error listing all
+  matches instead of picking the first template (use Rule 1, e.g.
+  `require("x.mah")`, to be explicit; `package.searchpath` keeps first-match
+  semantics). Registry package modules are cached under `pkg:<ns>/<name>/<rel>`
+  and path dependencies under `path:<folder>:<rel>` in `package.loaded` (and
+  receive that module key as their first loader argument `...`), and use shown
+  names (`<ns>/<name>@<ver>/<file>` or
+  `<rel_folder>/<file>`) in chunk names, errors, tracebacks, and `require`'s
+  second result. C modules are not supported, so `package.cpath` is empty
+  and `package.loadlib` is absent.
 - **`debug`** has only `traceback`.
 
 ## Missing libraries and functions

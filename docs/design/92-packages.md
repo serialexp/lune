@@ -1,6 +1,6 @@
 # 92 — Packages (`mahina add`, `install`, `publish`) — Design
 
-Status: draft, reviewed, not yet implemented
+Status: in progress (Phases 0–2 done; Phases 3–6 outstanding)
 Owner: Bart
 Last updated: 2026-12-28
 
@@ -14,18 +14,27 @@ land; move whole phases to Done once everything inside them is checked.
 
 ### Done
 
-_(nothing yet)_
+- [x] **Phase 0 — manifest and lockfile.** `[package]`, `[dependencies]`,
+  `[registries]` and `[native]` in `mahina.toml`; the reader moved out of
+  `src/lsp/` into `src/pkg/`; in-place dependency editing; reading, writing,
+  and inputs-hashing `mahina-packages.lock`; shared manifest corpus in
+  `tests/manifest/` (§3, §4).
+- [x] **Phase 1 — `require` knows its caller.** Chunk `Proto.owner`,
+  `PackageMap` + `PackageReader` (`src/pkg_map.zig`), all four resolution
+  rules, `pkg:`/`path:` module keys, ambiguity errors, shown names everywhere,
+  CLI + DAP project/lockfile loader (`src/pkg/project.zig`), once-only C/Rust
+  embedding API (`mh_set_packages` / `Vm::set_packages`), and trace
+  recording/replay (`SnapshotFile` v32, `EffectFile` v14, viz normalizer +
+  wasm) (§5.1–§5.5).
+- [x] **Phase 2 — the language server.** Shared resolver (`src/pkg_resolve.zig`)
+  used by both runtime and LSP; single runtime built-in list (including `json`);
+  per-folder cached `PackageMap` with `mahina.toml` / `mahina-packages.lock` /
+  path-dep manifest hot-reload; go-to-definition, hover, completion, and
+  cross-file exports through dependencies and inside packages; dedicated
+  `uninstalled-dependency`, `lockfile-out-of-date`, `ambiguous-require`, and
+  `invalid-require-path` diagnostics (§5.6).
 
 ### Outstanding
-
-- [ ] **Phase 0 — manifest and lockfile.** `[package]`, `[dependencies]`,
-  `[registries]` and `[native]` in `mahina.toml`; the reader moves out of
-  `src/lsp/`; reading and writing `mahina-packages.lock` (§3, §4).
-- [ ] **Phase 1 — `require` knows its caller.** Owners, extension rule, module
-  identity, chunk names, path dependencies; owners and the package map in
-  effect logs and keyframes (§5).
-- [ ] **Phase 2 — the language server** resolves as `require` does, and takes
-  its list of built-in modules from the runtime (§5.6).
 - [ ] **Phase 3 — version selection** as a pure function over indexes (§6).
 - [ ] **Phase 4 — cache, download, `install`, `add`, `remove`, `update`,
   `show`** against a local test registry (§7, §8).
@@ -61,8 +70,8 @@ Goals:
   the same package names in errors and traces.
 - Installing never runs code from a package.
 - Running never downloads.
-- A program without a `mahina.toml` works as it does today, with one exception
-  (§5.2, rule 1).
+- A program without a `mahina.toml` works as it does today, with two exceptions
+  (§5.2: rule 1, and an ambiguous `require` being an error).
 
 Non-goals (v1): C modules; install scripts; a LuaRocks bridge; two versions of
 one package in a project; limits on what a package may do (it runs with the
@@ -118,6 +127,51 @@ header is an error, and strings must be valid UTF-8 without control
 characters. An unknown table or key stays an error. gothab reads the same
 files, so both sides run one shared set of accepted and refused examples.
 
+*As built (Phase 0):*
+- The manifest reader moved from `src/lsp/config.zig` to `src/pkg/manifest.zig`
+  (with versions in `src/pkg/version.zig`, in-place editing in
+  `src/pkg/manifest_edit.zig`, and the lockfile in `src/pkg/lockfile.zig`).
+  Both the CLI and LSP import `src/pkg/manifest.zig`; `src/lsp/config.zig` is
+  removed.
+- Built-in module names come from `src/stdlib/package.zig`'s
+  `builtin_modules` list (`_G`, `package`, `coroutine`, `string`, `table`,
+  `math`, `os`, `io`, `json`, `debug`, `proc`, `aio`), shared directly with
+  `manifest.zig` and `lockfile.zig`.
+- Namespaces (in `[package].name`, `[dependencies]` values, and `[registries]`
+  keys) use the same `[a-z][a-z0-9-]{0,63}` rule as keys and package names.
+- Versions accept `X.Y`, `X.Y.Z`, and `X.Y.Z-pre` (`X.Y` normalizes to
+  `X.Y.0`; pre-release identifiers follow SemVer 2.0.0 without leading zeros
+  on numeric identifiers; `+build` metadata is refused everywhere).
+- `path:` values in `mahina.toml` are non-empty `/`-separated relative paths
+  (no leading `/`, no `\`, no `:`, no control characters). Manifests accept
+  unnormalized spellings such as `path:./util`, `path:util/`, or
+  `path:a/../util` and normalize them lexically (`util`); a path that
+  resolves to `.` (`path:.`, `path:./`, `path:a/..` — the manifest's own
+  folder) is refused. When rebasing a path dependency's own `path:` onto the
+  project root, a path resolving to `.` (the project root itself) or back to
+  that dependency's own folder is refused.
+- `[registries]` values have one canonical spelling: lowercase scheme
+  (`https://` or `http://`), lowercase hostname or RFC 5952 canonical
+  bracketed IPv6 literal, optional non-default port (`:443` on `https` and
+  `:80` on `http` are refused with a message giving the canonical spelling),
+  and no path, trailing slash, query, fragment, or userinfo. `std` is rejected
+  as a `[registries]` key.
+- `[native].packages` entries must be unique valid keys declared in
+  `[dependencies]` (validated after all tables are parsed so table order does
+  not matter).
+- In `installed_package` mode, `[package]` with `name`, `version`, and
+  `mahina` is required and `path:` dependencies are refused; `[runtime]`,
+  `[globals]`, `[diagnostics]`, `[registries]`, and `[native]` are still
+  syntax-checked for known keys and types, and their values are ignored.
+- Strict TOML 1.0 parity: whole-file UTF-8 validation, raw control characters
+  refused in strings and comments (horizontal tab `0x09` allowed per TOML 1.0),
+  bare `\r` refused (only `\r\n`), leading zeros on integers refused, single-
+  and multi-line string arrays with `#` comments and trailing commas supported,
+  and repeated table headers refused. All errors carry 1-based line and column.
+- The shared manifest corpus lives in `tests/manifest/` (`index.json`,
+  `valid/`, `invalid/`, plus `.gitattributes` preserving exact line endings)
+  so gothab's Rust side can copy and run it unchanged.
+
 ## 4. The lockfile
 
 `mahina-packages.lock`, committed with the project. Not `mahina.lock`: agent-ui
@@ -138,6 +192,54 @@ lockfile visible without the network.
 The tool writes it and nobody edits it. The same graph gives the same bytes.
 A project without dependencies needs none.
 
+*As built (Phase 0):*
+- Concrete syntax is a strict standard TOML 1.0 file with format `version = 1`:
+
+```toml
+# Generated by mahina. Do not edit.
+version = 1
+inputs = "<64 lowercase hex SHA-256>"
+
+[[package]]
+name = "serialexp/csv"
+version = "2.1.4"
+registry = "https://gothab.io"
+sha256 = "<64 lowercase hex SHA-256>"
+mahina = "0.2.0"
+[package.deps]
+time = "std/time"
+
+[[package]]
+path = "../util"
+[package.deps]
+csv = "serialexp/csv"
+```
+
+- Canonical ordering on write: registry entries first sorted by
+  `namespace/name` (ASCII byte order), then path entries sorted by `path`
+  (ASCII byte order); within each package, `[package.deps]` is emitted only
+  when non-empty and sorted by short name (ASCII byte order).
+- `version` and `mahina` in registry entries use full canonical form (`X.Y.Z`
+  or `X.Y.Z-pre`); `registry` is a canonical origin (`std/...` must use
+  `https://gothab.io`); `sha256` is 64 lowercase hex digits. Path entries carry
+  only `path` and optional `[package.deps]` (never `sha256`, `version`,
+  `registry`, `mahina`, or `name`). Every path in the lockfile (both
+  `[[package]].path` and `path:...` dependency targets) must be a normalized
+  relative path from the project root (no `.` segments, no trailing `/`, no
+  `//`, `..` only at the front, never `.`, and no self-dependency); the
+  lockfile reader refuses unnormalized paths. Dependency targets are
+  `"namespace/name"` or `"path:..."` (never built-in module names) and must
+  refer to a package present in the lockfile.
+- `inputs` is the lowercase hex SHA-256 of a domain-separated
+  (`mahina-lock-inputs-v1\n`), length-prefixed encoding of the project's and
+  each path dependency's sorted `[registries]` and `[dependencies]` (path
+  dependencies sorted by relative path; `X.Y` versions normalized to `X.Y.0`),
+  so table/key order in manifests does not affect the hash.
+- The reader treats the file as untrusted input: bad UTF-8, control
+  characters, syntax/schema errors, duplicate entries or keys, invalid hashes,
+  or dangling dependency targets return a located error (1-based line and
+  column) in linear time and memory without crashing.
+
 ## 5. `require`
 
 ### 5.1 Owners
@@ -152,6 +254,11 @@ uses the nearest mahina function below it.
 The owner is a field of the chunk. It is not read from the chunk name, which
 `load` lets a program choose.
 
+*As built (Phase 1):* When `require` is reached with no mahina function on
+the active call stack or any enclosing resumer (for example a direct host
+`mh_call` of `require`, or a coroutine whose body is a native resumed directly
+by the host), the owner defaults to `0` (the project).
+
 ### 5.2 Which module a name means
 
 For `require(name)` called from owner O, the first that applies:
@@ -160,7 +267,10 @@ For `require(name)` called from owner O, the first that applies:
    root, `/` separates folders, and dots are not mapped. `..`, absolute paths
    and `:` are errors.
 2. **Built-in modules and `package.preload`**, for every owner. This is how a
-   host provides modules.
+   host provides modules. For the project, `package.preload` is checked directly
+   only when the name would otherwise match a dependency (rule 2 before rule 3);
+   otherwise it stays in `package.searchers` so custom searchers behave as in
+   stock Lua. A package has no searchers and checks `package.preload` directly.
 3. **The part before the first dot is one of O's dependencies: that
    package.** `require("csv")` is its `init.mah`; `require("csv.write")` its
    `write.mah` or `write/init.mah`. If the package has no such file, that is
@@ -168,13 +278,46 @@ For `require(name)` called from owner O, the first that applies:
 4. **For the project: `package.searchers`**, as today, `package.path` and
    custom searchers included. **For a package:** `?.mah` and `?/init.mah`
    under its own root, and nothing else, so a project can't change what a
-   package loads.
+   package loads. Both `.` and `/` are accepted as folder separators inside a
+   package (and in a dependency's submodule tail) with rule 1's refusals and
+   normalisation, so `require("sub/x")` and `require("sub.x")` refer to the
+   same file and module key.
 
 So a package wins over a file of the same name, and writing the extension
 always means the file (Bart, 2026-12-28).
 
-Rule 1 also holds without a manifest, relative to the working directory. It
-changes `require("a.mah")`, which today looks for `a/mah.mah`.
+**Ambiguous `require` is an error** (Bart, 2026-12-28). Built-ins, `package.preload`,
+and a dependency's short name (rules 2 and 3) still win outright: a file of the
+same name next to them is not an ambiguity. Whenever a name is resolved to a
+file (a dependency's submodule, a package's own module, or the project's own
+modules through the built-in `package.path` searcher — including with a custom
+`package.path`), every candidate is checked: none is not-found, one loads that
+file, and two or more distinct files raise an error listing every match. For
+project and own-package modules the error suggests the explicit rule 1 forms
+(e.g. `require("write.mah")` or `require("write/init.mah")`); for a dependency's
+submodule the error names the dependency package (since the caller cannot spell
+out its files). Two `package.path` templates that normalise to the same path
+count as one file, not two. When two or more `package.path` matches mix
+absolute and relative paths (for instance `"/repo/?.mah;./?.mah"`), the runtime
+resolves relative paths lexically against the host's current working directory
+(via the existing `getcwd` effect, matching `os.chdir` and the base used by
+file reads) through the same helper the language server uses (`pkg_resolve.canonicalProjectPath`).
+If the host cannot supply a working directory (`env` or `files` system group
+disabled, embedding without `getcwd`, or wasm), the runtime does not crash or
+guess and the ambiguity error stands. Symlinks are never resolved: two paths
+that only coincide through a symlink remain distinct and raise an ambiguity
+error. Program-supplied searchers keep their order and protocol, and
+`package.searchpath` keeps returning the first match.
+
+Both rule 1 (relative to the working directory) and the ambiguity rule also
+hold without a manifest. Rule 1 changes `require("a.mah")`, which previously
+looked for `a/mah.mah`; the ambiguity rule makes e.g. `m.mah` beside `m.lua`
+or `m/init.mah` an error instead of silently picking the first template.
+For the first `require` of a project module, the built-in path searcher reads
+content only on the first matching candidate (`file_read` effect) and probes
+remaining distinct candidates with a boolean existence check (`file_exists`
+effect) without reading their contents, so replay reaches the same verdict with
+the files gone.
 
 A project's root is the folder of the nearest `mahina.toml`, found by walking
 up from the script, or from the working directory for `-e` and the REPL.
@@ -187,16 +330,43 @@ up from the script, or from the working directory for `-e` and the REPL.
 `package.loaded`. Today it looks up the bare name first, which would hand one
 package another's `util`.
 
-- Every file of a package, however it was asked for, has the key
-  `pkg:serialexp/csv/write.mah`. So `csv` in one package and `tables` in
-  another give the same table when both mean `serialexp/csv`.
-- A path dependency's key is `pkg:` and its folder relative to the project.
+- Every file of a registry package, however it was asked for, has the key
+  `pkg:<ns>/<name>/<file>` (e.g. `pkg:serialexp/csv/write.mah`). So `csv` in
+  one package and `tables` in another give the same table when both mean
+  `serialexp/csv`.
+- A path dependency's key is `path:<folder>:<file>` (e.g.
+  `path:../util:init.mah`), so a path dependency in folder `serialexp/csv` and
+  the registry package `serialexp/csv`, or overlapping path folders `../util`
+  and `../util/sub`, never share a key. The same file reached through two
+  owners is two modules because each owner resolves names differently.
+- A package module's loader receives its module key (`pkg:...` or `path:...`)
+  as its first argument (`...`), so `local mod = ...; package.loaded[mod] = M`
+  and circular requires work just as in a project. Project modules still
+  receive the name as written.
 - Built-ins and the project's own modules keep the name as written, as today,
   so setting `package.loaded.name` yourself still works. A `:` can't appear in
   a project file's name (rule 1), so the two can't collide.
 
 A module that returns `false`, modules that require each other, and two
 coroutines loading one module at once behave as they do today.
+
+*As built (Phase 1 / B1):* Inside a package (owner ≥ 1), Rule 1 normalises
+`./` and redundant `//` segments in the relative path so `require("./write.mah")`,
+`require("write.mah")`, and `require("write")` map to the same key; for the
+project (owner 0), Rule 1 keeps `name` as written in `package.loaded`.
+Rules 3 and 4 never peek at `package.loaded` before resolving a multi-candidate
+name: they check both `<mapped>.mah` and `<mapped>/init.mah` (reading content on
+the first hit and probing the second with `file_exists`), fail if both exist,
+and only then look up the winning key in `package.loaded`. To avoid repeat disk
+probes or effects on cached calls, the VM remembers each successful
+`(owner, name) -> key` mapping off-heap (`Vm.pkg_resolved`, serialized in
+`Keyframe.pkg_resolved` v32); failures are not remembered. `Vm.pkg_resolved`
+stores only package-owned resolutions (`pkg:` and `path:` keys, whose roots are
+fixed in `PackageMap`), never project `package.path` resolutions — so `os.chdir`
+can never leave a stale remembered resolution: once a project module is loaded
+it stays in `package.loaded[name]` as in stock Lua, and clearing
+`package.loaded[name] = nil` after `os.chdir` re-resolves against the new
+working directory.
 
 ### 5.4 Names in errors and traces
 
@@ -205,6 +375,11 @@ name, in syntax errors, in "no file" messages, and as the second result of
 `require`. The cache's path never reaches the program. Otherwise an uncaught
 error would print the user's home folder, and output would differ between
 machines.
+
+*As built (Phase 1):* A path dependency's shown name is its normalised
+project-relative folder followed by the file path (e.g. `../util/init.mah`),
+matching its `path:` folder prefix so no host-specific absolute path reaches the
+program.
 
 ### 5.5 Who reads the lockfile
 
@@ -223,6 +398,19 @@ bump:
 File contents are already recorded as reads, so a replay needs neither
 lockfile nor cache.
 
+*As built (Phase 1 / B1):* `SnapshotFile` is bumped `30 → 32` (`Keyframe.pkg_map`,
+`Keyframe.pkg_resolved`, `LoadedChunk.owner`) and `EffectFile` is bumped `12 → 14`
+(`EffectFile.pkg_map` placed after `effects` so byte 4 remains `effects.length`,
+and `EffectKind.file_exists = 23` for ambiguity existence checks without reading
+file contents). An in-flight `.require` activation stores its resolved
+`package.loaded` key in register `R5` (`at + 4`) and its caller owner in `R6`
+(`at + 5`). On decode/restore, `PkgMap`, `Keyframe.pkg_resolved`, every
+`LoadedChunk.owner`, and every restored `.require` activation's state registers,
+`loaded_key`, and `caller_owner` are validated before use. The CLI loader (`src/pkg/project.zig`) treats a path dependency
+without its own `mahina.toml` as having empty `[dependencies]` and
+`[registries]`. The C/Rust embedding API exposes `mh_set_packages` /
+`Vm::set_packages` (doc 59 §3.11).
+
 ### 5.6 The language server
 
 It resolves with the same function over the same map, so go-to-definition
@@ -235,6 +423,21 @@ can't see searchers or preloads that a program adds while running.
 
 Its list of built-in modules is a second copy that already lacks `json`; it
 takes the runtime's list instead.
+
+*As built (Phase 2):* `src/pkg_resolve.zig` (wasm-clean) is the single source
+of truth for `builtin_modules`, §5.2 rule classification (`classify`), candidate
+generation (`packageCandidates`, `projectPathCandidates`), ambiguity error
+formatting, and `ownerOfFile`. Both `src/stdlib/package.zig` and
+`src/lsp/modules.zig` call it directly. `Workspace` builds each folder's
+`PackageMap` once from `mahina.toml`, `mahina-packages.lock`, and transitive
+path-dependency manifests via `Files`, maps open files (including out-of-tree
+path dependencies and cached registry packages) to their innermost `OwnerId`,
+and reloads only when `workspace/didChangeWatchedFiles`, `textDocument/didSave`,
+or (for non-watching clients) watched-file stamp checks detect a change.
+Diagnostic codes: `uninstalled-dependency` and `lockfile-out-of-date` (both
+instructing `run \`mahina install\``), `ambiguous-require` (listing all matching
+files and suppressing go-to-definition/hover/completion),
+`invalid-require-path`, and `unresolved-require`.
 
 ## 6. Choosing versions
 
@@ -270,7 +473,11 @@ so a project's `[registries]` can't redirect what a dependency meant.
 
 One per user, `$XDG_CACHE_HOME/mahina/packages/`, laid out as
 `<origin>/<namespace>/<name>/<version>-<sha256>/`. (Bart chose a shared cache
-over a folder in the project, 2026-12-28.)
+over a folder in the project, 2026-12-28.) *As built (Phase 2,
+`pkg_resolve.originCacheDirName`):* `<origin>` is encoded injectively as
+`<scheme>_<authority>` with `:` replaced by `_` (e.g. `https_gothab.io`,
+`https_git.acme.dev_8443`, `http_[__1]_8080`) so it is a single valid folder
+name on Linux, macOS, and Windows.
 
 - An archive is hashed while it downloads and unpacked only when the hash
   matches the lockfile (or, for a new entry, the index).
@@ -278,8 +485,8 @@ over a folder in the project, 2026-12-28.)
   two installs at once can't show each other half a package. Losing the race
   is fine: the contents are the same.
 - The client checks the archive against the same path rules and size limits as
-  the registry (`mahina-registry.md`, "The archive"). Another registry may not
-  have checked.
+  the registry (`mahina-registry.md`, "The archive"), and refuses any archive
+  containing `x.mah` beside `x/init.mah`. Another registry may not have checked.
 - The folder is readable by its owner only (0700), since it can hold private
   packages. One already downloaded keeps working after access to it ends.
 - Files are read-only, which prevents accidents, not tampering: whoever can
@@ -343,6 +550,7 @@ A package holds `mahina.toml`, `.mah` files, and a README and licence. **Only
 - a file that doesn't compile, or isn't formatted (`mahina fmt --check`)
 - a `path:` dependency, or one on another registry than its own or `std`
 - a missing `init.mah`, `version`, `license` or `mahina`
+- an ambiguous module pair (`x.mah` beside `x/init.mah`)
 
 Files git ignores are left out. The archive is a gzip'd tar with fixed times,
 owners and order, so the same tree packs to the same bytes with the same
@@ -405,7 +613,9 @@ index to choose one version.
 
 Bart, 2026-12-28: packages are pure mahina; compiling after install is
 optional; short names, with an installed package winning over a file unless
-the extension is written; a shared cache; `std` is reserved for system
+the extension is written; an ambiguous `require` (two or more matching files
+when no built-in, preload, or dependency short name matched) is an error rather
+than a silent first-match pick; a shared cache; `std` is reserved for system
 packages; mahina is its own package type in gothab.
 
 Not asked, decided by claude and open to review: minimal version selection
@@ -442,6 +652,7 @@ Not applied:
 
 ## 15. References
 
-- `src/stdlib/package.zig`, `src/lsp/config.zig`, doc 74 §7.4, doc 83 §3.
+- `src/stdlib/package.zig`, `src/pkg/manifest.zig`, `src/pkg/lockfile.zig`,
+  `tests/manifest/`, doc 74 §7.4, doc 83 §3.
 - `aot/whole/README.md` on `experiment/aot`.
 - Go's minimal version selection: https://research.swtch.com/vgo-mvs

@@ -13,7 +13,6 @@ pub const tokens = @import("lsp/tokens.zig");
 pub const completion = @import("lsp/completion.zig");
 pub const stdlib_db = @import("lsp/stdlib_db.zig");
 pub const library = @import("lsp/library.zig");
-pub const config = @import("lsp/config.zig");
 pub const modules = @import("lsp/modules.zig");
 pub const exports = @import("lsp/exports.zig");
 pub const module_cache = @import("lsp/module_cache.zig");
@@ -37,7 +36,6 @@ test {
     _ = completion;
     _ = stdlib_db;
     _ = library;
-    _ = config;
     _ = modules;
     _ = exports;
     _ = module_cache;

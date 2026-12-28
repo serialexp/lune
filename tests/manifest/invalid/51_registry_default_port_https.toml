@@ -1,0 +1,3 @@
+version = 1
+[registries]
+acme = "https://git.acme.dev:443"

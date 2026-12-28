@@ -403,3 +403,156 @@ test "doc 86 P5: mahina dap answers each tests/dap script as its transcript reco
     }
     try testing.expectEqual(@as(usize, 0), failed);
 }
+
+fn sha256Hex(data: []const u8) [64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(data);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn dapReq(peer: *Peer, gpa: Allocator, arena: Allocator, run: *Run, command: []const u8, args_json: []const u8) !json.Value {
+    run.seq += 1;
+    const body = try std.fmt.allocPrint(arena, "{{\"seq\":{d},\"type\":\"request\",\"command\":\"{s}\",\"arguments\":{s}}}", .{ run.seq, command, args_json });
+    try peer.send(gpa, body);
+    while (true) {
+        const msg = (try peer.recv(gpa)) orelse return error.AdapterEnded;
+        defer gpa.free(msg);
+        const v = try run.note(msg);
+        if (matches(v, "response", command)) return v;
+    }
+}
+
+fn dapWaitEvent(peer: *Peer, gpa: Allocator, run: *Run, name: []const u8) !json.Value {
+    while (true) {
+        const msg = (try peer.recv(gpa)) orelse return error.AdapterEnded;
+        defer gpa.free(msg);
+        const v = try run.note(msg);
+        if (matches(v, "event", name)) return v;
+    }
+}
+
+test "doc 92 H1: mahina dap loads project packages, Rule 1 from project root, history stepBack, and restart" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+
+    // Project with a path dependency `util` and a project-root Rule 1 helper.
+    try tmp.dir.createDirPath(testing.io, "proj/sub");
+    try tmp.dir.createDirPath(testing.io, "proj/deps/util");
+    try tmp.dir.createDirPath(testing.io, "other_cwd");
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "proj/mahina.toml",
+        .data = "version = 1\n\n[dependencies]\nutil = \"path:deps/util\"\n",
+    });
+    const inputs_hash = sha256Hex("mahina-lock-inputs-v1\nproject\nD 4:util path 9:deps/util\nP 9:deps/util\n");
+    const lock_text = try std.fmt.allocPrint(arena,
+        \\version = 1
+        \\inputs = "{s}"
+        \\
+        \\[[package]]
+        \\path = "deps/util"
+        \\
+    , .{inputs_hash});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/mahina-packages.lock", .data = lock_text });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/deps/util/mahina.toml", .data = "version = 1\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/deps/util/init.mah", .data = "return 'DEP_UTIL'\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/helper.mah", .data = "return 'ROOT_HELPER'\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "other_cwd/helper.mah", .data = "return 'WRONG_CWD'\n" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "proj/sub/main.mah",
+        .data =
+        \\local u = require("util")
+        \\local h = require("helper.mah")
+        \\local out = u .. ":" .. h
+        \\print(out)
+        ,
+    });
+
+    const prog_abs = try std.fmt.allocPrint(arena, "{s}/proj/sub/main.mah", .{root_abs});
+    const cwd_abs = try std.fmt.allocPrint(arena, "{s}/other_cwd", .{root_abs});
+    const launch_args = try std.fmt.allocPrint(
+        arena,
+        "{{\"program\":{f},\"cwd\":{f},\"verifyFrontier\":true}}",
+        .{ json.fmt(prog_abs, .{}), json.fmt(cwd_abs, .{}) },
+    );
+
+    // 1. Successful launch from a different cwd: Rule 1 uses project root,
+    // Rule 3 loads `util`, history stepBack works across the require, and
+    // `restart` re-installs the package map cleanly.
+    {
+        var peer = try Peer.start();
+        defer peer.deinit(gpa);
+        var run: Run = .{ .arena = arena, .dir = root_abs };
+
+        _ = try dapReq(&peer, gpa, arena, &run, "initialize", "{}");
+        const launch_res = try dapReq(&peer, gpa, arena, &run, "launch", launch_args);
+        if (!launch_res.object.get("success").?.bool) {
+            std.debug.print("dap launch failed: {s}\n", .{if (launch_res.object.get("message")) |m| m.string else "(no message)"});
+            return error.TestUnexpectedResult;
+        }
+        _ = try dapReq(&peer, gpa, arena, &run, "configurationDone", "{}");
+
+        // End stop (history is on by default): stdout has the dep + project-root Rule 1 result.
+        _ = try dapWaitEvent(&peer, gpa, &run, "stopped");
+
+        // Step back through history across the package requires.
+        _ = try dapReq(&peer, gpa, arena, &run, "stepBack", "{\"threadId\":1}");
+        _ = try dapWaitEvent(&peer, gpa, &run, "stopped");
+        const eval_res = try dapReq(&peer, gpa, arena, &run, "evaluate", "{\"expression\":\"out\",\"context\":\"watch\"}");
+        try testing.expect(eval_res.object.get("success").?.bool);
+        try testing.expect(std.mem.indexOf(u8, eval_res.object.get("body").?.object.get("result").?.string, "DEP_UTIL:ROOT_HELPER") != null);
+
+        // Restart: rebuilds VM, reloads project packages, and runs cleanly again.
+        const restart_res = try dapReq(&peer, gpa, arena, &run, "restart", "{}");
+        try testing.expect(restart_res.object.get("success").?.bool);
+        _ = try dapWaitEvent(&peer, gpa, &run, "stopped");
+        _ = try dapReq(&peer, gpa, arena, &run, "continue", "{\"threadId\":1}");
+        _ = try dapWaitEvent(&peer, gpa, &run, "terminated");
+        _ = try dapReq(&peer, gpa, arena, &run, "disconnect", "{}");
+        peer.closeInput();
+        while (try peer.recv(gpa)) |body| {
+            defer gpa.free(body);
+            _ = try run.note(body);
+        }
+        try testing.expectEqual(@as(u8, 0), try peer.wait());
+
+        // Count stdout events: both runs printed DEP_UTIL:ROOT_HELPER (never WRONG_CWD).
+        var stdout_all: std.ArrayList(u8) = .empty;
+        for (run.received.items) |v| {
+            if (Run.outputOf(v)) |o| {
+                if (std.mem.eql(u8, o.category, "stdout")) try stdout_all.appendSlice(arena, o.text);
+            }
+        }
+        try testing.expectEqualStrings("DEP_UTIL:ROOT_HELPER\nDEP_UTIL:ROOT_HELPER\n", stdout_all.items);
+    }
+
+    // 2. Missing lockfile fails `launch` with "run `mahina install`".
+    {
+        try tmp.dir.deleteFile(testing.io, "proj/mahina-packages.lock");
+        var peer = try Peer.start();
+        defer peer.deinit(gpa);
+        var run: Run = .{ .arena = arena, .dir = root_abs };
+
+        _ = try dapReq(&peer, gpa, arena, &run, "initialize", "{}");
+        const launch_res = try dapReq(&peer, gpa, arena, &run, "launch", launch_args);
+        try testing.expect(!launch_res.object.get("success").?.bool);
+        const msg = launch_res.object.get("message").?.string;
+        try testing.expect(std.mem.indexOf(u8, msg, "run `mahina install`") != null);
+        _ = try dapReq(&peer, gpa, arena, &run, "disconnect", "{}");
+        peer.closeInput();
+        while (try peer.recv(gpa)) |body| {
+            defer gpa.free(body);
+            _ = try run.note(body);
+        }
+        try testing.expectEqual(@as(u8, 0), try peer.wait());
+    }
+}

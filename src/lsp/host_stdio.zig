@@ -47,6 +47,9 @@ pub const Config = struct {
     /// Where the workspace symbol index is kept between sessions (under the
     /// user's cache directory); null keeps none.
     cache_dir: ?[]const u8 = null,
+    /// Where unpacked registry packages live (`$XDG_CACHE_HOME/mahina/packages`,
+    /// doc 92 §7); null when unknown.
+    pkg_cache_dir: ?[]const u8 = null,
 };
 
 /// The symbol index's store on disk: a file per workspace folder under
@@ -365,6 +368,7 @@ pub fn run(gpa: std.mem.Allocator, transport: Transport, cfg: Config) !u8 {
     defer core.deinit();
     core.known_globals = cfg.known_globals;
     core.files = disk;
+    core.ws.pkg_cache_dir = cfg.pkg_cache_dir;
     var disk_store: DiskStore = undefined;
     if (cfg.cache_dir) |dir| {
         disk_store = .{ .dir = dir };

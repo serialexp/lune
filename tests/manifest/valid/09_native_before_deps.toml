@@ -1,0 +1,7 @@
+version = 1
+
+[native]
+packages = ["csv"]
+
+[dependencies]
+csv = "serialexp/csv@2.1"

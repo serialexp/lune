@@ -115,7 +115,7 @@ int32 semantics), which mahina deliberately does not provide; mahina is 5.4-shap
 and uses native 64-bit bitwise *operators* (`&`, `|`, `~`, `<<`, `>>`). The mahina
 file is rewritten to those operators, semantically equivalent but not
 code-identical, and the verbatim `bit.*` original lives under `_ref/` and is run
-**only by LuaJIT** via the `luajit_src=` metadata key (see `run.py`). Both halves
+**only by LuaJIT** via the `luajit_src=` metadata key (see `run.mah`). Both halves
 still produce byte-identical output, so `luajit=compatible` parity holds. (Files
 under `_ref/` carry no `@bench` header, so discovery skips them as standalone
 benches.)

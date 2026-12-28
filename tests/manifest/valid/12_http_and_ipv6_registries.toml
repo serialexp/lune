@@ -1,0 +1,5 @@
+version = 1
+
+[registries]
+local = "http://127.0.0.1:8080"
+v6 = "https://[::1]:8443"

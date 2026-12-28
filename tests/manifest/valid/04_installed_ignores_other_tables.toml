@@ -1,0 +1,26 @@
+version = 1
+
+[package]
+name = "serialexp/csv"
+version = "2.1.4"
+mahina = "0.2"
+license = "MIT"
+
+[dependencies]
+time = "std/time@1.0"
+
+[runtime]
+cwd = "examples"
+system = ["future_group"]
+
+[globals]
+dev_helper = "only for local dev"
+
+[diagnostics]
+suppress = ["unused-local"]
+
+[registries]
+acme = "https://git.acme.dev"
+
+[native]
+packages = ["dev_only"]

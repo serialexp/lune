@@ -1417,7 +1417,8 @@ test "[REQ-76.1] doc 65 §4.5: a recording past the effect-log limit is fatal, u
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const fault = try vm.describeFault(error.EffectLogLimit, arena.allocator());
-    try testing.expect(std.mem.indexOf(u8, fault.message, "limit of 17 bytes") != null);
+    const want_limit = try std.fmt.allocPrint(arena.allocator(), "limit of {d} bytes", .{limit});
+    try testing.expect(std.mem.indexOf(u8, fault.message, want_limit) != null);
     try testing.expect(std.mem.indexOf(u8, fault.message, "--effect-log-limit") != null);
 }
 

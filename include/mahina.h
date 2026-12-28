@@ -243,6 +243,55 @@ mh_status mh_tasks_run(mh_vm *vm);
  * value that is no task. */
 mh_status mh_task_result(mh_vm *vm, mh_value task, mh_value *results, size_t max_results, size_t *nresults);
 
+/* ---- packages (doc 92 §5.5) --------------------------------------------
+ * The VM reads no manifest. An embedder that wants package resolution passes a
+ * package map (owner 0 is the project; owners 1..nowners-1 are packages) and a
+ * reader callback that returns file bytes by shown name.
+ *
+ * May be called at most once per VM, before any guest code runs or recording
+ * starts, and cannot be cleared (NULL map is refused with MH_ERR_API) or
+ * replaced afterwards. One exception: on a VM restored from a keyframe, the
+ * host may call mh_set_packages once with an equal map and a non-NULL read_fn
+ * to attach a reader; a different map fails with MH_ERR_API.
+ *
+ * The callback receives the shown name (e.g. "serialexp/csv@2.1.0/write.mah",
+ * or "lib/foo.mah" for a project-root Rule 1 read):
+ *   - return > 0 and write the file's bytes into *out if found (the bytes need
+ *     only live until the next call; the VM copies them at once);
+ *   - return 0 if not found (ordinary I/O read failures other than missing
+ *     files behave as not-found, matching the project's own files);
+ *   - return < 0 after calling mh_error_set to raise a guest runtime error
+ *     (e.g. a contained Rust panic or re-entrancy error) instead of "no file". */
+
+typedef enum mh_pkg_kind {
+    MH_PKG_PROJECT = 0,
+    MH_PKG_REGISTRY = 1,
+    MH_PKG_PATH = 2
+} mh_pkg_kind;
+
+typedef struct mh_pkg_dep {
+    mh_str key;
+    uint32_t owner;
+} mh_pkg_dep;
+
+typedef struct mh_pkg_owner {
+    mh_pkg_kind kind;
+    mh_str key_prefix;
+    mh_str shown_prefix;
+    const mh_pkg_dep *deps;
+    size_t ndeps;
+} mh_pkg_owner;
+
+typedef struct mh_pkg_map {
+    int has_project_root;
+    const mh_pkg_owner *owners;
+    size_t nowners;
+} mh_pkg_map;
+
+typedef int (*mh_pkg_read_fn)(void *userdata, mh_str shown_name, mh_str *out);
+
+mh_status mh_set_packages(mh_vm *vm, const mh_pkg_map *map, mh_pkg_read_fn read_fn, void *userdata);
+
 /* ---- values ------------------------------------------------------------ */
 
 mh_value mh_nil(void);

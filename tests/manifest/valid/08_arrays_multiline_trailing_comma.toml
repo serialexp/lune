@@ -1,0 +1,18 @@
+version = 1
+
+[dependencies]
+csv = "serialexp/csv@2.1"
+time = "std/time@1.0"
+
+[native]
+packages = [
+  # compile csv
+  "csv",
+  "time",
+]
+
+[runtime]
+package_path = [
+  "./?.mah",
+  "./?/init.mah",
+]

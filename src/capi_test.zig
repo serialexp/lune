@@ -788,3 +788,109 @@ test "[REQ-83.7] [REQ-83.8] [REQ-57.3] os.exit: MH_EXIT with the status, the VM 
     defer freeVm(plain);
     try expectInt(try evalOne(plain, "return os.exit == nil and 1 or 0"), 1);
 }
+
+const CapiPkgCtx = struct {
+    box: *capi.VmBox,
+    fail_on: ?[]const u8 = null,
+};
+
+fn capiTestPkgRead(userdata: ?*anyopaque, shown_name: capi.mh_str, out: *capi.mh_str) callconv(.c) c_int {
+    const ctx: *CapiPkgCtx = @ptrCast(@alignCast(userdata.?));
+    const name = if (shown_name.ptr) |p| p[0..shown_name.len] else "";
+    if (ctx.fail_on) |target| {
+        if (std.mem.eql(u8, name, target)) {
+            capi.mh_error_set(ctx.box, s("host reader boom"));
+            return -1;
+        }
+    }
+    if (std.mem.eql(u8, name, "acme/lib@1.0.0/init.mah")) {
+        out.* = s("return { h = require('helper'), fn_req = function() return require('helper') end }");
+        return 1;
+    }
+    if (std.mem.eql(u8, name, "acme/lib@1.0.0/helper.mah")) {
+        out.* = s("return 'FROM_PKG_HELPER'");
+        return 1;
+    }
+    if (std.mem.eql(u8, name, "proj.mah")) {
+        out.* = s("return 'FROM_PROJ_ROOT'");
+        return 1;
+    }
+    return 0;
+}
+
+fn hostInvokeCallback(vm: ?*capi.VmBox, _: ?*anyopaque, args: ?[*]const mh_value, nargs: usize, results: ?[*]mh_value, max_results: usize, nresults: *usize) callconv(.c) capi.mh_status {
+    if (nargs < 1) return .err_api;
+    return capi.mh_call(vm, args.?[0], null, 0, results, max_results, nresults);
+}
+
+test "capi: mh_set_packages once-only lifecycle, reader error propagation, and C host callback callers" {
+    const box = try newVm();
+    defer freeVm(box);
+
+    // NULL map is refused (no clearing).
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_set_packages(box, null, null, null));
+
+    const proj_deps = [_]capi.mh_pkg_dep{.{ .key = s("lib"), .owner = 1 }};
+    const owners = [_]capi.mh_pkg_owner{
+        .{ .kind = .project, .key_prefix = s(""), .shown_prefix = s(""), .deps = &proj_deps, .ndeps = proj_deps.len },
+        .{ .kind = .registry, .key_prefix = s("acme/lib"), .shown_prefix = s("acme/lib@1.0.0"), .deps = null, .ndeps = 0 },
+    };
+    const map: capi.mh_pkg_map = .{ .has_project_root = 1, .owners = &owners, .nowners = owners.len };
+    var ctx: CapiPkgCtx = .{ .box = box };
+
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_set_packages(box, &map, &capiTestPkgRead, &ctx));
+
+    // Second call (and NULL call) refused once set.
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_set_packages(box, &map, &capiTestPkgRead, &ctx));
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_set_packages(box, null, null, null));
+
+    // Register a C host callback that invokes its guest argument via `mh_call`.
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_register_fn(box, s("c_invoke"), 0, &hostInvokeCallback, null, null));
+
+    // Normal require + package calling require through a C host callback (preserves package owner!).
+    var res: [2]mh_value = undefined;
+    var n: usize = 0;
+    try testing.expectEqual(
+        capi.mh_status.ok,
+        capi.mh_eval(
+            box,
+            s("local m = require('lib'); local r = c_invoke(m.fn_req); local p = require('proj.mah'); return r .. '|' .. p"),
+            s("main.mah"),
+            &res,
+            res.len,
+            &n,
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), n);
+    var out_str: capi.mh_str = .{};
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_value_str(box, res[0], &out_str));
+    try testing.expectEqualStrings("FROM_PKG_HELPER|FROM_PROJ_ROOT", out_str.ptr.?[0..out_str.len]);
+
+    // Direct C `mh_call` of `require("proj.mah")` (no mahina frame on stack) defaults to project owner 0.
+    var req_fn: mh_value = undefined;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_global_get(box, s("require"), &req_fn));
+    var arg0: mh_value = undefined;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_string_new(box, s("proj.mah"), &arg0));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_call(box, req_fn, (&arg0)[0..1], 1, &res, res.len, &n));
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_value_str(box, res[0], &out_str));
+    try testing.expectEqualStrings("FROM_PROJ_ROOT", out_str.ptr.?[0..out_str.len]);
+
+    // Reader returning < 0 + mh_error_set raises a catchable runtime error (not "no file").
+    ctx.fail_on = "acme/lib@1.0.0/boom.mah";
+    try testing.expectEqual(
+        capi.mh_status.ok,
+        capi.mh_eval(box, s("local ok, err = pcall(require, 'lib.boom'); return ok, err"), s("err.mah"), &res, res.len, &n),
+    );
+    try testing.expectEqual(@as(usize, 2), n);
+    var ok_b: c_int = 1;
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_value_bool(res[0], &ok_b));
+    try testing.expectEqual(@as(c_int, 0), ok_b);
+    try testing.expectEqual(capi.mh_status.ok, capi.mh_value_str(box, res[1], &out_str));
+    try testing.expect(std.mem.indexOf(u8, out_str.ptr.?[0..out_str.len], "host reader boom") != null);
+
+    // Setting a package map AFTER guest code has run on a fresh VM is refused with MH_ERR_API.
+    const box2 = try newVm();
+    defer freeVm(box2);
+    _ = try evalOne(box2, "return 1");
+    try testing.expectEqual(capi.mh_status.err_api, capi.mh_set_packages(box2, &map, &capiTestPkgRead, &ctx));
+}

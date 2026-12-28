@@ -535,6 +535,22 @@ fn replMain(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.io
     var aio_host = mahina.aio_host.AioHost.init(thread_gpa, io);
     defer aio_host.deinit();
     if (configureVm(&vm, topts, &real_sys, &aio_host, &.{"mahina"})) |code| return code;
+    var pkg_proj = mahina.pkg.project.loadForCwd(gpa, io, .{}) catch |err| {
+        mahina.io.eprint("mahina: error: failed to load project: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer pkg_proj.deinit(gpa);
+    switch (pkg_proj) {
+        .none => {},
+        .loaded => |*p| vm.setPackageMap(p.map, p.reader()) catch |err| {
+            mahina.io.eprint("mahina: error: invalid package map: {s}\n", .{@errorName(err)});
+            return 1;
+        },
+        .err => |msg| {
+            mahina.io.eprint("mahina: error: {s}\n", .{msg});
+            return 1;
+        },
+    }
 
     var session = mahina.repl.Session.init(gpa, &vm, mahina.io.stderrWriter());
     defer session.deinit();
@@ -652,6 +668,7 @@ fn lspMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
     return mahina.lsp.host_stdio.run(init.gpa, mahina.lsp.host_stdio.stdioTransport(), .{
         .known_globals = &mahina.interp.builtin_global_names,
         .cache_dir = lspCacheDir(init.arena.allocator(), init.environ_map),
+        .pkg_cache_dir = pkgCacheDir(init.arena.allocator(), init.environ_map),
     }) catch |err| {
         mahina.io.eprint("mahina lsp: error: {s}\n", .{@errorName(err)});
         return 1;
@@ -688,6 +705,19 @@ const DapEnv = struct {
     aio_host: mahina.aio_host.AioHost,
     /// The file the program reads as stdin, opened at launch.
     stdin: ?std.Io.File = null,
+    /// Project package map loaded for the launched script (doc 92 §5.5).
+    pkg_proj: mahina.pkg.project.LoadResult = .none,
+    /// Formatted project-load error owned across the `configure` return.
+    pkg_err: ?[]u8 = null,
+
+    fn deinitPkg(self: *DapEnv) void {
+        self.pkg_proj.deinit(self.gpa);
+        self.pkg_proj = .none;
+        if (self.pkg_err) |e| {
+            self.gpa.free(e);
+            self.pkg_err = null;
+        }
+    }
 
     /// `Hooks.configure`: apply a launch configuration to the idle VM.
     fn configure(ctx: *anyopaque, vm: *mahina.interp.Vm, cfg: mahina.dap.adapter.LaunchConfig) ?[]const u8 {
@@ -700,6 +730,7 @@ const DapEnv = struct {
         if (cfg.cwd) |dir| std.process.setCurrentPath(self.io, dir) catch return "launch: cannot change to the `cwd` directory";
         const stdin_path = cfg.stdin orelse if (builtin.os.tag == .windows) "NUL" else "/dev/null";
         const stdin = std.Io.Dir.cwd().openFile(self.io, stdin_path, .{}) catch return "launch: cannot open the `stdin` file";
+        if (self.stdin) |old| old.close(self.io);
         self.stdin = stdin;
         self.real_sys.stdin_file = stdin;
         const argv = self.gpa.alloc([]const u8, cfg.args.len + 1) catch return "launch: out of memory";
@@ -707,6 +738,24 @@ const DapEnv = struct {
         argv[0] = cfg.program orelse "";
         @memcpy(argv[1..], cfg.args);
         if (configureVm(vm, topts, &self.real_sys, &self.aio_host, argv) != null) return "launch: the VM could not be configured; see the adapter's stderr";
+        self.deinitPkg();
+        if (cfg.program) |prog| {
+            self.pkg_proj = mahina.pkg.project.loadForScript(self.gpa, self.io, prog, .{}) catch |err| {
+                self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: failed to load project: {s}", .{@errorName(err)}) catch return "launch: failed to load project";
+                return self.pkg_err.?;
+            };
+            switch (self.pkg_proj) {
+                .none => {},
+                .loaded => |*p| vm.setPackageMap(p.map, p.reader()) catch |err| {
+                    self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: invalid package map: {s}", .{@errorName(err)}) catch return "launch: invalid package map";
+                    return self.pkg_err.?;
+                },
+                .err => |msg| {
+                    self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: {s}", .{msg}) catch return "launch: project error";
+                    return self.pkg_err.?;
+                },
+            }
+        }
         return null;
     }
 
@@ -721,6 +770,7 @@ const DapEnv = struct {
         self.aio_host.deinit();
         vm.deinit();
         vm.* = fresh;
+        self.deinitPkg();
         self.real_sys.deinit();
         if (self.stdin) |f| f.close(self.io);
         self.stdin = null;
@@ -763,6 +813,7 @@ fn dapMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
         .real_sys = mahina.host_system.RealSystem.init(gpa, init.io, init.environ_map),
         .aio_host = mahina.aio_host.AioHost.init(gpa, init.io),
     };
+    defer env.deinitPkg();
     defer env.aio_host.deinit();
     defer env.real_sys.deinit();
     defer if (env.stdin) |f| f.close(init.io);
@@ -776,12 +827,22 @@ fn dapMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
 /// `$XDG_CACHE_HOME/mahina/lsp`, else `~/.cache/mahina/lsp`; null (none kept)
 /// when neither is known.
 fn lspCacheDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]const u8 {
+    return userCacheSubdir(a, env, "lsp");
+}
+
+/// Where unpacked registry packages live (doc 92 §7):
+/// `$XDG_CACHE_HOME/mahina/packages`, else `~/.cache/mahina/packages`.
+fn pkgCacheDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]const u8 {
+    return userCacheSubdir(a, env, "packages");
+}
+
+fn userCacheSubdir(a: std.mem.Allocator, env: *const std.process.Environ.Map, sub: []const u8) ?[]const u8 {
     if (env.get("XDG_CACHE_HOME")) |x| if (x.len > 0 and x[0] == '/') {
-        return std.fs.path.join(a, &.{ x, "mahina", "lsp" }) catch null;
+        return std.fs.path.join(a, &.{ x, "mahina", sub }) catch null;
     };
     const home = env.get("HOME") orelse return null;
     if (home.len == 0) return null;
-    return std.fs.path.join(a, &.{ home, ".cache", "mahina", "lsp" }) catch null;
+    return std.fs.path.join(a, &.{ home, ".cache", "mahina", sub }) catch null;
 }
 
 /// `mahina viz`: parse its options and serve until interrupted.
@@ -938,6 +999,25 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     var aio_host = mahina.aio_host.AioHost.init(thread_gpa, io);
     defer aio_host.deinit();
     if (configureVm(&vm, topts, &real_sys, &aio_host, argv)) |code| return code;
+    var pkg_proj = (if (std.mem.eql(u8, name, "=(command line)"))
+        mahina.pkg.project.loadForCwd(gpa, io, .{})
+    else
+        mahina.pkg.project.loadForScript(gpa, io, name, .{})) catch |err| {
+        mahina.io.eprint("mahina: error: failed to load project: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer pkg_proj.deinit(gpa);
+    switch (pkg_proj) {
+        .none => {},
+        .loaded => |*p| vm.setPackageMap(p.map, p.reader()) catch |err| {
+            mahina.io.eprint("mahina: error: invalid package map: {s}\n", .{@errorName(err)});
+            return 1;
+        },
+        .err => |msg| {
+            mahina.io.eprint("mahina: error: {s}\n", .{msg});
+            return 1;
+        },
+    }
 
     // --- compile --- (pass the builtin globals so the unknown-global lint
     // doesn't flag `print`/`clock`).

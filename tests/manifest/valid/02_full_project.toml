@@ -1,0 +1,31 @@
+# Full project manifest
+version = 1
+
+[package]
+name = "serialexp/strings"
+version = "1.2.0"
+mahina = "0.2"
+description = "Splitting, trimming and padding"
+license = "MIT"
+
+[dependencies]
+time = "std/time@1.0"
+csv = "serialexp/csv@2.1"
+util = "path:../util"
+
+[registries]
+acme = "https://git.acme.dev"
+
+[native]
+packages = ["csv"]
+
+[runtime]
+cwd = "src"
+package_path = ["./?.mah", "./?/init.mah"]
+system = ["files", "stdio"]
+
+[globals]
+spawn = "starts a host process"
+
+[diagnostics]
+suppress = ["unused-local"]

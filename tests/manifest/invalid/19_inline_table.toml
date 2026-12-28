@@ -1,0 +1,3 @@
+version = 1
+[dependencies]
+a = { pkg = "std/a" }

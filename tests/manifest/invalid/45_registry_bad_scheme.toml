@@ -1,0 +1,3 @@
+version = 1
+[registries]
+acme = "ftp://git.acme.dev"

@@ -1,0 +1,19 @@
+//! Package support: manifests, in-place edits, versions, and lockfiles (doc 92).
+//!
+//! Shared by both the CLI and the language server (`src/lsp/`).
+
+pub const toml_lex = @import("pkg/toml_lex.zig");
+pub const version = @import("pkg/version.zig");
+pub const manifest = @import("pkg/manifest.zig");
+pub const manifest_edit = @import("pkg/manifest_edit.zig");
+pub const lockfile = @import("pkg/lockfile.zig");
+pub const project = @import("pkg/project.zig");
+
+test {
+    _ = toml_lex;
+    _ = version;
+    _ = manifest;
+    _ = manifest_edit;
+    _ = lockfile;
+    _ = project;
+}

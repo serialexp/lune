@@ -717,6 +717,8 @@ fn expectTwoFrameWindowError(second_base: u32, stack: []const schema.StackValue)
             .next_obj_id = 10,
             .next_display_number = 1,
             .display_numbers = &.{},
+            .pkg_map = keyframeser.no_pkg_map,
+            .pkg_resolved = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
@@ -813,6 +815,8 @@ test "doc 86: a frame's visit_pc outside its proto is rejected (InvalidFrameVisi
             .next_obj_id = 10,
             .next_display_number = 1,
             .display_numbers = &.{},
+            .pkg_map = keyframeser.no_pkg_map,
+            .pkg_resolved = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },
@@ -860,6 +864,8 @@ test "F2c: a frame window that doesn't tile from 0 is rejected (FrameWindowMisma
             .next_obj_id = 10,
             .next_display_number = 1,
             .display_numbers = &.{},
+            .pkg_map = keyframeser.no_pkg_map,
+            .pkg_resolved = &.{},
             .gc_target = 1024,
             .objects = &.{
                 .{ .id = 9, .obj_type = 1, .body = .{ .HeapTable = .{ .array = &.{}, .entries = &.{}, .metatable_id = 0, .lane = 0, .flags = 0, .rehash_threshold = 4, .grid = &.{} } } },

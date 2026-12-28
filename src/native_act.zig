@@ -102,10 +102,12 @@ fn layoutOf(kind: Kind) Layout {
         // s, pattern, replacement, n; the buffer, then src, count, max_n
         // and the pending match's end. A call passes up to 32 captures.
         .gsub => .{ .params = 4, .words = 5, .call_args = 32, .dynamic_args = true, .results = 2, .module = "string", .name = "gsub" },
-        // name; the phase, the searcher index, then the notfound buffer (or
-        // the loader) and the loader's data. A call is a searcher's or the
-        // loader's: its one or two arguments, and (up to) two results.
-        .require => .{ .params = 1, .words = 4, .call_args = 2, .dynamic_args = true, .dynamic_results = true, .results = 0, .call_results = 2, .module = "", .name = "require" },
+        // name; the phase, the searcher index, the notfound buffer (or the
+        // loader), the loader's data, the resolved `package.loaded` key, and
+        // the caller's package owner id (doc 92 §5.3/§5.5). A call is a
+        // searcher's or the loader's: its one or two arguments, and (up to) two
+        // results.
+        .require => .{ .params = 1, .words = 6, .call_args = 2, .dynamic_args = true, .dynamic_results = true, .results = 0, .call_results = 2, .module = "", .name = "require" },
         // v; a marker that is nil until the first step. The call is
         // `__tostring(v)`; its answer is checked in the second step.
         .tostring => .{ .params = 1, .words = 1, .call_args = 1, .results = 1, .module = "", .name = "tostring" },
@@ -163,14 +165,15 @@ pub const ret_pc: usize = 3;
 
 /// A native's state when it signals `error.ActivateNative`, for the
 /// activation's first step (or the Zig fallback) to carry on from.
-/// Integers, and up to two heap `values` (the byte buffer `gsub` has built
-/// so far; `require`'s loader and its data), which `Vm.forEachRootHeader`
-/// roots until a step takes them: what the state refers to otherwise sits
-/// in the native's arguments, which become the activation's parameters.
+/// Integers, and up to three heap `values` (the byte buffer `gsub` has built
+/// so far; `require`'s loader, its data, and its resolved `package.loaded`
+/// key), which `Vm.forEachRootHeader` roots until a step takes them: what the
+/// state refers to otherwise sits in the native's arguments, which become the
+/// activation's parameters.
 pub const Seed = struct {
     kind: Kind,
     words: [max_words]i64,
-    values: [2]Value = .{ Value.nil(), Value.nil() },
+    values: [3]Value = .{ Value.nil(), Value.nil(), Value.nil() },
 };
 
 /// The reserved proto ids, which keyframes name the activations by:

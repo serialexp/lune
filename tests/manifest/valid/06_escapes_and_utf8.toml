@@ -1,0 +1,11 @@
+# café 日本語
+version = 1
+
+[package]
+name = "serialexp/utf8"
+version = "1.0.0"
+mahina = "0.2"
+description = "quote:\" slash:\\ tab:\t line:\n café 日本語"
+
+[globals]
+greet = "say \"hi\""

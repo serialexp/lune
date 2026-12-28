@@ -604,6 +604,10 @@ pub const EffectKind = enum(u8) {
     /// session's log holds these, and it is never written to a file:
     /// `effectser` refuses the kind both ways.
     host = 22,
+    /// Doc 92 §5.2: existence probe for ambiguity detection during `require`.
+    /// Logs a boolean (`true` = readable non-directory file exists, `false` = absent)
+    /// without reading file content so replay reaches the same verdict with files gone.
+    file_exists = 23,
 };
 
 /// Doc 63 §5.9 (Q4): the disturb count at which a native stops being traced.

@@ -81,15 +81,17 @@ test "P3: require loads, caches, and reads the file exactly once" {
     );
     try testing.expectEqualStrings("99\ttrue\n", sink.buffered());
     // The preload searcher returns a string (no read). The path searcher walks
-    // `package.path` in order, and every probe is a recorded `file_read`: two
-    // misses (`./m.mah`, `./m/init.mah`) then the hit on `./m.lua` — three.
+    // EVERY `package.path` template (doc 92 §5.2): two misses (`./m.mah`,
+    // `./m/init.mah`) and the hit on `./m.lua` (`file_read`), then an existence
+    // check on `./m/init.lua` (`file_exists`) to rule out ambiguity — four total.
     //
-    // Three, not six, is the actual assertion here: the second `require` is served
-    // from `package.loaded` and re-searches nothing. A caching regression would
-    // double this count rather than change it by one, which is why the number is
-    // still a sharp test of the property the name claims.
-    try testing.expectEqual(@as(usize, 3), vm.effect_log.entries.items.len);
-    for (vm.effect_log.entries.items) |e| try testing.expectEqual(EffectKind.file_read, e.kind);
+    // Four, not eight, is the actual assertion here: the second `require` is served
+    // from `package.loaded` and re-searches nothing.
+    try testing.expectEqual(@as(usize, 4), vm.effect_log.entries.items.len);
+    try testing.expectEqual(EffectKind.file_read, vm.effect_log.entries.items[0].kind);
+    try testing.expectEqual(EffectKind.file_read, vm.effect_log.entries.items[1].kind);
+    try testing.expectEqual(EffectKind.file_read, vm.effect_log.entries.items[2].kind);
+    try testing.expectEqual(EffectKind.file_exists, vm.effect_log.entries.items[3].kind);
 }
 
 test "P3: package.preload beats the path searcher and seeds package.loaded" {
@@ -141,25 +143,38 @@ test "P3: require resolves a `.mah` module" {
     try testing.expectEqualStrings("from-mah\t./m.mah\n", sink.buffered());
 }
 
-test "P3: `.mah` wins over `.lua` when a module exists as both" {
+test "P3: `.mah` beside `.lua` raises an ambiguity error (doc 92 §5.2)" {
     const gpa = testing.allocator;
-    // Same module name available under both extensions. mahina is running, so the
-    // mahina-specific file is the one that should load — a project can shadow a
-    // Lua module with a mahina one without renaming the Lua original away.
+    // Bart's 2026-12-28 decision (doc 92 §5.2): when multiple distinct files
+    // match a bare module name, `require` fails listing them all and tells the
+    // caller how to be explicit via Rule 1 (`require("m.mah")` or `require("m.lua")`).
     var ffs = FakeFs{ .entries = &.{
         .{ .path = "./m.mah", .content = "return 'from-mah'" },
         .{ .path = "./m.lua", .content = "return 'from-lua'" },
     } };
     var vm = try Vm.init(gpa);
     defer vm.deinit();
-    var sink_buf: [64]u8 = undefined;
+    var sink_buf: [512]u8 = undefined;
     var sink = io.Writer.fixed(&sink_buf);
     try requireRun(gpa, &vm, &ffs, &sink,
-        \\print(require("m"))
+        \\local ok, err = pcall(require, "m")
+        \\print(ok)
+        \\print(string.find(err, "ambiguous module 'm'", 1, true) ~= nil)
+        \\print(string.find(err, "./m.mah", 1, true) ~= nil)
+        \\print(string.find(err, "./m.lua", 1, true) ~= nil)
+        \\print(string.find(err, 'require("m.mah")', 1, true) ~= nil)
+        \\print(string.find(err, 'require("m.lua")', 1, true) ~= nil)
     );
-    try testing.expectEqualStrings("from-mah\t./m.mah\n", sink.buffered());
-    // The `.lua` candidate is never even read: the search stops at the first hit.
-    try testing.expectEqual(@as(usize, 1), vm.effect_log.entries.items.len);
+    try testing.expectEqualStrings("false\ntrue\ntrue\ntrue\ntrue\ntrue\n", sink.buffered());
+    // Only the first matching file is read; the remaining three templates use
+    // existence checks without reading contents.
+    try testing.expectEqual(@as(usize, 1), ffs.read_calls);
+    try testing.expectEqual(@as(usize, 3), ffs.exists_calls);
+    try testing.expectEqual(@as(usize, 4), vm.effect_log.entries.items.len);
+    try testing.expectEqual(EffectKind.file_read, vm.effect_log.entries.items[0].kind);
+    try testing.expectEqual(EffectKind.file_exists, vm.effect_log.entries.items[1].kind);
+    try testing.expectEqual(EffectKind.file_exists, vm.effect_log.entries.items[2].kind);
+    try testing.expectEqual(EffectKind.file_exists, vm.effect_log.entries.items[3].kind);
 }
 
 test "P3: a `.lua` module still resolves when no `.mah` shadows it" {
@@ -274,13 +289,11 @@ test "P3: record→serialize→replay reproduces a require program with the FS d
         var sink = io.Writer.fixed(&rec_out_buf);
         try requireRun(gpa, &vm, &ffs, &sink, driver);
         try testing.expectEqualStrings("hi mahina\n", sink.buffered());
-        // Three file_reads. The path searcher probes `package.path` templates in
-        // order and every probe — hit or miss — is a recorded `file_read`, exactly
-        // as in stock Lua where each template costs a real `fopen`. So a `.lua`
-        // module costs two recorded misses (`./greeter.mah`, `./greeter/init.mah`)
-        // before the hit on `./greeter.lua`. The misses are part of the recording
-        // and must replay identically, which is what this test then proves.
-        try testing.expectEqual(@as(usize, 3), vm.effect_log.entries.items.len);
+        // Four effects: two `file_read` misses (`./greeter.mah`, `./greeter/init.mah`),
+        // one `file_read` hit (`./greeter.lua`), and one `file_exists` check
+        // (`./greeter/init.lua`) to rule out ambiguity (doc 92 §5.2). All four
+        // replay identically with the FS detached.
+        try testing.expectEqual(@as(usize, 4), vm.effect_log.entries.items.len);
         log_bytes = try effectser.encodeFile(gpa, vm.effect_log);
     }
     defer gpa.free(log_bytes);
@@ -314,4 +327,62 @@ test "P3: a user-replaced searcher (a Lua closure) is honoured" {
         \\print(require("anything"))
     );
     try testing.expectEqualStrings("custom:anything\tnil\n", sink.buffered());
+}
+
+test "P3: module returning false is stored as false and reloads on next require" {
+    const gpa = testing.allocator;
+    var ffs = FakeFs{ .entries = &.{
+        .{ .path = "./f.mah", .content = "calls = (calls or 0) + 1; return false" },
+    } };
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var sink_buf: [128]u8 = undefined;
+    var sink = io.Writer.fixed(&sink_buf);
+    try requireRun(gpa, &vm, &ffs, &sink,
+        \\local v1, p1 = require("f")
+        \\local stored = package.loaded.f
+        \\local v2, p2 = require("f")
+        \\print(v1, p1, stored, v2, p2, calls)
+    );
+    try testing.expectEqualStrings("false\t./f.mah\tfalse\tfalse\t./f.mah\t2\n", sink.buffered());
+}
+
+test "P3: circular require bottoms out in stack overflow" {
+    const gpa = testing.allocator;
+    var ffs = FakeFs{ .entries = &.{
+        .{ .path = "./a.mah", .content = "return require('b')" },
+        .{ .path = "./b.mah", .content = "return require('a')" },
+    } };
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var sink_buf: [256]u8 = undefined;
+    var sink = io.Writer.fixed(&sink_buf);
+    try requireRun(gpa, &vm, &ffs, &sink,
+        \\local ok, err = pcall(require, "a")
+        \\print(ok, string.find(err, "stack overflow", 1, true) ~= nil)
+    );
+    try testing.expectEqualStrings("false\ttrue\n", sink.buffered());
+}
+
+test "P3: two coroutines loading one module both run the loader and last finisher wins" {
+    const gpa = testing.allocator;
+    var ffs = FakeFs{ .entries = &.{
+        .{ .path = "./co.mah", .content = "runs = (runs or 0) + 1; local id = runs; local v = coroutine.yield('load:' .. id); return v" },
+    } };
+    var vm = try Vm.init(gpa);
+    defer vm.deinit();
+    var sink_buf: [128]u8 = undefined;
+    var sink = io.Writer.fixed(&sink_buf);
+    try requireRun(gpa, &vm, &ffs, &sink,
+        \\local c1 = coroutine.create(function() return require("co") end)
+        \\local c2 = coroutine.create(function() return require("co") end)
+        \\local ok1, y1 = coroutine.resume(c1)
+        \\local ok2, y2 = coroutine.resume(c2)
+        \\local ok2b, r2 = coroutine.resume(c2, "from-c2")
+        \\local mid = package.loaded.co
+        \\local ok1b, r1 = coroutine.resume(c1, "from-c1")
+        \\local fin = package.loaded.co
+        \\print(ok1, y1, ok2, y2, ok2b, r2, mid, ok1b, r1, fin, runs)
+    );
+    try testing.expectEqualStrings("true\tload:1\ttrue\tload:2\ttrue\tfrom-c2\tfrom-c2\ttrue\tfrom-c1\tfrom-c1\t2\n", sink.buffered());
 }

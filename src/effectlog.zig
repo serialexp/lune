@@ -18,6 +18,7 @@ const value = @import("value.zig");
 const function = @import("function.zig");
 const system = @import("system.zig");
 const string = @import("string.zig");
+const pkg_map = @import("pkg_map.zig");
 
 const Value = value.Value;
 pub const EffectKind = function.EffectKind;
@@ -63,9 +64,23 @@ pub const HostResult = union(enum) {
     fail: system.ErrorClass,
 };
 
-/// The encoded size of an effect file with no entries: the `version` word
-/// and the entry count.
-pub const file_header_size: usize = 4 + 4;
+/// The encoded size of a `PkgMap` in `schema/trace.json`: `has_project_root`
+/// (1) + `owners.len` (4) + each owner (`kind` 1 + `key_prefix` 4+len +
+/// `shown_prefix` 4+len + `deps.len` 4 + each dep `key` 4+len + `owner` 4).
+pub fn pkgMapSize(map: pkg_map.PackageMap) usize {
+    var total: usize = 1 + 4;
+    for (map.owners) |o| {
+        total += 1 + 4 + o.key_prefix.len + 4 + o.shown_prefix.len + 4;
+        for (o.deps) |d| {
+            total += 4 + d.key.len + 4;
+        }
+    }
+    return total;
+}
+
+/// The encoded size of an effect file with no entries and an empty package map:
+/// `version` (4) + `effects.len` (4) + empty `pkg_map` (1 + 4).
+pub const file_header_size: usize = 4 + 4 + 1 + 4;
 
 /// The encoded size of one entry with this result: the kind byte, the
 /// result's tag byte, and its body. It must match what
@@ -106,10 +121,30 @@ pub const EffectLog = struct {
     /// Bytes dropped from the front of `bytes`. A span's `start` counts
     /// from the first byte ever appended.
     byte_base: usize = 0,
+    /// Doc 92 §5.5: the VM's package map, serialized into `EffectFile` so
+    /// replay resolves `require()` without reading manifests or disk.
+    pkg_map_owned: ?pkg_map.OwnedPackageMap = null,
+    pkg_map: pkg_map.PackageMap = .{},
 
     pub fn deinit(self: *EffectLog, gpa: std.mem.Allocator) void {
+        if (self.pkg_map_owned) |*pm| pm.deinit();
         self.entries.deinit(gpa);
         self.bytes.deinit(gpa);
+    }
+
+    /// Replace the package map recorded with this log, updating `encoded` so
+    /// the byte budget matches `effectser.encodeFile`.
+    pub fn setPackageMap(self: *EffectLog, gpa: std.mem.Allocator, map: pkg_map.PackageMap) std.mem.Allocator.Error!void {
+        const owned = try pkg_map.clone(gpa, map);
+        self.adoptPackageMap(owned);
+    }
+
+    pub fn adoptPackageMap(self: *EffectLog, owned: pkg_map.OwnedPackageMap) void {
+        const old_size = pkgMapSize(self.pkg_map);
+        if (self.pkg_map_owned) |*old| old.deinit();
+        self.pkg_map_owned = owned;
+        self.pkg_map = self.pkg_map_owned.?.map;
+        self.encoded = self.encoded - old_size + pkgMapSize(self.pkg_map);
     }
 
     /// One past the last position: entries ever appended.

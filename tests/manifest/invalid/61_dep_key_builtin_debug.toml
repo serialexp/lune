@@ -1,0 +1,3 @@
+version = 1
+[dependencies]
+debug = "serialexp/debug@1.0"

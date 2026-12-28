@@ -1,0 +1,3 @@
+version = 1
+[dependencies]
+time = 'std/time@1.0'

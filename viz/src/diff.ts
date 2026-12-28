@@ -257,9 +257,29 @@ export function keyframeSansArg(bytes: Uint8Array): string {
   const loaded_chunks = kf.loaded_chunks.map((c: any) => ({
     source: Array.from(new Uint8Array(c.source)),
     name: Array.from(new Uint8Array(c.name)),
+    owner: c.owner,
   }));
 
-  return JSON.stringify({ roots, objects, loaded_chunks }, jsonReplacer);
+  const pkg_map = {
+    has_project_root: kf.pkg_map.has_project_root,
+    owners: kf.pkg_map.owners.map((o: any) => ({
+      kind: o.kind,
+      key_prefix: Array.from(new Uint8Array(o.key_prefix)),
+      shown_prefix: Array.from(new Uint8Array(o.shown_prefix)),
+      deps: o.deps.map((d: any) => ({
+        key: Array.from(new Uint8Array(d.key)),
+        owner: d.owner,
+      })),
+    })),
+  };
+
+  const pkg_resolved = kf.pkg_resolved.map((e: any) => ({
+    owner: e.owner,
+    name: Array.from(new Uint8Array(e.name)),
+    key: Array.from(new Uint8Array(e.key)),
+  }));
+
+  return JSON.stringify({ roots, objects, loaded_chunks, pkg_map, pkg_resolved }, jsonReplacer);
 }
 
 /** The tail of the VM's error for a member of a system group the VM lacks

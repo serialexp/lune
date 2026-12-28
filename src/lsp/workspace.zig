@@ -10,7 +10,10 @@
 
 const std = @import("std");
 const system = @import("../system.zig");
-const config = @import("config.zig");
+const config = @import("../pkg/manifest.zig");
+const lockfile = @import("../pkg/lockfile.zig");
+const pkg_map = @import("../pkg_map.zig");
+const pkg_resolve = @import("../pkg_resolve.zig");
 const modules = @import("modules.zig");
 const stdlib_db = @import("stdlib_db.zig");
 
@@ -18,6 +21,15 @@ const Allocator = std.mem.Allocator;
 
 /// The config file in a folder's root.
 pub const config_name = "mahina.toml";
+/// The package lockfile in a folder's root (doc 92 §4).
+pub const lock_name = "mahina-packages.lock";
+
+/// One manifest or lockfile that contributed to a folder's package map, with
+/// its stamp at load time so edits are detected without re-reading unchanged files.
+pub const WatchedFile = struct {
+    path: []const u8,
+    stamp: ?Files.Stamp,
+};
 
 /// The host's view of the disk.
 pub const Files = struct {
@@ -61,7 +73,7 @@ pub const Folder = struct {
     uri: []const u8,
     /// `/`-separated, without a trailing separator.
     path: []const u8,
-    config: config.Config,
+    config: config.Manifest,
     /// Why the folder's `mahina.toml` was rejected. The defaults apply
     /// meanwhile, and the server publishes this on the file.
     failure: ?config.Failure = null,
@@ -73,11 +85,53 @@ pub const Folder = struct {
     runtime_cwd: []const u8,
     /// The host's globals and the config's `[globals]`.
     known_globals: []const []const u8,
+    /// Whether `mahina.toml` existed in the folder root.
+    has_manifest: bool = false,
+    /// The package map built from `mahina.toml` + `mahina-packages.lock` (doc 92 §5.6).
+    pkg_map: pkg_map.PackageMap = .{},
+    /// Per-owner root directories on disk (POSIX `/`-separated), indexed by `OwnerId`.
+    owner_roots: []const ?[]const u8 = &.{},
+    /// Lockfile status when `[dependencies]` is non-empty.
+    lock_status: pkg_resolve.LockStatus = .ok,
+    /// Keys declared in the project's `[dependencies]` table.
+    declared_deps: []const []const u8 = &.{},
+    /// Files read (or checked) while building this folder's config and package graph:
+    /// `<root>/mahina.toml`, `<root>/mahina-packages.lock`, and each path dep's `mahina.toml`.
+    watched_files: []const WatchedFile = &.{},
 
     pub fn configPath(self: *const Folder, a: Allocator) Allocator.Error![]const u8 {
         return std.fs.path.resolveAllocPosix(a, &.{ self.path, config_name });
     }
+
+    pub fn lockPath(self: *const Folder, a: Allocator) Allocator.Error![]const u8 {
+        return std.fs.path.resolveAllocPosix(a, &.{ self.path, lock_name });
+    }
+
+    /// Whether `resolved_path` is one of this folder's watched manifests or lockfile.
+    pub fn isWatchedPath(self: *const Folder, resolved_path: []const u8) bool {
+        for (self.watched_files) |w| {
+            if (std.mem.eql(u8, w.path, resolved_path)) return true;
+        }
+        return false;
+    }
+
+    /// Whether any watched manifest or lockfile changed on disk since this folder
+    /// was loaded (checks `Files.stamp` only — zero file reads when unchanged).
+    pub fn stampsChanged(self: *const Folder, files: Files) bool {
+        const stamp_fn = files.stamp orelse return false;
+        for (self.watched_files) |w| {
+            const cur = stamp_fn(files.ctx, w.path);
+            if (!optionalStampEql(cur, w.stamp)) return true;
+        }
+        return false;
+    }
 };
+
+fn optionalStampEql(a: ?Files.Stamp, b: ?Files.Stamp) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return a.?.size == b.?.size and a.?.mtime_ns == b.?.mtime_ns;
+}
 
 /// What governs one document.
 pub const Settings = struct {
@@ -88,6 +142,13 @@ pub const Settings = struct {
     suppress: []const []const u8,
     /// The system groups the host enables.
     system: system.Groups,
+    /// Shared package map and per-owner roots for the shared resolver (doc 92 §5.6).
+    pkg_map: pkg_map.PackageMap = .{},
+    owner_roots: []const ?[]const u8 = &.{},
+    lock_status: pkg_resolve.LockStatus = .ok,
+    declared_deps: []const []const u8 = &.{},
+    /// Owner of the document being edited (`0` = project, `>= 1` = package).
+    owner: pkg_map.OwnerId = pkg_map.project_owner,
 };
 
 pub const Workspace = struct {
@@ -100,8 +161,11 @@ pub const Workspace = struct {
     overrides: config.Overrides = .{},
     /// What governs a file in no folder: the defaults with the overrides
     /// applied, and the host globals that leaves known (null: the host's own).
-    loose: config.Config = .{},
+    loose: config.Manifest = .{},
     loose_known: ?[]const []const u8 = null,
+    /// Shared registry package cache root (`$XDG_CACHE_HOME/mahina/packages`,
+    /// doc 92 §7); null when unknown.
+    pkg_cache_dir: ?[]const u8 = null,
 
     pub fn init(gpa: Allocator) Workspace {
         return .{ .gpa = gpa, .options_arena = std.heap.ArenaAllocator.init(gpa) };
@@ -158,11 +222,23 @@ pub const Workspace = struct {
         f.failure = null;
         f.config_text = null;
         f.known_globals = host_globals;
+        f.has_manifest = false;
+        f.pkg_map = .{};
+        f.owner_roots = &.{};
+        f.lock_status = .ok;
+        f.declared_deps = &.{};
+        f.watched_files = &.{};
+
+        var watched: std.ArrayList(WatchedFile) = .empty;
+        const cfg_path = try f.configPath(a);
+        const lock_path = try f.lockPath(a);
         if (files) |fs| {
-            const cfg_path = try f.configPath(a);
+            try watched.append(a, .{ .path = cfg_path, .stamp = stampOf(fs, cfg_path) });
+            try watched.append(a, .{ .path = lock_path, .stamp = stampOf(fs, lock_path) });
             if (fs.read(fs.ctx, a, cfg_path)) |bytes| {
+                f.has_manifest = true;
                 f.config_text = bytes;
-                switch (try config.parse(a, bytes)) {
+                switch (try config.parse(a, bytes, .project)) {
                     .ok => |c| f.config = c,
                     .failed => |why| f.failure = why,
                 }
@@ -171,6 +247,12 @@ pub const Workspace = struct {
         f.config = try self.overrides.apply(a, f.config);
         f.runtime_cwd = try std.fs.path.resolveAllocPosix(a, &.{ dir, f.config.cwd });
         f.known_globals = try knownGlobals(a, host_globals, f.config);
+        if (f.has_manifest and f.failure == null) {
+            if (files) |fs| {
+                try loadPackageGraph(a, self.gpa, dir, lock_path, f.config, fs, self.pkg_cache_dir, &watched, f);
+            }
+        }
+        f.watched_files = watched.items;
 
         if (self.indexOf(dir)) |i| {
             self.destroy(self.folders.items[i]);
@@ -207,6 +289,35 @@ pub const Workspace = struct {
         return best;
     }
 
+    pub const FileOwnership = struct {
+        folder: *Folder,
+        owner: pkg_map.OwnerId,
+    };
+
+    /// The owning folder and `OwnerId` for `path`, checking each folder's root,
+    /// its path dependencies (including outside the workspace folder), and its
+    /// cached registry packages. When roots overlap, the innermost wins.
+    pub fn folderForFile(self: *const Workspace, path: []const u8) ?FileOwnership {
+        var best: ?FileOwnership = null;
+        var best_len: usize = 0;
+        for (self.folders.items) |f| {
+            if (pkg_resolve.ownerOfFile(path, f.owner_roots)) |owner| {
+                const len = f.owner_roots[owner].?.len;
+                if (best == null or len > best_len) {
+                    best = .{ .folder = f, .owner = owner };
+                    best_len = len;
+                }
+            }
+            if (contains(f.path, path)) {
+                if (best == null or f.path.len > best_len) {
+                    best = .{ .folder = f, .owner = pkg_map.project_owner };
+                    best_len = f.path.len;
+                }
+            }
+        }
+        return best;
+    }
+
     /// The settings for the document at `doc_path` (null for one that names
     /// no file).
     pub fn settingsFor(
@@ -223,13 +334,21 @@ pub const Workspace = struct {
             .suppress = self.loose.suppress,
             .system = self.loose.system,
         };
-        if (self.folderOf(p)) |f| return .{
-            .cwd = f.runtime_cwd,
-            .package_path = f.config.package_path,
-            .known_globals = f.known_globals,
-            .suppress = f.config.suppress,
-            .system = f.config.system,
-        };
+        if (self.folderForFile(p)) |own| {
+            const f = own.folder;
+            return .{
+                .cwd = f.runtime_cwd,
+                .package_path = f.config.package_path,
+                .known_globals = f.known_globals,
+                .suppress = f.config.suppress,
+                .system = f.config.system,
+                .pkg_map = f.pkg_map,
+                .owner_roots = f.owner_roots,
+                .lock_status = f.lock_status,
+                .declared_deps = f.declared_deps,
+                .owner = own.owner,
+            };
+        }
         return .{
             .cwd = try std.fs.path.resolveAllocPosix(a, &.{ p, "..", self.loose.cwd }),
             .package_path = self.loose.package_path,
@@ -240,9 +359,293 @@ pub const Workspace = struct {
     }
 };
 
+fn stampOf(files: Files, path: []const u8) ?Files.Stamp {
+    const f = files.stamp orelse return null;
+    return f(files.ctx, path);
+}
+
+const LockLookup = struct {
+    const RegKey = struct { ns: []const u8, name: []const u8 };
+    const RegCtx = struct {
+        pub fn hash(_: RegCtx, k: RegKey) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(k.ns);
+            h.update(&.{0});
+            h.update(k.name);
+            return h.final();
+        }
+        pub fn eql(_: RegCtx, a: RegKey, b: RegKey) bool {
+            return std.mem.eql(u8, a.ns, b.ns) and std.mem.eql(u8, a.name, b.name);
+        }
+    };
+    reg: std.HashMapUnmanaged(RegKey, pkg_map.OwnerId, RegCtx, std.hash_map.default_max_load_percentage) = .empty,
+    path: std.StringHashMapUnmanaged(pkg_map.OwnerId) = .empty,
+
+    fn build(gpa: Allocator, entries: []const lockfile.Entry) Allocator.Error!LockLookup {
+        var idx: LockLookup = .{};
+        errdefer idx.deinit(gpa);
+        for (entries, 0..) |entry, i| {
+            const owner_id: pkg_map.OwnerId = @intCast(i + 1);
+            switch (entry) {
+                .registry => |r| try idx.reg.put(gpa, .{ .ns = r.id.namespace, .name = r.id.name }, owner_id),
+                .path => |p| try idx.path.put(gpa, p.path, owner_id),
+            }
+        }
+        return idx;
+    }
+
+    fn deinit(self: *LockLookup, gpa: Allocator) void {
+        self.reg.deinit(gpa);
+        self.path.deinit(gpa);
+    }
+
+    fn findSpec(self: *const LockLookup, spec: config.DepSpec) ?pkg_map.OwnerId {
+        return switch (spec) {
+            .registry => |r| self.reg.get(.{ .ns = r.id.namespace, .name = r.id.name }),
+            .path => |p| self.path.get(p),
+        };
+    }
+
+    fn findTarget(self: *const LockLookup, target: lockfile.DepTarget) ?pkg_map.OwnerId {
+        return switch (target) {
+            .registry => |id| self.reg.get(.{ .ns = id.namespace, .name = id.name }),
+            .path => |p| self.path.get(p),
+        };
+    }
+};
+
+fn buildLockDeps(a: Allocator, index: *const LockLookup, deps: []const lockfile.Dep) Allocator.Error!?[]pkg_map.DepEdge {
+    if (deps.len == 0) return &.{};
+    const out = try a.alloc(pkg_map.DepEdge, deps.len);
+    for (deps, 0..) |d, i| {
+        const target_owner = index.findTarget(d.target) orelse return null;
+        out[i] = .{ .key = try a.dupe(u8, d.key), .owner = target_owner };
+    }
+    pkg_map.sortDepEdges(out);
+    return out;
+}
+
+/// Build the folder's `pkg_map`, `owner_roots`, `lock_status`, and watched path
+/// dependency manifests via `files` (pure / wasm-clean, zero direct OS calls).
+fn loadPackageGraph(
+    a: Allocator,
+    gpa: Allocator,
+    project_root: []const u8,
+    lock_path: []const u8,
+    cfg: config.Manifest,
+    files: Files,
+    pkg_cache_dir: ?[]const u8,
+    watched: *std.ArrayList(WatchedFile),
+    f: *Folder,
+) Allocator.Error!void {
+    const base_roots = try a.alloc(?[]const u8, 1);
+    base_roots[0] = project_root;
+    f.pkg_map = .{ .has_project_root = true, .owners = &.{} };
+    f.owner_roots = base_roots;
+    f.lock_status = .ok;
+
+    if (cfg.dependencies.len == 0) return;
+
+    const decls = try a.alloc([]const u8, cfg.dependencies.len);
+    for (cfg.dependencies, decls) |dep, *slot| slot.* = dep.key;
+    f.declared_deps = decls;
+
+    // Walk direct and transitive path dependencies to collect their manifests
+    // and watch them even if the lockfile is currently missing or stale.
+    var path_manifests: std.ArrayList(struct {
+        rel: []const u8,
+        parsed: ?config.Manifest,
+    }) = .empty;
+    defer path_manifests.deinit(gpa);
+
+    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_paths.deinit(gpa);
+
+    var queue: std.ArrayList([]const u8) = .empty;
+    defer queue.deinit(gpa);
+
+    for (cfg.dependencies) |dep| {
+        switch (dep.spec) {
+            .path => |p| {
+                if (!seen_paths.contains(p)) {
+                    try seen_paths.put(gpa, p, {});
+                    try queue.append(gpa, p);
+                }
+            },
+            .registry => {},
+        }
+    }
+
+    var dep_parse_err: ?[]const u8 = null;
+    var q_idx: usize = 0;
+    while (q_idx < queue.items.len) : (q_idx += 1) {
+        const rel = queue.items[q_idx];
+        const dep_dir = try std.fs.path.resolveAllocPosix(a, &.{ project_root, rel });
+        const dep_toml = try std.fs.path.resolveAllocPosix(a, &.{ dep_dir, config_name });
+        try watched.append(a, .{ .path = dep_toml, .stamp = stampOf(files, dep_toml) });
+
+        var dep_manifest: ?config.Manifest = null;
+        if (files.read(files.ctx, a, dep_toml)) |bytes| {
+            switch (try config.parse(a, bytes, .project)) {
+                .ok => |m| dep_manifest = m,
+                .failed => |why| {
+                    if (dep_parse_err == null) {
+                        dep_parse_err = try std.fmt.allocPrint(a, "{s}:{d}:{d}: {s}", .{ dep_toml, why.line, why.column, why.message });
+                    }
+                },
+            }
+        }
+        if (dep_manifest) |m| {
+            for (m.dependencies) |sub_dep| {
+                switch (sub_dep.spec) {
+                    .path => |sub_p| {
+                        const rebased = config.rebaseRelativePath(a, rel, sub_p) catch |e| {
+                            if (dep_parse_err == null) {
+                                dep_parse_err = try std.fmt.allocPrint(a, "{s}: invalid path dependency '{s}': {s}", .{ dep_toml, sub_p, @errorName(e) });
+                            }
+                            continue;
+                        };
+                        if (std.mem.eql(u8, rebased, rel)) {
+                            if (dep_parse_err == null) {
+                                dep_parse_err = try std.fmt.allocPrint(a, "{s}: path dependency '{s}' points to itself", .{ dep_toml, sub_p });
+                            }
+                            continue;
+                        }
+                        if (!seen_paths.contains(rebased)) {
+                            try seen_paths.put(gpa, rebased, {});
+                            try queue.append(gpa, rebased);
+                        }
+                    },
+                    .registry => {},
+                }
+            }
+        }
+        try path_manifests.append(gpa, .{ .rel = rel, .parsed = dep_manifest });
+    }
+
+    const lock_bytes = files.read(files.ctx, a, lock_path) orelse {
+        f.lock_status = .{ .missing = "mahina-packages.lock not found" };
+        return;
+    };
+
+    if (dep_parse_err) |err_msg| {
+        f.lock_status = .{ .invalid = err_msg };
+        return;
+    }
+
+    const lock = switch (try lockfile.parse(a, lock_bytes)) {
+        .ok => |lf| lf,
+        .failed => |e| {
+            f.lock_status = .{ .invalid = try std.fmt.allocPrint(a, "mahina-packages.lock:{d}:{d}: {s}", .{ e.line, e.column, e.message }) };
+            return;
+        },
+    };
+
+    const path_inputs = try gpa.alloc(lockfile.PathManifestInputs, path_manifests.items.len);
+    defer gpa.free(path_inputs);
+    for (path_manifests.items, 0..) |pm, i| {
+        path_inputs[i] = .{
+            .path = pm.rel,
+            .inputs = if (pm.parsed) |m| .{
+                .dependencies = m.dependencies,
+                .registries = m.registries,
+            } else .{},
+        };
+    }
+
+    const expected_inputs = lockfile.computeInputsHash(gpa, .{
+        .dependencies = cfg.dependencies,
+        .registries = cfg.registries,
+    }, path_inputs) catch |e| {
+        f.lock_status = .{ .invalid = try std.fmt.allocPrint(a, "failed to compute lockfile inputs hash: {s}", .{@errorName(e)}) };
+        return;
+    };
+
+    if (!std.mem.eql(u8, &expected_inputs, &lock.inputs)) {
+        f.lock_status = .{ .stale = "mahina-packages.lock is out of date" };
+        return;
+    }
+
+    var lock_index = try LockLookup.build(gpa, lock.entries);
+    defer lock_index.deinit(gpa);
+
+    const pkgs = lock.entries;
+    const owners = try a.alloc(pkg_map.Owner, 1 + pkgs.len);
+    const roots = try a.alloc(?[]const u8, 1 + pkgs.len);
+    roots[0] = project_root;
+
+    const proj_deps = try a.alloc(pkg_map.DepEdge, cfg.dependencies.len);
+    for (cfg.dependencies, 0..) |dep, i| {
+        const target_owner = lock_index.findSpec(dep.spec) orelse {
+            f.lock_status = .{ .stale = try std.fmt.allocPrint(a, "mahina-packages.lock is missing dependency '{s}'", .{dep.key}) };
+            return;
+        };
+        proj_deps[i] = .{ .key = dep.key, .owner = target_owner };
+    }
+    pkg_map.sortDepEdges(proj_deps);
+    owners[0] = .{
+        .kind = .project,
+        .key_prefix = "",
+        .shown_prefix = "",
+        .deps = proj_deps,
+    };
+
+    for (pkgs, 0..) |entry, idx| {
+        const owner_idx = idx + 1;
+        switch (entry) {
+            .registry => |r| {
+                const key_prefix = try std.fmt.allocPrint(a, "{s}/{s}", .{ r.id.namespace, r.id.name });
+                const ver_str = try r.version.formatAlloc(a);
+                const shown_prefix = try std.fmt.allocPrint(a, "{s}/{s}@{s}", .{ r.id.namespace, r.id.name, ver_str });
+                const deps = try buildLockDeps(a, &lock_index, r.deps) orelse {
+                    f.lock_status = .{ .stale = "mahina-packages.lock has a dangling dependency" };
+                    return;
+                };
+                owners[owner_idx] = .{
+                    .kind = .registry,
+                    .key_prefix = key_prefix,
+                    .shown_prefix = shown_prefix,
+                    .deps = deps,
+                };
+                roots[owner_idx] = if (pkg_cache_dir) |cache_root|
+                    try pkg_resolve.packageCacheDir(a, cache_root, r.registry, r.id.namespace, r.id.name, ver_str, &r.sha256)
+                else
+                    null;
+            },
+            .path => |p| {
+                const deps = try buildLockDeps(a, &lock_index, p.deps) orelse {
+                    f.lock_status = .{ .stale = "mahina-packages.lock has a dangling dependency" };
+                    return;
+                };
+                owners[owner_idx] = .{
+                    .kind = .path,
+                    .key_prefix = p.path,
+                    .shown_prefix = p.path,
+                    .deps = deps,
+                };
+                roots[owner_idx] = try std.fs.path.resolveAllocPosix(a, &.{ project_root, p.path });
+            },
+        }
+    }
+
+    const map: pkg_map.PackageMap = .{
+        .has_project_root = true,
+        .deps_sorted = true,
+        .owners = owners,
+    };
+    pkg_map.validate(gpa, map) catch |e| {
+        f.lock_status = .{ .invalid = try std.fmt.allocPrint(a, "invalid package graph: {s}", .{@errorName(e)}) };
+        return;
+    };
+
+    f.pkg_map = map;
+    f.owner_roots = roots;
+    f.lock_status = .ok;
+}
+
 /// The host's globals that the config's system groups install, then the
 /// config's `[globals]`. Allocated in `a` unless it is `host` unchanged.
-fn knownGlobals(a: Allocator, host: []const []const u8, cfg: config.Config) Allocator.Error![]const []const u8 {
+fn knownGlobals(a: Allocator, host: []const []const u8, cfg: config.Manifest) Allocator.Error![]const []const u8 {
     if (cfg.globals.len == 0 and cfg.system == system.Groups.all) return host;
     var out: std.ArrayList([]const u8) = try .initCapacity(a, host.len + cfg.globals.len);
     for (host) |g| {
@@ -267,7 +670,12 @@ pub const Overlay = struct {
     files: ?Files,
 
     pub fn probe(self: *Overlay) modules.Probe {
-        return .{ .context = self, .exists = exists };
+        const has_dir_stamp = if (self.files) |fs| fs.dir_stamp != null else false;
+        return .{
+            .context = self,
+            .exists = exists,
+            .dir_exists = if (has_dir_stamp) dirExists else null,
+        };
     }
 
     fn exists(context: *anyopaque, path: []const u8) bool {
@@ -277,6 +685,16 @@ pub const Overlay = struct {
         }
         const fs = self.files orelse return false;
         return fs.exists(fs.ctx, path);
+    }
+
+    fn dirExists(context: *anyopaque, dir: []const u8) bool {
+        const self: *Overlay = @ptrCast(@alignCast(context));
+        for (self.open_paths) |p| {
+            if (p.len > dir.len and pkg_resolve.dirContains(dir, p)) return true;
+        }
+        const fs = self.files orelse return false;
+        const ds = fs.dir_stamp orelse return false;
+        return ds(fs.ctx, dir) != null;
     }
 };
 

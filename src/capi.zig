@@ -55,6 +55,7 @@ const table = mahina.table;
 const mem = mahina.mem;
 const io = mahina.io;
 const system = mahina.system;
+const pkg_map = mahina.pkg_map;
 const host_system = mahina.host_system;
 const keyframeser = mahina.keyframeser;
 const history = mahina.debug.history;
@@ -253,6 +254,35 @@ pub const mh_host_fn_destroy = *const fn (userdata: ?*anyopaque) callconv(.c) vo
 /// carrying the `mh_error_set` message, as a host function's does.
 pub const mh_wait_fn = *const fn (vm: ?*VmBox, userdata: ?*anyopaque) callconv(.c) mh_status;
 
+/// Doc 92 §5.5: package map + reader callback for embedding hosts.
+pub const mh_pkg_kind = enum(c_int) {
+    project = 0,
+    registry = 1,
+    path = 2,
+    _,
+};
+
+pub const mh_pkg_dep = extern struct {
+    key: mh_str,
+    owner: u32,
+};
+
+pub const mh_pkg_owner = extern struct {
+    kind: mh_pkg_kind,
+    key_prefix: mh_str,
+    shown_prefix: mh_str,
+    deps: ?[*]const mh_pkg_dep = null,
+    ndeps: usize = 0,
+};
+
+pub const mh_pkg_map = extern struct {
+    has_project_root: c_int = 0,
+    owners: ?[*]const mh_pkg_owner = null,
+    nowners: usize = 0,
+};
+
+pub const mh_pkg_read_fn = *const fn (userdata: ?*anyopaque, shown_name: mh_str, out: *mh_str) callconv(.c) c_int;
+
 // ---------------------------------------------------------------------------
 // handles
 // ---------------------------------------------------------------------------
@@ -292,6 +322,9 @@ pub const VmBox = struct {
     wait_fn: ?mh_wait_fn = null,
     wait_userdata: ?*anyopaque = null,
     host_wait: interp.HostWait = undefined,
+    /// Doc 92 §5.5: `mh_set_packages`'s reader callback.
+    pkg_read_fn: ?mh_pkg_read_fn = null,
+    pkg_read_userdata: ?*anyopaque = null,
     /// Doc 86 §9.6: what `mh_register_fn` registered, by id.
     registrations: Registrations = .{},
     /// Doc 86 §9.6: set on a scratch box, the box a replay restores a
@@ -1265,6 +1298,7 @@ pub export fn mh_call(vm: ?*VmBox, callee: mh_value, args: ?[*]const mh_value, n
     const box = vm orelse return .err_api;
     // Also covers the hand-written entry (doc 60), which this tail-calls.
     bumpEpoch(box);
+    box.vm.pkg_map_locked = true;
     const nres = nresults orelse return .err_api;
     nres.* = 0;
     // A null buffer already meant "no results" (`resultsSlice`); normalizing
@@ -1505,6 +1539,129 @@ pub export fn mh_set_wait_fn(vm: ?*VmBox, wait_fn: ?mh_wait_fn, userdata: ?*anyo
     box.wait_userdata = userdata;
     box.host_wait = .{ .ctx = box, .wait = &cWait };
     box.vm.host_wait = hw;
+    return .ok;
+}
+
+fn cPkgRead(ctx: *anyopaque, _: pkg_map.OwnerId, shown_name: []const u8, _: []const u8) pkg_map.ReadResult {
+    const box: *VmBox = @ptrCast(@alignCast(ctx));
+    const read_fn = box.pkg_read_fn orelse return .not_found;
+    box.host_error.clearRetainingCapacity();
+    var out: mh_str = .{};
+    const status = read_fn(box.pkg_read_userdata, .{
+        .ptr = if (shown_name.len == 0) null else shown_name.ptr,
+        .len = shown_name.len,
+    }, &out);
+    if (status < 0) {
+        const msg = if (box.host_error.items.len > 0) box.host_error.items else "package reader error";
+        return .{ .err = msg };
+    }
+    if (status == 0) return .not_found;
+    return if (strSlice(out)) |s| .{ .found = s } else .not_found;
+}
+
+/// Doc 92 §5.5: install the VM's package map and host-supplied package file
+/// reader. May be called at most once before any guest code runs or recording
+/// starts, and cannot be cleared or replaced afterwards (except once on a
+/// keyframe-restored VM with an equal map to attach a reader).
+pub export fn mh_set_packages(
+    vm: ?*VmBox,
+    map: ?*const mh_pkg_map,
+    read_fn: ?mh_pkg_read_fn,
+    userdata: ?*anyopaque,
+) mh_status {
+    const box = vm orelse return .err_api;
+    bumpEpoch(box);
+    if (box.block.pure) return refusePure(box);
+    if (recording(box)) {
+        setLastError(box, "mh_set_packages: cannot set package map while recording");
+        return .err_api;
+    }
+
+    const m = map orelse {
+        setLastError(box, "mh_set_packages: map must not be null (package maps cannot be cleared)");
+        return .err_api;
+    };
+
+    var arena = std.heap.ArenaAllocator.init(box.backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    if (m.nowners > 0 and m.owners == null) {
+        setLastError(box, "mh_set_packages: owners pointer is null with nowners > 0");
+        return .err_api;
+    }
+
+    const owners = a.alloc(pkg_map.Owner, m.nowners) catch return oom(box);
+    const raw_owners = if (m.owners) |p| p[0..m.nowners] else &[_]mh_pkg_owner{};
+    for (raw_owners, 0..) |ro, i| {
+        const kind: pkg_map.PackageKind = switch (ro.kind) {
+            .project => .project,
+            .registry => .registry,
+            .path => .path,
+            _ => {
+                setLastError(box, "mh_set_packages: invalid package kind");
+                return .err_api;
+            },
+        };
+        const key_prefix = strSlice(ro.key_prefix) orelse {
+            setLastError(box, "mh_set_packages: invalid key_prefix string");
+            return .err_api;
+        };
+        const shown_prefix = strSlice(ro.shown_prefix) orelse {
+            setLastError(box, "mh_set_packages: invalid shown_prefix string");
+            return .err_api;
+        };
+        if (ro.ndeps > 0 and ro.deps == null) {
+            setLastError(box, "mh_set_packages: deps pointer is null with ndeps > 0");
+            return .err_api;
+        }
+        const deps = a.alloc(pkg_map.DepEdge, ro.ndeps) catch return oom(box);
+        const raw_deps = if (ro.deps) |p| p[0..ro.ndeps] else &[_]mh_pkg_dep{};
+        for (raw_deps, 0..) |rd, j| {
+            const key = strSlice(rd.key) orelse {
+                setLastError(box, "mh_set_packages: invalid dependency key string");
+                return .err_api;
+            };
+            deps[j] = .{ .key = key, .owner = rd.owner };
+        }
+        owners[i] = .{
+            .kind = kind,
+            .key_prefix = key_prefix,
+            .shown_prefix = shown_prefix,
+            .deps = deps,
+        };
+    }
+
+    const pm: pkg_map.PackageMap = .{
+        .has_project_root = m.has_project_root != 0,
+        .owners = owners,
+    };
+    const reader: ?pkg_map.PackageReader = if (read_fn != null) .{
+        .ctx = box,
+        .read = &cPkgRead,
+    } else null;
+
+    box.vm.setPackageMap(pm, reader) catch |e| switch (e) {
+        error.OutOfMemory => return oom(box),
+        error.PackageMapAlreadySet => {
+            setLastError(box, "mh_set_packages: package map is already set and cannot be replaced");
+            return .err_api;
+        },
+        error.PackageMapLocked => {
+            setLastError(box, "mh_set_packages: cannot set package map after guest code has run or recording has started");
+            return .err_api;
+        },
+        error.PackageMapMismatch => {
+            setLastError(box, "mh_set_packages: package map does not match the VM's restored package map");
+            return .err_api;
+        },
+        else => {
+            setLastErrorFmt(box, "mh_set_packages: invalid package map: {s}", .{@errorName(e)});
+            return .err_api;
+        },
+    };
+    box.pkg_read_fn = read_fn;
+    box.pkg_read_userdata = userdata;
     return .ok;
 }
 

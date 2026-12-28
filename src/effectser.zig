@@ -20,6 +20,7 @@ const effectlog = @import("effectlog.zig");
 const system = @import("system.zig");
 const gc = @import("gc.zig");
 const string = @import("string.zig");
+const pkg_map = @import("pkg_map.zig");
 
 const Value = value.Value;
 const Effect = effectlog.Effect;
@@ -56,11 +57,17 @@ pub const schema = @import("gen/trace_schema.zig");
 /// v9 (doc 75 §4): `environ` (19), the environment as one byte record.
 /// v10 (doc 75 §4): `proc_run` (20), a finished program as one byte record,
 /// or a start failure.
-/// v12 (doc 75 §6): `getcwd` (21), the working directory.
 /// v11 (doc 75 §3.6): the `proc_run` record covers a pipeline: a tag, the
 /// stage count and each stage's status and stderr; a start failure names its
 /// stage.
-pub const effect_format_version: u32 = 12;
+/// v12 (doc 75 §6): `getcwd` (21), the working directory.
+/// v13 (doc 92 §5.5): `EffectFile` carries `pkg_map` (`PkgMap`) after `effects`
+/// so replay resolves `require()` without reading manifests or disk.
+/// v14 (doc 92 §5.2): `file_exists` (23), a boolean existence check for
+/// ambiguity detection during `require` without reading file contents.
+pub const effect_format_version: u32 = 14;
+
+pub const no_pkg_map: schema.PkgMap = .{ .has_project_root = 0, .owners = &.{} };
 
 const file_header_size = effectlog.file_header_size;
 
@@ -83,15 +90,67 @@ pub const DecodeError = error{
     /// (e.g. `loadfile`'s `strBytes(content).?`). The kind→result-type invariant
     /// every replay consumer relies on is established exactly once, here.
     MismatchedEffectResult,
+    /// `EffectFile.pkg_map` failed validation (invalid kind/flag, out-of-range
+    /// dep target, duplicate/invalid key, or malformed prefix).
+    InvalidPackageMap,
     /// binschema decode failure (truncated / malformed bytes).
     Malformed,
     OutOfMemory,
 };
 
+pub fn toSchemaPkgMap(a: std.mem.Allocator, map: pkg_map.PackageMap) std.mem.Allocator.Error!schema.PkgMap {
+    const owners = try a.alloc(schema.PkgOwner, map.owners.len);
+    for (map.owners, 0..) |o, i| {
+        const deps = try a.alloc(schema.PkgDepEdge, o.deps.len);
+        for (o.deps, 0..) |d, j| {
+            deps[j] = .{ .key = d.key, .owner = d.owner };
+        }
+        owners[i] = .{
+            .kind = @intFromEnum(o.kind),
+            .key_prefix = o.key_prefix,
+            .shown_prefix = o.shown_prefix,
+            .deps = deps,
+        };
+    }
+    return .{
+        .has_project_root = @intFromBool(map.has_project_root),
+        .owners = owners,
+    };
+}
+
+pub fn fromSchemaPkgMap(a: std.mem.Allocator, wire: schema.PkgMap) (error{ InvalidPackageMap, OutOfMemory })!pkg_map.PackageMap {
+    if (wire.has_project_root > 1) return error.InvalidPackageMap;
+    const owners = try a.alloc(pkg_map.Owner, wire.owners.len);
+    for (wire.owners, 0..) |wo, i| {
+        const kind = std.enums.fromInt(pkg_map.PackageKind, wo.kind) orelse return error.InvalidPackageMap;
+        const deps = try a.alloc(pkg_map.DepEdge, wo.deps.len);
+        for (wo.deps, 0..) |wd, j| {
+            deps[j] = .{ .key = wd.key, .owner = wd.owner };
+        }
+        owners[i] = .{
+            .kind = kind,
+            .key_prefix = wo.key_prefix,
+            .shown_prefix = wo.shown_prefix,
+            .deps = deps,
+        };
+    }
+    const pm: pkg_map.PackageMap = .{
+        .has_project_root = wire.has_project_root != 0,
+        .owners = owners,
+    };
+    pkg_map.validate(a, pm) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPackageMap,
+    };
+    return pm;
+}
+
 /// What a given effect kind can ever log, so the decoder can reject a corrupt
 /// log whose result contradicts its kind. Exhaustive over `EffectKind` so a
 /// newly added kind forces a deliberate classification here.
 const Shape = enum {
+    /// A boolean: `file_exists`.
+    boolean,
     /// An int: a seed, a packed version, seconds, a mode.
     int,
     /// A number: `os.clock`'s float seconds or `os.nsclock`'s int nanoseconds.
@@ -137,6 +196,7 @@ fn resultShapeOf(kind: EffectKind) Shape {
         .environ => .environ,
         .proc_run => .bytes_or_fail,
         .host => .session_only,
+        .file_exists => .boolean,
     };
 }
 
@@ -147,11 +207,12 @@ fn checkResultShape(kind: EffectKind, result: Effect.Result) DecodeError!void {
     const ok = switch (result) {
         .fail => switch (shape) {
             .int_or_fail, .ok_or_fail, .string_or_fail, .read_value, .nil_bytes_or_fail, .bytes_or_fail => true,
-            .int, .number, .string_or_nil, .zone, .environ, .session_only => false,
+            .boolean, .int, .number, .string_or_nil, .zone, .environ, .session_only => false,
         },
         .bytes => |span| shape == .read_value or shape == .nil_bytes_or_fail or shape == .environ or shape == .bytes_or_fail or (shape == .zone and span.len >= system.local_zone_fixed_len),
         .string => shape == .string_or_nil or shape == .string_or_fail or shape == .read_value,
         .value => |v| switch (shape) {
+            .boolean => v.tag == .boolean,
             .int, .int_or_fail => v.tag == .int,
             .number => v.tag == .int or v.tag == .float,
             .string_or_nil, .ok_or_fail, .nil_bytes_or_fail => v.tag == .nil,
@@ -187,7 +248,8 @@ pub fn encodePrefix(gpa: std.mem.Allocator, log: *const EffectLog, n: usize) ![]
         };
     }
 
-    const file: schema.EffectFile = .{ .version = effect_format_version, .effects = wire };
+    const wire_pkg = try toSchemaPkgMap(a, log.pkg_map);
+    const file: schema.EffectFile = .{ .version = effect_format_version, .effects = wire, .pkg_map = wire_pkg };
     return file.encode(gpa);
 }
 
@@ -200,6 +262,10 @@ pub fn decodeInto(log: *EffectLog, gpa: std.mem.Allocator, bytes: []const u8) De
     defer arena.deinit(); // decoded structs consumed here (scalars by value; bytes copied)
     const file = schema.EffectFile.decode(arena.allocator(), bytes) catch return error.Malformed;
     if (file.version != effect_format_version) return error.UnsupportedVersion;
+
+    const pm = try fromSchemaPkgMap(arena.allocator(), file.pkg_map);
+    var owned_pm = try pkg_map.clone(gpa, pm);
+    errdefer owned_pm.deinit();
 
     const entries0 = log.entries.items.len;
     const bytes0 = log.bytes.items.len;
@@ -230,6 +296,7 @@ pub fn decodeInto(log: *EffectLog, gpa: std.mem.Allocator, bytes: []const u8) De
         log.entries.appendAssumeCapacity(.{ .kind = kind, .result = result });
         log.encoded += effectlog.entrySize(result);
     }
+    log.adoptPackageMap(owned_pm);
 }
 
 /// Copy `content` into the log's byte buffer; its span there.
@@ -496,7 +563,7 @@ test "a decode error leaves the receiving log as it was" {
     const file: schema.EffectFile = .{ .version = effect_format_version, .effects = &.{
         .{ .kind = @intFromEnum(EffectKind.file_read_op), .result = .{ .tag = 5, .body = .{ .EffectBytes = .{ .v = "abc" } } } },
         .{ .kind = 250, .result = .{ .tag = 2, .body = .{ .ConstInt = .{ .v = 1 } } } },
-    } };
+    }, .pkg_map = no_pkg_map };
     const bytes = try file.encode(gpa);
     defer gpa.free(bytes);
     var log: EffectLog = .{};
@@ -509,7 +576,7 @@ test "a decode error leaves the receiving log as it was" {
 
 test "a wrong-version effect file is rejected" {
     const gpa = testing.allocator;
-    const file: schema.EffectFile = .{ .version = effect_format_version + 1, .effects = &.{} };
+    const file: schema.EffectFile = .{ .version = effect_format_version + 1, .effects = &.{}, .pkg_map = no_pkg_map };
     const bytes = try file.encode(gpa);
     defer gpa.free(bytes);
     var log: EffectLog = .{};
@@ -524,7 +591,7 @@ test "an unknown effect kind is rejected" {
     for ([_]u8{ 3, 4, 22, 250 }) |kind| {
         const file: schema.EffectFile = .{ .version = effect_format_version, .effects = &.{
             .{ .kind = kind, .result = .{ .tag = 2, .body = .{ .ConstInt = .{ .v = 1 } } } },
-        } };
+        }, .pkg_map = no_pkg_map };
         const bytes = try file.encode(gpa);
         defer gpa.free(bytes);
         var log: EffectLog = .{};
@@ -569,7 +636,7 @@ test "a result whose type contradicts its kind is rejected at decode (corrupt lo
     for (cases) |c| {
         const file: schema.EffectFile = .{ .version = effect_format_version, .effects = &.{
             .{ .kind = @intFromEnum(c.kind), .result = c.result },
-        } };
+        }, .pkg_map = no_pkg_map };
         const bytes = try file.encode(gpa);
         defer gpa.free(bytes);
         var log: EffectLog = .{};

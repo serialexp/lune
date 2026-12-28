@@ -1,0 +1,6 @@
+version = 1
+
+[dependencies]
+a = "path:./util"
+b = "path:sub/dir/"
+c = "path:x/../y"

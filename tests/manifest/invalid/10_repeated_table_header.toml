@@ -1,0 +1,5 @@
+version = 1
+[dependencies]
+a = "std/a@1.0"
+[dependencies]
+b = "std/b@1.0"

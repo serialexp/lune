@@ -1,0 +1,3 @@
+version = 1
+[dependencies]
+aio = "serialexp/aio@1.0"

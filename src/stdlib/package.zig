@@ -37,6 +37,8 @@ const interp = @import("../interp.zig");
 const table_mod = @import("../table.zig");
 const load = @import("load.zig");
 const native_act = @import("../native_act.zig");
+const pkg_map = @import("../pkg_map.zig");
+const pkg_resolve = @import("../pkg_resolve.zig");
 const ByteBuf = @import("../bytebuf.zig").ByteBuf;
 const RegWindow = @import("../regwindow.zig").RegWindow;
 
@@ -211,12 +213,14 @@ fn searchPreloadCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize 
     return 1;
 }
 
-/// `searchers[2]` — the path searcher. Walks `package.path` (dotted `name` mapped
-/// `.`→`/`), reading each candidate's content directly via the `file_read` effect
-/// (no separate `searchpath` probe — avoids a double read). The first readable
-/// candidate is compiled to a closure and returned as `(closure, path)` (count 2);
-/// a syntax error in a *found* module is **raised** (Lua semantics). On no match,
-/// returns the accumulated `"\n\tno file '<cand>'"…` string (count 1).
+/// `searchers[2]` — the path searcher (doc 92 §5.2). Walks EVERY template in
+/// `package.path` (deduplicating templates that normalize to the same path):
+/// reads content on the first match via `file_read`, and probes remaining
+/// distinct candidates via `file_exists` without reading their contents.
+/// - 0 matches: returns the accumulated `"\n\tno file '<cand>'"…` string.
+/// - 1 match: compiles to `(closure, path)` (a syntax error raises).
+/// - 2+ distinct matches: raises an ambiguity error listing every matching file
+///   and suggesting explicit Rule 1 `require("...")` forms.
 fn searchPathCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
     std.debug.assert(out.len >= 1);
     const name = interp.strBytes(if (args.len >= 1) args[0] else Value.nil()) orelse {
@@ -229,46 +233,79 @@ fn searchPathCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
         return 1;
     };
 
-    const mapped = try replaceAlloc(vm.gpa, name, ".", "/");
-    defer vm.gpa.free(mapped);
+    const cands = try pkg_resolve.projectPathCandidatesFromString(vm.gpa, null, path, name);
+    defer pkg_resolve.freePathCandidates(vm.gpa, cands);
 
     var notfound: std.ArrayList(u8) = .empty;
     defer notfound.deinit(vm.gpa);
-    var cand: std.ArrayList(u8) = .empty;
-    defer cand.deinit(vm.gpa);
+    var matched_shown: std.ArrayList([]const u8) = .empty;
+    defer matched_shown.deinit(vm.gpa);
+    var matched_norms: std.ArrayList([]const u8) = .empty;
+    defer matched_norms.deinit(vm.gpa);
 
-    var it = std.mem.splitScalar(u8, path, ';');
-    while (it.next()) |templ| {
-        if (templ.len == 0) continue;
-        cand.clearRetainingCapacity();
-        try substituteQuestion(&cand, vm.gpa, templ, mapped);
-        const content = try interp.obtainFileRead(vm, cand.items);
-        if (content.isNil()) {
-            try notfound.appendSlice(vm.gpa, "\n\tno file '");
-            try notfound.appendSlice(vm.gpa, cand.items);
-            try notfound.appendSlice(vm.gpa, "'");
-            continue;
+    var first_content_slot: ?usize = null;
+    defer if (first_content_slot) |slot| {
+        _ = vm.unparkTemp(slot);
+    };
+
+    for (cands) |c| {
+        if (matched_shown.items.len == 0) {
+            const content = try interp.obtainFileRead(vm, c.shown);
+            if (content.isNil()) {
+                try notfound.appendSlice(vm.gpa, "\n\tno file '");
+                try notfound.appendSlice(vm.gpa, c.shown);
+                try notfound.appendSlice(vm.gpa, "'");
+                continue;
+            }
+            first_content_slot = try vm.parkTemp(content);
+            try matched_shown.append(vm.gpa, c.shown);
+            try matched_norms.append(vm.gpa, c.norm);
+        } else {
+            const exists = try interp.obtainFileExists(vm, c.shown);
+            if (exists) {
+                try matched_shown.append(vm.gpa, c.shown);
+                try matched_norms.append(vm.gpa, c.norm);
+            }
         }
-        // Found. Compile its content with the candidate path as the chunk name.
-        // `compileToClosure` dups both before writing `out`, so passing `cand`
-        // (about to be freed) is safe.
-        const n = try load.compileToClosure(vm, interp.strBytes(content).?, cand.items, out);
-        if (out[0].isNil()) {
-            // Syntax error in a found module → raise, carrying the compiler message.
-            const detail = if (n >= 2) interp.strBytes(out[1]) orelse "syntax error" else "syntax error";
-            const emsg = try std.fmt.allocPrint(vm.gpa, "error loading module '{s}' from file '{s}':\n\t{s}", .{ name, cand.items, detail });
-            defer vm.gpa.free(emsg);
-            return vm.raiseLocatedError(emsg, 0);
-        }
-        // Success: out[0] is the closure; add the resolved path as out[1].
-        if (out.len >= 2) {
-            out[1] = try vm.heap.internValue(cand.items);
-            return 2;
-        }
+    }
+
+    if (matched_shown.items.len == 0) {
+        out[0] = try vm.heap.internValue(notfound.items);
         return 1;
     }
 
-    out[0] = try vm.heap.internValue(notfound.items);
+    if (matched_shown.items.len >= 2 and pkg_resolve.hasMixedAbsAndRel(matched_shown.items)) {
+        if (try interp.obtainGetcwdForPathDedup(vm)) |cwd_val| {
+            const cwd = interp.strBytes(cwd_val).?;
+            try pkg_resolve.dedupMatchedPathsWithCwd(vm.gpa, cwd, &matched_shown, &matched_norms);
+        }
+    }
+
+    if (matched_shown.items.len >= 2) {
+        const msg = try pkg_resolve.formatAmbiguityError(vm.gpa, name, matched_shown.items, matched_norms.items, null, false);
+        defer vm.gpa.free(msg);
+        return vm.raiseLocatedError(msg, 0);
+    }
+
+    // Exactly one unique file matched.
+    const slot = first_content_slot.?;
+    first_content_slot = null;
+    const content = vm.unparkTemp(slot);
+    const winner_cand = matched_shown.items[0];
+
+    const n = try load.compileToClosure(vm, interp.strBytes(content).?, winner_cand, pkg_map.project_owner, out);
+    if (out[0].isNil()) {
+        // Syntax error in a found module → raise, carrying the compiler message.
+        const detail = if (n >= 2) interp.strBytes(out[1]) orelse "syntax error" else "syntax error";
+        const emsg = try std.fmt.allocPrint(vm.gpa, "error loading module '{s}' from file '{s}':\n\t{s}", .{ name, winner_cand, detail });
+        defer vm.gpa.free(emsg);
+        return vm.raiseLocatedError(emsg, 0);
+    }
+    // Success: out[0] is the closure; add the resolved path as out[1].
+    if (out.len >= 2) {
+        out[1] = try vm.heap.internValue(winner_cand);
+        return 2;
+    }
     return 1;
 }
 
@@ -309,32 +346,312 @@ fn searchPathN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usiz
 /// state to `error.ActivateNative`'s handler, and the calls are ordinary
 /// frames a coroutine can yield in. A `require` cycle bottoms out in the
 /// frame limit (see TODO).
-fn requireCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
-    std.debug.assert(out.len >= 1);
-    // `name_val` is an argument → it lives in the caller's register window, which
-    // stays GC-rooted for the whole native call (every nested `callValue` raises
-    // `stack_top` above it). So the `Value` (and the string bytes it points at) are
-    // stable across the reentrant calls below. The `package.*` *tables*, by contrast,
-    // are reached through mutable fields and must be re-derived after each call —
-    // never cached — via `requirePackageSubTable` (see its doc comment).
-    const name_val = if (args.len >= 1) args[0] else Value.nil();
-    const name = interp.strBytes(name_val) orelse return vm.badArg(1, "string", if (args.len >= 1) name_val else null);
+fn findPreloadLoader(vm: *Vm, name_val: Value) interp.Error!?Value {
+    const preload = try packageField(vm, "preload");
+    if (preload.isHeap() and preload.heapType() == .table) {
+        const pt = Table.fromHeader(preload.asHeap());
+        const loader = pt.get(name_val);
+        if (isCallable(loader)) return loader;
+    }
+    return null;
+}
 
-    // Already loaded (or loading-in-progress) → return the cached value.
-    {
+/// Format `"pkg:<prefix>/<rel>"` (`.registry`) or `"path:<prefix>:<rel>"` (`.path`).
+fn formatPkgLoadedKey(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, owner: *const pkg_map.Owner, rel: []const u8) ![]const u8 {
+    return pkg_map.formatLoadedKey(buf, gpa, owner.kind, owner.key_prefix, rel);
+}
+
+/// Format `"<shown_prefix>/<rel>"` into `buf` (cleared first).
+fn formatPkgShownName(buf: *std.ArrayList(u8), gpa: std.mem.Allocator, shown_prefix: []const u8, rel: []const u8) ![]const u8 {
+    buf.clearRetainingCapacity();
+    try buf.appendSlice(gpa, shown_prefix);
+    try buf.append(gpa, '/');
+    try buf.appendSlice(gpa, rel);
+    return buf.items;
+}
+
+/// Zero-allocation fast path for a previously-resolved package module
+/// (doc 92 §5.3). Looks up `(caller_owner, name)` in `vm.pkg_resolved` and
+/// checks `package.loaded[key]` without allocating or interning any string.
+fn lookupCachedPkg(vm: *Vm, caller_owner: pkg_map.OwnerId, name: []const u8) anyerror!?Value {
+    const key_bytes = vm.pkg_resolved.get(caller_owner, name) orelse return null;
+    const key_str = vm.heap.lookupInterned(key_bytes) orelse return null;
+    const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+    const cached = loaded.get(Value.heap(&key_str.header));
+    if (cached.isTruthy()) return cached;
+    return null;
+}
+
+/// Rule 1 (§5.2): `name` ends in `.mah` or `.lua` — a file relative to `owner`'s root.
+fn requireRule1(vm: *Vm, owner: pkg_map.OwnerId, name_val: Value, name: []const u8, out: []Value) anyerror!usize {
+    pkg_map.validateRule1Path(name) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        const emsg = try std.fmt.allocPrint(vm.gpa, "invalid module path '{s}': {s}", .{ name, pkg_resolve.rule1InvalidReason(e) });
+        defer vm.gpa.free(emsg);
+        return vm.raiseLocatedError(emsg, 0);
+    };
+
+    if (owner == pkg_map.project_owner) {
         const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
         const cached = loaded.get(name_val);
         if (cached.isTruthy()) {
             out[0] = cached;
             return 1;
         }
+        const content = if (vm.pkg_map.has_project_root) blk: {
+            const norm_rel = try pkg_map.validateAndNormalizeRule1Path(vm.gpa, name);
+            defer vm.gpa.free(norm_rel);
+            break :blk try interp.obtainPackageFileRead(vm, pkg_map.project_owner, name, norm_rel);
+        } else try interp.obtainFileRead(vm, name);
+        if (content.isNil()) {
+            const emsg = try std.fmt.allocPrint(vm.gpa, "module '{s}' not found:\n\tno file '{s}'", .{ name, name });
+            defer vm.gpa.free(emsg);
+            return vm.raiseLocatedError(emsg, 0);
+        }
+        var compiled: [2]Value = .{ Value.nil(), Value.nil() };
+        const n = try load.compileToClosure(vm, interp.strBytes(content).?, name, pkg_map.project_owner, compiled[0..2]);
+        if (compiled[0].isNil()) {
+            const detail = if (n >= 2) interp.strBytes(compiled[1]) orelse "syntax error" else "syntax error";
+            const emsg = try std.fmt.allocPrint(vm.gpa, "error loading module '{s}' from file '{s}':\n\t{s}", .{ name, name, detail });
+            defer vm.gpa.free(emsg);
+            return vm.raiseLocatedError(emsg, 0);
+        }
+        return runResolvedLoader(vm, owner, name_val, name, name_val, compiled[0], name_val, out);
     }
 
-    // Accumulate the not-found message from string-returning searchers.
+    if (try lookupCachedPkg(vm, owner, name)) |cached| {
+        out[0] = cached;
+        return 1;
+    }
+
+    const norm_rel = try pkg_map.validateAndNormalizeRule1Path(vm.gpa, name);
+    defer vm.gpa.free(norm_rel);
+
+    const o = vm.pkg_map.getOwner(owner) orelse return vm.raiseLocatedError("invalid package owner", 0);
+    var key_buf: std.ArrayList(u8) = .empty;
+    defer key_buf.deinit(vm.gpa);
+    var shown_buf: std.ArrayList(u8) = .empty;
+    defer shown_buf.deinit(vm.gpa);
+
+    const key_str = try formatPkgLoadedKey(&key_buf, vm.gpa, o, norm_rel);
+    const shown_str = try formatPkgShownName(&shown_buf, vm.gpa, o.shown_prefix, norm_rel);
+
+    if (vm.heap.lookupInterned(key_str)) |ks| {
+        const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+        const cached = loaded.get(Value.heap(&ks.header));
+        if (cached.isTruthy()) {
+            try vm.pkg_resolved.put(vm.gpa, owner, name, key_str);
+            out[0] = cached;
+            return 1;
+        }
+    }
+
+    const content = try interp.obtainPackageFileRead(vm, owner, shown_str, norm_rel);
+    if (content.isNil()) {
+        const emsg = try std.fmt.allocPrint(vm.gpa, "module '{s}' not found in package '{s}':\n\tno file '{s}'", .{ name, o.shown_prefix, shown_str });
+        defer vm.gpa.free(emsg);
+        return vm.raiseLocatedError(emsg, 0);
+    }
+    var compiled: [2]Value = .{ Value.nil(), Value.nil() };
+    const n = try load.compileToClosure(vm, interp.strBytes(content).?, shown_str, owner, compiled[0..2]);
+    if (compiled[0].isNil()) {
+        const detail = if (n >= 2) interp.strBytes(compiled[1]) orelse "syntax error" else "syntax error";
+        const emsg = try std.fmt.allocPrint(vm.gpa, "error loading module '{s}' from file '{s}':\n\t{s}", .{ name, shown_str, detail });
+        defer vm.gpa.free(emsg);
+        return vm.raiseLocatedError(emsg, 0);
+    }
+
+    const closure_slot = try vm.parkTemp(compiled[0]);
+    const data_val = try vm.heap.internValue(shown_str);
+    const data_slot = try vm.parkTemp(data_val);
+    const key_val = try vm.heap.internValue(key_str);
+    const data_rooted = vm.unparkTemp(data_slot);
+    const closure_rooted = vm.unparkTemp(closure_slot);
+    return runResolvedLoader(vm, owner, name_val, name, key_val, closure_rooted, data_rooted, out);
+}
+
+/// Rule 3 (dependency package, `tail == null` → `init.mah`, `tail != null` →
+/// `<subpath>.mah` / `<subpath>/init.mah`) and Rule 4 for a package (`owner >= 1`,
+/// `tail == name`). Checks `vm.pkg_resolved` first (zero probes, zero allocs);
+/// otherwise resolves unambiguously (checking both candidates when `tail != null`
+/// and raising on ambiguity) before consulting `package.loaded`.
+fn requireFromPackage(
+    vm: *Vm,
+    caller_owner: pkg_map.OwnerId,
+    target_owner: pkg_map.OwnerId,
+    name_val: Value,
+    name: []const u8,
+    tail: ?[]const u8,
+    out: []Value,
+) anyerror!usize {
+    if (try lookupCachedPkg(vm, caller_owner, name)) |cached| {
+        out[0] = cached;
+        return 1;
+    }
+
+    const target = vm.pkg_map.getOwner(target_owner) orelse return vm.raiseLocatedError("invalid package owner", 0);
+
+    var key_buf: std.ArrayList(u8) = .empty;
+    defer key_buf.deinit(vm.gpa);
+    var shown0_buf: std.ArrayList(u8) = .empty;
+    defer shown0_buf.deinit(vm.gpa);
+    var shown1_buf: std.ArrayList(u8) = .empty;
+    defer shown1_buf.deinit(vm.gpa);
+
+    if (tail == null) {
+        // Single unambiguous candidate: `init.mah`.
+        const key_str = try formatPkgLoadedKey(&key_buf, vm.gpa, target, "init.mah");
+        if (vm.heap.lookupInterned(key_str)) |ks| {
+            const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+            const cached = loaded.get(Value.heap(&ks.header));
+            if (cached.isTruthy()) {
+                try vm.pkg_resolved.put(vm.gpa, caller_owner, name, key_str);
+                out[0] = cached;
+                return 1;
+            }
+        }
+        const shown_str = try formatPkgShownName(&shown0_buf, vm.gpa, target.shown_prefix, "init.mah");
+        const content = try interp.obtainPackageFileRead(vm, target_owner, shown_str, "init.mah");
+        if (content.isNil()) {
+            const emsg = try std.fmt.allocPrint(vm.gpa, "module '{s}' not found in package '{s}':\n\tno file '{s}'", .{ name, target.shown_prefix, shown_str });
+            defer vm.gpa.free(emsg);
+            return vm.raiseLocatedError(emsg, 0);
+        }
+        var compiled: [2]Value = .{ Value.nil(), Value.nil() };
+        const n = try load.compileToClosure(vm, interp.strBytes(content).?, shown_str, target_owner, compiled[0..2]);
+        if (compiled[0].isNil()) {
+            const detail = if (n >= 2) interp.strBytes(compiled[1]) orelse "syntax error" else "syntax error";
+            const emsg = try std.fmt.allocPrint(vm.gpa, "error loading module '{s}' from file '{s}':\n\t{s}", .{ name, shown_str, detail });
+            defer vm.gpa.free(emsg);
+            return vm.raiseLocatedError(emsg, 0);
+        }
+        const closure_slot = try vm.parkTemp(compiled[0]);
+        const data_val = try vm.heap.internValue(shown_str);
+        const data_slot = try vm.parkTemp(data_val);
+        const key_val = try vm.heap.internValue(key_str);
+        const data_rooted = vm.unparkTemp(data_slot);
+        const closure_rooted = vm.unparkTemp(closure_slot);
+        return runResolvedLoader(vm, caller_owner, name_val, name, key_val, closure_rooted, data_rooted, out);
+    }
+
+    var pkg_cands = pkg_resolve.packageCandidates(vm.gpa, tail) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        const emsg = try std.fmt.allocPrint(vm.gpa, "module '{s}' not found in package '{s}': {s}", .{ name, target.shown_prefix, pkg_resolve.packagePathInvalidReason(e) });
+        defer vm.gpa.free(emsg);
+        return vm.raiseLocatedError(emsg, 0);
+    };
+    defer pkg_cands.deinit(vm.gpa);
+    const rel0 = pkg_cands.rels[0];
+    const rel1 = pkg_cands.rels[1];
+
+    const shown0 = try formatPkgShownName(&shown0_buf, vm.gpa, target.shown_prefix, rel0);
+    const shown1 = try formatPkgShownName(&shown1_buf, vm.gpa, target.shown_prefix, rel1);
+
+    var winner_rel: []const u8 = undefined;
+    var winner_shown: []const u8 = undefined;
+    var winner_content: Value = Value.nil();
+
+    const content0 = try interp.obtainPackageFileRead(vm, target_owner, shown0, rel0);
+    if (!content0.isNil()) {
+        var c0_slot: ?usize = try vm.parkTemp(content0);
+        defer if (c0_slot) |s| {
+            _ = vm.unparkTemp(s);
+        };
+        const exists1 = try interp.obtainPackageFileExists(vm, target_owner, shown1, rel1);
+        if (exists1) {
+            const emsg = try pkg_resolve.formatAmbiguityError(
+                vm.gpa,
+                name,
+                &.{ shown0, shown1 },
+                &.{ rel0, rel1 },
+                target.shown_prefix,
+                caller_owner == target_owner,
+            );
+            defer vm.gpa.free(emsg);
+            return vm.raiseLocatedError(emsg, 0);
+        }
+        const s = c0_slot.?;
+        c0_slot = null;
+        winner_content = vm.unparkTemp(s);
+        winner_rel = rel0;
+        winner_shown = shown0;
+    } else {
+        const content1 = try interp.obtainPackageFileRead(vm, target_owner, shown1, rel1);
+        if (content1.isNil()) {
+            const emsg = try std.fmt.allocPrint(
+                vm.gpa,
+                "module '{s}' not found in package '{s}':\n\tno file '{s}'\n\tno file '{s}'",
+                .{ name, target.shown_prefix, shown0, shown1 },
+            );
+            defer vm.gpa.free(emsg);
+            return vm.raiseLocatedError(emsg, 0);
+        }
+        winner_content = content1;
+        winner_rel = rel1;
+        winner_shown = shown1;
+    }
+
+    // Unambiguously resolved to `winner_rel`. Consult `package.loaded` now (§5.3).
+    const key_str = try formatPkgLoadedKey(&key_buf, vm.gpa, target, winner_rel);
+    if (vm.heap.lookupInterned(key_str)) |ks| {
+        const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+        const cached = loaded.get(Value.heap(&ks.header));
+        if (cached.isTruthy()) {
+            try vm.pkg_resolved.put(vm.gpa, caller_owner, name, key_str);
+            out[0] = cached;
+            return 1;
+        }
+    }
+
+    var compiled: [2]Value = .{ Value.nil(), Value.nil() };
+    const n = try load.compileToClosure(vm, interp.strBytes(winner_content).?, winner_shown, target_owner, compiled[0..2]);
+    if (compiled[0].isNil()) {
+        const detail = if (n >= 2) interp.strBytes(compiled[1]) orelse "syntax error" else "syntax error";
+        const emsg = try std.fmt.allocPrint(vm.gpa, "error loading module '{s}' from file '{s}':\n\t{s}", .{ name, winner_shown, detail });
+        defer vm.gpa.free(emsg);
+        return vm.raiseLocatedError(emsg, 0);
+    }
+    const closure_slot = try vm.parkTemp(compiled[0]);
+    const data_val = try vm.heap.internValue(winner_shown);
+    const data_slot = try vm.parkTemp(data_val);
+    const key_val = try vm.heap.internValue(key_str);
+    const data_rooted = vm.unparkTemp(data_slot);
+    const closure_rooted = vm.unparkTemp(closure_slot);
+    return runResolvedLoader(vm, caller_owner, name_val, name, key_val, closure_rooted, data_rooted, out);
+}
+
+fn runResolvedLoader(
+    vm: *Vm,
+    caller_owner: pkg_map.OwnerId,
+    name_val: Value,
+    name: []const u8,
+    loaded_key: Value,
+    loader: Value,
+    data: Value,
+    out: []Value,
+) anyerror!usize {
     var notfound: std.ArrayList(u8) = .empty;
     defer notfound.deinit(vm.gpa);
-    var st: ReqState = .{};
-    const outcome = try requireLoop(vm, name_val, name, &st, &notfound, null, true);
+    var st: ReqState = .{
+        .phase = .load,
+        .i = 1,
+        .loader = loader,
+        .data = data,
+        .loaded_key = loaded_key,
+        .caller_owner = caller_owner,
+    };
+    return runSearchOrLoad(vm, name_val, name, &st, &notfound, out);
+}
+
+fn runSearchOrLoad(
+    vm: *Vm,
+    name_val: Value,
+    name: []const u8,
+    st: *ReqState,
+    notfound: *std.ArrayList(u8),
+    out: []Value,
+) anyerror!usize {
+    const outcome = try requireLoop(vm, name_val, name, st, notfound, null, true);
     switch (outcome) {
         .done => |d| {
             out[0] = d[0];
@@ -346,33 +663,131 @@ fn requireCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
             // A Lua function to call: from here on the calls are an activation's.
             vm.act_seed = switch (st.phase) {
                 .search => blk: {
-                    const bb = try vm.heap.newByteBuf(notfound);
-                    notfound = .empty; // the buffer owns it now
-                    break :blk .{ .kind = .require, .words = st.toWords(), .values = .{ Value.heap(&bb.header), Value.nil() } };
+                    const key_slot = try vm.parkTemp(st.loaded_key);
+                    const bb = try vm.heap.newByteBuf(notfound.*);
+                    notfound.* = .empty; // the buffer owns it now
+                    const key_rooted = vm.unparkTemp(key_slot);
+                    break :blk .{ .kind = .require, .words = st.toWords(), .values = .{ Value.heap(&bb.header), Value.nil(), key_rooted } };
                 },
-                .load => .{ .kind = .require, .words = st.toWords(), .values = .{ st.loader, st.data } },
+                .load => .{ .kind = .require, .words = st.toWords(), .values = .{ st.loader, st.data, st.loaded_key } },
             };
             return error.ActivateNative;
         },
     }
 }
 
+fn requireCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
+    std.debug.assert(out.len >= 1);
+    // `name_val` is an argument → it lives in the caller's register window, which
+    // stays GC-rooted for the whole native call (every nested `callValue` raises
+    // `stack_top` above it). So the `Value` (and the string bytes it points at) are
+    // stable across the reentrant calls below. The `package.*` *tables*, by contrast,
+    // are reached through mutable fields and must be re-derived after each call —
+    // never cached — via `requirePackageSubTable` (see its doc comment).
+    const name_val = if (args.len >= 1) args[0] else Value.nil();
+    const name = interp.strBytes(name_val) orelse return vm.badArg(1, "string", if (args.len >= 1) name_val else null);
+    const owner = vm.callerOwner();
+
+    // Validate `package.loaded` up front so `'package.loaded' must be a table`
+    // is reported consistently across all rules.
+    _ = try requirePackageSubTable(vm, "loaded", "package.loaded");
+
+    // Shared §5.2 rule classification (`pkg_resolve.classify`), identical to the LSP.
+    switch (pkg_resolve.classify(vm.pkg_map, owner, name)) {
+        .rule1 => return requireRule1(vm, owner, name_val, name, out),
+        .builtin => {
+            const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+            const cached = loaded.get(name_val);
+            if (cached.isTruthy()) {
+                out[0] = cached;
+                return 1;
+            }
+            if (try findPreloadLoader(vm, name_val)) |preload_loader| {
+                const loader_slot = try vm.parkTemp(preload_loader);
+                const data_val = try vm.heap.internValue(":preload:");
+                const loader_rooted = vm.unparkTemp(loader_slot);
+                return runResolvedLoader(vm, owner, name_val, name, name_val, loader_rooted, data_val, out);
+            }
+            // Built-ins always go first (doc 92 §5.2): a local file or
+            // dependency of the same name can never shadow a built-in, even
+            // when its system group is disabled (`proc`, `aio`).
+            var msg_buf: [192]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &msg_buf,
+                "module '{s}' not found:\n\tbuilt-in module '{s}' is not enabled",
+                .{ name, name },
+            ) catch "module not found:\n\tbuilt-in module is not enabled";
+            return vm.raiseLocatedError(msg, 0);
+        },
+        .dependency => |dep| {
+            // Rule 2 (`package.preload`) wins over Rule 3 (dependencies).
+            if (try findPreloadLoader(vm, name_val)) |preload_loader| {
+                const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+                const cached = loaded.get(name_val);
+                if (cached.isTruthy()) {
+                    out[0] = cached;
+                    return 1;
+                }
+                const loader_slot = try vm.parkTemp(preload_loader);
+                const data_val = try vm.heap.internValue(":preload:");
+                const loader_rooted = vm.unparkTemp(loader_slot);
+                return runResolvedLoader(vm, owner, name_val, name, name_val, loader_rooted, data_val, out);
+            }
+            return requireFromPackage(vm, owner, dep.target_owner, name_val, name, dep.tail, out);
+        },
+        .project_search => {
+            // Rule 4 (project): `package.loaded` then `package.searchers` (which
+            // runs `package.preload` first, matching stock Lua when no dep matched).
+            const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+            const cached = loaded.get(name_val);
+            if (cached.isTruthy()) {
+                out[0] = cached;
+                return 1;
+            }
+            var notfound: std.ArrayList(u8) = .empty;
+            defer notfound.deinit(vm.gpa);
+            var st: ReqState = .{ .loaded_key = name_val, .caller_owner = owner };
+            return runSearchOrLoad(vm, name_val, name, &st, &notfound, out);
+        },
+        .package_own => {
+            // Rule 2 (`package.preload`) for a package (which has no `package.searchers`),
+            // then Rule 4 (own root only).
+            if (try findPreloadLoader(vm, name_val)) |preload_loader| {
+                const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
+                const cached = loaded.get(name_val);
+                if (cached.isTruthy()) {
+                    out[0] = cached;
+                    return 1;
+                }
+                const loader_slot = try vm.parkTemp(preload_loader);
+                const data_val = try vm.heap.internValue(":preload:");
+                const loader_rooted = vm.unparkTemp(loader_slot);
+                return runResolvedLoader(vm, owner, name_val, name, name_val, loader_rooted, data_val, out);
+            }
+            return requireFromPackage(vm, owner, owner, name_val, name, name, out);
+        },
+    }
+}
+
 /// Where a `require` is: looking for a loader (`i` the searcher to call, or
 /// whose answer comes next), or running the one it found.
-const ReqPhase = enum(i64) { search, load };
+pub const ReqPhase = enum(i64) { search, load };
 
 /// A `require`'s state between its calls. Integers in an activation's
-/// registers, and the two values (`loader`, `data`) once the phase is `load`.
+/// registers, plus `loader`/`data` (when `.load`) and `loaded_key` (always).
 const ReqState = struct {
     phase: ReqPhase = .search,
     i: i64 = 1,
     loader: Value = Value.nil(),
     data: Value = Value.nil(),
+    loaded_key: Value = Value.nil(),
+    caller_owner: pkg_map.OwnerId = pkg_map.project_owner,
 
     fn toWords(self: ReqState) [native_act.max_words]i64 {
         var w: [native_act.max_words]i64 = @splat(0);
         w[0] = @intFromEnum(self.phase);
         w[1] = self.i;
+        w[2] = @intCast(self.caller_owner);
         return w;
     }
 };
@@ -431,58 +846,69 @@ fn requireLoop(vm: *Vm, name_val: Value, name: []const u8, st: *ReqState, notfou
             }
             if (inline_natives and isNative(s)) {
                 var res: [2]Value = .{ Value.nil(), Value.nil() };
+                const key_slot = try vm.parkTemp(st.loaded_key);
                 const got = try vm.callValue(s, &.{name_val}, res[0..2]);
+                st.loaded_key = vm.unparkTemp(key_slot);
                 answer = .{ res[0], if (got >= 2) res[1] else Value.nil() };
                 continue;
             }
             return .{ .call = .{ .f = s, .nargs = 1, .args = .{ name_val, Value.nil() } } };
         },
         .load => {
-            if (answer) |a| return .{ .done = try requireFinish(vm, name_val, a[0], st.data) };
+            if (answer) |a| return .{ .done = try requireFinish(vm, st.caller_owner, name, st.loaded_key, a[0], st.data) };
             if (inline_natives and isNative(st.loader)) {
-                // `loader_data` is returned after the loader, but the
-                // loader's window need not keep it (a loader that takes no
-                // parameters leaves it dead), so park it for the call.
+                // `loader_data` and `loaded_key` wait in the Zig frame while the
+                // loader runs: park both so GC keeps them rooted.
                 var lr: [1]Value = .{Value.nil()};
                 const data_slot = try vm.parkTemp(st.data);
-                _ = try vm.callValue(st.loader, &.{ name_val, st.data }, lr[0..1]);
+                const key_slot = try vm.parkTemp(st.loaded_key);
+                _ = try vm.callValue(st.loader, &.{ st.loaded_key, st.data }, lr[0..1]);
+                st.loaded_key = vm.unparkTemp(key_slot);
                 st.data = vm.unparkTemp(data_slot);
                 answer = .{ lr[0], Value.nil() };
                 continue;
             }
-            return .{ .call = .{ .f = st.loader, .nargs = 2, .args = .{ name_val, st.data } } };
+            return .{ .call = .{ .f = st.loader, .nargs = 2, .args = .{ st.loaded_key, st.data } } };
         },
     };
 }
 
-/// The end of a `require`: cache `result` per Lua's rule, and answer with the
-/// module and the loader's `data`. A non-nil loader result is the module;
-/// otherwise, if the loader left `loaded[name]` unset, the entry defaults to
-/// `true`. `loaded` is re-derived after the loader call (it may have
-/// replaced `package.loaded`); a loader that assigned `package.loaded[name]`
-/// itself is honoured by the re-fetch below. A frozen `package.loaded`
-/// (doc 76 §5) refuses the store as any table.
-fn requireFinish(vm: *Vm, name_val: Value, result: Value, data: Value) anyerror![2]Value {
+/// The end of a `require`: cache `result` at `loaded_key` per Lua's rule, and
+/// answer with the module and the loader's `data`. A non-nil loader result is
+/// the module; otherwise, if the loader left `loaded[loaded_key]` unset, the
+/// entry defaults to `true`. `loaded` is re-derived after the loader call (it
+/// may have replaced `package.loaded`); a loader that assigned
+/// `package.loaded[loaded_key]` itself is honoured by the re-fetch below. A
+/// frozen `package.loaded` (doc 76 §5) refuses the store as any table.
+fn requireFinish(vm: *Vm, caller_owner: pkg_map.OwnerId, name: []const u8, loaded_key: Value, result: Value, data: Value) anyerror![2]Value {
     const loaded = try requirePackageSubTable(vm, "loaded", "package.loaded");
     if (!result.isNil()) {
         if (loaded.isReadonly()) return vm.readonlyError();
-        try loaded.set(vm.gpa, name_val, result);
+        try loaded.set(vm.gpa, loaded_key, result);
     }
-    var cur = loaded.get(name_val);
+    var cur = loaded.get(loaded_key);
     if (cur.isNil()) {
         if (loaded.isReadonly()) return vm.readonlyError();
-        try loaded.set(vm.gpa, name_val, Value.boolean(true));
+        try loaded.set(vm.gpa, loaded_key, Value.boolean(true));
         cur = Value.boolean(true);
+    }
+    if (cur.isTruthy()) {
+        if (interp.strBytes(loaded_key)) |kb| {
+            if (pkg_map.isPkgLoadedKeyPrefix(kb)) {
+                try vm.pkg_resolved.put(vm.gpa, caller_owner, name, kb);
+            }
+        }
     }
     return .{ cur, data };
 }
 
-/// One step of `require`'s activation (doc 68 §7.3): `R0` is the module
-/// name, `R1` the phase (nil before the first step, which takes the native's
-/// seed), `R2` the searcher index, `R3` the not-found buffer while
-/// searching, or the loader once found, and `R4` the loader's data. Runs to
-/// the next searcher or the loader, laid out in the call area as the callee
-/// and its arguments, or to the end, leaving the two results there.
+/// One step of `require`'s activation (doc 68 §7.3, doc 92 §5.5): `R0` is the
+/// module name, `R1` the phase (nil before the first step, which takes the
+/// native's seed), `R2` the searcher index, `R3` the not-found buffer while
+/// searching or the loader once found, `R4` the loader's data, and `R5` the
+/// resolved `package.loaded` key. Runs to the next searcher or the loader, laid
+/// out in the call area as the callee and its arguments, or to the end, leaving
+/// the two results there.
 pub fn requireStep(vm: *Vm, regs: RegWindow) interp.Error!native_act.Next {
     const at = native_act.wordReg(.require);
     const c = native_act.callReg(.require);
@@ -495,15 +921,20 @@ pub fn requireStep(vm: *Vm, regs: RegWindow) interp.Error!native_act.Next {
         std.debug.assert(seed.kind == .require);
         st.phase = @enumFromInt(seed.words[0]);
         st.i = seed.words[1];
+        st.caller_owner = @intCast(seed.words[2]);
         regs.set(at + 2, seed.values[0]);
         regs.set(at + 3, seed.values[1]);
+        regs.set(at + 4, seed.values[2]);
+        regs.setInt(at + 5, seed.words[2]);
     } else {
         st.phase = @enumFromInt(regs.get(at).asInt());
         st.i = regs.get(at + 1).asInt();
+        st.caller_owner = @intCast(regs.get(at + 5).asInt());
         answer = .{ regs.get(c), regs.get(c + 1) };
         // The loader's answer is its first result alone.
         if (st.phase == .load) answer.?[1] = Value.nil();
     }
+    st.loaded_key = regs.get(at + 4);
     var no_list: std.ArrayList(u8) = .empty;
     var bb: ?*ByteBuf = null;
     if (st.phase == .search) bb = ByteBuf.fromHeader(regs.get(at + 2).asHeap());
@@ -522,6 +953,8 @@ pub fn requireStep(vm: *Vm, regs: RegWindow) interp.Error!native_act.Next {
                 regs.set(at + 2, st.loader);
                 regs.set(at + 3, st.data);
             }
+            regs.set(at + 4, st.loaded_key);
+            regs.setInt(at + 5, @intCast(st.caller_owner));
             regs.set(c, call.f);
             for (call.args[0..call.nargs], c + 1..) |v, r| regs.set(r, v);
             vm.setActArgsEnd(c + 1 + call.nargs);
@@ -543,7 +976,12 @@ pub fn requireSync(vm: *Vm, seed: native_act.Seed, args: []const Value, results_
     std.debug.assert(seed.kind == .require);
     const name_val = args[0];
     const name = interp.strBytes(name_val).?;
-    var st: ReqState = .{ .phase = @enumFromInt(seed.words[0]), .i = seed.words[1] };
+    var st: ReqState = .{
+        .phase = @enumFromInt(seed.words[0]),
+        .i = seed.words[1],
+        .loaded_key = seed.values[2],
+        .caller_owner = @intCast(seed.words[2]),
+    };
     // The buffer was only the seed's carrier: take its bytes into a Zig
     // list, which nothing can sweep while the calls run.
     var notfound: std.ArrayList(u8) = .empty;
@@ -567,11 +1005,13 @@ pub fn requireSync(vm: *Vm, seed: native_act.Seed, args: []const Value, results_
             },
             .call => |call| {
                 var r: [2]Value = .{ Value.nil(), Value.nil() };
-                // The loader's data waits in the Zig frame while the loader
-                // runs: keep it rooted.
-                const slot = try vm.parkTemp(st.data);
+                // The loader's data and resolved key wait in the Zig frame
+                // while the loader runs: keep both rooted.
+                const data_slot = try vm.parkTemp(st.data);
+                const key_slot = try vm.parkTemp(st.loaded_key);
                 const n = try vm.callValue(call.f, call.args[0..call.nargs], r[0..2]);
-                st.data = vm.unparkTemp(slot);
+                st.loaded_key = vm.unparkTemp(key_slot);
+                st.data = vm.unparkTemp(data_slot);
                 answer = .{ r[0], if (n >= 2) r[1] else Value.nil() };
             },
         }
@@ -666,17 +1106,38 @@ pub fn installPackageRuntime(vm: *Vm) interp.Error!void {
     }
 }
 
+/// The built-in module names pre-seeded into `package.loaded` by the runtime.
+/// Re-exported from `pkg_resolve` (the single source of truth shared with the
+/// manifest validator and the language server, doc 92 §3, §5.6).
+pub const builtin_modules = pkg_resolve.builtin_modules;
+pub const isBuiltinModule = pkg_resolve.isBuiltinModule;
+
+/// Sync `package.loaded` with any built-in module tables currently installed on
+/// `globals` (called after `enableSystem` and `enableAio` so `proc` and `aio`
+/// enter `package.loaded` when their groups are turned on). Does not overwrite
+/// an existing entry and allocates zero strings for disabled modules.
+pub fn syncLoaded(vm: *Vm) interp.Error!void {
+    const pkg_key = vm.heap.lookupInterned("package") orelse return;
+    const pkg_v = vm.globals.get(Value.heap(&pkg_key.header));
+    if (!(pkg_v.isHeap() and pkg_v.heapType() == .table)) return;
+    const pkg = Table.fromHeader(pkg_v.asHeap());
+    const loaded_key = vm.heap.lookupInterned("loaded") orelse return;
+    const loaded_v = pkg.get(Value.heap(&loaded_key.header));
+    if (!(loaded_v.isHeap() and loaded_v.heapType() == .table)) return;
+    try seedLoaded(vm, Table.fromHeader(loaded_v.asHeap()));
+}
+
 /// Pre-seed `package.loaded` with the built-in module tables already installed on
 /// `globals`, so `require` of a built-in returns the live module table. `_G` maps
-/// to the globals table itself (Lua's `package.loaded._G == _G`).
+/// to the globals table itself (Lua's `package.loaded._G == _G`, already installed
+/// on `globals` before `installPackageRuntime` runs).
 fn seedLoaded(vm: *Vm, loaded: *Table) interp.Error!void {
-    const builtins = [_][]const u8{ "package", "coroutine", "string", "table", "math", "os", "io", "json" };
-    for (builtins) |modname| {
-        const key = try vm.heap.internValue(modname);
+    for (builtin_modules) |modname| {
+        const key_obj = vm.heap.lookupInterned(modname) orelse continue;
+        const key = Value.heap(&key_obj.header);
         const mod = vm.globals.get(key);
-        if (mod.isHeap() and mod.heapType() == .table) try loaded.set(vm.gpa, key, mod);
+        if (mod.isHeap() and mod.heapType() == .table and loaded.get(key).isNil()) {
+            try loaded.set(vm.gpa, key, mod);
+        }
     }
-    // `_G` is the globals table itself (a reflective self-reference, like the `_G`
-    // global seeded in `installBaseLib`).
-    try loaded.set(vm.gpa, try vm.heap.internValue("_G"), Value.heap(&vm.globals.header));
 }

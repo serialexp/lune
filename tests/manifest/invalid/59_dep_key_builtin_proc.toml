@@ -1,0 +1,3 @@
+version = 1
+[dependencies]
+proc = "serialexp/proc@1.0"

@@ -42,6 +42,7 @@ const RegWindow = @import("../regwindow.zig").RegWindow;
 const parser = @import("../parser.zig");
 const compiler = @import("../compiler.zig");
 const diag = @import("../diag.zig");
+const pkg_map = @import("../pkg_map.zig");
 
 const Value = value.Value;
 const Vm = interp.Vm;
@@ -75,7 +76,7 @@ fn loadCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
         chunk_name = interp.strBytes(args[1]) orelse
             return vm.badArg(2, "string", args[1]);
     }
-    return compileToClosure(vm, src_bytes, chunk_name, out);
+    return compileToClosure(vm, src_bytes, chunk_name, vm.callerOwner(), out);
 }
 
 /// Compile `src_bytes` into a VM-owned chunk named `chunk_name` and return the
@@ -89,7 +90,7 @@ fn loadCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
 ///
 /// `pub` so the `package`/`require` module system (`stdlib/package.zig`) compiles a
 /// module's source through the exact same VM-owned-chunk path as `load`/`loadfile`.
-pub fn compileToClosure(vm: *Vm, src_bytes: []const u8, chunk_name: []const u8, out: []Value) anyerror!usize {
+pub fn compileToClosure(vm: *Vm, src_bytes: []const u8, chunk_name: []const u8, owner: pkg_map.OwnerId, out: []Value) anyerror!usize {
     std.debug.assert(out.len >= 1);
     // Own the source for the chunk's lifetime (NUL-terminated, as parser/compiler
     // require). `owned` has exactly one owner at every point: `loadError` frees it
@@ -120,6 +121,7 @@ pub fn compileToClosure(vm: *Vm, src_bytes: []const u8, chunk_name: []const u8, 
         // walks, so the old H-2 "never JIT loaded code" gate is gone.)
         .vararg_root = true,
         .chunk_name = chunk_name,
+        .owner = owner,
     }) catch {
         return loadError(vm, owned, chunk_name, &diags, out);
     };
@@ -213,7 +215,7 @@ fn loadfileCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
     const content = try interp.obtainFileRead(vm, path);
     if (content.isNil()) return cannotOpen(vm, path, out);
     // `content` is a heap string; its bytes don't alias `out`.
-    return compileToClosure(vm, interp.strBytes(content).?, path, out);
+    return compileToClosure(vm, interp.strBytes(content).?, path, vm.callerOwner(), out);
 }
 
 /// Build `(nil, "cannot open <path>")` into `out`. The message is a deterministic
@@ -259,7 +261,7 @@ fn dofileCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
         _ = try cannotOpen(vm, path, loaded[0..2]);
         return raiseLoadError(vm, loaded[1]);
     }
-    const n = try compileToClosure(vm, interp.strBytes(content).?, path, loaded[0..2]);
+    const n = try compileToClosure(vm, interp.strBytes(content).?, path, vm.callerOwner(), loaded[0..2]);
     if (loaded[0].isNil()) {
         // Compile error: `loaded[1]` is the message (present iff n == 2).
         return raiseLoadError(vm, if (n >= 2) loaded[1] else Value.nil());
@@ -268,7 +270,7 @@ fn dofileCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
     // The chunk's call is a Lua call, so it is made from an activation
     // (doc 68 §7.3): a coroutine can yield in the chunk, and a keyframe
     // can cut there. The activation's results are the chunk's.
-    vm.act_seed = .{ .kind = .dofile, .words = @splat(0), .values = .{ loaded[0], Value.nil() } };
+    vm.act_seed = .{ .kind = .dofile, .words = @splat(0), .values = .{ loaded[0], Value.nil(), Value.nil() } };
     return error.ActivateNative;
 }
 

@@ -665,6 +665,44 @@ one load and branch (`Vm.task_lib`) before its tail call; a task costs
 ~10k instructions (doc 73 §7.5), paid only behind the gate. Nothing is
 logged: the C API has no record/replay surface (E6).
 
+### 3.11 Packages (doc 92 §5.5, added 2026-12-28)
+
+The VM reads no manifest or lockfile. An embedding host supplies a package
+graph and a file-reader callback through `mh_set_packages(vm, map, read_fn,
+userdata)` (`include/mahina.h`):
+
+- `mh_pkg_map` describes whether the project has an active root
+  (`has_project_root`) and the array of owners (`mh_pkg_owner`: `kind` in
+  `MH_PKG_PROJECT`/`MH_PKG_REGISTRY`/`MH_PKG_PATH`, `key_prefix`,
+  `shown_prefix`, and direct `mh_pkg_dep` edges).
+- **Once-only lifecycle:** `mh_set_packages` may be called at most once per VM,
+  before any guest code runs or recording starts, and can never be cleared
+  (`map == NULL` is refused with `MH_ERR_API`) or replaced afterwards. One
+  exception: a VM restored from a keyframe already carries its map with no
+  reader, and the host may call `mh_set_packages` once with an equal map and a
+  non-NULL `read_fn` to attach a reader (a different map fails with
+  `MH_ERR_API`).
+- The VM validates `map` before installing it (rejecting invalid kinds,
+  prefixes, duplicate `(kind, key_prefix)` owners, duplicate/invalid dep keys,
+  or out-of-range owner ids with `MH_ERR_API`) and owns a deep clone of the
+  graph.
+- `typedef int (*mh_pkg_read_fn)(void *userdata, mh_str shown_name, mh_str *out)`
+  receives the shown name (e.g. `serialexp/csv@2.1.0/write.mah`, or a
+  project-root Rule 1 path): returning `> 0` provides the file's bytes in
+  `*out` (copied immediately into the VM heap); returning `0` reports the file
+  not found (ordinary read failures other than not-found behave as not-found,
+  matching the project's own files); returning `< 0` after `mh_error_set`
+  raises a catchable guest runtime error instead of "no file". Cache paths stay
+  on the host and never enter the VM.
+
+The Rust crate mirrors this with `PackageKind`, `PackageDep`, `PackageOwner`,
+`PackageMap`, and `Vm::set_packages(&self, map: &PackageMap, reader)` (no
+`clear_packages`). The reader closure is held in an `Rc<RefCell<...>>` cloned
+across each trampoline call (so a callback cannot drop itself or obtain a
+second `&mut` via re-entrancy), and panics or re-entrant borrows are caught
+and surfaced as guest runtime errors via `mh_error_set` + negative return,
+matching the crate's host and wait callbacks.
+
 ## 4. Non-goals (v1)
 
 - **General C FFI from scripts** — permanently out (`00-architecture.md`).

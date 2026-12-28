@@ -85,6 +85,7 @@ pub const RealSystem = struct {
 
     const vtable: HostSystem.VTable = .{
         .readFile = &readFile,
+        .fileExists = &fileExists,
         .getenv = &getenv,
         .environ = &environ,
         .setenv = &setenv,
@@ -172,6 +173,14 @@ pub const RealSystem = struct {
         ) catch return null; // missing/unreadable/too large: "cannot open"
         self.last = bytes;
         return bytes;
+    }
+
+    fn fileExists(ctx: *anyopaque, path: []const u8) bool {
+        const self = of(ctx);
+        const f = Io.Dir.cwd().openFile(self.io, path, .{ .mode = .read_only }) catch return false;
+        defer f.close(self.io);
+        const st = f.stat(self.io) catch return false;
+        return st.kind != .directory;
     }
 
     // ---- files (doc 65 §5.1) ----

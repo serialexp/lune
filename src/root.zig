@@ -71,6 +71,12 @@ pub const parser = @import("parser.zig");
 /// Name resolution (doc 74 §6.3): the one scoping model the compiler and the
 /// language server share.
 pub const resolve = @import("resolve.zig");
+/// Doc 92 §5: VM-core package map and path-resolution rules (wasm-clean).
+pub const pkg_map = @import("pkg_map.zig");
+/// Doc 92 §5.2, §5.6: Shared `require` resolver used by both runtime and LSP (wasm-clean).
+pub const pkg_resolve = @import("pkg_resolve.zig");
+/// Doc 92: package manifests, versions, and lockfiles (shared by CLI and LSP).
+pub const pkg = @import("pkg.zig");
 /// Doc 74: the language server (positions, JSON-RPC framing, the sans-IO core).
 pub const lsp = @import("lsp.zig");
 /// Doc 86: the debugger core (sessions, breakpoints, stepping), sans-IO.
@@ -217,6 +223,12 @@ test {
     _ = ast;
     _ = parser;
     _ = resolve;
+    _ = pkg_map;
+    _ = pkg_resolve;
+    _ = pkg;
+    _ = @import("interp_pkg_require_test.zig");
+    _ = @import("pkg_replay_test.zig");
+    _ = @import("pkg_resolve_equiv_test.zig");
     _ = lsp;
     _ = debug;
     _ = dap;

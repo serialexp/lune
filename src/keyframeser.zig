@@ -41,6 +41,9 @@ const ByteBuf = @import("bytebuf.zig").ByteBuf;
 const coroutine = @import("coroutine.zig");
 const native_act = @import("native_act.zig");
 const stdaio = @import("stdlib/aio.zig");
+const stdpackage = @import("stdlib/package.zig");
+const effectser = @import("effectser.zig");
+const pkg_map = @import("pkg_map.zig");
 const Thread = coroutine.Thread;
 
 const Value = value.Value;
@@ -196,7 +199,17 @@ pub const schema = @import("gen/trace_schema.zig");
 /// numbered heap objects. These numbers are independent of `GcHeader.id`.
 /// v30: hash entries are in insertion order. Nil values mark still-valid
 /// deleted controls. Their heap IDs are identities, not strong edges.
-pub const snapshot_format_version: u32 = 30;
+/// v31 (doc 92 §5.5): `Keyframe` carries `pkg_map` (`PkgMap`), `LoadedChunk`
+/// carries `owner: u32` (`Proto.owner`), and in-flight `.require` activations
+/// carry their resolved `package.loaded` key in register `R5` (validated on
+/// restore).
+/// v32 (doc 92 §5.3/§5.5): `Keyframe` carries `pkg_resolved` (remembered
+/// `(owner, name) -> pkg:...` resolutions) and in-flight `.require` activations
+/// carry `caller_owner` in `R6`.
+pub const snapshot_format_version: u32 = 32;
+
+/// Empty `PkgMap` wire value, for hand-built test keyframes.
+pub const no_pkg_map: schema.PkgMap = effectser.no_pkg_map;
 
 /// `HeapObject.obj_type` of a `HeapHostNative`. Every other value mirrors
 /// `object.ObjectType`; a host native's ObjectType is `native`, but its body
@@ -620,6 +633,7 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
     for (vm.loaded_chunks.items, 0..) |lc, idx| loaded[idx] = .{
         .source = lc.source,
         .name = lc.chunk.proto.name,
+        .owner = lc.chunk.proto.owner,
     };
 
     // Doc 86 §6.1: the PRNG's state, empty until the first `random()`.
@@ -652,6 +666,8 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
             .next_obj_id = vm.heap.next_obj_id,
             .next_display_number = vm.heap.next_display_number,
             .display_numbers = try captureDisplayNumbers(a, vm.heap),
+            .pkg_map = try effectser.toSchemaPkgMap(a, vm.pkg_map),
+            .pkg_resolved = try capturePkgResolved(a, &vm.pkg_resolved),
             // Doc 61 Phase K: the collection threshold, so a restored VM
             // collects at the same allocation as the uninterrupted run.
             .gc_target = vm.heap.gc_target,
@@ -763,6 +779,10 @@ pub const RestoreError = error{
     InvalidHostRoots, // a host-ref free list naming a slot past the table, twice, or one that still holds a value
     InvalidHostEntry, // a v28 host entry no capture writes: more than one, or one whose window is not the main stack's bottom frame laid out from its entry top
     InvalidVmState, // a v22 envelope field no capture writes: an rng that is not 0 or 4 words (or all zero), a flag byte past 1, an unknown io_errors mode or group bit
+    InvalidPackageMap, // v31: Keyframe.pkg_map failed PackageMap validation
+    InvalidChunkOwner, // v31: LoadedChunk.owner is out of range for Keyframe.pkg_map
+    InvalidRequireActivation, // v31: an in-flight .require activation frame carries invalid state or loaded_key
+    InvalidPackageResolved, // v32: Keyframe.pkg_resolved entry has invalid owner, empty name, bad key, or duplicate (owner, name)
 } || std.mem.Allocator.Error || SchemaDecodeError // + the codec's own decode errors
 || table.Table.Error; // a corrupt snapshot could carry a nil/NaN table key
 
@@ -954,6 +974,7 @@ fn recompileLoadedChunks(vm: *Vm, root: ?*const Proto, loaded: []const schema.Lo
     // Ids [0, countProtos(root)) belong to the static tree, if there is one.
     if (root) |r| vm.seedProtoIds(r);
     for (loaded) |lc| {
+        if (!vm.pkg_map.isValidOwner(lc.owner)) return error.InvalidChunkOwner;
         const owned = try vm.gpa.dupeSentinel(u8, lc.source, 0);
 
         var diags = diag.Diagnostics.init(vm.gpa);
@@ -974,6 +995,7 @@ fn recompileLoadedChunks(vm: *Vm, root: ?*const Proto, loaded: []const schema.Lo
             .id_base = vm.next_proto_id,
             .vararg_root = true,
             .chunk_name = lc.name,
+            .owner = lc.owner,
         }) catch {
             vm.gpa.free(owned);
             return error.LoadedChunkRecompileFailed;
@@ -1056,6 +1078,67 @@ fn checkResumerChain(kf: schema.Keyframe, current: ?*Thread) RestoreError!void {
         if (waiting > normal) return error.InvalidThread;
     }
     if (waiting != normal) return error.InvalidThread;
+}
+
+fn capturePkgResolved(a: std.mem.Allocator, cache: *const pkg_map.ResolvedCache) std.mem.Allocator.Error![]const schema.PkgResolvedEntry {
+    const out = try a.alloc(schema.PkgResolvedEntry, cache.entries.items.len);
+    for (cache.entries.items, 0..) |e, i| {
+        out[i] = .{
+            .owner = e.owner,
+            .name = e.name,
+            .key = e.key,
+        };
+    }
+    return out;
+}
+
+/// Doc 92 §5.3/§5.5: validate untrusted `Keyframe.pkg_resolved` entries against
+/// the restored `PackageMap` and populate `vm.pkg_resolved`.
+fn restorePkgResolved(vm: *Vm, entries: []const schema.PkgResolvedEntry) RestoreError!void {
+    for (entries) |e| {
+        if (!vm.pkg_map.isValidOwner(e.owner)) return error.InvalidPackageResolved;
+        if (e.name.len == 0) return error.InvalidPackageResolved;
+        if (!pkg_map.isValidPkgLoadedKey(vm.pkg_map, e.key)) return error.InvalidPackageResolved;
+        if (vm.pkg_resolved.get(e.owner, e.name) != null) return error.InvalidPackageResolved;
+        try vm.pkg_resolved.put(vm.gpa, e.owner, e.name, e.key);
+    }
+}
+
+/// Doc 92 §5.5: validate an in-flight `.require` activation frame's state
+/// registers (`R0` = module name, `R1` = phase, `R2` = searcher index,
+/// `R3` = notfound buffer or loader, `R5` = resolved `package.loaded` key,
+/// `R6` = caller owner id) before restored execution can step it.
+fn validateRequireActivation(vm: *const Vm, base: usize) RestoreError!void {
+    const at = native_act.wordReg(.require);
+    const name_v = vm.regGet(base + 0);
+    if (!name_v.isHeap() or name_v.heapType() != .string) return error.InvalidRequireActivation;
+    const name_bytes = string.String.fromHeader(name_v.asHeap()).bytes();
+
+    const phase_v = vm.regGet(base + at);
+    if (phase_v.tag != .int) return error.InvalidRequireActivation;
+    const phase = std.enums.fromInt(stdpackage.ReqPhase, phase_v.asInt()) orelse return error.InvalidRequireActivation;
+
+    const idx_v = vm.regGet(base + at + 1);
+    if (idx_v.tag != .int or idx_v.asInt() < 1 or idx_v.asInt() > std.math.maxInt(i32)) return error.InvalidRequireActivation;
+
+    const slot2 = vm.regGet(base + at + 2);
+    switch (phase) {
+        .search => if (!slot2.isHeap() or slot2.heapType() != .bytebuf) return error.InvalidRequireActivation,
+        .load => if (slot2.isNil()) return error.InvalidRequireActivation,
+    }
+
+    const key_v = vm.regGet(base + at + 4);
+    if (!key_v.isHeap() or key_v.heapType() != .string) return error.InvalidRequireActivation;
+    const key_bytes = string.String.fromHeader(key_v.asHeap()).bytes();
+    if (!std.mem.eql(u8, key_bytes, name_bytes)) {
+        if (!pkg_map.isValidPkgLoadedKey(vm.pkg_map, key_bytes)) return error.InvalidRequireActivation;
+    }
+
+    const owner_v = vm.regGet(base + at + 5);
+    if (owner_v.tag != .int or owner_v.asInt() < 0 or owner_v.asInt() > std.math.maxInt(pkg_map.OwnerId))
+        return error.InvalidRequireActivation;
+    if (!vm.pkg_map.isValidOwner(@intCast(owner_v.asInt())))
+        return error.InvalidRequireActivation;
 }
 
 /// Rebuild the loaded stack from `ctx`: its registers, its frames through the
@@ -1146,6 +1229,9 @@ fn restoreContext(vm: *Vm, ctx: schema.ThreadContext, idmap: *const IdMap, owner
         if (ctl.cont == .finish_op) {
             vm.frames[i].close_span = fr.ret_count;
             vm.frames[i - 1].in_flight = true;
+        }
+        if (cl.proto == native_act.protoOf(.require)) {
+            try validateRequireActivation(vm, fr.base);
         }
         expected_base = @as(usize, fr.base) + cl.proto.num_registers;
     }
@@ -1473,6 +1559,23 @@ fn restoreImpl(
         };
         idmap.putAssumeCapacityNoClobber(o.id, header);
     }
+
+    // Doc 92 §5.5: validate and install the keyframe's PackageMap before
+    // recompiling loaded chunks so every LoadedChunk.owner can be range-checked
+    // against it.
+    {
+        var pkg_arena = std.heap.ArenaAllocator.init(gpa);
+        defer pkg_arena.deinit();
+        const pm = effectser.fromSchemaPkgMap(pkg_arena.allocator(), kf.pkg_map) catch |err| switch (err) {
+            error.InvalidPackageMap => return error.InvalidPackageMap,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        vm.installRestoredPackageMap(pm) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidPackageMap,
+        };
+    }
+    try restorePkgResolved(vm, kf.pkg_resolved);
 
     // Rebuild the program image: the root program, then the runtime-`load`ed
     // chunks (L-2), recompiled so `resolveProto` can rebind a `HeapClosure.

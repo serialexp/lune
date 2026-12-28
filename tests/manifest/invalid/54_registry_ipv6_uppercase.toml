@@ -1,0 +1,3 @@
+version = 1
+[registries]
+acme = "https://[2001:DB8::1]"

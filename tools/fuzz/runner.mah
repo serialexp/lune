@@ -16,7 +16,7 @@ local Gen = require("tools.fuzz.generate")
 local M = {}
 
 -- Must match `snapshot_format_version` in `src/keyframeser.zig`.
-M.SNAPSHOT_VERSION = 30
+M.SNAPSHOT_VERSION = 32
 
 local MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 local SUPPORTED_FLAGS_CACHE = {}
@@ -92,20 +92,107 @@ local function copy_zeroing(raw, zero_lo, zero_hi)
     return out
 end
 
+-- Validate and consume the v32 `pkg_map` + `pkg_resolved` suffix starting at
+-- `start_pos` (1-indexed). Returns true iff the wire layout parses cleanly and
+-- ends at exact EOF (`n + 1`). Never skips bytes silently.
+local function parse_pkg_tail(raw, start_pos, n)
+    local pos = start_pos
+    if pos + 4 > n then
+        return false
+    end
+    local has_root = raw[pos]
+    if has_root ~= 0 and has_root ~= 1 then
+        return false
+    end
+    pos = pos + 1
+    local owners_len = u32_le(raw, pos)
+    pos = pos + 4
+    if owners_len > (n - pos + 1) // 13 then
+        return false
+    end
+    for _ = 1, owners_len do
+        if pos + 12 > n then
+            return false
+        end
+        local kind = raw[pos]
+        if kind > 2 then
+            return false
+        end
+        pos = pos + 1
+        local kp_len = u32_le(raw, pos)
+        pos = pos + 4
+        if pos + kp_len + 7 > n then
+            return false
+        end
+        pos = pos + kp_len
+        local sp_len = u32_le(raw, pos)
+        pos = pos + 4
+        if pos + sp_len + 3 > n then
+            return false
+        end
+        pos = pos + sp_len
+        local deps_len = u32_le(raw, pos)
+        pos = pos + 4
+        if deps_len > (n - pos + 1) // 8 then
+            return false
+        end
+        for _ = 1, deps_len do
+            if pos + 7 > n then
+                return false
+            end
+            local key_len = u32_le(raw, pos)
+            pos = pos + 4
+            if pos + key_len + 3 > n then
+                return false
+            end
+            pos = pos + key_len + 4
+        end
+    end
+    if pos + 3 > n then
+        return false
+    end
+    local res_len = u32_le(raw, pos)
+    pos = pos + 4
+    if res_len > (n - pos + 1) // 12 then
+        return false
+    end
+    for _ = 1, res_len do
+        if pos + 11 > n then
+            return false
+        end
+        pos = pos + 4
+        local name_len = u32_le(raw, pos)
+        pos = pos + 4
+        if pos + name_len + 3 > n then
+            return false
+        end
+        pos = pos + name_len
+        local key_len = u32_le(raw, pos)
+        pos = pos + 4
+        if pos + key_len - 1 > n then
+            return false
+        end
+        pos = pos + key_len
+    end
+    return pos == n + 1
+end
+
 -- Zero `vm_state.safepoint_seq` (the only tier-dependent SnapshotFile field).
 --
--- Supports only the current SnapshotFile format (`M.SNAPSHOT_VERSION`, v30).
+-- Supports only the current SnapshotFile format (`M.SNAPSHOT_VERSION`, v32).
 -- Checks the leading u32 version field first and raises an error naming both
 -- versions for any other format.
 --
--- v30 tail layout (src/gen/trace_schema.zig):
+-- v32 tail layout (src/gen/trace_schema.zig):
 --   ... vm_state { safepoint_seq: u64, <33 fixed tail bytes> }
 --       host_roots (12 zero bytes for CLI)
 --       host_entry.len (1 zero byte for CLI)
 --       next_display_number: u64 (>= 1)
 --       display_numbers.len: u32 (K)
 --       display_numbers[0..K-1]: each (object_id: u32, number: u64)
---         with strictly increasing 0 < number < next_display_number.
+--         with strictly increasing 0 < number < next_display_number
+--       pkg_map: { has_project_root: u8, owners: [M]PkgOwner }
+--       pkg_resolved: [R]PkgResolvedEntry
 --
 -- Returns a fresh normalized byte array (does not mutate `raw`).
 function M.normalize_keyframe(raw)
@@ -134,7 +221,7 @@ function M.normalize_keyframe(raw)
         )
     end
 
-    if n < 70 then
+    if n < 79 then
         error(
             string.format(
                 "normalize_keyframe: snapshot version %d keyframe too short (%d bytes)",
@@ -144,31 +231,39 @@ function M.normalize_keyframe(raw)
         )
     end
 
-    -- Scan K = 0, 1, ... while header + v30 tail fit. Because every
-    -- DisplayNumber.number is strictly positive (>= 1), a suffix of entries
-    -- can never contain 13 consecutive zero bytes, so at most one K matches.
-    local max_k = (n - 70) // 12
-    for k = 0, max_k do
-        local disp_len_pos = n - k * 12 - 3
-        if u32_le(raw, disp_len_pos) == k then
-            local next_disp_pos = disp_len_pos - 8
-            local next_disp = u64_le(raw, next_disp_pos)
-            local zeros_start = next_disp_pos - 13
-            if next_disp ~= 0 and all_zero_range(raw, zeros_start, next_disp_pos - 1) then
-                local valid = true
-                local prev = 0
-                local base = n - k * 12 + 1
-                for j = 0, k - 1 do
-                    local num = u64_le(raw, base + j * 12 + 4)
-                    if not (math.ult(prev, num) and math.ult(num, next_disp)) then
-                        valid = false
-                        break
+    -- Locate the v32 `pkg_map` + `pkg_resolved` boundary (fast-path: empty
+    -- 9-byte suffix at `n - 8`, scanning backward when non-empty) and validate
+    -- the preceding `display_numbers` and CLI host-roots zero block.
+    for pkg_pos = n - 8, 71, -1 do
+        local b = raw[pkg_pos]
+        if (b == 0 or b == 1) and parse_pkg_tail(raw, pkg_pos, n) then
+            local disp_end = pkg_pos - 1
+            local max_k = (disp_end - 70) // 12
+            for k = 0, max_k do
+                local disp_len_pos = disp_end - k * 12 - 3
+                if u32_le(raw, disp_len_pos) == k then
+                    local next_disp_pos = disp_len_pos - 8
+                    local next_disp = u64_le(raw, next_disp_pos)
+                    local zeros_start = next_disp_pos - 13
+                    if zeros_start >= 46
+                        and next_disp ~= 0
+                        and all_zero_range(raw, zeros_start, next_disp_pos - 1) then
+                        local valid = true
+                        local prev = 0
+                        local base = disp_end - k * 12 + 1
+                        for j = 0, k - 1 do
+                            local num = u64_le(raw, base + j * 12 + 4)
+                            if not (math.ult(prev, num) and math.ult(num, next_disp)) then
+                                valid = false
+                                break
+                            end
+                            prev = num
+                        end
+                        if valid then
+                            local seq_start = zeros_start - 41
+                            return copy_zeroing(raw, seq_start, seq_start + 7)
+                        end
                     end
-                    prev = num
-                end
-                if valid then
-                    local seq_start = zeros_start - 41
-                    return copy_zeroing(raw, seq_start, seq_start + 7)
                 end
             end
         end
