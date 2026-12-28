@@ -87,14 +87,17 @@ pub const Code = struct {
             const f: F = @fromBackingInt(@intCast(i));
             switch (f) {
                 .ipairs, .inext, .next, .pairs => try iterator(ctx, f),
+                .abs, .floor, .min, .max, .fmod => try @import("math.zig").emit(ctx, f),
             }
         }
     }
 };
 
 fn bad(ctx: anytype, f: F, got: []const u8) !void {
+    return diagnostic(ctx, try std.fmt.allocPrint(ctx.arena, "bad argument #1 to '{s}' (table expected, got {s})\n", .{ f.name(), got }));
+}
+pub fn diagnostic(ctx: anytype, bytes: []const u8) !void {
     const a = ctx.a;
-    const bytes = try std.fmt.allocPrint(ctx.arena, "bad argument #1 to '{s}' (table expected, got {s})\n", .{ f.name(), got });
     const label = try a.label();
     try ctx.pool.append(a.gpa, .{ .label = label, .bytes = bytes, .part = .messages });
     try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x35 });
@@ -105,7 +108,7 @@ fn bad(ctx: anytype, f: F, got: []const u8) !void {
 }
 // The caller reserves 320 scratch bytes above the native return PC. No
 // collection or further call occurs between publication and adjustment.
-fn result(a: *A, n: u32) !void {
+pub fn result(a: *A, n: u32) !void {
     try a.movRegReg(.rsi, .rsp);
     try a.addRegImm32(.rsi, 56);
     try a.movRegImm32(.rcx, n);

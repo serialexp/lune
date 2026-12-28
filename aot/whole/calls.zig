@@ -24,8 +24,11 @@ pub fn canInline(b: *lift.Builder, callee: Type, want: u16, depth: usize) bool {
             for (cl.captures) |cap| if (cap != .builtin) return false;
             if (cl.captures.len == 0) return false;
         }
+        // An inline return copies a fixed list, not a pending open suffix.
+        // Never drop a dynamic tail merely because the caller wants one value.
+        if (op.op == .ret and op.b == ir.open) return false;
         if (op.op == .ret and want == ir.open) {
-            if (op.b == ir.open or op.b > 64 or (count != null and count.? != op.b)) return false;
+            if (op.b > 64 or (count != null and count.? != op.b)) return false;
             count = op.b;
         }
     }
@@ -67,7 +70,6 @@ pub fn expand(builder: *lift.Builder, callee: Type, params: []const Type, slots:
 pub fn invoke(builder: *lift.Builder, callee: Type, params: []const Type, slots: []Type, dst: Id, want: u16, tail: bool, block: ir.Block) !void {
     const g = &builder.graph;
     const at = builder.at.*;
-    for (params) |t| if (!t.tagged()) return error.UnsupportedArgument;
     const direct = callee.kind == .closure;
     const anonymous = @import("../../src/bytecode.zig").anonymous_name;
     const origin = if (!direct or std.mem.eql(u8, builder.closures.items[callee.info].proto.name, anonymous)) @import("../../src/bc_names.zig").originOf(at.proto, @intCast(at.pc), @intCast(dst - block.base)) else null;
@@ -75,10 +77,25 @@ pub fn invoke(builder: *lift.Builder, callee: Type, params: []const Type, slots:
     g.functions = true;
     g.general = true;
     const library: ?ir.Library = if (callee.kind == .library) @fromBackingInt(@intCast(callee.info)) else null;
-    try g.add(.{ .invoke = .{ .library = library, .dst = dst, .args = .{ .first = dst + 1, .count = if (tail) ir.open else @intCast(params.len), .fixed = @intCast(params.len) }, .want = want, .target = if (direct) callee.info else null, .info = info, .call_name = if (origin) |o| o.name else anonymous } });
+    const method = origin != null and origin.?.kind == .method;
+    if (library != null and library.?.numeric() and params.len != 0 and params[0].kind == .builtin and params[0].info == @backingInt(ir.Builtin.math)) {
+        // The module is a table but has no materialized guest slot. Diagnose
+        // the first argument after evaluating all argument expressions.
+        try g.add(.error_start);
+        try g.add(.{ .text = if (method) try std.fmt.allocPrint(g.arena, "calling '{s}' on bad self (number expected, got table)", .{library.?.name()}) else try std.fmt.allocPrint(g.arena, "bad argument #1 to '{s}' (number expected, got table)", .{library.?.name()}) });
+        try g.add(.error_end);
+        if (want != ir.open) @memset(slots[0..want], .{ .kind = .mixed });
+        return;
+    }
+    for (params) |t| if (!t.tagged()) return error.UnsupportedArgument;
+    try g.add(.{ .invoke = .{ .method = method, .library = library, .dst = dst, .args = .{ .first = dst + 1, .count = if (tail) ir.open else @intCast(params.len), .fixed = @intCast(params.len) }, .want = want, .target = if (direct) callee.info else null, .info = info, .call_name = if (origin) |o| o.name else anonymous } });
     if (want == ir.open) return;
     const state = if (params.len == 0) Type{ .kind = .mixed } else params[0];
     @memset(slots[0..want], .{ .kind = .mixed });
+    if (library != null and library.?.numeric() and want > 0) {
+        slots[0] = .{ .kind = .numeric };
+        @memset(slots[1..want], .{ .kind = .nil });
+    }
     if (library == .ipairs or library == .pairs) {
         if (want > 0) slots[0] = if (library == .ipairs) ir.Library.inext.value() else ir.Library.next.value();
         if (want > 1) slots[1] = state;

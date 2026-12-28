@@ -186,16 +186,7 @@ pub const ValueCode = struct {
                 try a.code.appendSlice(a.gpa, &.{ 0x66, 0x0f, 0x3a, 0x0b, 0xc0, 1 }); // roundsd floor
             },
             .mod => {
-                // fprem reduces in chunks; C2 reports incomplete reduction.
-                try a.movsdMemReg(.rsp, 0, x.xmm0);
-                try a.movsdMemReg(.rsp, 8, x.xmm1);
-                try a.code.appendSlice(a.gpa, &.{ 0xdd, 0x44, 0x24, 8, 0xdd, 0x04, 0x24 });
-                const again = try a.label();
-                a.bind(again);
-                try a.code.appendSlice(a.gpa, &.{ 0xd9, 0xf8, 0xdf, 0xe0, 0xf6, 0xc4, 4 });
-                try a.jcc(.ne, again);
-                try a.code.appendSlice(a.gpa, &.{ 0xdd, 0x1c, 0x24, 0xdd, 0xd8 });
-                try a.movsdRegMem(x.xmm0, .rsp, 0);
+                try remainder(a);
                 const nofix = try a.label();
                 try a.xorpdRegReg(x.xmm2, x.xmm2);
                 try a.ucomisdRegReg(x.xmm0, x.xmm2);
@@ -208,23 +199,7 @@ pub const ValueCode = struct {
                 a.bind(nofix);
             },
             else => {
-                // FILD m64 and FLD m64 preserve every signed integer and
-                // binary64 exactly in the 64-bit significand. No rounding
-                // through binary64 before comparing integers above 2^53.
-                try a.movMemReg(.rsp, 0, .rax);
-                try a.movMemReg(.rsp, 8, .rcx);
-                inline for (.{ x.Reg.r9, x.Reg.r8 }, .{ 8, 0 }) |tag_reg, off| {
-                    const fp = try a.label();
-                    const loaded = try a.label();
-                    try a.cmpRegImm32(tag_reg, 2);
-                    try a.jcc(.e, fp);
-                    try a.code.appendSlice(a.gpa, &.{ 0xdf, 0x6c, 0x24, off });
-                    try a.jmp(loaded);
-                    a.bind(fp);
-                    try a.code.appendSlice(a.gpa, &.{ 0xdd, 0x44, 0x24, off });
-                    a.bind(loaded);
-                }
-                try a.code.appendSlice(a.gpa, &.{ 0xdf, 0xe9, 0xdd, 0xd8 }); // fucomip, fstp
+                try compareExact(a);
                 const ordered = try a.label();
                 try a.jcc(.np, ordered);
                 try a.movRegImm32(.rax, @intFromBool(op == .ne));
@@ -247,3 +222,55 @@ pub const ValueCode = struct {
         a.bind(done);
     }
 };
+
+pub fn compareExact(a: *Asm) !void {
+    // FILD m64 and FLD m64 preserve every signed integer and
+    // binary64 exactly in the 64-bit significand. No rounding
+    // through binary64 before comparing integers above 2^53.
+    try a.movMemReg(.rsp, 0, .rax);
+    try a.movMemReg(.rsp, 8, .rcx);
+    inline for (.{ x.Reg.r9, x.Reg.r8 }, .{ 8, 0 }) |tag_reg, off| {
+        const fp = try a.label();
+        const loaded = try a.label();
+        try a.cmpRegImm32(tag_reg, 2);
+        try a.jcc(.e, fp);
+        try a.code.appendSlice(a.gpa, &.{ 0xdf, 0x6c, 0x24, off });
+        try a.jmp(loaded);
+        a.bind(fp);
+        try a.code.appendSlice(a.gpa, &.{ 0xdd, 0x44, 0x24, off });
+        a.bind(loaded);
+    }
+    try a.code.appendSlice(a.gpa, &.{ 0xdf, 0xe9, 0xdd, 0xd8 }); // fucomip, fstp
+}
+
+pub fn remainder(a: *Asm) !void {
+    // fprem reduces in chunks; C2 reports incomplete reduction.
+    try a.movsdMemReg(.rsp, 0, x.xmm0);
+    try a.movsdMemReg(.rsp, 8, x.xmm1);
+    try a.code.appendSlice(a.gpa, &.{ 0xdd, 0x44, 0x24, 8, 0xdd, 0x04, 0x24 });
+    const again = try a.label();
+    a.bind(again);
+    try a.code.appendSlice(a.gpa, &.{ 0xd9, 0xf8, 0xdf, 0xe0, 0xf6, 0xc4, 4 });
+    try a.jcc(.ne, again);
+    try a.code.appendSlice(a.gpa, &.{ 0xdd, 0x1c, 0x24, 0xdd, 0xd8 });
+    try a.movsdRegMem(x.xmm0, .rsp, 0);
+}
+
+pub fn floorNumber(a: *Asm) !void {
+    const ready = try a.label();
+    const large = try a.label();
+    try a.cmpRegImm32(.r8, 1);
+    try a.jcc(.e, ready);
+    try a.movqXmmReg(x.xmm0, .rax);
+    try a.code.appendSlice(a.gpa, &.{ 0x66, 0x0f, 0x3a, 0x0b, 0xc0, 1 }); // roundsd floor
+    try a.cvttsd2siRegReg(.rax, x.xmm0);
+    try a.cvtsi2sdRegReg(x.xmm1, .rax);
+    try a.ucomisdRegReg(x.xmm0, x.xmm1);
+    try a.jcc(.ne, large);
+    try a.jcc(.p, large);
+    try a.movRegImm32(.r8, 1);
+    try a.jmp(ready);
+    a.bind(large);
+    try a.movqRegXmm(.rax, x.xmm0);
+    a.bind(ready);
+}

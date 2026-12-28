@@ -82,6 +82,13 @@ pub const Builder = struct {
     cells: usize = 0,
     fields: std.ArrayList(ir.Graph.Field) = .empty,
     shapes: std.AutoHashMapUnmanaged(Id, std.StringHashMapUnmanaged(Id)) = .empty,
+    fn installed(self: *Builder, dst: Id, f: ir.Library) !Type {
+        const g = &self.graph;
+        if (!f.numeric()) g.functions = true;
+        g.libraries |= @as(u64, 1) << @backingInt(f);
+        try g.add(.{ .library = .{ .dst = dst, .function = f } });
+        return f.value();
+    }
     fn slot(self: *Builder, t: Type) !void {
         switch (t.kind) {
             .nil, .int, .float, .boolean, .numeric, .optional, .mixed, .string, .argument => {},
@@ -448,10 +455,7 @@ pub const Builder = struct {
                     if (try self.globals.read(g, name, dst)) |t| {
                         regs[a] = t;
                     } else if (@import("globals.zig").library(name)) |f| {
-                        g.functions = true;
-                        g.libraries |= @as(u64, 1) << @backingInt(f);
-                        try g.add(.{ .library = .{ .dst = dst, .function = f } });
-                        regs[a] = f.value();
+                        regs[a] = try self.installed(dst, f);
                     } else regs[a] = try global(name);
                 },
                 .set_global, .def_global => try self.globals.write(g, try text(p.constants[b]), dst, regs[a], ins.op == .def_global, g.body == 0 and depth == 0 and id >= skip_until),
@@ -462,10 +466,16 @@ pub const Builder = struct {
                         const field_id = try self.field(owner, key);
                         try g.add(.{ .get_field = .{ .dst = dst, .table = base + b, .owner = owner, .field = field_id } });
                         regs[a] = .{ .kind = .mixed };
-                    } else regs[a] = if (is(regs[b], .io) and std.mem.eql(u8, key, "write")) builtin(.write) else if (is(regs[b], .math) and std.mem.eql(u8, key, "floor")) builtin(.floor) else if (is(regs[b], .string) and std.mem.eql(u8, key, "format")) builtin(.format) else return unsupported;
+                    } else if (is(regs[b], .math)) {
+                        const f = @import("math.zig").field(key) orelse return unsupported;
+                        regs[a] = try self.installed(dst, f);
+                    } else regs[a] = if (is(regs[b], .io) and std.mem.eql(u8, key, "write")) builtin(.write) else if (is(regs[b], .string) and std.mem.eql(u8, key, "format")) builtin(.format) else return unsupported;
                 },
                 .get_index => {
-                    if (is(regs[b], .arg)) {
+                    if (is(regs[b], .math) and regs[c].kind == .string) {
+                        const f = @import("math.zig").field(self.strings.items[regs[c].info]) orelse return unsupported;
+                        regs[a] = try self.installed(dst, f);
+                    } else if (is(regs[b], .arg)) {
                         const key = regs[c].literal orelse return unsupported;
                         if (key < 1 or key > 65535) return unsupported;
                         regs[a] = .{ .kind = .argument, .info = @intCast(key) };
@@ -574,7 +584,7 @@ pub const Builder = struct {
                     try env.bind(g, dst, regs[a].info, up);
                 },
                 .get_upval => switch (captures[b]) {
-                    .builtin => |t| regs[a] = t,
+                    .builtin => |t| regs[a] = if (t.kind == .library) try self.installed(dst, @fromBackingInt(@intCast(t.info))) else t,
                     .cell => |cell| {
                         try g.add(.{ .get_slot = .{ .dst = dst, .env = cell.home, .origin = cell.origin } });
                         regs[a] = .{ .kind = .mixed };
@@ -619,8 +629,8 @@ pub const Builder = struct {
                         try g.add(.error_start);
                         try self.output(params[0], dst + 1);
                         try g.add(.error_end);
-                    } else if (is(callee, .floor)) {
-                        if (params.len != 1 or !params[0].numeric()) return unsupported;
+                    } else if (callee.kind == .library and callee.info == @backingInt(ir.Library.floor) and !tail and params.len == 1 and params[0].numeric() and (c == 1 or c == bc.all_results)) {
+                        if (c == bc.all_results) top = @as(usize, a) + 1;
                         try g.add(.{ .floor = .{ .dst = dst, .src = dst + 1 } });
                         regs[a] = .{ .kind = .numeric };
                     } else if (is(callee, .format)) {
@@ -639,10 +649,14 @@ pub const Builder = struct {
                             if (c == bc.all_results) top = @as(usize, a) + count;
                             continue;
                         }
-                        try calls.invoke(self, callee, params, regs[a..], dst, c, tail, block);
+                        // Math always returns one number on success, even in
+                        // open position. Keep that result in the fixed prefix
+                        // through an inline return rather than losing its span.
+                        const single = callee.kind == .library and @as(ir.Library, @fromBackingInt(@intCast(callee.info))).numeric();
+                        try calls.invoke(self, callee, params, regs[a..], dst, if (single and c == bc.all_results) 1 else c, tail, block);
                         if (c == bc.all_results) {
-                            dynamic = true;
-                            top = a;
+                            dynamic = !single;
+                            top = @as(usize, a) + @intFromBool(single);
                         }
                     } else return unsupported;
                     if (callee.kind == .builtin) {

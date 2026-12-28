@@ -10,7 +10,18 @@ pub const Library = enum {
     inext,
     next,
     pairs,
+    min,
+    max,
+    abs,
+    fmod,
+    floor,
 
+    pub fn numeric(f: Library) bool {
+        return switch (f) {
+            .abs, .min, .max, .floor, .fmod => true,
+            else => false,
+        };
+    }
     pub fn observesOrder(f: Library) bool {
         return f == .next or f == .pairs;
     }
@@ -22,7 +33,7 @@ pub const Library = enum {
         return .{ .kind = .library, .info = @backingInt(f) };
     }
 };
-pub const Builtin = enum { arg, tonumber, print, io, write, math, floor, string, format, assertion, raise };
+pub const Builtin = enum { arg, tonumber, print, io, write, math, string, format, assertion, raise };
 pub const Type = struct {
     kind: Kind,
     info: u32 = 0,
@@ -57,7 +68,7 @@ pub fn bitwise(op: Binary) bool {
 }
 pub const open = @import("../../src/bytecode.zig").all_results;
 pub const Span = struct { first: Id, count: u16, fixed: Id, kind: Kind = .unknown };
-pub const Invoke = struct { library: ?Library = null, table_step: bool = false, inputs: [2]Kind = @splat(.unknown), dst: Id, args: Span, want: u16, target: ?Id, info: []const u8, call_name: []const u8, result: Kind = .unknown, collects: bool = true, checked: bool = true };
+pub const Invoke = struct { method: bool = false, library: ?Library = null, table_step: bool = false, inputs: [2]Kind = @splat(.unknown), dst: Id, args: Span, want: u16, target: ?Id, info: []const u8, call_name: []const u8, result: Kind = .unknown, collects: bool = true, checked: bool = true };
 pub const Summary = struct {
     result: Kind = .unknown,
     arity: ?u16 = null,

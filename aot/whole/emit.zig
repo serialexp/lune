@@ -374,22 +374,7 @@ const Code = struct {
             },
             .floor => |f| {
                 try v.load(.{ .reg = f.src }, .rax, .r8);
-                const ready = try a.label();
-                const large = try a.label();
-                try a.cmpRegImm32(.r8, 1);
-                try a.jcc(.e, ready);
-                try a.movqXmmReg(x.xmm0, .rax);
-                try a.code.appendSlice(a.gpa, &.{ 0x66, 0x0f, 0x3a, 0x0b, 0xc0, 1 }); // roundsd floor
-                try a.cvttsd2siRegReg(.rax, x.xmm0);
-                try a.cvtsi2sdRegReg(x.xmm1, .rax);
-                try a.ucomisdRegReg(x.xmm0, x.xmm1);
-                try a.jcc(.ne, large);
-                try a.jcc(.p, large);
-                try a.movRegImm32(.r8, 1);
-                try a.jmp(ready);
-                a.bind(large);
-                try a.movqRegXmm(.rax, x.xmm0);
-                a.bind(ready);
+                try @import("machine.zig").floorNumber(a);
                 try v.save(f.dst, .rax, .r8);
             },
             .parse => |p| try self.argument(p.index, p.dst),

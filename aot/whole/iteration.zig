@@ -8,6 +8,7 @@ pub fn step(builder: *lift.Builder, block: ir.Block, regs: []ir.Type, a: u16, co
     const base = block.base + a;
     if (callee.kind == .library) {
         const g = &builder.graph;
+        g.functions = true;
         try g.add(.{ .invoke = .{ .library = @fromBackingInt(@intCast(callee.info)), .table_step = regs[a + 1].kind == .table, .dst = base + 3, .args = .{ .first = base + 1, .fixed = 2, .count = 2 }, .want = count, .target = null, .info = "", .call_name = "" } });
         @memset(regs[a + 3 ..][0..count], .{ .kind = .mixed });
         return;

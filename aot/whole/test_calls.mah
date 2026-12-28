@@ -51,6 +51,7 @@ print(field({x=4}),wide(1,2,3),open(1,2))]])
         )
     end
     require("aot.whole.test_iteration")(check)
+    require("aot.whole.test_math")(check)
     check("closing-error", [[local function f() end for k in f,nil,nil,{} do print(k) end]], "")
     check("ipairs", [==[local t={10,false,30,nil,50}
     local x=0 for i,v,w in ipairs(t) do print(i,v,w,w==nil) x=x+i if i==2 then t[4]=40 t[5]=nil end end print(x)

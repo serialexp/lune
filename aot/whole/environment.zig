@@ -55,8 +55,31 @@ pub fn emit(ctx: anytype, op: ir.Inst) !void {
 /// Allocate on lexical scope entry, not at the first closure instruction:
 /// sibling declarations can execute on disjoint branches or many times.
 pub const Scope = struct {
-    const Binding = struct { reg: u16, start: u32, end: u32, home: Id };
-    bindings: []const Binding,
+    const Binding = struct { reg: u16, start: u32, end: u32, home: Id, constant: bool = false };
+    bindings: []Binding,
+    budget: *usize,
+
+    // Follow the exact inherited upvalue, not every capture of the same
+    // register number. Exhausting the proof budget keeps an ordinary cell.
+    fn readOnly(p: *const bc.Proto, index: u16, local: ?Binding, work: *usize) bool {
+        const start = if (local) |b| b.start else 0;
+        const last = if (local) |b| b.end else p.code.len;
+        for (p.code[start..last], start..) |ins, pc| {
+            if (work.* >= 1_000_000) return false;
+            work.* += 1;
+            if (local != null) {
+                if (@import("../../src/bc_liveness.zig").mayWrite(ins, @intCast(pc), p.code.len, index)) return false;
+            } else if (ins.op == .set_upval and ins.b == index) return false;
+            if (ins.op != .closure) continue;
+            const child = p.protos[ins.b];
+            for (child.upvalues, 0..) |up, i| {
+                if (work.* >= 1_000_000) return false;
+                work.* += 1;
+                if (up.in_stack == (local != null) and up.index == index and !readOnly(child, @intCast(i), null, work)) return false;
+            }
+        }
+        return true;
+    }
     pub fn init(g: *ir.Graph, p: *const bc.Proto, cells: *usize) !Scope {
         const std = @import("std");
         var result: std.ArrayList(Binding) = .empty;
@@ -74,7 +97,7 @@ pub const Scope = struct {
             }
         }
         cells.* += result.items.len * p.code.len;
-        return .{ .bindings = result.items };
+        return .{ .bindings = result.items, .budget = cells };
     }
     // A lexical start coinciding with a backward target is a new binding
     // only for the loop variable. Otherwise allocate on the incoming edge
@@ -86,9 +109,11 @@ pub const Scope = struct {
         };
     }
     pub fn enter(scope: Scope, g: *ir.Graph, p: *const bc.Proto, pc: usize, base: Id, regs: []ir.Type) !void {
-        for (scope.bindings) |b| {
+        for (scope.bindings) |*b| {
             if (pc < b.start or pc >= b.end) continue;
             const t = &regs[b.reg];
+            if (pc == b.start and t.kind == .library) b.constant = readOnly(p, b.reg, b.*, scope.budget);
+            if (b.constant) continue;
             if (t.kind == .builtin) {
                 if (@import("../../src/bc_liveness.zig").mayWrite(p.code[pc], @intCast(pc), p.code.len, b.reg)) return error.UnsupportedCapture;
                 continue;
@@ -123,7 +148,7 @@ pub const Scope = struct {
     }
     pub fn capture(scope: Scope, pc: usize, reg: u16, t: ir.Type) !Capture {
         if (t.kind == .builtin) return .{ .builtin = t };
-        for (scope.bindings) |b| if (b.reg == reg and pc >= b.start and pc < b.end) return .{ .cell = .{ .home = b.home, .origin = b.home } };
+        for (scope.bindings) |b| if (b.reg == reg and pc >= b.start and pc < b.end) return if (b.constant) .{ .builtin = t } else .{ .cell = .{ .home = b.home, .origin = b.home } };
         return error.UnsupportedCapture;
     }
 };

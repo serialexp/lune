@@ -185,6 +185,7 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
         if (c.table_step and (f == .inext or f == .next)) return @import("iteration.zig").direct(ctx, c);
         try regs.materialize(ctx.v, c.args);
         try span(a, g, c.args);
+        if (f.numeric()) try a.movRegImm32(.r11, @intFromBool(c.method));
         try @import("stream.zig").call(a, ctx.library.entries[@backingInt(f)].?);
         try ctx.library.check(ctx);
         return adjust(ctx, c);
@@ -210,6 +211,7 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
         try a.jcc(.ne, script);
         try regs.materialize(ctx.v, c.args);
         try span(a, g, c.args);
+        try a.movRegImm32(.r11, @intFromBool(c.method));
         try a.callMem(.r8, 0);
         try ctx.library.check(ctx);
         try a.jmp(done);

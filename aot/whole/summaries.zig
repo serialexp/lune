@@ -95,7 +95,7 @@ pub fn solve(bodies: []ir.Body) !void {
             const c = &op.invoke;
             const s = if (c.library != null) Summary{} else nodes[c.target orelse all].facts;
             c.collects = s.collects;
-            c.result = if (c.target == null and body.graph.libraries != 0) .mixed else s.result;
+            c.result = if (c.library != null and c.library.?.numeric()) .numeric else if (c.target == null and body.graph.libraries != 0) .mixed else s.result;
             if (i == 0 and c.target != null and c.args.count != ir.open and body.registers + bodies[c.target.?].registers <= 65536) c.checked = false;
         };
     }

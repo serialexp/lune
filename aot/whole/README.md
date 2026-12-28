@@ -64,6 +64,10 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   their bucket mapping. Live keys and values stay in traced buckets; deleted
   controls retain scalar identities, not managed references. Generated code
   maintains order through growth, deletion, migration and reinsertion.
+  `math.abs`, `floor`, `fmod`, `min` and `max` use the same entries through
+  aliases, tables, captures and open argument spans. Extrema compare mixed
+  operands exactly without rounding integers through binary64. Ties keep
+  the earlier argument. `fmod` uses truncated rather than floor division.
 - **Managed values.** Fixed list constructors up to 251 items use emitted
   size-class allocation, tagged root maps and iterative mark/sweep. The
   compiler's `--stress-gc` collects before each managed allocation;

@@ -9,7 +9,15 @@ coverage, not a runtime to extend. Replace in this order after traversal
 and math. Generate x64 with reachable read-only constants only. Use the old
 leaves offline to compare exhaustive boundaries and large randomized inputs
 against tier zero. Report bytes (including tables), cycles per conversion,
-print-heavy and string-building cases before and after; no slowdown.
+print-heavy and string-building programs before and after. Measure warm,
+cold (tables evicted), and mixed with L1-intensive work. Judge on cold,
+mixed and whole programs; a few ns warm regression is acceptable. Integer
+text gets at most a 200-byte digit-pair table. Derive float exponent data
+from compact powers rather than bin_table; examine smaller powers tables.
+Default mixed integer + shortest float print should add at most about 10 KiB
+including tables. Measure small program sizes at each checkpoint. Improve
+cheap integer-only proofs. Consider a large-table flag only if it wins on
+whole programs outside the warm conversion loop; do not implement it now.
 
 - [ ] `decimal` 64,888 B: integer output and `%d`, straight to destination.
 - [ ] `shortest` 50,880 B: default float text; share mixed numeric print.
