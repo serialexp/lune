@@ -1,0 +1,65 @@
+-- Operator-only controlled swaps. Never modify a sealed source or invitation.
+local F = require("aot.blind.files")
+local base = "aot/trials/records/cli-print-v2/"
+
+local function entry(name)
+    local hash, text = F.read(base .. name):match("^(%x+)\nentry%.c\n(.*)$")
+    assert(hash == F.digest(text))
+    return text
+end
+
+local function range(text, left, right)
+    local a = assert(text:find(left, 1, true))
+    local b = assert(text:find(right, a + #left, true))
+    return a, b
+end
+
+local function between(text, left, right)
+    local a, b = range(text, left, right)
+    return text:sub(a, b - 1)
+end
+
+local function swap(text, left, right, replacement)
+    local a, b = range(text, left, right)
+    return text:sub(1, a - 1) .. replacement .. text:sub(b)
+end
+
+local src = entry("synthesis.txt")
+if arg[1] == "compact" then
+    local first = entry("first-agy.txt")
+    local fine = between(first, "static const uint64_t FINE", "#define DEF_POS_STEP")
+    local coarse = between(
+        first,
+        "typedef struct {\n    uint64_t w2",
+        "static const unsigned char DIGITS2"
+    )
+    local fetch = between(first, "    uint32_t u = (uint32_t)(K + 297)", "    uint64_t g1 =")
+    src = swap(src, "#define T0_HI", "#define D2(", fine .. coarse .. [[
+static inline Pow5_128 power(int K) {
+]] .. fetch .. [[
+    return (Pow5_128){(uint64_t)(g >> 64), (uint64_t)g};
+}
+]])
+    src = swap(src, "        const Pow5_128 *t = &POW5", "        /* s + f/", [[
+        const Pow5_128 local_power = power(e);
+        const Pow5_128 *t = &local_power;
+]])
+elseif arg[1] == "buffer" then
+    src = swap(src, "                const u64 held =", "                p = buf + len;", [[
+                copy_any(p, src, avail);
+                if (write_all(write_some, 1, buf, 4096u)) return 2;
+                src += avail;
+                len -= avail;
+                while (len >= 4096u) {
+                    copy_any(buf, src, 4096u);
+                    if (write_all(write_some, 1, buf, 4096u)) return 2;
+                    src += 4096u;
+                    len -= 4096u;
+                }
+                copy_any(buf, src, len);
+]])
+else
+    error("expected compact or buffer")
+end
+assert(arg[2]:match("/entry%.c$"))
+F.publish(arg[2], src)
