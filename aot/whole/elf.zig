@@ -4,6 +4,12 @@ const std = @import("std");
 const Elf = std.elf.Elf64;
 const Header = extern struct { file: Elf.Ehdr, load: Elf.Phdr, stack: Elf.Phdr };
 
+// A leaf can use aligned SIMD loads from its internal constant pool.
+// Alignment is relative to the mapped ELF, not the start of the code slice.
+pub fn alignLeaf(a: *@import("../../src/x64.zig").Assembler) !void {
+    while ((@sizeOf(Header) + a.code.items.len) % 64 != 0) try a.code.append(a.gpa, 0xcc);
+}
+
 pub fn publish(io: std.Io, path: []const u8, code: []const u8) !void {
     const size = @sizeOf(Header) + code.len;
     const h = Header{

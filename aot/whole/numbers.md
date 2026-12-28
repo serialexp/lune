@@ -44,6 +44,7 @@ Isolated CPU 3, five process medians (`~/Projects/number-v1-trial-runs/own/resul
 short 11.91 ns, signed edges 56.66, hex 98.63, fractions 36.63, exponents
 725.75, rounding 552.91, invalid 9.41, mixed 78940.06. Endpoint 131071
 bytes 142255.50 ns, empty 8.13. All ten lengths retained separately.
+
 ## Float contracts before invitations
 
 Distinct ABIs, independent scoring: [shortest](../blind/shortest-v1/TASK.md)
@@ -57,6 +58,7 @@ CPU 3, five process medians, 13 batches of 64 per region. Shortest: ordinary
 mixed 892.28, subnormal 4920.16. Private results in
 `~/Projects/{shortest,significant}-v1-trial-runs/own/results.json`; 16 and
 272 separate regions. Both are references to improve, not optimality claims.
+
 ## Sealed comparison protocol
 
 Each `regions.csv` contains the median of five process medians in ns/call.
@@ -77,3 +79,24 @@ The original operator references are `own`, never synthesis inputs.
 - [Shortest](../blind/shortest-v1/paired.csv) and
   [significant](../blind/significant-v1/paired.csv) keep every exponent
   region and the latter all 17 precision crossings. No pooled score.
+
+## Transfer
+
+Use the five synthesis sources under `aot/whole/` as operation leaves, not a
+shared runtime. They passed 16 additional seeds each before transfer. The
+original controls remain in `reference/`; `aot/blind/test_text.mah` tests
+both through the isolated judge. Select the syntheses for robust mixed
+performance against our controls (not a claim they win every row). Code and
+read-only data are linked once at tool build; the script compiler places
+only needed images at 64-byte-aligned ELF addresses, including the program
+header in its alignment calculation. Target x86-64-v3; no unresolved symbols,
+no writable static state. The numeric disposition enters normal virtual
+registers, decimal fields use bounded caller-owned space, and only CLI
+preflight needs the validation operation.
+
+Potential JIT uses: immutable literal formats permit the same precision
+selection, but a dynamic format needs a guard and recovery before any write.
+Argument parsing assumes NUL termination, not valid for arbitrary heap
+strings with embedded zeros. The table-heavy decimal and float leaves are
+not candidates for per-trace copying; code sharing and an amortization
+measurement would be needed. No JIT changes.

@@ -67,12 +67,13 @@ local function exercise(id, reference, wrong, count)
             end
         end)
     end
-    local source = F.read(reference)
+    local source = F.read(reference:gsub("aot/whole/", "aot/whole/reference/"))
     if spec.judge == "aot/blind/float_judge.zig" then
-        source = F.read("aot/whole/digits.zig")
+        source = F.read("aot/whole/reference/digits.zig")
             .. source:gsub('^const digits = @import%("digits%.zig"%);', "const digits = @This();")
     end
     check(source)
+    check(F.read(reference))
     local ok, err = pcall(check, wrong)
     assert(not ok and tostring(err):find("WrongResult", 1, true), tostring(err))
 end

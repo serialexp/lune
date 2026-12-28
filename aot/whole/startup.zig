@@ -31,6 +31,7 @@ pub fn emit(a: *Asm) !void {
     try a.code.appendSlice(a.gpa, &.{ 0x0f, 0x05 });
     a.bind(msg);
     try a.code.appendSlice(a.gpa, diagnostic);
+    try @import("elf.zig").alignLeaf(a);
     a.bind(validation);
     try a.code.appendSlice(a.gpa, @embedFile("utf8-leaf"));
     a.bind(ready);

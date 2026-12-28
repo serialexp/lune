@@ -13,7 +13,8 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
     module.addAnonymousImport("ring-bound", .{ .root_source_file = ringStencil(b, 17) });
 }
 
-fn addTextLeaves(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+fn addTextLeaves(b: *std.Build, module: *std.Build.Module) void {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } });
     inline for (.{ "decimal", "number", "utf8", "significant", "shortest" }) |name| {
         const obj = b.addObject(.{ .name = name, .use_llvm = true, .root_module = b.createModule(.{
             .root_source_file = b.path("aot/whole/" ++ name ++ ".zig"),
@@ -279,7 +280,7 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });
-            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) addTextLeaves(b, bridge.root_module, target);
+            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) addTextLeaves(b, bridge.root_module);
             if (comptime std.mem.eql(u8, tool[0], "aot-witnesses")) {
                 addRingTemplate(b, bridge.root_module);
                 addRankTemplate(b, bridge.root_module);

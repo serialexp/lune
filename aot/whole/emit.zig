@@ -488,18 +488,22 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         try a.code.appendSlice(gpa, t.bytes);
     }
     if (c.has_parse) {
+        try @import("elf.zig").alignLeaf(&a);
         a.bind(c.parse);
         try a.code.appendSlice(gpa, @embedFile("number-leaf"));
     }
     if (c.has_decimal) {
+        try @import("elf.zig").alignLeaf(&a);
         a.bind(c.decimal);
         try a.code.appendSlice(gpa, @embedFile("decimal-leaf"));
     }
     if (c.has_shortest) {
+        try @import("elf.zig").alignLeaf(&a);
         a.bind(c.shortest);
         try a.code.appendSlice(gpa, @embedFile("shortest-leaf"));
     }
     if (c.has_significant) {
+        try @import("elf.zig").alignLeaf(&a);
         a.bind(c.significant);
         try a.code.appendSlice(gpa, @embedFile("significant-leaf"));
     }
