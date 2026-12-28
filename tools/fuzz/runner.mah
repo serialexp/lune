@@ -494,7 +494,6 @@ function M.check_batch(items, binaries, out, opts)
         local modes = M.build_modes(shape, seed, opts)
         local kf_base = check_keyframes and fs.join(out, string.format(".%s-%d", shape, seed))
             or nil
-        local kf_t0 = kf_base and (kf_base .. "-0-t0.kf") or nil
         states[i] = {
             shape = shape,
             seed = seed,
@@ -504,18 +503,27 @@ function M.check_batch(items, binaries, out, opts)
             want = nil,
             want_kf = nil,
             t0_elapsed = 0.0,
-            mode_timeout = timeout,
+            bin_t0_res = {},
+            bin_t0_kf = {},
+            bin_t0_elapsed = {},
+            bin_mode_timeout = {},
             details = {},
         }
-        wave1_tasks[i] = {
-            item_idx = i,
-            kf_path = kf_t0,
-            spec = build_exec_spec(binaries[1], modes[1].flags, path, timeout, kf_t0),
-        }
+        for bin_idx = 1, #binaries do
+            local kf_t0 = kf_base and string.format("%s-%d-t0.kf", kf_base, bin_idx - 1) or nil
+            wave1_tasks[#wave1_tasks + 1] = {
+                item_idx = i,
+                bin_idx = bin_idx,
+                kf_path = kf_t0,
+                spec = build_exec_spec(binaries[bin_idx], modes[1].flags, path, timeout, kf_t0),
+            }
+        end
     end
     stats.gen_ns = stats.gen_ns + (os.nsclock() - t_gen0)
 
-    -- Wave 1: run tier 0 on binaries[1] for every item in the batch.
+    -- Wave 1: run tier 0 on every binary so each binary's traced modes scale
+    -- their hang limit against that binary's own tier-0 runtime (preventing
+    -- false HANG reports on Debug builds timed against ReleaseFast's t0).
     local t_w1 = os.nsclock()
     pool.run(wave1_tasks, {
         jobs = jobs,
@@ -532,44 +540,73 @@ function M.check_batch(items, binaries, out, opts)
                 pcall(os.remove, task.kf_path)
             end
             stats.kf_ns = stats.kf_ns + (os.nsclock() - t_kf0)
-            st.want = res
-            st.want_kf = kf
-            st.t0_elapsed = raw.elapsed_ns / 1e9
-            if res.rc == "timeout" then
-                st.mode_timeout = timeout
+            st.bin_t0_res[task.bin_idx] = res
+            st.bin_t0_kf[task.bin_idx] = kf
+            st.bin_t0_elapsed[task.bin_idx] = raw.elapsed_ns / 1e9
+        end,
+    })
+    stats.pool_wall_ns = stats.pool_wall_ns + (os.nsclock() - t_w1)
+
+    -- Wave 2: compare secondary binaries' t0 against primary t0, then run
+    -- every non-t0 (binary, mode) in parallel with deterministic slot ordering.
+    local wave2_tasks = {}
+    for i = 1, #states do
+        local st = states[i]
+        st.want = st.bin_t0_res[1]
+        st.want_kf = st.bin_t0_kf[1]
+        st.t0_elapsed = st.bin_t0_elapsed[1]
+        local slot = 0
+        st.detail_slots = {}
+        for bin_idx = 1, #binaries do
+            local binary = binaries[bin_idx]
+            local b_t0_res = st.bin_t0_res[bin_idx]
+            local b_t0_elapsed = st.bin_t0_elapsed[bin_idx]
+            if st.want.rc == "timeout" or b_t0_res.rc == "timeout" then
+                st.bin_mode_timeout[bin_idx] = timeout
             else
-                st.mode_timeout = M.compute_hang_timeout(
-                    st.t0_elapsed,
+                st.bin_mode_timeout[bin_idx] = M.compute_hang_timeout(
+                    b_t0_elapsed,
                     timeout,
                     hang_timeout,
                     hang_mult
                 )
             end
-        end,
-    })
-    stats.pool_wall_ns = stats.pool_wall_ns + (os.nsclock() - t_w1)
-
-    -- Wave 2: run every remaining (binary, mode) across the batch in parallel.
-    -- Keep result slot ordering deterministic (binary order, then mode order).
-    local wave2_tasks = {}
-    for i = 1, #states do
-        local st = states[i]
-        local slot = 0
-        st.detail_slots = {}
-        for bin_idx = 1, #binaries do
-            local binary = binaries[bin_idx]
             for m_idx = 1, #st.modes do
                 local m = st.modes[m_idx]
-                if not (bin_idx == 1 and m.name == "t0") then
+                if bin_idx == 1 and m.name == "t0" then
+                    -- Primary baseline.
+                elseif m.name == "t0" then
                     slot = slot + 1
-                    local run_flags = (m.name == "t0") and m.flags
-                        or concat_lists(m.flags, limit_flags)
+                    local t_kf0 = os.nsclock()
+                    local same, final_got = M.compare_mode_result(
+                        st.want,
+                        st.want_kf,
+                        b_t0_res,
+                        st.bin_t0_kf[bin_idx],
+                        b_t0_elapsed,
+                        timeout,
+                        check_keyframes
+                    )
+                    stats.kf_ns = stats.kf_ns + (os.nsclock() - t_kf0)
+                    st.bin_t0_kf[bin_idx] = nil
+                    if not same then
+                        st.detail_slots[slot] = {
+                            binary = binary,
+                            mode = m.name,
+                            run_flags = m.flags,
+                            got = final_got,
+                        }
+                    end
+                else
+                    slot = slot + 1
+                    local run_flags = concat_lists(m.flags, limit_flags)
                     local kf_path = st.kf_base
                         and string.format("%s-%d-%s.kf", st.kf_base, bin_idx - 1, m.name)
                         or nil
-                    local t_lim = (m.name == "t0") and timeout or st.mode_timeout
+                    local t_lim = st.bin_mode_timeout[bin_idx]
                     wave2_tasks[#wave2_tasks + 1] = {
                         item_idx = i,
+                        bin_idx = bin_idx,
                         slot = slot,
                         binary = binary,
                         mode = m.name,
@@ -605,7 +642,7 @@ function M.check_batch(items, binaries, out, opts)
                     st.want_kf,
                     got,
                     got_kf,
-                    st.t0_elapsed,
+                    st.bin_t0_elapsed[task.bin_idx],
                     task.t_lim,
                     check_keyframes
                 )
@@ -726,11 +763,12 @@ local function format_bytes_preview(arr, max_len)
 end
 
 local function starts_with_bytes(arr, prefix)
-    if not arr or #arr < #prefix then
+    local p = string.encode(prefix)
+    if not arr or #arr < #p then
         return false
     end
-    for i = 1, #prefix do
-        if arr[i] ~= string.byte(prefix, i) then
+    for i = 1, #p do
+        if arr[i] ~= p[i] then
             return false
         end
     end

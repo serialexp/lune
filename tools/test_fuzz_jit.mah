@@ -939,4 +939,43 @@ T.test(
     end
 )
 
+T.test("describe formats normal, error, keyframe-diff, signal, and hang results", function()
+    local d_ok = fuzz_jit.describe({
+        rc = 0,
+        stdout = string.encode("hi\n'\\"),
+        stderr = string.encode("ignored diag\n"),
+    })
+    T.eq(d_ok, "exit 0, stdout b'hi\\n\\'\\\\'")
+
+    local d_kf = fuzz_jit.describe({
+        rc = 0,
+        stdout = string.encode("ok\n"),
+        stderr = string.encode("keyframe differs: t0=aaa got=bbb"),
+    })
+    T.ok(d_kf:find("keyframe differs: t0=aaa got=bbb", 1, true) ~= nil, d_kf)
+
+    local d_err = fuzz_jit.describe({
+        rc = 1,
+        stdout = {},
+        stderr = string.encode("line1\nline2\n"),
+    })
+    T.ok(d_err:find("exit 1, stdout b''", 1, true) ~= nil, d_err)
+    T.ok(d_err:find("line1\n        line2", 1, true) ~= nil, d_err)
+
+    local d_sig = fuzz_jit.describe({
+        rc = "signal:SIGABRT",
+        stdout = {},
+        stderr = string.encode("panic: boom"),
+    })
+    T.ok(d_sig:find("exit signal:SIGABRT", 1, true) ~= nil, d_sig)
+    T.ok(d_sig:find("panic: boom", 1, true) ~= nil, d_sig)
+
+    local d_hang = fuzz_jit.describe({
+        rc = "hang",
+        stdout = {},
+        stderr = string.encode("hung: exceeded 6.0s (t0 finished in 0.08s)"),
+    })
+    T.eq(d_hang, "HANG (hung: exceeded 6.0s (t0 finished in 0.08s))")
+end)
+
 os.exit(T.run("test_fuzz_jit"))
