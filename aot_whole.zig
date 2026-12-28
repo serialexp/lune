@@ -21,6 +21,8 @@ pub fn main(init: std.process.Init) !void {
         break arg;
     } else return error.ExpectedScript;
     if (args.next() != null) return error.ExtraArgument;
-    try @import("aot/whole/compile.zig").file(init.io, init.gpa, script, &options);
+    // Exactly one source and one publication per invocation. Keep the
+    // allocator injected, but reclaim the CLI's scratch in a single batch.
+    try @import("aot/whole/compile.zig").file(init.io, init.arena.allocator(), script, &options);
     if (report) try options.report(init.io);
 }

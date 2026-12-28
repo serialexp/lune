@@ -1,0 +1,82 @@
+-- Fresh processes, identical source path (also embedded in diagnostics),
+-- no script execution. The baseline determines the acceptance set.
+local F = require("aot.blind.files")
+local before = assert(arg[1], "saved compiler required")
+local after = ".zig-cache/aot-compile"
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/whole-pairs.XXXXXXXX" })
+local src, exe, pin = root .. "/input.lua", root .. "/input", root .. "/pin"
+local reps = tonumber(arg[3]) or 11
+assert(reps >= 1 and reps <= 101 and reps % 2 == 1)
+
+local function compile(compiler)
+    local r = proc.run({
+        "perf",
+        "stat",
+        "-x,",
+        "-e",
+        "task-clock",
+        compiler,
+        src,
+        check = false,
+        timeout = 30,
+    })
+    local err = string.decode(r.stderr)
+    assert(not r.truncated and not r.timed_out and not r.signal and #r.stdout == 0, compiler)
+    if r.code ~= 0 then
+        assert(r.code == 1 and err:find(src .. ":", 1, true), err)
+        return nil, err:match("^[^\n]+")
+    end
+    return assert(tonumber(err:match(",task%-clock[^,]*,(%d+),")), err)
+end
+
+local function check(path)
+    F.write(src, F.read(path))
+    local t, why = compile(before)
+    if not t then
+        local v, other = compile(after)
+        assert(not v and why == other, path .. ": refusal changed")
+        print(path, "refused")
+        return
+    end
+    F.cmd({ "mv", exe, pin })
+    local a, b = {}, {}
+    for i = 1, reps do
+        for k = 1, 2 do
+            local old = (i + k) % 2 == 0
+            local lane = old and a or b
+            lane[i] = assert(compile(old and before or after), path)
+            F.cmd({ "cmp", exe, pin })
+            assert(os.remove(exe))
+        end
+    end
+    table.sort(a)
+    table.sort(b)
+    local m = (reps + 1) // 2
+    print(path, a[m], b[m], a[1], a[reps], b[1], b[reps])
+    assert(os.remove(pin))
+end
+
+local paths = {}
+for path in F.cmd({
+    "fd",
+    "-0",
+    "-t",
+    "f",
+    "-e",
+    "lua",
+    "-e",
+    "mah",
+    "--",
+    ".",
+    assert(arg[2]),
+}):gmatch("[^%z]+") do
+    paths[#paths + 1] = path
+end
+table.sort(paths)
+assert(#paths > 0)
+print("source, before/after median ns, before min/max, after min/max")
+for _, path in ipairs(paths) do
+    check(path)
+    assert(os.remove(src))
+end
+assert(os.remove(root))

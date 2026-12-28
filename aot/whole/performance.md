@@ -104,6 +104,7 @@ used a digest pipe and is not a matched comparison. With strace, verified
 terminal writes per line, EINTR retry and advancement by an injected short
 write. Tests compare closed-pipe failure during a call vs ignored teardown
 errors, ordered merged diagnostics, argv, oversized output and NUL bytes.
+
 ### General CFG selection
 
 `scalar_loop.zig` is gone. All blocks, including while, repeat, counted,
@@ -114,3 +115,36 @@ and fusing the integer arm of mixed compares brought it to 82.09 ms on
 CPU 3. This remains behind the former straight-line-only allocator (38.21).
 Unboxed live ranges, tag liveness and invariant mixed comparisons are still
 opportunities. Do not treat the generalization as a uniform speed gain.
+### Time to identical published bytes
+
+Freeze 59541cf6, CPU 3, 30 launches per accepted input: `perf record
+-e cycles:u -c 45000` filtered to the compiler process gave 18.31 shares
+for compiler code, 7.10 loader, 4.23 unknown and .57 libc (remaining
+samples were the parent). Removing loader work predicted a reduction
+on short scripts. Startup is not reusable JIT work. SafeAllocator metadata,
+memcpy/memset and repeated dataflow row allocation also stood out. The
+one-source CLI has one allocation lifetime; the reusable compile API still
+takes its caller's allocator. Keep Safe optimization mode and all checks.
+
+Archive `../sieve-v2-trial-runs/whole-profile/compile-59541/` includes
+the saved compiler, 17 pinned images, `compile.data`, `profile.mah` and
+paired results. `just aot-compare-compile <saved-compiler> <directory> 11 3`
+repeats the check without running scripts. Each alternating pair compiles
+the same path to a fresh destination, checks every byte against a pin and
+includes publication. Compiler refusal and changed images are separate
+from speed. Population: 81 bench sources and nine examples. No private
+source was opened. Measurements below are provisional, not a speed claim
+for independent programs.
+
+Static CLI plus process arena alone: 16 of 17 lower medians, sum 25.255 →
+19.461 ms. The largest compile, small_array, went 4.437 → 4.687 ms and
+1165 → 1429 minor faults. A padded 32768-byte input compiled with 170 →
+120 faults and 2836 → 1104 KiB maximum RSS; both rejected 32769 bytes.
+The next change groups constant propagation rows into a single allocation
+bounded by the existing 4M work cells. It must preserve proof budgets,
+fallthrough and the full image. Fewer allocation calls may also help an
+in-process compiler, but loading and publication do not transfer to JIT.
+Final 11 alternating pairs (`pair-flat.txt`): summed medians 19.875 →
+14.609 ms, byte-identical on all 17, same 73 refusals. Small_array was
+inconclusive (3.359 → 3.312 ms, ranges 2.309–3.919 / 2.230–4.661),
+6096 KiB RSS, 1309 faults. The pinned image and budgets stayed unchanged.

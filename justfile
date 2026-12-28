@@ -379,6 +379,10 @@ aot-whole-check: build aot-direct-build
 aot-whole-bench report cpu="3": release aot-direct-build
     taskset -c {{quote(cpu)}} ./zig-out/bin/mahina aot/whole/measure.mah {{quote(report)}} {{quote(cpu)}}
 
+# Compare publication cost and exact images against a saved compiler.
+aot-compare-compile baseline directory reps="11" cpu="3": release aot-direct-build
+    taskset -c {{quote(cpu)}} ./zig-out/bin/mahina aot/whole/compare.mah {{quote(baseline)}} {{quote(directory)}} {{quote(reps)}}
+
 # Trusted programs only. Compare output, status and per-pass costs.
 aot-check-directory directory reps="3" cpu="3": release aot-direct-build
     taskset -c {{quote(cpu)}} ./zig-out/bin/mahina aot/whole/check.mah {{quote(directory)}} {{quote(reps)}}

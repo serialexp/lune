@@ -66,3 +66,11 @@ dependent passes; these are marginal measurements, not additive speedups.
 Reported totals include negative and noisy deltas. The examples are controls,
 not independent speed evidence. Use real and unseen programs before claiming
 a general gain.
+
+`just aot-compare-compile <saved-compiler> <directory> [odd-reps] [cpu]`
+only compiles. Use a compiler saved before a compile-cost change. Each
+candidate publication must compare byte-for-byte with a fresh baseline
+using the same source name, or match the first line of the baseline refusal.
+The six timing columns are median before/after, range before, range after
+(task-clock ns). For the separate parity and ablation gate use the directory
+check above.

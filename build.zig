@@ -276,7 +276,7 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.path(tool[1]),
                     .target = target,
                     .optimize = .safe,
-                    .link_libc = true,
+                    .link_libc = !std.mem.eql(u8, tool[0], "aot-compile"),
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });

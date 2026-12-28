@@ -67,7 +67,8 @@ const Flow = struct {
     queue: []Id,
     queued: []bool,
     len: usize = 0,
-    arena: @import("std").mem.Allocator,
+    storage: []?i64,
+    used: usize = 0,
     budget: usize = 4_000_000,
     fn send(self: *Flow, id: Id, f: []const ?i64) !void {
         if (id >= self.rows.len or f.len > self.budget) return error.ProofBudget;
@@ -79,7 +80,12 @@ const Flow = struct {
                 changed = true;
             };
         } else {
-            self.rows[id] = try self.arena.dupe(?i64, f);
+            // Charge before touching a row. Capacity is bounded by both the
+            // number of blocks and the existing edge-cell work allowance.
+            const dst = self.storage[self.used..][0..f.len];
+            self.used += f.len;
+            @memcpy(dst, f);
+            self.rows[id] = dst;
             changed = true;
         }
         if (changed and !self.queued[id]) {
@@ -140,13 +146,10 @@ pub fn stores(g: *ir.Graph, shapes: []const Shape) ![]bool {
     if (!any) return proved;
     const f = try g.arena.alloc(?i64, g.count);
     @memset(f, null);
-    var flow = Flow{ .rows = try g.arena.alloc(?[]?i64, n), .queued = try g.arena.alloc(bool, n), .queue = try g.arena.alloc(Id, n), .arena = g.arena };
+    var flow = Flow{ .rows = try g.arena.alloc(?[]?i64, n), .queued = try g.arena.alloc(bool, n), .queue = try g.arena.alloc(Id, n), .storage = try g.arena.alloc(?i64, @min(n * g.count, 4000000)) };
     @memset(flow.rows, null);
     @memset(flow.queued, false);
-    flow.propagate(g, shapes, f) catch |err| switch (err) {
-        error.ProofBudget => return proved,
-        else => return err,
-    };
+    flow.propagate(g, shapes, f) catch return proved;
     var budget: usize = 1_000_000;
     for (g.blocks.items, 0..) |b, i| {
         const row = flow.rows[i] orelse {
