@@ -5,7 +5,9 @@ local _src = (arg and arg[0]) or ""
 local _dir = _src:match("^(.*)[/\\][^/\\]+$")
 if _dir then
     local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
-    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
+elseif _src == "test_fuzz_jit.mah" then
+    package.path = "../?.mah;../?/init.mah"
 end
 
 local bytes = require("tools.lib.bytes")
@@ -885,5 +887,33 @@ esac
         T.eq(shared["--trace-promote-after"], nil)
     end)
 end)
+
+T.test(
+    "tools/fuzz_jit.mah loads only its own checkout tools/lib when run from another directory",
+    function()
+        T.ok(fs.exists(MAHINA), "no mahina at " .. MAHINA .. ": zig build first")
+        with_tmp(function(other_dir)
+            -- Place a poisoned tools/lib/args.mah in the foreign cwd; running
+            -- our checkout's fuzz_jit.mah from there must never load it.
+            fs.write_text(
+                fs.join(other_dir, "tools", "lib", "args.mah"),
+                'error("loaded foreign tools/lib/args.mah")\n'
+            )
+            local fuzz_script = fs.join(fuzz_jit.ROOT, "tools", "fuzz_jit.mah")
+            local r = pool.run_one({
+                MAHINA,
+                fuzz_script,
+                "0",
+                "--shape",
+                "glue",
+                "--show",
+                cwd = other_dir,
+                timeout = 30,
+            })
+            T.eq(r.code, 0, "stderr=" .. bytes.decode_lossy(r.stderr))
+            T.eq(bytes.decode_lossy(r.stdout), "-- glue 0\n" .. fuzz_jit.generate("glue", 0))
+        end)
+    end
+)
 
 os.exit(T.run("test_fuzz_jit"))

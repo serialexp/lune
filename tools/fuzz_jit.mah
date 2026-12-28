@@ -19,7 +19,9 @@ local _src = (arg and arg[0]) or ""
 local _dir = _src:match("^(.*)[/\\][^/\\]+$")
 if _dir then
     local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
-    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
+elseif _src == "fuzz_jit.mah" then
+    package.path = "../?.mah;../?/init.mah"
 end
 
 local args_mod = require("tools.lib.args")
