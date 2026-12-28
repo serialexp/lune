@@ -8,6 +8,16 @@ Review historical SmallArray, Pi and grid-proof timing distributions against
 [the full-range rule](aot/blind/README.md). Preserve old evidence and separate
 any new protocol. No new provider authorization for those workloads.
 
+## Large insertion-ordered maps (2026-12-28, deferred until needed)
+
+Pinned ReleaseFast `perf stat`, constructor reservation in both versions,
+`local t = {}; for i=1,1000000 do t['key'..i]=i end; print(t['key'..1000000])`
+(no walk; `micro-short.md`, string1000000, A+ → C+): interpreter/native CPU
+859→1127 / 828→1134 ms (+31/+37%), peak RSS 196.6→224.6 / 198.2→226.1 MiB
+(+14%), instructions 1360→1399 / 1066→1105 M (+2.9/+3.7%). Suspect memory
+layout (wide forward/inverse arrays and rehash locality), not proven. Profile
+cache/TLB misses and page faults before changing `src/hash_part.zig`.
+
 ## Wide hexadecimal float rounding in `tonumber` (2026-12-25)
 
 `tonumber('0x10000000000000801p0') - 2.0^64` returns 0 instead of 4096.

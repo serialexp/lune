@@ -1,6 +1,6 @@
 # mahina — Snapshot & Replay Schema
 
-Status: partial — trace artifacts, keyframe capture/restore/resume, effect logs and browser replay landed. Keyframe **v29** carries display numbers. Guard snapshots are outstanding. `schema/trace.json` defines the fields and `keyframeser.zig` records the version history.
+Status: partial — trace artifacts, keyframe capture/restore/resume, effect logs and browser replay landed. Keyframe **v30** preserves hash insertion order and deleted controls. Guard snapshots are outstanding. `schema/trace.json` defines the fields and `keyframeser.zig` records the version history.
 Owner: Bart
 Last updated: 2026-12-28
 
@@ -14,6 +14,17 @@ schema follows; this is that schema's home.
 ## Implementation status
 
 ### Done
+
+- [x] **Insertion order (v30).** `HeapTable.entries` is a sequence in hash
+      insertion order. A nil `val` encodes a deleted control still resumable
+      by `next`, not a live binding. Its heap key is a weak ID below
+      `next_obj_id`: it need not resolve and never roots anything. All other
+      heap references must resolve. Skip expired controls and migrated
+      integers. Restore pre-sizes the map, rejects duplicate normalized keys,
+      and installs records in order without reusing deleted slots. No cursor,
+      physical probe positions or compaction holes are serialized. A new hash
+      binding expires all deleted controls (doc 02). The fields did not change,
+      but v29's sorted entries cannot reconstruct this history; reject it.
 
 - [x] **Display numbers (v29).** A keyframe stores `next_display_number`
       (`uint64`) and a sparse `display_numbers` array of `(object_id: uint32,
@@ -96,12 +107,9 @@ schema follows; this is that schema's home.
       layout is insertion-order-sensitive** under a probe collision, so a restored
       table (rebuilt by re-inserting entries one-by-one) could iterate in a
       different raw order than the original — making `encodeSnapshot ∘ restore`
-      not byte-identical. The serializer now emits a table's hash part in a
-      **canonical key order** (`keyframeser.sortedHashEntries`: heap keys by id,
-      others by tag+payload bits — a strict total order over normalized keys),
-      applied to BOTH the `entries` array and the BFS child-discovery walk. This
-      makes the snapshot bytes a function of the key *set* and ids alone, never of
-      insertion history or `std.HashMap`'s implementation across Zig versions.
+      not byte-identical. Earlier versions sorted keys to hide probe layout.
+      v30 instead records the observable insertion sequence, still independent
+      of slot geometry. The heap object list remains sorted by object ID.
 
 - [x] **Keyframe snapshot RESTORE (Phase 7 v2 / F2b — round-trip into a live VM).**
       `keyframeser.restore`/`restoreSnapshot` decode a `SnapshotFile` and rebuild
@@ -114,8 +122,8 @@ schema follows; this is that schema's home.
       2 wires every edge (table array + hash, closure upvalues, upvalue values) so
       cycles and forward refs resolve; then globals + stack + frames + open upvalues
       are rebound. **Ids are preserved exactly** via a restore-only `gc.Heap`
-      seam (`linkRestored` + `adoptNextId`): because table hash-iteration order is
-      keyed on `GcHeader.id`, re-stamping the original ids makes a restored VM
+      seam (`linkRestored` + `adoptNextId`): preserved references and
+      allocation counters let a restored VM
       re-serialize **byte-for-byte identical** to the snapshot it came from — the
       verification headline (`encodeSnapshot ∘ restore == identity`, proven over the
       VM-driven corpus + the run-twice determinism programs). **v5 (H-2):** the heap's
@@ -124,7 +132,7 @@ schema follows; this is that schema's home.
       correct when a run left **no pre-cut garbage** (an object allocated then GC'd
       before the cut bumps the counter but leaves no `objects` entry, so `max(id)+1`
       drifts the counter low → every subsequent id diverges, and ids are observable
-      via table/`pairs` order). Restore validates `next_obj_id >= max(id)+1` (a live
+      in the serialized object graph). Restore validates `next_obj_id >= max(id)+1` (a live
       object holding an unallocated id is corrupt → `NextObjIdBelowObjects`).
       **v7 (doc 18):** a `HeapTable.array` is positional **0-based** — entry `i`
       IS logical key / physical slot `i`, holes (incl. the ubiquitous slot-0
@@ -142,7 +150,7 @@ schema follows; this is that schema's home.
       open+closed upvalues, 0/N-upvalue closures, non-empty stack/frames/open
       upvalues), and failure-mode tests (`UnresolvedHeapRef` / `UnknownProto` /
       `UnknownNative` / `GlobalsNotATable` / `DuplicateId` / `UnsupportedVersion`).
-      A restore-only `Table.restoreEntry` populates the hash part without triggering
+      A restore-only `HashPart.restoreOrdered` populates the hash part without triggering
       array migration, preserving the captured array/hash split. This stays correct
       now that `Table.set` runs a Lua-style **rehash** (array-part sizing — a dense
       run of integer keys like nsieve's `t[2..m]` migrates out of the hash into the

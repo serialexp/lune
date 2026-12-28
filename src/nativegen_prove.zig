@@ -1174,7 +1174,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
             // producer discipline). Operand-free; fail closed outside a
             // precise trace (never trust the IR — finalize traps tnew there).
             .tnew => {
-                if (!t.inline_effects) return false;
+                if (!t.inline_effects or ins.aux < 0 or ins.aux > 65535) return false;
                 kinds[i] = .heap;
             },
             .tset => {

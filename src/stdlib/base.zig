@@ -7,16 +7,11 @@
 //! ## Deterministic iteration order
 //!
 //! `next`/`pairs` walk the table's **array part** in ascending index order, then
-//! its **hash part** in the canonical key order (`key_order.keyLessThan`: tag →
-//! heap `GcHeader.id` → payload bits) — the exact order the keyframe serializer
-//! uses. That makes iteration address-independent and stable across runs and
-//! across snapshot/restore (docs/design/02-determinism.md): the rule the design
-//! doc says "lands fully with that iterator" lands here. The sorted hash-key
-//! view is built once per traversal and kept in the hash part
-//! (`HashPart.nextLive`). It is derived state only: a keyframe never carries
-//! it, and a traversal resumed after restore rebuilds it and visits the same
-//! keys. The first cut sorted on every `next` call, which made a traversal
-//! O(k² log k).
+//! its **hash part** in insertion order. Overwrite preserves a position;
+//! nil deletes, and re-addition appends. A deleted control remains usable
+//! until a new hash binding is inserted. A live control sees additions at
+//! the tail. Array growth can change the split; every step uses today's
+//! split and order, just as it does after keyframe restore.
 //!
 //! ## Generic-for protocol & the multi ABI
 //!
@@ -89,26 +84,14 @@ fn iterableArg(vm: *Vm, args: []const Value, i: usize) anyerror!Value {
 /// A located key/value pair, or `found == false` at the end of traversal.
 pub const Step = struct { found: bool, key: Value = undefined, val: Value = undefined };
 
-/// Who is stepping: the `next` native, or doc 66 P1's `itern` fast lane,
-/// which must not allocate and so declines (`error.WouldAllocate`) where
-/// `next` would build the hash part's sorted view.
-const Stepper = enum { native, no_alloc };
-
-/// The hash key/value after `ctrl` in canonical order (the first one when
-/// `ctrl` is null). Strictly greater, not "find ctrl, then +1", so it stays
-/// correct when the current key was just deleted (Lua permits that during a
-/// traversal). `HashPart.nextLive` keeps the sorted view across the steps.
-fn hashStep(comptime by: Stepper, gpa: std.mem.Allocator, t: *Table, ctrl: ?Value) !Step {
-    // `nextLive` allocates only to (re)build the view, and only frees it
-    // when the hash part is empty.
-    if (by == .no_alloc and t.hash.live != 0 and !t.hash.iter_valid) return error.WouldAllocate;
-    const e = try t.hash.nextLive(gpa, ctrl) orelse return .{ .found = false };
+fn hashStep(t: *Table, ctrl: ?Value) Step {
+    const e = t.hash.nextLive(ctrl) orelse return .{ .found = false };
     return .{ .found = true, .key = e.key, .val = e.value_ptr.* };
 }
 
 /// The core of `next(t, ctrl)`: array part (ascending index, skipping nil holes)
-/// then hash part (canonical order).
-fn nextStep(comptime by: Stepper, gpa: std.mem.Allocator, t: *Table, ctrl: Value) !Step {
+/// then hash part (insertion order).
+fn nextStep(t: *Table, ctrl: Value) Step {
     const n: i64 = @intCast(t.array.asize);
 
     // Table keys are identity-normalized (float-spelled integers and -0.0 fold
@@ -136,15 +119,15 @@ fn nextStep(comptime by: Stepper, gpa: std.mem.Allocator, t: *Table, ctrl: Value
             if (!v.isNil()) return .{ .found = true, .key = Value.int(i), .val = v };
         }
         // Array part exhausted → first hash key.
-        return hashStep(by, gpa, t, null);
+        return hashStep(t, null);
     }
-    return hashStep(by, gpa, t, nctrl);
+    return hashStep(t, nctrl);
 }
 
 /// One step of `next` over table `t` for library code that walks a table it was
 /// given (doc 75): the entry after `ctrl` (nil: the first), or null at the end.
-pub fn tableNext(gpa: std.mem.Allocator, t: *Table, ctrl: Value) !?struct { key: Value, val: Value } {
-    const step = try nextStep(.native, gpa, t, ctrl);
+pub fn tableNext(t: *Table, ctrl: Value) ?struct { key: Value, val: Value } {
+    const step = nextStep(t, ctrl);
     if (!step.found) return null;
     return .{ .key = step.key, .val = step.val };
 }
@@ -170,9 +153,9 @@ fn rowViewNextStep(rv: Value, ctrl: Value) Step {
 }
 
 /// `next(t [, ctrl])` over a table or a `row_view`, dispatching on the container.
-fn nextStepAny(gpa: std.mem.Allocator, container: Value, ctrl: Value) !Step {
+fn nextStepAny(container: Value, ctrl: Value) Step {
     if (container.isRowView()) return rowViewNextStep(container, ctrl);
-    return nextStep(.native, gpa, Table.fromHeader(container.asHeap()), ctrl);
+    return nextStep(Table.fromHeader(container.asHeap()), ctrl);
 }
 
 /// Doc 66 P1: is `nat` the `next` builtin? By function identity, which the
@@ -183,19 +166,14 @@ pub fn isNext(nat: *const function.Native) bool {
 
 /// Doc 66 P1: `next(container, ctrl)` for `itern`'s fast lane, or null where
 /// the `next` native would do more than step: a non-table argument (which
-/// raises), a grid (which `iterableArg` deflates) or a hash view to build.
+/// raises) or a grid (which `iterableArg` deflates).
 /// The same core as `next` otherwise, so the step is exactly the native's.
-pub fn iternStep(gpa: std.mem.Allocator, container: Value, ctrl: Value) ?Step {
+pub fn iternStep(container: Value, ctrl: Value) ?Step {
     if (container.isRowView()) return rowViewNextStep(container, ctrl);
     if (!container.isHeap() or container.heapType() != .table) return null;
     const t = Table.fromHeader(container.asHeap());
     if (t.array.isGrid()) return null;
-    return nextStep(.no_alloc, gpa, t, ctrl) catch |e| switch (e) {
-        error.WouldAllocate => null,
-        // Unreachable: the no-allocation lane declines before `nextLive`
-        // could build anything.
-        error.OutOfMemory => unreachable,
-    };
+    return nextStep(t, ctrl);
 }
 
 /// `next(t [, ctrl])` primary projection — the next key only (drives `for k in
@@ -204,7 +182,7 @@ fn nNext1(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
     const container = try iterableArg(vm, args, 0);
     const ctrl = if (args.len >= 2) args[1] else Value.nil();
-    const step = try nextStepAny(vm.gpa, container, ctrl);
+    const step = nextStepAny(container, ctrl);
     return if (step.found) step.key else Value.nil();
 }
 
@@ -214,7 +192,7 @@ fn nNextN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     const vm = vmOf(ctx);
     const container = try iterableArg(vm, args, 0);
     const ctrl = if (args.len >= 2) args[1] else Value.nil();
-    const step = try nextStepAny(vm.gpa, container, ctrl);
+    const step = nextStepAny(container, ctrl);
     if (!step.found) return endOfTraversal(out);
     if (out.len >= 1) out[0] = step.key;
     if (out.len >= 2) out[1] = step.val;
@@ -313,7 +291,7 @@ pub const natives = [_]function.BaseNative{
     .{ .name = ipairs_iter_name, .func = &nInext1, .multi = &nInextN, .itern = .inext, .manual = true, .slot = .ipairs_iter, .recorded = .ipairs_iter },
 };
 
-test "next keeps its sorted view across traversals, and a collection mid-walk drops it" {
+test "next preserves insertion order across collection and repeated traversals" {
     const gpa = testing.allocator;
     var vm = try Vm.init(gpa);
     defer vm.deinit();
@@ -337,17 +315,11 @@ test "next keeps its sorted view across traversals, and a collection mid-walk dr
     while (try nNextN(ctx, &.{ tv, ctrl }, &out) == 2) : (n += 1) {
         keys[n] = out[0];
         ctrl = out[0];
-        if (n == 150) {
-            vm.collect();
-            try testing.expect(t.hash.iter_keys == null);
-        }
+        try testing.expectEqual(@as(i64, @intCast(n)), out[1].asInt());
+        if (n == 150) vm.collect();
     }
     try testing.expectEqual(@as(usize, 300), n);
-    for (keys[0 .. n - 1], keys[1..n]) |a, b| try testing.expect(key_order.keyLessThan(a, b));
-    // Sorted once at the start and once after the collection.
-    try testing.expectEqual(@as(u32, 2), t.hash.iter_builds);
-
-    // A second walk of the unchanged table sorts nothing.
+    // A second walk visits the same keys.
     ctrl = Value.nil();
     n = 0;
     while (try nNextN(ctx, &.{ tv, ctrl }, &out) == 2) : (n += 1) {
@@ -355,14 +327,12 @@ test "next keeps its sorted view across traversals, and a collection mid-walk dr
         ctrl = out[0];
     }
     try testing.expectEqual(@as(usize, 300), n);
-    try testing.expectEqual(@as(u32, 2), t.hash.iter_builds);
 }
 
 // --- grid row iteration (Phase 3, doc 14) ------------------------------------
 
 const testing = std.testing;
 const arr = @import("../array.zig");
-const key_order = @import("../key_order.zig");
 
 test "next/ipairs traverse a grid row_view as a length-#row array" {
     const gpa = testing.allocator;

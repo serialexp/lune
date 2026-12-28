@@ -1,3 +1,5 @@
+EXPERIMENT/AOT (2026-12-28): 27ded832 register homes and anonymous tracebacks, a6285526 bounded source reads and Safe/Fast image parity, 0c05710b tagged truthiness and command-line values. Premerge AOT source, 120 unit and 5 standalone gates passed. Merge 06f2d89d then revalidate just test and AOT gates. Next implement insertion-order-aware traversal without bookkeeping on non-observed tables (doc 91), library function values/ipairs/math, dynamic strings, table functions, input, patterns and metatables. No paid requests, private inputs or live JIT changes. Use ZIG_LOCAL_CACHE_DIR=.zig-cache/whole-local.
+
 EXPERIMENT/AOT (2026-12-28): native activation ABI 76807828; source, 117 unit and 5 standalone gates passed. See aot/whole/performance.md and docs/design/91-native-objects.md. Merge master 5eab9a42 then revalidate just test and AOT gates and compare first-conversion display IDs. Next measure code size by part and call cycles, share cold paths, optimize fixed and indirect calls and proved recursive numeric calls, then profile table storage before strings/input. No paid rounds, hidden inputs or live JIT edits. Keep runtime string key traversal refused. Use ZIG_LOCAL_CACHE_DIR=.zig-cache/whole-local.
 
 Native cost study: read [CPU findings by phenomenon](aot/cost/FINDINGS.md) before new probes or model changes. Update it alongside the [experiment log](aot/cost/README.md) when conclusions change.
@@ -122,6 +124,8 @@ EXPERIMENT/AOT — doc 90 P1 (2026-12-23). Public image: `just cost-probes <new-
 EXPERIMENT/AOT — doc 90 P0 (2026-12-23). See aot/cost/README.md. 24 linked candidates rebuilt and verified; holdout seed private and unrevealed. CPU 3/15: all 288 cells rejected for sibling contention (341/443 ticks); hardware events readable. When host load falls, run `just cost-clock ../codec-trial-runs/p0-v1/quiet.json 3 48 60` with a fresh report path. Keep cycle calibration blocked until qualified. Freeze final P1 encodings before fitting. No changes to live JIT.
 
 Master handoff history:
+
+PACKAGES (doc 92), IN PROGRESS (2026-12-28, steered by @kind-weasel): built by one Antigravity Neon session in ~/Projects/lune-packages, own git, base e88ce867. Order: Phases 0, 1, 2, 3, then the Q1 TLS check, then Phase 4 against a local test registry. Phase 5 needs gothab's registry live; Phase 6 waits for AOT to support `require`. Phase 1 changes schema/trace.json and keyframeser.zig, which @plucky-toucan's uncommitted pairs-order experiment on main also changes: settle that before landing it. The JIT work below stays on hold (Bart, 2026-12-28: "Hold phase 10 for a bit").
 
 PAUSED (2026-12-25, Bart: "pause after current in progress work is done"; written by @kind-weasel, the steering session). main is e53210e2, clean, nothing pushed since v0.2.0. No agent or job of this family runs. Start here.
   MODELS: Bart: no Antigravity Helium or Hydrogen for mahina, neither building nor reviewing; Neon is fine.

@@ -1801,8 +1801,10 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 try a.movRegImm64(.rdi, @bitCast(@as(u64, @intFromPtr(h))));
                 try a.movRegReg(.rsi, .rsp);
                 try a.addRegImm32(.rsi, out_disp);
+                const target = if (ins.aux == 0) @intFromPtr(&table_runtime.tnew) else @intFromPtr(&table_runtime.tnewSized);
+                if (ins.aux != 0) try a.movRegImm64(.rdx, ins.aux);
                 try a.subRegImm32(.rsp, 8);
-                try a.movRegImm64(.rax, @bitCast(@as(u64, @intFromPtr(&table_runtime.tnew))));
+                try a.movRegImm64(.rax, @bitCast(@as(u64, target)));
                 try a.callReg(.rax);
                 try a.addRegImm32(.rsp, 8);
                 // Stash the u32 Status (eax) in rcx BEFORE the restore

@@ -130,8 +130,12 @@ test "[REQ-61.1] [REQ-61.2] [REQ-61.3] io: a count reads code points, a binary c
         \\local a = b:read(3)
         \\print(#a, a[1], a[2], a[3])
         \\print(pcall(b.read, b, "l"))
+        \\package.loaded.reader_alias = { read = b.read }
+        \\print(pcall(b.read, b, "l"))
         \\b:close()
-    , "äöü€\tx\n3\t195\t164\t195\nfalse\tbad argument #2 to '?' (format not allowed on a binary file)\n");
+    , "äöü€\tx\n3\t195\t164\t195\n" ++
+        "false\tbad argument #2 to '?' (format not allowed on a binary file)\n" ++
+        "false\tbad argument #2 to 'reader_alias.read' (format not allowed on a binary file)\n");
 }
 
 test "[REQ-63.1] [REQ-63.2] [REQ-63.3] [REQ-63.4] io: write, seek, append and io.lines against the host" {

@@ -185,7 +185,7 @@
     },
 
     "TableEntry": {
-      "description": "One key/value pair from a table's hash part. Array-part entries are stored positionally in HeapTable.array; everything else lands here.",
+      "description": "Hash binding in insertion order (v30). Nil val denotes a deleted next control valid until the next hash insertion; its key's heap ID is weak and need not resolve. Array entries are positional in HeapTable.array.",
       "sequence": [
         { "name": "key", "type": "SnapValue" },
         { "name": "val", "type": "SnapValue" }

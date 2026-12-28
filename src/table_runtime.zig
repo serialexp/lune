@@ -17,8 +17,6 @@ comptime {
     std.debug.assert(@offsetOf(hash_part.Node, "key_tag") == @offsetOf(Value, "tag"));
     std.debug.assert(@offsetOf(hash_part.Node, "key_payload") == @offsetOf(Value, "payload"));
     std.debug.assert(@offsetOf(hash_part.Node, "value") == @sizeOf(Value));
-    std.debug.assert(@sizeOf(hash_part.IterKey) == 24);
-    std.debug.assert(@offsetOf(hash_part.IterKey, "slot") == 16);
 }
 
 /// C-ABI status for the Doc 45 D5 effect shims and the doc 63 host-call shim.
@@ -69,6 +67,13 @@ pub fn toError(status: Status) error{ OutOfMemory, TypeError, LuaError, StackOve
 /// proved the budget at the loop head, so this shim never collects.
 pub noinline fn tnew(heap: *Heap, out: **table.Table) callconv(.c) Status {
     const t = heap.newTable() catch return .out_of_memory;
+    out.* = t;
+    return .ok;
+}
+
+/// Same publication and failure contract, with the interpreter's reservation.
+pub noinline fn tnewSized(heap: *Heap, out: **table.Table, nhash: u32) callconv(.c) Status {
+    const t = heap.newTableSized(nhash) catch return .out_of_memory;
     out.* = t;
     return .ok;
 }
@@ -462,9 +467,7 @@ pub noinline fn absentString(header: *object.GcHeader, key: *object.GcHeader) ca
 /// `irinterp` and tier-1b native fallback).
 ///
 /// Return value:
-/// - `0`: decline / must side-exit (non-table, grid to deflate, or hash view
-///        needs building or freeing: `live != 0 and !iter_valid`, or
-///        `live == 0 and iter_keys != null`).
+/// - `0`: decline / must side-exit (non-table or grid to deflate).
 /// - `1`: clean EOF (no next entry, no allocation/free needed).
 /// - `>= 2`: aligned pointer (`*const [2]Value` / `*const HashPart.Node`) where
 ///        `[0]` is key and `[1]` is value. Hash entries return `&nodes[slot]`
@@ -497,17 +500,13 @@ pub fn tnextStep(pair_buf: *[2]Value, header: *object.GcHeader, ctrl: Value) usi
                 return @intFromPtr(pair_buf);
             }
         }
-        return hashNextBuilt(t, null);
+        return hashNext(t, null);
     }
-    return hashNextBuilt(t, nctrl);
+    return hashNext(t, nctrl);
 }
 
-inline fn hashNextBuilt(t: *table.Table, ctrl: ?Value) usize {
-    if (t.hash.live == 0) {
-        return if (t.hash.iter_keys == null) 1 else 0;
-    }
-    if (!t.hash.iter_valid) return 0;
-    const node = t.hash.nextLiveBuilt(ctrl) orelse return 1;
+inline fn hashNext(t: *table.Table, ctrl: ?Value) usize {
+    const node = t.hash.nextNode(ctrl) orelse return 1;
     return @intFromPtr(node);
 }
 
@@ -573,4 +572,18 @@ test "tsetRun: chooses exact lane, cap, and frozen at runtime for mixed, narrow,
     try testing.expectEqual(Status.ok, tsetRun(&heap, &hole.header, 1, 2));
     try testing.expect(hole.getInt(1).isNil());
     try testing.expectEqual(@as(i64, 7), hole.getInt(2).asInt());
+}
+
+test "tnew: a sized constructor avoids reallocation through the final field" {
+    const testing = std.testing;
+    const mem = @import("mem.zig");
+    var tracker = mem.TrackingAllocator.init(testing.allocator);
+    var heap = Heap.init(tracker.allocator());
+    defer heap.deinit();
+    var t: *table.Table = undefined;
+    try testing.expectEqual(Status.ok, tnewSized(&heap, &t, 50));
+    const allocated = tracker.stats.alloc_count;
+    for (0..50) |i| try t.hash.put(heap.gpa, Value.int(-1 - @as(i64, @intCast(i))), Value.int(1));
+    try testing.expectEqual(allocated, tracker.stats.alloc_count);
+    try testing.expectEqual(@as(u32, 50), t.hash.count());
 }

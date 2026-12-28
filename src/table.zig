@@ -473,7 +473,7 @@ pub const Table = struct {
                 // The array copy now shadows it — drop the stale entry or the
                 // next capture violates `ArrayResidentKeyInHash`. Guarded so a
                 // sequential build (hash empty) pays nothing.
-                if (self.hash.count() != 0) _ = self.hash.remove(nk);
+                if (self.hash.count() != 0) self.hash.migrated(nk);
                 try self.migrateFromHash(gpa);
                 return;
             }
@@ -504,8 +504,8 @@ pub const Table = struct {
                     };
                 }
                 if (self.hash.count() != 0) {
-                    _ = self.hash.remove(nk);
-                    _ = self.hash.remove(Value.int(0));
+                    self.hash.migrated(nk);
+                    self.hash.migrated(Value.int(0));
                 }
                 try self.migrateFromHash(gpa);
                 return;
@@ -576,7 +576,7 @@ pub const Table = struct {
             const v = self.hash.get(next) orelse break;
             if (v.isNil()) break;
             try self.array.append(gpa, v);
-            _ = self.hash.remove(next);
+            self.hash.migrated(next);
         }
     }
 
@@ -703,7 +703,7 @@ pub const Table = struct {
                         self.array.asize = k;
                         return e;
                     };
-                    _ = self.hash.remove(key);
+                    self.hash.migrated(key);
                 }
             }
         }
@@ -839,7 +839,7 @@ pub inline fn normalizeKey(key: Value) Value {
 /// `Value` keys and for the historical record: the splitmix64 avalanche
 /// replaced a per-lookup `std.hash.Wyhash` that was ~45–57% of the runtime of
 /// the table-heavy benchmarks. Determinism notes (id-based heap hashing,
-/// canonical iteration order imposed by `key_order`, not by probe order) are
+/// insertion order independent of probe order) are
 /// documented at `hash_part.keyHash`. Keys are always normalised before they
 /// reach here, so equal keys (per `Value.eql`) share tag+payload bits and
 /// therefore hash identically.
@@ -1664,4 +1664,24 @@ test "grid row_view: an int-lane grid decodes cells identically to a scalar slot
     try testing.expectEqual(@as(i64, 1000), Table.rowViewGet(rv, Value.int(2)).asInt());
     try testing.expect(Table.rowViewGet(rv, Value.int(3)).isNil());
     try testing.expectEqual(@as(i64, 2), Table.rowViewLen(rv));
+}
+
+test "array migration drains the order log without reviving stale controls" {
+    const gpa = testing.allocator;
+    const t = try Table.create(gpa);
+    defer t.destroy(gpa);
+    try t.set(gpa, Value.int(-1), Value.int(9));
+    try t.set(gpa, Value.int(4), Value.int(4));
+    try t.set(gpa, Value.int(-1), Value.nil());
+    try testing.expectEqual(@as(i64, 4), t.hash.nextLive(Value.int(-1)).?.key.asInt());
+    for (0..128) |block| {
+        const base: i64 = @intCast(block * 4);
+        var i: i64 = 4;
+        while (i != 0) : (i -= 1) {
+            try t.set(gpa, Value.int(base + i), Value.int(base + i));
+            if (block != 0) try testing.expect(t.hash.nextLive(Value.int(-1)) == null);
+        }
+        try testing.expectEqual(0, t.hash.iter_len);
+        try testing.expectEqual(base + 4, t.get(Value.int(base + 4)).asInt());
+    }
 }

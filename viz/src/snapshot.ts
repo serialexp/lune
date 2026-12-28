@@ -148,6 +148,8 @@ export function decodeSnapshot(blob: Uint8Array, names: readonly StepLocal[] = [
   const globalsObj = objects.get(kf.globals_id);
   if (globalsObj && globalsObj.body.type === "HeapTable") {
     for (const e of globalsObj.body.value.entries) {
+      // v30: deleted controls keep a place in the order, not a binding.
+      if (e.val.tag === Tag.Nil) continue;
       globals.push({ label: keyDisplay(e.key, objects, numbers), value: valueDisplay(e.val, objects, numbers) });
     }
     globals.sort((a, b) => a.label.localeCompare(b.label));

@@ -1601,8 +1601,7 @@ test "open upvalues: captures out of slot order, shared cells, block and frame c
 
 test "doc 66 P1: `itern` steps a table exactly as the `next` native does" {
     // The array part (holes, key 0), the hash part, both and neither; a
-    // second traversal reusing the hash view, and one after an insertion
-    // dropped it; one to five loop variables; deleting the current key and
+    // second traversal of the hash and another after insertion; one to five loop variables; deleting the current key and
     // overwriting another mid-traversal; inserting mid-traversal; `next`
     // with an integer, a float-spelled and a hash-key control; a grid
     // (deflated by the fallback's real `next`); nested traversals of one
@@ -1652,11 +1651,11 @@ test "doc 66 P1: `itern` steps a table exactly as the `next` native does" {
         \\
     ,
         "0=z 1=1 3=3 6=6\t\n" ++
-            "1=10 true=t 100=far 2.5=f x=1\n" ++
+            "1=10 x=1 true=t 2.5=f 100=far\n" ++
             "a=1 b=2\ta=1 b=2\n" ++
             "a=1 b=2 c=3\n" ++
             "1 17nilnil x8nilnil \n" ++
-            "5\tnil\tab\n" ++
+            "5\tnil\tazb\n" ++
             "22 33 33 qQ 13\t4\n" ++
             "45150\t-45150\n",
     );

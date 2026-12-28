@@ -169,6 +169,50 @@ test "display numbers commit once when hot numeric conversions deopt to objects"
     }
 }
 
+test "native error names prefer the registration after aliases replace the binding" {
+    const source =
+        \\local abs = math.abs
+        \\package.loaded[string.sub("_x", 2)] = { y = abs }
+        \\_G.a = abs
+        \\math.abs = nil
+        \\print(pcall(abs, false))
+        \\print(coroutine.resume(coroutine.create(abs), false))
+    ;
+    const message = "false\tbad argument #1 to 'math.abs' (number expected, got boolean)\n";
+    const expected = message ++ message;
+    try util.expectProgram(source, expected);
+    try util.expectProgram("for i = 1, 300 do local junk = {tostring(i)} end\n" ++ source, expected);
+}
+
+test "native error names rank unregistered aliases by length and then rendered bytes" {
+    const source =
+        \\local step = ipairs({})
+        \\local loaded = package.loaded
+        \\local a = string.sub("_a", 2)
+        \\local dash = string.sub("_a-", 2)
+        \\loaded[a] = {}
+        \\loaded[a][string.sub("_ba", 2)] = step
+        \\loaded[a][string.sub("_ab", 2)] = step
+        \\loaded[dash] = { z = step }
+        \\loaded.longer = { a = step }
+        \\_G.aaaaa = step
+        \\print(pcall(step, false))
+        \\loaded[dash] = nil
+        \\print(pcall(step, false))
+        \\_G.z = step
+        \\print(pcall(step, false))
+        \\package.loaded = false
+        \\print(pcall(step, false))
+    ;
+    const suffix = "' (table expected, got boolean)\n";
+    const expected = "false\tbad argument #1 to 'a-.z" ++ suffix ++
+        "false\tbad argument #1 to 'a.ab" ++ suffix ++
+        "false\tbad argument #1 to 'z" ++ suffix ++
+        "false\tbad argument #1 to 'z" ++ suffix;
+    try util.expectProgram(source, expected);
+    try util.expectProgram("for i = 1, 300 do local junk = {tostring(i)} end\n" ++ source, expected);
+}
+
 test "determinism: two independent runs agree on output, traces, and snapshots" {
     const programs = [_][:0]const u8{
         // A long hot integer loop — records and (had we executed) runs a trace.
@@ -216,9 +260,8 @@ test "determinism: two independent runs agree on output, traces, and snapshots" 
         ,
         // Generic-for over `pairs` — the deterministic-iteration core guarantee.
         // Two tables receive the SAME keys in OPPOSITE insertion order; both are
-        // traversed via `pairs` and accumulated into strings. Canonical key order
-        // (tag → heap id → bits) erases the insertion order, so the printed output
-        // is identical between p and q AND stable across the two independent runs.
+        // traversed via `pairs` and accumulated into strings. The results differ
+        // between p and q but must agree across the two independent runs.
         // The string keys also land in the heap, so the snapshot bytes only agree
         // if iteration is address-independent.
         \\local p = {}
@@ -233,6 +276,7 @@ test "determinism: two independent runs agree on output, traces, and snapshots" 
         \\for k, v in pairs(p) do sp = sp .. k .. v end
         \\local sq = ""
         \\for k, v in pairs(q) do sq = sq .. k .. v end
+        \\assert(sp == "a1b2c3" and sq == "c3b2a1")
         \\print(sp)
         \\print(sq)
         ,

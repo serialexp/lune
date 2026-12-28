@@ -103,13 +103,9 @@ test "H-2 part 3: a trace const does not survive a top-level epoch boundary (cro
     //     `depth==0` the static proto tree is unrooted; "foo" is now rooted ONLY by that
     //     cached trace's const.
     //   * epoch 2 (a second `vm.run` on the same VM) interns a marker at id B (> A),
-    //     forces GC, re-interns "foo" AT RUNTIME (`"f".."oo"`), and reports the `pairs`
-    //     order of {foo, marker}.
-    // WITHOUT the `clearCache()` at the epoch boundary, a record mode keeps "foo" alive
-    // at id A across the boundary, so it re-interns to A (< B) and sorts BEFORE the
-    // marker — while `.off` sweeps it and re-interns to a fresh id C (> B). Divergent
-    // `pairs` order. WITH the clear, the epoch-1 trace is retired before epoch 2 runs,
-    // so "foo" is swept in every mode alike and all modes agree ("marker foo ").
+    //     forces GC and re-interns "foo". A stale trace would keep A < B;
+    //     clearing it means a fresh ID > B. Observe the ID directly: hash
+    //     iteration order no longer reveals intern lifetimes.
     const gpa = testing.allocator;
     const s1: [:0]const u8 =
         \\local t = { foo = 1 }
@@ -121,12 +117,7 @@ test "H-2 part 3: a trace const does not survive a top-level epoch boundary (cro
         \\local marker = "mar" .. "ker"
         \\for i = 1, 3000 do local junk = {} end
         \\local foo2 = "f" .. "oo"
-        \\local tt = {}
-        \\tt[foo2] = 1
-        \\tt[marker] = 2
-        \\local order = ""
-        \\for k in pairs(tt) do order = order .. k .. " " end
-        \\print(order)
+        \\print(object_id(foo2) > object_id(marker))
     ;
     const H = struct {
         // Run s1 then s2 on ONE VM; return epoch-2's printed output (heap-owned).
@@ -145,6 +136,8 @@ test "H-2 part 3: a trace const does not survive a top-level epoch boundary (cro
             defer vm.deinit();
             vm.heap.setGcStress(stress);
             configTraceMode(&vm, mode);
+
+            try util.installObjectId(&vm);
 
             // Epoch 1 — records the t.foo trace.
             var sink1_buf: [64]u8 = undefined;
@@ -179,7 +172,7 @@ test "H-2 part 3: a trace const does not survive a top-level epoch boundary (cro
             defer gpa.free(rec);
             try testing.expectEqualStrings(off, rec);
         }
-        try testing.expectEqualStrings("marker foo \n", off);
+        try testing.expectEqualStrings("true\n", off);
     }
 }
 
@@ -2431,19 +2424,14 @@ test "chunk rooting: retained-chunk output is byte-identical across all 10 modes
     // Rooting retained chunks is a mode-invariant host action (unlike trace consts), so
     // a program that retains + runs a deferred chunk produces identical output in every
     // mode. B's literal `"alit"` is interned at B's compile (early), rooted across A's
-    // GC-heavy run by the retain, and sorts BEFORE the runtime-built marker in `pairs`.
+    // GC-heavy run by the retain, and keeps an ID below the runtime-built marker.
     const gpa = testing.allocator;
     const src_a: [:0]const u8 = "for i = 1, 3000 do local junk = {} end\n";
     const src_b: [:0]const u8 =
         \\local s = 0
         \\for i = 1, 200 do s = s + i end
         \\local marker = "mar" .. "ker"
-        \\local tt = {}
-        \\tt["alit"] = 1
-        \\tt[marker] = 2
-        \\local order = ""
-        \\for k in pairs(tt) do order = order .. k .. " " end
-        \\print(order)
+        \\print(object_id("alit") < object_id(marker))
     ;
     const H = struct {
         fn run(a: std.mem.Allocator, sa: [:0]const u8, sb: [:0]const u8, mode: TraceMode, stress: bool) ![]u8 {
@@ -2456,6 +2444,7 @@ test "chunk rooting: retained-chunk output is byte-identical across all 10 modes
             vm.heap.setGcStress(stress);
             configTraceMode(&vm, mode);
 
+            try util.installObjectId(&vm);
             var tbb = try parser.parse(a, sb, &diags);
             defer tbb.deinit();
             var cbb = try compiler.compile(a, vm.heap, sb, tbb.root, &diags);
@@ -2488,7 +2477,7 @@ test "chunk rooting: retained-chunk output is byte-identical across all 10 modes
             defer gpa.free(rec);
             try testing.expectEqualStrings(off, rec);
         }
-        try testing.expectEqualStrings("alit marker \n", off);
+        try testing.expectEqualStrings("true\n", off);
     }
 }
 
@@ -2568,42 +2557,18 @@ test "doc 19: a hot loop inside a load-chunk traces exactly like the static chun
     }
 }
 
-test "doc 19: dropped load-chunk string id is byte-identical across all modes (end-to-end)" {
-    // The July H-2 scenario, now pinned under the doc-19 rooting model. A `load`ed
-    // chunk's hot loop reads a proto-literal string key `t.victim` (interned at id
-    // A). The closure is dropped, a runtime-built marker string is interned at id
-    // B (> A), a GC cycle is forced, then `"victim"` is *re-interned at runtime*
-    // (`"vic".."tim"`) and its id observed through the `pairs` order of a fresh
-    // table.
-    //   * Pre-doc-19 the gate made every mode SWEEP "victim" (no trace kept it),
-    //     so it re-interned at C > B and the marker sorted first.
-    //   * Post-doc-19 the `loaded_chunks` root keeps "victim" alive at id A in
-    //     EVERY mode — including `.off`, which runs the same mark phase — so it
-    //     re-interns to A (< B) and sorts BEFORE the marker, in all 10 modes
-    //     alike. The determinism property is the same (one id timeline); only the
-    //     uniform timeline changed. Load-bearing: dropping the `loaded_chunks`
-    //     loop from `forEachRootHeader` diverges record modes (trace konst roots
-    //     "victim") from `.off` (sweeps it) — the original H-2 hole.
-    // The 3000-table garbage loop forces a real collection even under
-    // `gc_stress=false` (the GC threshold starts at 1024 live objects), so the
-    // non-stress half of the matrix actually sweeps too.
-    try expectProgram(
+test "doc 19: loaded literals retain their original intern ID after dropping the closure" {
+    // The loaded chunk pins victim before marker exists. Without the pin,
+    // a collection could give victim a newer ID. Check all ten legs directly.
+    try util.expectProgramTuned(
         \\local f = load("local t = {victim=1} local s=0 for i=1,200 do s=s+t.victim end return s")
         \\local _ = f()
         \\f = nil
         \\local marker = "mar" .. "ker"
         \\for i = 1, 3000 do local junk = {} end
         \\local vic = "vic" .. "tim"
-        \\local tt = {}
-        \\tt[vic] = 1
-        \\tt[marker] = 2
-        \\local order = ""
-        \\for k in pairs(tt) do order = order .. k .. " " end
-        \\print(order)
-        \\
-    ,
-        "victim marker \n",
-    );
+        \\print(object_id(vic) < object_id(marker))
+    , "true\n", .{ .setup = util.installObjectId });
 }
 
 test "doc 19: a static trace inlines a loaded callee (flipped recCall gate)" {
@@ -14137,4 +14102,40 @@ test "sibling_handoff 0-progress cap-yield: default-flags repro terminates and m
         .inspect = &S.inspect,
     });
     try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
+
+test "tnew: recorded reservation survives optimization, duplicate keys and nil values" {
+    const Check = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            const Table = @import("table.zig").Table;
+            const records = Table.fromHeader(vm.globals.get(try vm.heap.internValue("records")).asHeap());
+            for (1..401) |i| {
+                const t = Table.fromHeader(records.getInt(@intCast(i)).asHeap());
+                // Five potential stores, but only three unique keys. Growing
+                // from scratch would leave four slots instead of eight.
+                try testing.expectEqual(@as(u32, 8), t.hash.capacity());
+                try testing.expectEqual(@as(u32, 3), t.hash.count());
+            }
+            if (mode == .off) return;
+            for (vm.trace.registry.cache.items) |ct| {
+                for (ct.code.instrs) |ins| {
+                    if (ins.op != .tnew or ins.aux == 0) continue;
+                    try testing.expect(ct.code.inline_effects);
+                    try testing.expectEqual(@as(i64, 5), ins.aux);
+                    return;
+                }
+            }
+            return error.MissingSizedAllocation;
+        }
+    };
+    try util.expectProgramTuned(
+        \\records = {}
+        \\local s = 0
+        \\for i = 1, 400 do
+        \\  local t = {x=i, y=i, z=i, x=i+2, y=i+1, q=nil, ["a"]=nil}
+        \\  records[i] = t
+        \\  s = s + t.y
+        \\end
+        \\print(s)
+    , "80600\n", .{ .inspect = Check.inspect });
 }

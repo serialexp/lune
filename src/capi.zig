@@ -56,7 +56,6 @@ const mem = mahina.mem;
 const io = mahina.io;
 const system = mahina.system;
 const host_system = mahina.host_system;
-const key_order = mahina.key_order;
 const keyframeser = mahina.keyframeser;
 const history = mahina.debug.history;
 const hostops = mahina.hostops;
@@ -418,7 +417,7 @@ const Image = struct {
 };
 
 /// A table iterator (doc 59 §3.4): the deterministic key order materialized
-/// ONCE (array part ascending, then hash keys in canonical order — exactly
+/// ONCE (array part ascending, then hash keys in insertion order — exactly
 /// `next`'s order) into a guest table rooted by a host ref, then walked in
 /// O(1) per step. Values are read live at each step; keys deleted since
 /// `iter_new` are skipped, insertions are not observed.
@@ -2482,7 +2481,7 @@ fn metatableSet(box: *VmBox, comptime mode: hostops.Mode, tv: Value, mv: Value) 
 }
 
 // ---------------------------------------------------------------------------
-// table iteration (doc 59 §3.4 — O(1) per step, never `next`'s per-step sort)
+// table iteration (doc 59 §3.4 — O(1) per step over snapshotted keys)
 // ---------------------------------------------------------------------------
 
 pub export fn mh_table_iter_new(vm: ?*VmBox, tbl: mh_value, out: ?**IterBox) mh_status {

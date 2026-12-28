@@ -1,6 +1,6 @@
 # mahina — Determinism & the Host-Effect Boundary
 
-Status: partial — host-effect boundary + record/replay (clock F2d, random F2e, the `io`/`os` host inputs doc 65) + keyframe capture/restore/resume landed; record-once/replay-to-k driver now in the browser (Phase 7 v8); cross-platform-FP guarantee + guard-snapshots outstanding
+Status: partial — insertion-ordered hash traversal (v30), host-effect boundary + record/replay (clock F2d, random F2e, the `io`/`os` host inputs doc 65) + keyframe capture/restore/resume landed; record-once/replay-to-k driver now in the browser (Phase 7 v8); cross-platform-FP guarantee + guard-snapshots outstanding
 Owner: Bart
 Last updated: 2026-12-28
 
@@ -14,6 +14,35 @@ that for a time-travel debugger it *is* the architecture.
 
 ### Done
 
+- [x] **Table iteration order (keyframe v30).** `pairs` and `next` visit
+      occupied array indices from zero upward, then hash bindings in order
+      of successful insertion, without type ranks. Numeric keys normalize as
+      for lookup. Hashing still uses stable heap IDs, but collection of an
+      unreferenced string and later re-interning cannot change its position
+      relative to another key. Earlier versions sorted by tag, raw bits and
+      IDs; that made the result depend on unrelated garbage. The host key
+      snapshot and `json.encode` objects use the same order.
+      A constructor follows its actual writes. Overwriting does not move a
+      binding. Assigning nil to an absent key does nothing. Deleting removes
+      a binding; adding it again appends it, even when the slot is reused.
+      Rehash and clone retain relative order. A live hash control sees new
+      bindings at the tail (a loop that appends indefinitely need not end).
+      `next` accepts a deleted hash control through further deletions, until
+      a new hash binding is added; an unknown or expired control ends the
+      walk. Re-adding the control itself resumes after its new position.
+      Each step uses the current split: growth may promote integers into the
+      ascending prefix, never demote them. A migrated control resumes in the
+      array. Changing the split during a walk can skip or revisit keys; this
+      is not a snapshot iterator.
+
+- [x] **Restore boundary (doc 49).** Preserve logical order, resumable deleted
+      controls and the array/hash split, not slots, mask, cursor or probe
+      displacement. Native hrefk checks mask, live value and key identity at
+      use, so fresh geometry may side-exit without changing results. The v30
+      restore test checks continuation, byte-identical re-encoding and
+      reproducible geometry across two restores of the same bytes.
+
+
 - [x] **Lazy display numbers.** Default text conversion of a non-string
       reference uses one VM-wide sequence starting at 1. `print`, `tostring`,
       string templates, `string.format` (`%s`, `%p`) and uncaught error text
@@ -23,6 +52,12 @@ that for a time-travel debugger it *is* the architecture.
       on the first conversion and the collector visits only its entries.
       Keyframe v29 preserves the table and counter. Debugger rendering reads
       the table and marks unnumbered objects with diagnostic handles.
+
+- [x] **Native names in errors and tracebacks.** For a native with no Lua
+      call site, the VM uses its public registration when available.
+      For an unregistered native it picks the shortest alias in the globals
+      or in a loaded module, then the first by byte order. The lookup is
+      read-only and allocation-free.
 
 - [x] **Host-effect boundary — structural seam** (Phase 3). Every external
       interaction is a host function (`Native`, `src/function.zig`): a
@@ -167,53 +202,8 @@ that for a time-travel debugger it *is* the architecture.
       falls back before conversions that could assign a number. Replay
       re-executes conversions in program order, including at an uncaught error
       boundary, so it needs no host effect-log entries for display numbers.
-      `pairs`/`next` and exact allocation-count keyframes still constrain
-      allocation equivalence independently of text.
-- [~] **Table iteration order.** Address-independent and deterministic
-      (constrains the table/shape model). **The address dependency is now fixed:**
-      `table.ValueContext.hash` hashes a heap key by its stable `GcHeader.id`, not
-      its `payload.bits` (the ASLR-dependent address). Previously the hash-part's
-      slot layout — hence its iteration order — varied run-to-run; that divergence
-      was invisible to a program (no `pairs`/`next`) but became observable the
-      moment iteration order was *serialized*, which is exactly what a keyframe
-      snapshot does. The keyframe serializer (F2a) surfaced it, and the run-twice
-      harness now guards it (byte-identical snapshot bytes — see Replay
-      verification). A follow-on hazard at the *serialization* layer was also
-      closed: id-keyed hashing fixes which keys collide, but `std.HashMap`'s raw
-      slot order under a collision still depends on **insertion order**, so a
-      restored table (rebuilt by one-by-one re-insertion) could serialize in a
-      different order than its original. The keyframe serializer now emits a
-      table's hash part in a **canonical key order** (`keyframeser`
-      `sortedHashEntries`/`keyLessThan`: heap keys by id, others by tag+payload
-      bits — a strict total order over normalized keys) at both serialization
-      sites, so snapshot bytes are a function of the key *set* and ids alone, never
-      of insertion history or `std.HashMap`'s layout. Still not actionable at the
-      *program* level until a `pairs`/`next` iterator exists; the deterministic
-      ordering rule lands fully with that iterator. **Pinned (doc 18):** the
-      array-part walk is ascending logical keys `0..asize-1` — an array-resident
-      key 0 iterates FIRST, before the 1-based run, then the hash part in
-      canonical order. This is the one signed-off observable change of the
-      slot-0 flip (a program keying on `pairs` order across it sees key 0 move
-      from the hash tail to the array front).
-- [x] **Restore-boundary contract for the hash part's physical layout
-      (doc 49).** With the owned map (`src/hash_part.zig`) the geometry —
-      `(slot, mask)`, dead nodes, `used` vs `live`, probe displacement — is a
-      pure function of the *mutation history*, and the keyframe deliberately
-      does **not** serialize it: capture emits live entries in canonical key
-      order; restore rebuilds by fresh insertion. A pre-capture map with
-      deletions (`used > live`) therefore restores to a physically different,
-      dead-node-free twin, and JIT artifacts derived from geometry (hrefk
-      `(slot, mask)` pins in `href.aux`) may side-exit-and-rerecord across the
-      boundary. That divergence is PERMISSIBLE, same as the recomputed array
-      lanes and the reset grid layout: the determinism contract is
-      byte-identical *artifacts* for identical full executions, not identical
-      *physical layouts* across a restore seam. Native never trusts a recorded
-      geometry — the hrefk mask/live-cell/key-id guards re-validate against
-      the live table every iteration, and heap-key identity is compared by
-      `GcHeader.id`, never payload bits (restore gives objects new
-      addresses). Pinned by the `doc 49 P2b` keyframeser restore test
-      (layout diverges, `encodeSnapshot ∘ restore == identity`, second
-      restore reproduces the first's layout slot-for-slot).
+      Keyframe IDs and allocation counts still constrain allocation equivalence
+      independently of display numbers and table iteration order.
 - [~] **Floating-point determinism.** FP **mode is pinned**: every float-producing
       function in `src/arith.zig` sets `@setFloatMode(.strict)`, forbidding
       contraction/reassociation regardless of build mode (Zig's default is already
@@ -441,7 +431,7 @@ accounting that makes "deterministic" true rather than aspirational.
 | `os.exit` | not an input | logs nothing; a replay reaches the same call and ends there (doc 65 §7) |
 | Unicode case table | pin version per recording | **landed (S-C)**: `string.upper`/`lower` use a compiled-in simple-case table; its version is recorded once as `EffectKind.unicode_version`=6 and re-asserted on replay (fatal mismatch) |
 | Hash seed | fix per recording | header |
-| Table iteration order | design out | address-independent |
+| Table iteration order | design out | ascending array, then insertion-ordered hash |
 | FP mode / NaN / signed zero | pin / canonicalise | platform math policy |
 | GC timing (if observable) | forbid observability or schedule deterministically | no finalizers/weak refs v1 |
 

@@ -1390,7 +1390,7 @@ impl Table {
     }
 
     /// Iterate `(key, value)` pairs in the deterministic guest order (array
-    /// part ascending, then hash keys in canonical order).
+    /// part ascending, then hash keys in insertion order).
     pub fn iter(&self) -> Result<TableIter> {
         let inner = &self.0.inner;
         let mut raw: *mut sys::mh_table_iter = std::ptr::null_mut();

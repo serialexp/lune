@@ -200,18 +200,18 @@ test "[REQ-15.1] proc: options are checked, and a typo is an error rather than i
     );
     defer r.deinit(testing.allocator);
     const expected =
-        "bad argument #1 to '?' (no program: the table needs the program name at [1])\n" ++
-        "bad argument #1 to '?' (unknown option 'chekc')\n" ++
-        "bad argument #1 to '?' ('stdout' must be \"capture\", \"null\", \"inherit\", got \"everything\")\n" ++
-        "bad argument #1 to '?' ('stderr' must be \"capture\", \"null\", \"inherit\" or \"merge\", got \"merge2\")\n" ++
-        "bad argument #1 to '?' ('timeout' must be a positive number of seconds)\n" ++
-        "bad argument #1 to '?' ('max_bytes' must be a non-negative integer)\n" ++
-        "bad argument #1 to '?' ('env.A' must be a string, got number)\n" ++
-        "bad argument #1 to '?' ('env' has an invalid variable name 'A=B')\n" ++
-        "bad argument #1 to '?' ('stdin' must be a string, a byte array, {file = path} or {inherit = true}, got number)\n" ++
-        "bad argument #1 to '?' ('check' must be a boolean)\n" ++
-        "bad argument #1 to '?' (argv[2] must be a string, got number)\n" ++
-        "bad argument #1 to '?' (table expected, got number)\n";
+        "bad argument #1 to 'proc.run' (no program: the table needs the program name at [1])\n" ++
+        "bad argument #1 to 'proc.run' (unknown option 'chekc')\n" ++
+        "bad argument #1 to 'proc.run' ('stdout' must be \"capture\", \"null\", \"inherit\", got \"everything\")\n" ++
+        "bad argument #1 to 'proc.run' ('stderr' must be \"capture\", \"null\", \"inherit\" or \"merge\", got \"merge2\")\n" ++
+        "bad argument #1 to 'proc.run' ('timeout' must be a positive number of seconds)\n" ++
+        "bad argument #1 to 'proc.run' ('max_bytes' must be a non-negative integer)\n" ++
+        "bad argument #1 to 'proc.run' ('env.A' must be a string, got number)\n" ++
+        "bad argument #1 to 'proc.run' ('env' has an invalid variable name 'A=B')\n" ++
+        "bad argument #1 to 'proc.run' ('stdin' must be a string, a byte array, {file = path} or {inherit = true}, got number)\n" ++
+        "bad argument #1 to 'proc.run' ('check' must be a boolean)\n" ++
+        "bad argument #1 to 'proc.run' (argv[2] must be a string, got number)\n" ++
+        "bad argument #1 to 'proc.run' (table expected, got number)\n";
     // The call site prefixes each message; compare the tails.
     var got = std.mem.splitScalar(u8, r.out, '\n');
     var want = std.mem.splitScalar(u8, expected, '\n');
@@ -413,13 +413,13 @@ test "[REQ-21.3] [REQ-21.4] proc.pipe: the table is checked, and the shared rule
     );
     defer r.deinit(testing.allocator);
     const expected =
-        "bad argument #1 to '?' (no stages: the table needs a table of argv for each stage at [1])\n" ++
-        "bad argument #1 to '?' (stage 2 must be a table of strings, got string)\n" ++
-        "bad argument #1 to '?' (stage 2 has no program: it needs the program name at [1])\n" ++
-        "bad argument #1 to '?' (stage 2[2] must be a string, got number)\n" ++
-        "bad argument #1 to '?' (stage 2 has an unexpected key; a stage is just its argv)\n" ++
-        "bad argument #1 to '?' (unknown option 'chekc')\n" ++
-        "bad argument #1 to '?' (table expected, got number)\n";
+        "bad argument #1 to 'proc.pipe' (no stages: the table needs a table of argv for each stage at [1])\n" ++
+        "bad argument #1 to 'proc.pipe' (stage 2 must be a table of strings, got string)\n" ++
+        "bad argument #1 to 'proc.pipe' (stage 2 has no program: it needs the program name at [1])\n" ++
+        "bad argument #1 to 'proc.pipe' (stage 2[2] must be a string, got number)\n" ++
+        "bad argument #1 to 'proc.pipe' (stage 2 has an unexpected key; a stage is just its argv)\n" ++
+        "bad argument #1 to 'proc.pipe' (unknown option 'chekc')\n" ++
+        "bad argument #1 to 'proc.pipe' (table expected, got number)\n";
     var got = std.mem.splitScalar(u8, r.out, '\n');
     var want = std.mem.splitScalar(u8, expected, '\n');
     while (want.next()) |w| {

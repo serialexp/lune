@@ -95,7 +95,7 @@ pub const String = extern struct {
     /// sets it when it interns the string (`Heap.strtabHash`). Consumed ONLY
     /// by the intern table (`Heap.strtab*`) — table keys hash heap values by
     /// stable `GcHeader.id`, NOT by this field, and observable iteration
-    /// order is canonically sorted (doc 02), so this hash function is free to
+    /// order is independent of probe slots (doc 02), so this hash function is free to
     /// change without touching any observable behaviour. Not serialized.
     hash: u64,
     /// Byte length of the inline payload.

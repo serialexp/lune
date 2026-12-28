@@ -2418,9 +2418,9 @@ const Compiler = struct {
         var nhash: usize = 0;
         for (fields) |field| switch (field) {
             .positional => {},
-            .named => nhash += 1,
+            .named => |nv| nhash += @intFromBool(nv.value.data != .nil),
             // A number key is most likely the array part's.
-            .keyed => |kv| nhash += @intFromBool(self.numberLiteral(kv.key) == null),
+            .keyed => |kv| nhash += @intFromBool(kv.value.data != .nil and self.numberLiteral(kv.key) == null),
         };
         if (nhash <= HashPart.first_alloc_keys) nhash = 0;
         _ = try self.emit(Instr.opABC(.new_table, dest, 0, @intCast(@min(nhash, std.math.maxInt(u16)))));

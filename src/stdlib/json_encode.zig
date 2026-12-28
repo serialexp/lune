@@ -235,10 +235,9 @@ const Encoder = struct {
             },
             .object => {
                 try self.emit("{");
-                // Use the standard canonical order (same hash iterator as
-                // `next`); allocation, if needed, is once for the whole view.
+                // Object fields use exactly the same insertion order as `next`.
                 var previous: ?Value = null;
-                while (try t.hash.nextLive(self.vm.gpa, previous)) |entry| {
+                while (t.hash.nextLive(previous)) |entry| {
                     if (previous != null) try self.emit(",");
                     try self.writeString(String.fromHeader(entry.key.asHeap()));
                     try self.emit(":");
