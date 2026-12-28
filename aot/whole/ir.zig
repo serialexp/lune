@@ -1,0 +1,69 @@
+//! Typed mutable virtual registers. A block owns an ordered instruction list
+//! followed by one terminator. Incoming edges share the same register homes,
+//! so loop carries, including swaps via temporaries, need no edge copies.
+const std = @import("std");
+
+pub const Id = u32;
+pub const Kind = enum { nil, boolean, int, float, numeric, optional, string, table, argument, builtin, closure, unknown };
+pub const Builtin = enum { arg, tonumber, print, io, write, math, floor, string, format, assertion, raise };
+pub const Type = struct {
+    kind: Kind,
+    info: u32 = 0,
+    literal: ?i64 = null,
+    pub fn numeric(t: Type) bool {
+        return t.kind == .int or t.kind == .float or t.kind == .numeric;
+    }
+    pub fn join(x: Type, y: Type) Type {
+        if (x.kind == y.kind and x.info == y.info) return .{ .kind = x.kind, .info = x.info, .literal = if (x.literal == y.literal) x.literal else null };
+        if (x.numeric() and y.numeric()) return .{ .kind = .numeric };
+        if ((x.numeric() or x.kind == .optional or x.kind == .nil) and (y.numeric() or y.kind == .optional or y.kind == .nil)) return .{ .kind = .optional };
+        return .{ .kind = .unknown };
+    }
+};
+pub const Operand = union(enum) { reg: Id, int: i64, float: f64, boolean: bool, nil };
+pub const Binary = enum { add, sub, mul, div, mod, eq, ne, lt, le, gt, ge };
+pub const Inst = union(enum) {
+    fold: @import("recurrence.zig").Fold,
+    copy: struct { dst: Id, src: Operand },
+    binary: struct { dst: Id, x: Operand, y: Operand, op: Binary },
+    parse: struct { dst: Id, index: u16 },
+    text: []const u8,
+    argument: u16,
+    print: struct { src: Id, kind: Kind },
+    array: struct { dst: Id, size: u32 },
+    load: struct { dst: Id, table: Id, index: Operand },
+    store: struct { table: Id, index: Operand, value: Operand },
+    len: struct { dst: Id, table: Id },
+    logical_not: struct { dst: Id, src: Id },
+};
+pub const Test = union(enum) { truth: Id, present: Id, compare: struct { x: Operand, y: Operand, op: Binary } };
+pub const Term = union(enum) {
+    exit,
+    unreachable_block,
+    jump: Id,
+    branch: struct { condition: Test, yes: Id, no: Id },
+    counted: struct { base: Id, advance: bool, body: Id, done: Id },
+};
+pub const Block = struct { first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
+pub const Graph = struct {
+    arena: std.mem.Allocator,
+    blocks: std.ArrayList(Block) = .empty,
+    ops: std.ArrayList(Inst) = .empty,
+    count: Id = 0,
+    pub fn reserve(self: *Graph, n: usize) !Id {
+        if (n > 65536 - self.blocks.items.len) return error.ProofBudget;
+        const start = self.blocks.items.len;
+        for (0..n) |_| try self.blocks.append(self.arena, .{});
+        return @intCast(start);
+    }
+    pub fn regs(self: *Graph, n: usize) !Id {
+        const first = self.count;
+        if (n > 32768 - first) return error.ProofBudget;
+        self.count += @intCast(n);
+        return first;
+    }
+    pub fn add(self: *Graph, op: Inst) !void {
+        if (self.ops.items.len >= 131072) return error.ProofBudget;
+        try self.ops.append(self.arena, op);
+    }
+};

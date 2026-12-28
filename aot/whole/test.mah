@@ -43,6 +43,52 @@ return function(root)
     )
     program("escapes", [=[io.write("abc\0\n"); print([[text]], "\u{1F600}")]=], {})
     program("dead", [[if false then print({}) end]], {})
+    local recurrence = [[local n=tonumber(arg[2]) or 7
+local x=17
+for i=1,n do x=(x*13+5)%1009 end
+print("result",x,arg[1])]]
+    for i, n in ipairs({
+        "0",
+        "-1",
+        "1",
+        "17",
+        " 0x2a ",
+        "5.9",
+        "0x1.1p+3",
+        "1e1",
+        "bad",
+        "0xffffffffffffffff",
+        "-1e400",
+    }) do
+        program("fold" .. i, recurrence, { "prefix", n })
+    end
+    program("index", [[local x=0 for i=1,tonumber(arg[1]) or 7 do x=(x+i)%10 end print(x)]], {
+        "12",
+    })
+    program(
+        "overflow",
+        [[local x=3 for i=1,tonumber(arg[1]) or 7 do x=(x*9223372036854775807)%10 end print(x)]],
+        { "5" }
+    )
+    program(
+        "swap",
+        [[local a,b=-7,12 for i=2,tonumber(arg[1]) or 8,2 do a,b=b,a+i end print(a,b)]],
+        { "11" }
+    )
+    program(
+        "dynamic-step",
+        [[local a=0 for i=tonumber(arg[1]) or 9,-3,tonumber(arg[2]) or -2 do if i<0 then break else a=a+1 end end print(a)]],
+        { "10", "-3" }
+    )
+    program("chain", [[local n=tonumber(arg[1]) or 8 local x=0
+for i=1,n do x=(x+5)%19 end
+local function double(y) return y*2 end
+local y=0 for j=1,x do y=y+2 end
+while y>8 do y=y-3 end
+if x>4 then print(double(x)+y) else print(y) end]], { "14" })
+    program("exact", [[local n=tonumber(arg[1]) or 0
+if 9007199254740993>n then print("above") else print("below") end
+local k=0 for i=9007199254740993,n do k=k+1 end print(k)]], { "9007199254740992.0" })
     program("empty", "", {})
     program("call", [[local function sum(t) local s=0 for i=1,#t do s=s+t[i] end return s end
 local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})

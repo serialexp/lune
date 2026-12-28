@@ -13,6 +13,24 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
     module.addAnonymousImport("ring-bound", .{ .root_source_file = ringStencil(b, 17) });
 }
 
+fn addTextLeaves(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    inline for (.{ "decimal", "number" }) |name| {
+        const obj = b.addObject(.{ .name = name, .use_llvm = true, .root_module = b.createModule(.{
+            .root_source_file = b.path("aot/whole/" ++ name ++ ".zig"),
+            .target = target,
+            .optimize = .fast,
+            .pic = true,
+            .strip = true,
+            .stack_protector = false,
+        }) });
+        const link = b.addSystemCommand(&.{ "ld", "--no-undefined", "--oformat=binary", "-T" });
+        link.addFileArg(b.path("aot/whole/leaf.ld"));
+        link.addFileArg(obj.getEmittedBin());
+        link.addArg("-o");
+        module.addAnonymousImport(name ++ "-leaf", .{ .root_source_file = link.addOutputFileArg(name ++ ".bin") });
+    }
+}
+
 fn addRankTemplate(b: *std.Build, module: *std.Build.Module) void {
     // Match the isolated object pipeline: LLD reorders mergeable constants.
     const obj = b.addObject(.{ .name = "rank", .use_llvm = true, .use_lld = false, .root_module = b.createModule(.{
@@ -261,6 +279,7 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });
+            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) addTextLeaves(b, bridge.root_module, target);
             if (comptime std.mem.eql(u8, tool[0], "aot-witnesses")) {
                 addRingTemplate(b, bridge.root_module);
                 addRankTemplate(b, bridge.root_module);

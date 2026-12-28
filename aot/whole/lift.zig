@@ -1,0 +1,289 @@
+//! Decode bytecode into a typed register CFG. Static bindings have no run-time
+//! representation. User calls expand into disjoint ranges of virtual registers.
+const std = @import("std");
+const bc = @import("../../src/bytecode.zig");
+const Value = @import("../../src/value.zig").Value;
+const String = @import("../../src/string.zig").String;
+const ir = @import("ir.zig");
+const Id = ir.Id;
+const Type = ir.Type;
+const Op = ir.Operand;
+const unsupported = error.UnsupportedOperation;
+const Location = @import("lower.zig").Location;
+fn operand(v: Value) !Op {
+    if (v.isInt()) return .{ .int = v.asInt() };
+    if (v.isFloat()) return .{ .float = v.asFloat() };
+    if (v.isBool()) return .{ .boolean = v.asBool() };
+    if (v.isNil()) return .nil;
+    return unsupported;
+}
+fn text(v: Value) ![]const u8 {
+    if (!v.isHeap() or v.heapType() != .string) return unsupported;
+    return String.fromHeader(v.asHeap()).bytes();
+}
+fn reg(id: Id) Op {
+    return .{ .reg = id };
+}
+fn builtin(b: ir.Builtin) Type {
+    return .{ .kind = .builtin, .info = @backingInt(b) };
+}
+fn global(name: []const u8) !Type {
+    inline for (.{ ir.Builtin.arg, .tonumber, .print, .io, .math, .string }) |b| if (std.mem.eql(u8, name, @tagName(b))) return builtin(b);
+    if (std.mem.eql(u8, name, "assert")) return builtin(.assertion);
+    if (std.mem.eql(u8, name, "error")) return builtin(.raise);
+    return unsupported;
+}
+fn is(t: Type, b: ir.Builtin) bool {
+    return t.kind == .builtin and t.info == @backingInt(b);
+}
+fn rel(r: bc.CmpRel) ir.Binary {
+    return switch (r) {
+        .lt => .lt,
+        .gt => .gt,
+        .le => .le,
+        .ge => .ge,
+        .eq => .eq,
+    };
+}
+fn target(next: Id, delta: i32) Id {
+    return @intCast(@as(i64, next) + delta);
+}
+const Return = struct { to: Id, dst: Id, kind: ?Type = null };
+const Closure = struct { proto: *const bc.Proto, captures: []const Type };
+pub const Builder = struct {
+    graph: ir.Graph,
+    at: *Location,
+    strings: std.ArrayList([]const u8) = .empty,
+    closures: std.ArrayList(Closure) = .empty,
+    cells: usize = 0,
+    pub fn build(self: *Builder, p: *const bc.Proto) !void {
+        _ = try self.frame(p, &.{}, &.{}, null, 0);
+    }
+    fn output(self: *Builder, t: Type, id: Id) !void {
+        const g = &self.graph;
+        switch (t.kind) {
+            .argument => try g.add(.{ .argument = @intCast(t.info) }),
+            .string => try g.add(.{ .text = self.strings.items[t.info] }),
+            .nil => try g.add(.{ .text = "nil" }),
+            .int, .numeric, .float, .boolean, .optional => try g.add(.{ .print = .{ .src = id, .kind = t.kind } }),
+            else => return unsupported,
+        }
+    }
+    fn frame(self: *Builder, p: *const bc.Proto, args: []const Type, captures: []const Type, ret: ?*Return, depth: usize) anyerror!Id {
+        if (depth > 20 or p.is_vararg or p.num_params != args.len) return unsupported;
+        const g = &self.graph;
+        const base = try g.regs(p.num_registers);
+        const start = try g.reserve(p.code.len);
+        const regs = try g.arena.alloc(Type, p.num_registers);
+        @memset(regs, .{ .kind = .unknown });
+        @memcpy(regs[0..args.len], args);
+        const incoming = try g.arena.alloc(?[]Type, p.code.len);
+        @memset(incoming, null);
+        var live = true;
+        var top: ?usize = null;
+        for (p.code, 0..) |ins, pc| {
+            if (incoming[pc]) |row| {
+                if (live) {
+                    for (regs, row) |*t, v| t.* = t.join(v);
+                } else @memcpy(regs, row);
+                live = true;
+            }
+            if (!live) continue;
+            self.at.* = .{ .proto = p, .pc = pc };
+            const id = start + @as(Id, @intCast(pc));
+            const next = id + 1;
+            var block = ir.Block{ .first = g.ops.items.len, .line = p.spans[pc].line, .term = .{ .jump = next } };
+            const a = ins.a;
+            const b = ins.b;
+            const c = ins.c;
+            const dst = base + a;
+            if (bc.arithFormOf(ins.op)) |form| {
+                const op: ir.Binary = switch (form.base) {
+                    .add => .add,
+                    .sub => .sub,
+                    .mul => .mul,
+                    .div => .div,
+                    .mod => .mod,
+                    else => return unsupported,
+                };
+                const x = reg(base + b);
+                const y = if (form.shape == .rr) reg(base + c) else try operand(p.constants[c]);
+                if (!regs[b].numeric() or (form.shape == .rr and !regs[c].numeric())) return unsupported;
+                const ints = regs[b].kind == .int and (if (form.shape == .rr) regs[c].kind == .int else y == .int);
+                regs[a] = .{ .kind = if (op == .div) .float else if (ints) .int else .numeric };
+                try g.add(.{ .binary = .{ .dst = dst, .op = op, .x = if (form.shape == .kr) y else x, .y = if (form.shape == .kr) x else y } });
+            } else if (bc.condBranchOf(ins, pc)) |br| {
+                const dest: Id = start + @as(Id, @intCast(br.target));
+                const yes = if (br.on_true) dest else next;
+                const no = if (br.on_true) next else dest;
+                const condition: ir.Test = switch (br.cond) {
+                    .compare => .{ .compare = .{ .op = rel(bc.cmpBranchOf(ins.op).?.rel), .x = reg(base + b), .y = if (bc.cmpConstant(ins, p)) |v| try operand(v) else reg(base + c) } },
+                    .truthy => .{ .truth = dst },
+                    .not_nil => .{ .present = dst },
+                };
+                if (br.cond != .compare and regs[a].kind != .boolean and regs[a].kind != .optional) {
+                    if (regs[a].kind == .unknown or regs[a].kind == .argument) return unsupported;
+                    block.term = .{ .jump = if (regs[a].kind == .nil) no else yes };
+                } else block.term = .{ .branch = .{ .condition = condition, .yes = yes, .no = no } };
+            } else if (bc.eqFormOf(ins.op)) |form| {
+                try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = if (bc.eqConstant(ins, p)) |v| try operand(v) else reg(base + c), .op = if (form.negate) .ne else .eq } });
+                regs[a] = .{ .kind = .boolean };
+            } else switch (ins.op) {
+                .load_int, .load_const, .load_bool, .load_nil => {
+                    const v = switch (ins.op) {
+                        .load_const => p.constants[b],
+                        .load_int => Value.int(ins.aux),
+                        .load_bool => Value.boolean(b != 0),
+                        else => Value.nil(),
+                    };
+                    if (v.isHeap()) {
+                        regs[a] = .{ .kind = .string, .info = @intCast(self.strings.items.len) };
+                        try self.strings.append(g.arena, try text(v));
+                    } else {
+                        const src = try operand(v);
+                        regs[a] = switch (src) {
+                            .int => |i| .{ .kind = .int, .literal = i },
+                            .float => .{ .kind = .float },
+                            .boolean => .{ .kind = .boolean },
+                            .nil => .{ .kind = .nil },
+                            else => unreachable,
+                        };
+                        try g.add(.{ .copy = .{ .dst = dst, .src = src } });
+                    }
+                },
+                .move => {
+                    regs[a] = regs[b];
+                    try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b) } });
+                },
+                .neg => {
+                    if (!regs[b].numeric()) return unsupported;
+                    regs[a] = .{ .kind = regs[b].kind };
+                    try g.add(.{ .binary = .{ .dst = dst, .x = .{ .int = 0 }, .y = reg(base + b), .op = .sub } });
+                },
+                .not => {
+                    regs[a] = .{ .kind = .boolean };
+                    try g.add(.{ .logical_not = .{ .dst = dst, .src = base + b } });
+                },
+                .get_global => regs[a] = try global(try text(p.constants[b])),
+                .get_field => {
+                    const key = try text(p.constants[c]);
+                    regs[a] = if (is(regs[b], .io) and std.mem.eql(u8, key, "write")) builtin(.write) else if (is(regs[b], .math) and std.mem.eql(u8, key, "floor")) builtin(.floor) else if (is(regs[b], .string) and std.mem.eql(u8, key, "format")) builtin(.format) else return unsupported;
+                },
+                .get_index => {
+                    if (is(regs[b], .arg)) {
+                        const key = regs[c].literal orelse return unsupported;
+                        if (key < 1 or key > 65535) return unsupported;
+                        regs[a] = .{ .kind = .argument, .info = @intCast(key) };
+                    } else {
+                        if (regs[b].kind != .table) return unsupported;
+                        try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c) } });
+                        regs[a] = .{ .kind = .numeric };
+                    }
+                },
+                .new_table => {
+                    regs[a] = .{ .kind = .table, .info = id };
+                    try g.add(.{ .array = .{ .dst = dst, .size = 0 } });
+                },
+                .set_index => {
+                    if (regs[a].kind != .table) return unsupported;
+                    try g.add(.{ .store = .{ .table = dst, .index = reg(base + b), .value = reg(base + c) } });
+                },
+                .set_list => {
+                    if (b == bc.all_results or regs[c].kind != .table) return unsupported;
+                    for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
+                },
+                .len => {
+                    if (regs[b].kind != .table) return unsupported;
+                    regs[a] = .{ .kind = .int };
+                    try g.add(.{ .len = .{ .dst = dst, .table = base + b } });
+                },
+                .jmp => block.term = .{ .jump = target(next, ins.aux) },
+                .loop, .close_upvalues => {},
+                .for_prep, .for_loop => {
+                    for (regs[a..][0..3]) |t| if (!t.numeric()) return unsupported;
+                    const advance = ins.op == .for_loop;
+                    const other = target(next, ins.aux);
+                    block.term = .{ .counted = .{ .base = dst, .advance = advance, .body = if (advance) other else next, .done = if (advance) next else other + 1 } };
+                    regs[a + 3] = .{ .kind = if (regs[a].kind == .int and regs[a + 2].kind == .int) .int else .numeric };
+                },
+                .closure => {
+                    const child = p.protos[b];
+                    const up = try g.arena.alloc(Type, child.upvalues.len);
+                    for (child.upvalues, up) |desc, *t| {
+                        t.* = if (desc.in_stack) regs[desc.index] else captures[desc.index];
+                        if (t.kind != .builtin) return unsupported;
+                        for (p.code[pc + 1 ..]) |later| if (desc.in_stack and later.a == desc.index and later.op != .close_upvalues) return unsupported;
+                    }
+                    regs[a] = .{ .kind = .closure, .info = @intCast(self.closures.items.len) };
+                    try self.closures.append(g.arena, .{ .proto = child, .captures = up });
+                },
+                .get_upval => regs[a] = captures[b],
+                .call => {
+                    const end = if (b == bc.all_results) top orelse return unsupported else @as(usize, a) + 1 + b;
+                    const params = regs[a + 1 .. end];
+                    const callee = regs[a];
+                    top = null;
+                    if (is(callee, .print) or is(callee, .write)) {
+                        if (c != 0) return unsupported;
+                        for (params, 0..) |t, i| {
+                            if (i != 0 and is(callee, .print)) try g.add(.{ .text = "\t" });
+                            try self.output(t, dst + 1 + @as(Id, @intCast(i)));
+                        }
+                        if (is(callee, .print)) try g.add(.{ .text = "\n" });
+                    } else if (is(callee, .tonumber)) {
+                        if (params.len != 1 or params[0].kind != .argument) return unsupported;
+                        try g.add(.{ .parse = .{ .dst = dst, .index = @intCast(params[0].info) } });
+                        regs[a] = .{ .kind = .optional };
+                    } else if (callee.kind == .closure) {
+                        const cl = self.closures.items[callee.info];
+                        const childbase = g.count;
+                        for (params, 0..) |_, i| try g.add(.{ .copy = .{ .dst = childbase + @as(Id, @intCast(i)), .src = reg(dst + 1 + @as(Id, @intCast(i))) } });
+                        block.end = g.ops.items.len;
+                        var continuation = Return{ .to = next, .dst = dst };
+                        const entry = try self.frame(cl.proto, params, cl.captures, &continuation, depth + 1);
+                        regs[a] = continuation.kind orelse return unsupported;
+                        block.term = .{ .jump = entry };
+                        g.blocks.items[id] = block;
+                        if (c == bc.all_results) top = @as(usize, a) + 1 else if (c > 1) return unsupported;
+                        continue;
+                    } else return unsupported;
+                    if (c == bc.all_results) top = @as(usize, a) + 1 else if (c > 1) return unsupported;
+                },
+                .ret, .halt => {
+                    if (ret) |r| {
+                        if (b != 1) return unsupported;
+                        r.kind = if (r.kind) |t| t.join(regs[a]) else regs[a];
+                        try g.add(.{ .copy = .{ .dst = r.dst, .src = reg(dst) } });
+                        block.term = .{ .jump = r.to };
+                    } else block.term = .exit;
+                    live = false;
+                },
+                else => return unsupported,
+            }
+            block.end = g.ops.items.len;
+            g.blocks.items[id] = block;
+            const edge: ?Id = switch (block.term) {
+                .jump => |j| if (live and j != next) j else null,
+                .branch => |v| if (v.yes == next) v.no else v.yes,
+                .counted => |v| if (!v.advance) v.done else null,
+                else => null,
+            };
+            if (edge) |e| {
+                if (e > id) {
+                    self.cells += regs.len;
+                    if (self.cells > 1_000_000) return error.ProofBudget;
+                    const row = &incoming[e - start];
+                    if (row.*) |old| {
+                        for (old, regs) |*t, v| t.* = t.join(v);
+                    } else row.* = try g.arena.dupe(Type, regs);
+                    if (block.term == .branch and block.term.branch.condition == .truth and regs[a].kind == .optional and block.term.branch.yes == e) {
+                        row.*.?[a] = .{ .kind = .numeric };
+                        regs[a] = .{ .kind = .nil };
+                    }
+                }
+                if (block.term == .jump) live = false;
+            }
+        }
+        return start;
+    }
+};

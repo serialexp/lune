@@ -39,7 +39,17 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, failure: *Failure) 
     var at = lowering.Location{ .proto = chunk.proto };
     lowering.lower(&out, chunk.proto, &at) catch |err| {
         failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
-        return err;
+        if (err != error.UnsupportedOperation) return err;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var builder = @import("lift.zig").Builder{ .graph = .{ .arena = arena.allocator() }, .at = &at };
+        builder.build(chunk.proto) catch |why| {
+            failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
+            return why;
+        };
+        try @import("optimize.zig").run(&builder.graph);
+        failure.operation = "native emission";
+        return @import("emit.zig").emit(gpa, &builder.graph);
     };
     return out.emit();
 }
