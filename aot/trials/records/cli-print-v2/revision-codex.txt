@@ -1,0 +1,595 @@
+149e9d41fe67ed958376f37a3e3d374ea56cb70642d76f84c1dde1ac842c82ab
+entry.c
+#include "print.h"
+
+typedef uint64_t U;
+typedef __uint128_t W;
+typedef unsigned char B;
+
+#define AI static inline __attribute__((always_inline))
+#define NI __attribute__((noinline))
+
+#define ROW(a,b) \
+    #a #b "0\0" #a #b "1\0" #a #b "2\0" #a #b "3\0" \
+    #a #b "4\0" #a #b "5\0" #a #b "6\0" #a #b "7\0" \
+    #a #b "8\0" #a #b "9\0"
+#define HUNDRED(a) \
+    ROW(a,0) ROW(a,1) ROW(a,2) ROW(a,3) ROW(a,4) \
+    ROW(a,5) ROW(a,6) ROW(a,7) ROW(a,8) ROW(a,9)
+
+static const B triples[] __attribute__((aligned(64))) =
+    HUNDRED(0) HUNDRED(1) HUNDRED(2) HUNDRED(3) HUNDRED(4)
+    HUNDRED(5) HUNDRED(6) HUNDRED(7) HUNDRED(8) HUNDRED(9);
+
+#undef ROW
+#undef HUNDRED
+
+static const U tens[] = {
+    1ULL, 10ULL, 100ULL, 1000ULL,
+    10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+    100000000ULL, 1000000000ULL, 10000000000ULL,
+    100000000000ULL, 1000000000000ULL,
+    10000000000000ULL, 100000000000000ULL,
+    1000000000000000ULL, 10000000000000000ULL,
+    100000000000000000ULL, 1000000000000000000ULL,
+    10000000000000000000ULL
+};
+
+AI void copy_bytes(B *d, const B *s, U n)
+{
+    __asm__ volatile("rep movsb"
+                     : "+D"(d), "+S"(s), "+c"(n)
+                     :
+                     : "memory");
+}
+
+AI void copy_span(B *d, const B *s, U n)
+{
+    if (n <= 16) {
+        if (n >= 8) {
+            __builtin_memcpy(d, s, 8);
+            __builtin_memcpy(d + n - 8, s + n - 8, 8);
+        } else if (n >= 4) {
+            __builtin_memcpy(d, s, 4);
+            __builtin_memcpy(d + n - 4, s + n - 4, 4);
+        } else if (n) {
+            d[0] = s[0];
+            d[n >> 1] = s[n >> 1];
+            d[n - 1] = s[n - 1];
+        }
+    } else if (n <= 32) {
+        __builtin_memcpy(d, s, 16);
+        __builtin_memcpy(d + n - 16, s + n - 16, 16);
+    } else if (n <= 64) {
+        __builtin_memcpy(d, s, 32);
+        __builtin_memcpy(d + n - 32, s + n - 32, 32);
+    } else {
+        copy_bytes(d, s, n);
+    }
+}
+
+/* All decimal writers have at least four spare destination bytes. */
+AI void put3(B *p, unsigned x)
+{
+    __builtin_memcpy(p, triples + 4 * x, 4);
+}
+
+AI B *leading3(B *p, unsigned x)
+{
+    unsigned skip = (x < 100) + (x < 10);
+    __builtin_memcpy(p, triples + 4 * x + skip, 4);
+    return p + (3 - skip);
+}
+
+AI void put6(B *p, unsigned x)
+{
+    unsigned a = x / 1000;
+    put3(p, a);
+    put3(p + 3, x - a * 1000);
+}
+
+AI void put9(B *p, unsigned x)
+{
+    unsigned a = x / 1000000;
+    unsigned b = x / 1000;
+    put3(p, a);
+    put3(p + 3, b - a * 1000);
+    put3(p + 6, x - b * 1000);
+}
+
+AI B *leading9(B *p, unsigned x)
+{
+    if (x < 1000)
+        return leading3(p, x);
+
+    if (x < 1000000) {
+        unsigned a = x / 1000;
+        p = leading3(p, a);
+        put3(p, x - a * 1000);
+        return p + 3;
+    }
+
+    unsigned a = x / 1000000;
+    unsigned b = x / 1000;
+    p = leading3(p, a);
+    put3(p, b - a * 1000);
+    put3(p + 3, x - b * 1000);
+    return p + 6;
+}
+
+static NI B *decimal(B *p, U x)
+{
+    if (x < 1000000000ULL)
+        return leading9(p, (unsigned)x);
+
+    U a = x / 1000000000ULL;
+    unsigned low = (unsigned)(x - a * 1000000000ULL);
+
+    if (x >= 1000000000000000000ULL) {
+        unsigned top = (unsigned)(x / 1000000000000000000ULL);
+        *p++ = (B)('0' + top);
+        put9(p, (unsigned)(a - (U)top * 1000000000ULL));
+        p += 9;
+    } else {
+        p = leading9(p, (unsigned)a);
+    }
+
+    put9(p, low);
+    return p + 9;
+}
+
+AI B *unsigned_decimal(B *p, U x)
+{
+    if (x < 1000)
+        return leading3(p, (unsigned)x);
+    return decimal(p, x);
+}
+
+AI int decimal_length(U x)
+{
+    unsigned b = 64u - (unsigned)__builtin_clzll(x);
+    unsigned t = b * 1233u >> 12;
+    return (int)(t + (x >= tens[t]));
+}
+
+/*
+ * Binary128 constants supply 113 significant bits at compile time.
+ * Only their integer representations are accessed at runtime.
+ * Entry j represents 10^(16*(j-19)).
+ */
+static const union {
+    __float128 q[40];
+    W bits[40];
+} anchors __attribute__((aligned(64))) = {
+    .q = {
+        1e-304Q, 1e-288Q, 1e-272Q, 1e-256Q,
+        1e-240Q, 1e-224Q, 1e-208Q, 1e-192Q,
+        1e-176Q, 1e-160Q, 1e-144Q, 1e-128Q,
+        1e-112Q, 1e-96Q,  1e-80Q,  1e-64Q,
+        1e-48Q,  1e-32Q,  1e-16Q,  1e0Q,
+        1e16Q,   1e32Q,   1e48Q,   1e64Q,
+        1e80Q,   1e96Q,   1e112Q,  1e128Q,
+        1e144Q,  1e160Q,  1e176Q,  1e192Q,
+        1e208Q,  1e224Q,  1e240Q,  1e256Q,
+        1e272Q,  1e288Q,  1e304Q,  1e320Q
+    }
+};
+
+static const U small_fives[16] = {
+    1ULL, 5ULL, 25ULL, 125ULL,
+    625ULL, 3125ULL, 15625ULL, 78125ULL,
+    390625ULL, 1953125ULL, 9765625ULL, 48828125ULL,
+    244140625ULL, 1220703125ULL, 6103515625ULL,
+    30517578125ULL
+};
+
+/* Return approximately 2^(123+e) * 10^i. */
+AI W scaled_power(int e, int i)
+{
+    unsigned index = (unsigned)(i + 304);
+    unsigned r = index & 15;
+    W raw = anchors.bits[index >> 4];
+    U h = (U)(raw >> 64);
+    U l = (U)raw;
+    int exponent = (int)(h >> 48) - 16383;
+
+    U high = (h << 15) | (l >> 49) | (1ULL << 63);
+    U low = l << 15;
+    U z = small_fives[r] << (e + exponent + (int)r + 60);
+
+    return (W)high * z + (U)(((W)low * z) >> 64);
+}
+
+/*
+ * Compare a*2^(e-1-k) with y*5^k, clearing negative powers.
+ * The largest exact product occupies fewer than 14 limbs.
+ */
+static NI int exact_side(U a, int e, int k, U y)
+{
+    int t = e - 1 - k;
+
+    if (k <= 0 && t + __builtin_ctzll(a) >= 0)
+        return 0;
+
+    U v, shifted;
+    int n, shift, direction;
+
+    if (k > 0) {
+        v = y;
+        shifted = a;
+        shift = t;
+        n = k;
+        direction = -1;
+    } else {
+        v = a;
+        shifted = y;
+        shift = -t;
+        n = -k;
+        direction = 1;
+    }
+
+    U limbs[16];
+    int len = 1;
+    limbs[0] = v;
+
+    while (n) {
+        U factor;
+        if (n >= 27) {
+            factor = 7450580596923828125ULL;
+            n -= 27;
+        } else {
+            factor = small_fives[n & 15];
+            if (n >= 16)
+                factor *= 152587890625ULL;
+            n = 0;
+        }
+
+        U carry = 0;
+        for (int j = 0; j < len; ++j) {
+            W w = (W)limbs[j] * factor + carry;
+            limbs[j] = (U)w;
+            carry = (U)(w >> 64);
+        }
+        if (carry)
+            limbs[len++] = carry;
+    }
+
+    int j = shift >> 6;
+    W rhs = (W)shifted << (shift & 63);
+    U rh = (U)(rhs >> 64);
+    U rl = (U)rhs;
+    int rlen = j + 1 + (rh != 0);
+
+    if (len != rlen)
+        return len > rlen ? direction : -direction;
+
+    if (rh && limbs[j + 1] != rh)
+        return limbs[j + 1] > rh ? direction : -direction;
+
+    if (limbs[j] != rl)
+        return limbs[j] > rl ? direction : -direction;
+
+    /* The odd multiplier preserves v's count of trailing zero bits. */
+    return j && v ? direction : 0;
+}
+
+/*
+ * Q59 -> quarter units. Odd codes denote open half-unit intervals.
+ * The interval of uncertainty is smaller than 32 Q59 units.
+ */
+AI U quarter(W v, U a, int e, int k)
+{
+    v += 32;
+    U y = (U)(v >> 58);
+
+    if (__builtin_expect(((U)v << 6) <= 4096, 0)) {
+        /*
+         * In this exponent range, distinct values on the exact
+         * rational grid are farther apart than the uncertainty.
+         */
+        if ((unsigned)(k + 21) <= 42)
+            return 2 * y;
+        return 2 * y + (U)exact_side(a, e, k, y);
+    }
+    return 2 * y + 1;
+}
+
+AI B *format_decimal(B *p, U d, int k, int scientific)
+{
+    if (scientific) {
+        if (d < 10) {
+            *p++ = (B)('0' + d);
+        } else {
+            B *end = decimal(p + 1, d);
+            k += (int)(end - p) - 2;
+            p[0] = p[1];
+            p[1] = '.';
+            p = end;
+        }
+
+        *p++ = 'e';
+        *p++ = (B)(k < 0 ? '-' : '+');
+        unsigned exponent = (unsigned)(k < 0 ? -k : k);
+        return leading3(p, exponent);
+    }
+
+    if (k >= 0) {
+        p = unsigned_decimal(p, d);
+        if (k) {
+            __builtin_memcpy(p, "00000000000000000000", 20);
+            p += k;
+        }
+        return p;
+    }
+
+    int point = decimal_length(d) + k;
+
+    if (point <= 0) {
+        __builtin_memcpy(p, "0.00000000", 10);
+        return unsigned_decimal(p + 2 - point, d);
+    }
+
+    B *end = decimal(p + 1, d);
+    for (int j = 0; j < point; ++j)
+        ((volatile B *)p)[j] = p[j + 1];
+    p[point] = '.';
+    return end;
+}
+
+static NI B *finite_decimal(B *p, U u)
+{
+    unsigned field = (unsigned)(u >> 52);
+    U m = u & 0xfffffffffffffULL;
+    int irregular = field > 1 && m == 0;
+    int e = -1074;
+
+    if (field) {
+        m |= 1ULL << 52;
+        e = (int)field - 1075;
+    }
+
+    if ((unsigned)(-e) <= 52 &&
+        !(m & ((1ULL << -e) - 1)))
+        return unsigned_decimal(p, m >> -e);
+
+    int k = (int)(((int64_t)e *
+                   (int64_t)(0.30102999566398119521 * 0x1p40)
+                   - (int64_t)irregular *
+                   (int64_t)(0.12493873660829995313 * 0x1p40)) >> 40);
+
+    W f = scaled_power(e, -k);
+    U fh = (U)(f >> 64);
+    U fl = (U)f;
+
+    W center = (W)m * fh + (U)(((W)m * fl) >> 64);
+    W lower = center - (fh >> (1 + irregular));
+    W upper = center + (fh >> 1);
+
+    U a = m << 2;
+    U odd = m & 1;
+    U lo = quarter(lower, a - 2 + irregular, e, k) + odd;
+    U mid = quarter(center, a, e, k);
+    U hi = quarter(upper, a + 2, e, k) - odd;
+
+    /*
+     * The scaled rounding interval has width below ten.
+     * At most one multiple of ten can be admitted.
+     */
+    U q = hi / 40;
+    U d;
+
+    if (40 * q >= lo) {
+        d = q;
+        ++k;
+
+        if (d % 10 == 0) {
+            if (d % 100000000 == 0) {
+                d /= 100000000;
+                k += 8;
+            }
+            if (d % 10000 == 0) {
+                d /= 10000;
+                k += 4;
+            }
+            if (d % 100 == 0) {
+                d /= 100;
+                k += 2;
+            }
+            if (d % 10 == 0) {
+                d /= 10;
+                ++k;
+            }
+            if (d % 10 == 0) {
+                d /= 10;
+                ++k;
+            }
+        }
+    } else {
+        d = (mid + 1 + ((mid >> 2) & 1)) >> 2;
+        d += 4 * d < lo;
+        d -= 4 * d > hi;
+    }
+
+    int scientific = u < 0x3e7ad7f29abcaf48ULL ||
+                     u >= 0x444b1ae4d6e2ef50ULL;
+    return format_decimal(p, d, k, scientific);
+}
+
+AI B *binary64(B *p, U bits)
+{
+    U u = bits & 0x7fffffffffffffffULL;
+    *p = '-';
+    p += bits >> 63;
+
+    if (__builtin_expect(u == 0, 0)) {
+        *p++ = '0';
+        return p;
+    }
+
+    if (__builtin_expect(u >= 0x7ff0000000000000ULL, 0)) {
+        uint32_t word = u == 0x7ff0000000000000ULL
+                        ? 0x00666e69U : 0x006e616eU;
+        __builtin_memcpy(p, &word, 4);
+        return p + 3;
+    }
+
+    return finite_decimal(p, u);
+}
+
+static NI int send_all(Sink sink, int fd, const B *s, U n)
+{
+    while (n) {
+        int64_t r = sink(fd, s, n);
+        if (__builtin_expect(r > 0, 1)) {
+            n -= (U)r;
+            s += (U)r;
+        } else if (r != -4) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static const B words[3][8] = {
+    "nil", "false", "true"
+};
+
+static const B word_lengths[3] = { 3, 5, 4 };
+
+int run_print(const Event *events, U count, U line_buffered, Sink sink)
+{
+    B buf[4096 + 64];
+    B *p = buf;
+    B *const limit = buf + 4096;
+    unsigned separated = 0;
+
+    while (count) {
+        const Event *ev = events++;
+        --count;
+        U kind = ev->kind;
+
+        if (kind >= 6) {
+            if (__builtin_expect(kind == 7, 0)) {
+                if (p != buf && !send_all(sink, 1, buf, (U)(p - buf)))
+                    return 2;
+                if (ev->bits && !send_all(sink, 2, ev->data, ev->bits))
+                    return 2;
+                return 1;
+            }
+
+            *p++ = '\n';
+            separated = 0;
+            if (line_buffered || p == limit) {
+                if (!send_all(sink, 1, buf, (U)(p - buf)))
+                    return 2;
+                p = buf;
+            }
+            continue;
+        }
+
+        *p = '\t';
+        p += separated;
+        separated = 1;
+
+        if (kind == 0) {
+            U x = ev->bits;
+            U sign = x >> 63;
+            *p = '-';
+            p += sign;
+            x = (x ^ (0 - sign)) + sign;
+            p = unsigned_decimal(p, x);
+        } else if (kind == 1) {
+            p = binary64(p, ev->bits);
+        } else if (kind == 2) {
+            U n = ev->bits;
+
+            if (__builtin_expect(n < (U)(limit - p), 1)) {
+                if (n) {
+                    copy_span(p, ev->data, n);
+                    p += n;
+                }
+                continue;
+            }
+
+            const B *s = n ? ev->data : (const B *)0;
+
+            if (p != buf) {
+                U take = (U)(limit - p);
+                if (take) {
+                    copy_bytes(p, s, take);
+                    s += take;
+                    n -= take;
+                }
+                if (!send_all(sink, 1, buf, 4096))
+                    return 2;
+                p = buf;
+            }
+
+            if (n >= 4096) {
+                if (!send_all(sink, 1, s, n))
+                    return 2;
+            } else if (n) {
+                copy_bytes(buf, s, n);
+                p += n;
+            }
+            continue;
+        } else {
+            unsigned w = (unsigned)kind - 3;
+            __builtin_memcpy(p, words[w], 8);
+            p += word_lengths[w];
+        }
+
+        if (__builtin_expect(p >= limit, 0)) {
+            if (!send_all(sink, 1, buf, 4096))
+                return 2;
+            U extra = (U)(p - limit);
+            if (extra)
+                copy_bytes(buf, limit, extra);
+            p = buf + extra;
+        }
+    }
+
+    if (p != buf && !send_all(sink, 1, buf, (U)(p - buf)))
+        return 2;
+    return 0;
+}
+
+static int64_t linux_write(int fd, const B *s, U n)
+{
+    int64_t r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "0"(1L), "D"((long)fd), "S"(s), "d"(n)
+                     : "rcx", "r11", "cc", "memory");
+    return r;
+}
+
+static __attribute__((used, noinline, noreturn))
+void process_entry(void)
+{
+    B termios[64];
+    long r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "0"(16L), "D"(1L), "S"(0x5401L), "d"(termios)
+                     : "rcx", "r11", "cc", "memory");
+
+    int status = run_print(program.events, program.count,
+                           r == 0, linux_write);
+
+    __asm__ volatile("syscall"
+                     :
+                     : "a"(60L), "D"((long)status)
+                     : "rcx", "r11", "cc", "memory");
+    __builtin_unreachable();
+}
+
+__attribute__((naked, noreturn))
+void cli_start(void)
+{
+    __asm__ volatile(
+        "cld\n\t"
+        "andq $-16, %rsp\n\t"
+        "call process_entry\n\t"
+        "ud2");
+}
