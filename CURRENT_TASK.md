@@ -3,6 +3,8 @@ NO PYTHON (Bart, 2026-12-28: rebuild the tools in mahina, "and raise it when pyt
 
 PACKAGES (doc 92), IN PROGRESS (steered by @kind-weasel): Phases 0, 1 and 2 (manifest and lockfile, `require` knows its caller, language server) are on main. @merry-magpie goes on in ~/Projects/lune-packages, own git, branch `packages`: Phase 3 (version selection, 873e2f2 plus review fixes) lands next, then the Q1 TLS check, then Phase 4 against a local test registry. Phase 5 needs gothab's registry live; Phase 6 waits for AOT to support `require`.
 
+NO PUSH until the packages work and docs 93 to 96 are all on main (Bart, 2026-12-28).
+
 WHAT THE PYTHON TOOLS NEEDED (docs 93 to 96), IN PROGRESS (steered by @kind-weasel): each reviewed once and approved, built in its own copy, landing one at a time in this order: 93 files and random (@polar-finch, ~/Projects/lune-shadow-files), 94 bytes, SHA-256 and json.encode (@eager-kestrel, ~/Projects/lune-shadow-bytes), 95 process jobs (@bold-whale, ~/Projects/lune-shadow-jobs), 96 regex, `mahina test` and args (@swift-turtle, ~/Projects/lune-shadow-regex). Effect and snapshot format versions and object type numbers in the docs are provisional: whoever lands later renumbers. Doc 94 turns off JIT recording of string.encode/decode; native `bytes` support must land before the next release that contains it.
   BEFORE LANDING 0-2: `just test` and `just hashgate` on the final commit, once those run without Python (above); port onto main's HEAD.
   AMBIGUOUS REQUIRES (Bart): two matching files is an error, also for foo.mah beside foo.lua, where .mah used to win. TO DO: the same rule for archives (x.mah beside x/init.mah refused) in gothab's docs/design/mahina-registry.md, "The archive".
