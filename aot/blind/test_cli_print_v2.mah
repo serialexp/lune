@@ -3,22 +3,27 @@ local F = require("aot.blind.files")
 local sandbox = require("aot.blind.sandbox")
 local registry = require("aot.blind.workloads")
 local v1, v2 = registry.get("cli-print-v1"), registry.get("cli-print-v2")
-assert(v2.local_only and v2.mask_agy and v2.dense_routes and v2.rejection_feedback)
+assert(not v2.local_only and v2.mask_agy and v2.dense_routes and v2.rejection_feedback)
 assert(v2.freestanding_flags and not v1.freestanding_flags)
 assert(v2.judge == v1.judge and v2.object == v1.object and #v2.modes == 73)
 assert(F.packet(v2)["print.h"] == F.packet(v1)["print.h"])
 assert(v2.reference == v1.packet .. "/reference/entry.S")
+local frozen = "aot/trials/records/cli-print-v2/"
+assert(F.read(v2.reference) == F.read(frozen .. "entry.S"))
+for name, sha in pairs(v2.hashes) do
+    assert(F.digest(F.read(frozen .. name)) == sha)
+end
 local ok, why = pcall(
     require("aot.blind.invitations").invite,
     v2,
-    "agy",
+    "grok",
     "/not-accessible",
     1,
     function()
         error("unexpected provider launch")
     end
 )
-assert(not ok and tostring(why):find("local controls only", 1, true))
+assert(not ok and tostring(why):find("unauthorized route", 1, true))
 local dir = F.cmd({ "mktemp", "-d", ".zig-cache/cli-freestanding.XXXXXXXX" })
 local file = dir .. "/entry.c"
 F.write(file, [[
@@ -60,4 +65,4 @@ for _, name in ipairs({ "entry.c", "events.S", "native" }) do
     assert(os.remove(dir .. "/" .. name))
 end
 assert(os.remove(dir))
-print("cli-print-v2: local-only, no libc imports, no-CRT link and historical flags checked")
+print("cli-print-v2: frozen packet, no libc imports, no-CRT link and historical flags checked")

@@ -1,4 +1,4 @@
-# CLI print v2 — local Gate 1 only
+# CLI print v2 — native trial
 
 Supersedes unsealed `cli-print-v1` solely to correct the freestanding GCC
 profile. No v1 attempt is reset, repaired or counted toward v2. The v1 first
@@ -16,7 +16,7 @@ on a C fixture, then checks the v1 flags in the same VM. Future no-CRT
 `cli-number-v1` and `int-arith-v1` cohorts should declare and opt into
 `freestanding_flags = true` in their initial packets.
 
-Only `TASK.md` and `print.h` are public. Invitations disabled. The unchanged
+Only `TASK.md` and `print.h` are public. Gate 1 audited at `f9f61d07`. The unchanged
 header digest, operator assembly, Zig judge, cases, descriptor materializer,
 limits and [73-region sampling plan](../cli-print-v1/README.md) are inherited.
 The versioned process and report scripts retain v1’s measurement protocol but
@@ -41,3 +41,8 @@ Mixed holdout: assembly 163/286 µs warm/cold CPU, 196608 bytes peak RSS,
 19952-byte stripped ELF, four syscalls, 6823 ns per callable stream. JIT
 847/1939 µs, 2596864 bytes, 40637088-byte CLI, 54 syscalls. These are control
 measurements only; no trial or compiler support claim.
+One first and one fresh private revision each: Claude and Codex defaults,
+Antigravity `gemini-4-neon-high` with masked context and embedded server.
+No retries. One separate Claude synthesis only after both seals. Native
+replay takes `<entry> <score-1.json>` after the seed file, and `native` as
+the final report argument. The frozen comparator is the v2 JIT table.
