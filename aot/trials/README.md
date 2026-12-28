@@ -19,8 +19,13 @@ Before opening submissions, **commit** `freeze.tsv` containing exactly the
 first three rows of `seal.tsv` below. Include the actual public packet and
 own reference evidence files in that commit. Every stage names its own
 nonempty public evidence file (simple filename, no directories) and SHA-256.
-Each `first` and `revision` artifact includes the submitted source SHA-256,
-or for failure the SHA-256 of the failure transcript, as its first line.
+The packet contains the task requiring `entry.c` or `entry.S`, not a Zig
+entry. `own` points to the operator's actual assembly file `entry.S`.
+Each accepted `first`, `revision` and `synthesis` artifact contains the
+source SHA-256 on line one, `entry.c` or `entry.S` on line two, then exact
+source bytes (no response prose). A failure instead contains the transcript
+hash on line one, `failed` on line two and a sanitized category. Review
+language, validity and isolation manually: the checker never executes entries.
 Commit these artifacts as the rounds are sealed. The first appearance of
 any such hash in Git must strictly descend from the freeze. Never edit sealed
 artifacts. Dates are UTC `YYYY-MM-DDTHH:MM:SSZ`, in stage order.

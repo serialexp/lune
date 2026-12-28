@@ -58,7 +58,7 @@ function M.verify(env, path, digest, manifest, new)
     local seen, hashes = {}, {}
     local function evidence(name, hash)
         assert(
-            name:match("^[a-z0-9][a-z0-9_.-]*$") and not seen[name] and not hashes[hash],
+            name:match("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$") and not seen[name] and not hashes[hash],
             "invalid or reused artifact"
         )
         seen[name], hashes[hash] = true, true
@@ -84,11 +84,40 @@ function M.verify(env, path, digest, manifest, new)
     end
     local header = take("trial-v1", 3)
     assert(header[2] == cohort, "wrong cohort")
-    local packet = stage("packet", 5)
+    local packet, task = stage("packet", 5)
+    assert(
+        task:find("entry.c", 1, true)
+            and task:find("entry.S", 1, true)
+            and not task:lower():find("entry.zig", 1, true),
+        "packet requires C or assembly only"
+    )
     assert(packet[5] == "claude,codex,agy", "incomplete roster")
-    local own = stage("own")
+    local own, reference = stage("own")
+    assert(
+        own[3] == "entry.S"
+            and reference:match("[%w_]+%s*:")
+            and not reference:match("@import%s*%(")
+            and not reference:match("fn%s+[%w_]+%s*%("),
+        "missing own assembly reference"
+    )
     local freeze = seal:match("^[^\n]+\n[^\n]+\n[^\n]+\n")
     local frozen = env.freeze(dir, S.hex(header[3], 40), freeze, packet, own)
+    local function submission(row, artifact)
+        local hash, filename, body = artifact:match("^([^\n]+)\n([^\n]+)\n(.*)$")
+        S.hex(hash)
+        assert(body:find("%S"), "empty submission")
+        if row[8] == "failed" then
+            assert(filename == "failed", "missing failure evidence")
+        else
+            assert(filename == "entry.c" or filename == "entry.S", "only entry.c or entry.S")
+            assert(
+                not body:match("@import%s*%(") and not body:match("fn%s+[%w_]+%s*%("),
+                "Zig submission"
+            )
+            assert(env.digest(body) == hash, "wrong entry hash")
+        end
+        env.submission(frozen, hash, dir .. row[3], artifact)
+    end
     for _, round in ipairs({ "first", "revision" }) do
         local used, accepted = {}, 0
         for i = 1, 3 do
@@ -103,14 +132,14 @@ function M.verify(env, path, digest, manifest, new)
             if row[8] == "accepted" then
                 accepted = accepted + 1
             end
-            local hash = S.hex(artifact:match("^([^\n]+)\n"))
-            env.submission(frozen, hash, dir .. row[3], artifact)
+            submission(row, artifact)
         end
         assert(round ~= "first" or accepted > 0, "nothing to synthesize")
     end
-    local synthesis = stage("synthesis", 7)
+    local synthesis, source = stage("synthesis", 7)
     assert(synthesis[5] == "claude", "wrong synthesis route")
     model(synthesis, env.report)
+    submission(synthesis, source)
     stage("bounds")
     local candidate, content = stage("candidate")
     local binary, inventory = content:match("^binary\t([^\n]+)\n(.*)$")

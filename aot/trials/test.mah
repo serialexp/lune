@@ -54,8 +54,8 @@ local function fixture()
     local function stage(kind, file, data, ...)
         row(kind, string.format("2026-12-28T00:00:%02dZ", #rows), file, save(file, data), ...)
     end
-    stage("packet", "task.md", "packet", "claude,codex,agy")
-    stage("own", "own.md", "reference")
+    stage("packet", "task.md", "entry.c or entry.S", "claude,codex,agy")
+    stage("own", "entry.S", "reference: ret")
     save("freeze.tsv", table.concat(rows))
     for _, round in ipairs({ "first", "revision" }) do
         for _, route in ipairs({ "claude", "codex", "agy" }) do
@@ -68,7 +68,7 @@ local function fixture()
             stage(
                 round,
                 file,
-                digest(file) .. "\n" .. file,
+                digest(file) .. (route == "codex" and "\nfailed\n" or "\nentry.c\n") .. file,
                 route,
                 route == "agy" and model or "default",
                 model,
@@ -76,7 +76,14 @@ local function fixture()
             )
         end
     end
-    stage("synthesis", "synth.md", "synth", "claude", "default", "claude-opus-5-6")
+    stage(
+        "synthesis",
+        "synth.md",
+        digest("synth") .. "\nentry.S\nsynth",
+        "claude",
+        "default",
+        "claude-opus-5-6"
+    )
     stage("bounds", "bounds.md", "bounds")
     local manifest = "binary\t" .. hex .. "\n" .. inventory
     stage("candidate", "candidate.tsv", manifest)
@@ -278,4 +285,38 @@ L.transition(env, shrunk, L.parse("fn.heap.alloc\t" .. hex .. "\tuntrialed\n"), 
 reject("new or changed untrialed", function()
     L.transition(env, shrunk, debt, true)
 end)
+
+local function changeArtifact(index, filename, body)
+    return function(e, r, f)
+        f[dir .. filename] = body
+        local fields = S.rows(r[index])[1]
+        fields[4] = e.digest(body)
+        r[index] = table.concat(fields, "\t") .. "\n"
+    end
+end
+
+attack("packet requires C or assembly", changeArtifact(2, "task.md", "entry.c entry.S entry.zig"))
+attack("missing own assembly", changeArtifact(3, "entry.S", "export fn x() void {}"))
+attack("missing own assembly", function(_, r, f)
+    r[3] = r[3]:gsub("entry%.S", "entry.c")
+    f[dir .. "entry.c"] = f[dir .. "entry.S"]
+end)
+for _, item in ipairs({
+    { 4, "first-claude" },
+    { 7, "revision-claude" },
+    { 10, "synth.md" },
+}) do
+    attack(
+        "only entry.c or entry.S",
+        changeArtifact(item[1], item[2], hex .. "\nentry.zig\nfn f() void {}")
+    )
+end
+attack(
+    "Zig submission",
+    changeArtifact(4, "first-claude", hex .. "\nentry.c\nexport fn f() void {}")
+)
+attack(
+    "wrong entry hash",
+    changeArtifact(4, "first-claude", hex .. "\nentry.c\nint f(void) { return 0; }")
+)
 print("trial ledger rejection checks: " .. checks)
