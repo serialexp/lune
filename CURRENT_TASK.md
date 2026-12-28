@@ -4,7 +4,7 @@ Steering correction: exactly five scripts through one general compiler. No suppo
 
 Native gaps (contract / own reference / first / revision / synthesis / bounds / lowering / compile time; – = pending):
 - Signed decimal output including width 8: decimal-v1 / measured pair digits / Claude and authorized Codex replacement pinned, Neon build rejection / three scored / synthesis requested / – / – / –
-- argv tonumber: number-v1 / measured integer and float / two pinned, Neon session failed / in flight / – / – / – / –
+- argv tonumber: number-v1 / measured integer and float / two pinned, Neon session failed / Claude scored, Codex wrong, Neon failed / synthesis requested / – / – / –
 - General %.Ng (1..17, separate 15): – / – / – / – / – / – / – / –
 - Shortest print (float rounds such as 50000.5 reach the small-array checksum): – / – / – / – / – / – / – / –
 - UTF-8 argv validation: – / – / – / – / – / – / – / –
