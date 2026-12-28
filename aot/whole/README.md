@@ -15,6 +15,12 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   across inlined calls. A unique, dominating function definition can be
   called directly. The CLI's own bindings cannot yet be reassigned. Static
   string values use interned, length-prefixed image data, not a heap.
+- **Managed values.** Fixed list constructors up to 251 items use emitted
+  size-class allocation, tagged root maps and iterative mark/sweep. The
+  compiler's `--stress-gc` collects before each managed allocation;
+  `--slab-kib=N` selects a power of two from 8 to 1024 for experiments.
+  No collector is emitted for graphs without managed sites. Large and
+  dynamic packed arrays are still handled separately.
 - **Storage.** Track table allocation identities across calls. Sequential
   fills reserve their storage once, with Linux anonymous mappings rather
   than a generic table implementation. Missing reads produce nil. Guarded

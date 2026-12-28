@@ -172,3 +172,31 @@ io_print but the sum of example deltas was -0.073 ms. Native pi (75.602
 vs JIT 41.109 ms) and call_small_fn (4.489 vs 3.500) remain slower. Full
 rows including compile deltas: `bench-flat.txt`, `examples-flat.txt` in
 the same archive.
+
+## First generated heap: slab sizing (2026-12-28)
+
+`../sieve-v2-trial-runs/objects-v1-local/slab.mah`, CPU 3, 250,000
+allocations each, warmed then nine rotated process samples with tier-zero
+output check. Median task-clock ms, three programs: squared point norms,
+rectangle containment against long-lived bounds, and an inlined schedule
+constructor with indexed retrieval. These are local allocation controls,
+not outside-program speed evidence. No load-factor conclusion.
+
+Slab KiB | point | bounds | schedule
+---:|---:|---:|---:
+8 | 14.365 | 21.128 | 51.054
+32 | 10.434 | 11.440 | 34.357
+64 | 10.290 | 5.498 | 29.812
+128 | 8.681 | 3.529 | 26.902
+256 | 8.818 | 3.507 | 27.163
+
+Use 128 KiB: the first tested size to hold the 64 KiB charging interval
+plus slab metadata without a second mapping. No consistent gain at 256.
+`strace -c` on 10k bounds with 32 KiB recorded 79 mmap and 78 munmap.
+The empty-slab release policy still charges fresh faults for completely
+dead generations; do not infer a benefit from a larger virtual reservation.
+
+Failure check on an emitted stress binary: `strace -e inject=mmap:error=ENOMEM:when=1`
+retried the first mapping once and returned the tier-zero answer; removing
+`:when=1` produced two failed mappings then exit 1 with the constructor's
+source line. On the live-anchor stress case 200 iterations took one mapping.

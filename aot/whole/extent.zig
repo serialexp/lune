@@ -116,6 +116,12 @@ pub fn plan(g: *ir.Graph) !void {
     }
     for (g.ops.items) |*op| if (op.* == .array) {
         const arr = &op.array;
+        if (!arr.dynamic and arr.size <= 251 and (arr.size != 0 or g.options.stress_gc)) {
+            arr.managed = true;
+            arr.flags = false;
+            arr.bytes = false;
+            continue;
+        }
         if (!arr.dynamic and arr.size == 0) {
             arr.flags = false;
             arr.bytes = false;

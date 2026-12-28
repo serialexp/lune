@@ -44,7 +44,7 @@ pub const Inst = union(enum) {
     error_end,
     argument: u16,
     print: struct { src: Id, kind: Kind },
-    array: struct { dst: Id, size: u32, header: Id, dynamic: bool = false, flags: bool = true, bytes: bool = true },
+    array: struct { dst: Id, size: u32, header: Id, managed: bool = false, dynamic: bool = false, flags: bool = true, bytes: bool = true },
     reserve: struct { table: Id, limit: Id, successor: bool = false, owner: Id },
     load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool },
     store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false, boolean: bool = false },

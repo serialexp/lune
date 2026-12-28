@@ -7,7 +7,9 @@ const V = @import("machine.zig").ValueCode;
 const Label = x.Label;
 const Asm = x.Assembler;
 const Literal = struct { label: Label, bytes: []const u8 };
+const Heap = @import("heap.zig").Heap;
 const Code = struct {
+    heap: ?Heap = null,
     a: *Asm,
     v: V,
     labels: []Label,
@@ -364,6 +366,7 @@ const Code = struct {
                 try v.tag(n.dst, 3);
             },
             .array => |t| {
+                if (t.managed) return self.heap.?.create(v, t.dst, t.size, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
                 try a.movRegReg(.rax, .rbp);
                 try a.addRegImm32(.rax, V.offset(t.header + 1));
                 try a.movMemImm32(.rax, 0, 0);
@@ -581,9 +584,13 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     const homes = try @import("allocation.zig").Homes.init(g);
     try a.movRegReg(.rbp, .rsp);
     const size: i32 = @intCast(g.count * 16 + @import("stream.zig").space);
-    try a.subRegImm32(.rsp, size + 320);
+    const heap_space: i32 = for (g.ops.items) |op| {
+        if (op == .array and op.array.managed) break Heap.space;
+    } else 0;
+    try a.subRegImm32(.rsp, size + 320 + heap_space);
     var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical, .xmm = homes.xmm }, .fp = homes.live[0..homes.count], .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
+    if (heap_space != 0) c.heap = try Heap.init(&a, g, -size - heap_space);
     for (c.labels) |*l| l.* = try a.label();
     c.infallible = g.blocks.items.len == 2 and g.ops.items.len == 1 and g.ops.items[0] == .text and g.ops.items[0].text.len <= 4096;
     for (g.blocks.items, 0..) |block, i| {
@@ -625,6 +632,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     a.bind(c.fail);
     try exit(&a, 1);
     try c.stream.emit(&a);
+    if (c.heap) |h| try h.emit(&a);
     for (c.pool.items) |t| {
         a.bind(t.label);
         try a.code.appendSlice(gpa, t.bytes);

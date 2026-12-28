@@ -205,6 +205,20 @@ print(x,msg)]], { n })
         [[local n=tonumber(arg[1]) or 0 io.write(string.format("(%8d)%d:%30d",n,n,n))]],
         { "-103.0" }
     )
+    local churn = [=[local n=tonumber(arg[1]) or 40
+local t={n,2}
+local s=0
+for i=1,n do local u={i,i+1} s=s+u[1]+u[2] end
+print(s,t[1],t[2])]=]
+    program("heap", churn, { "20000" })
+    local stress = root .. "/stress"
+    F.write(stress .. ".lua", churn)
+    invoke({ compiler, "--stress-gc", "--slab-kib=8", stress .. ".lua" })
+    assert(invoke({ stress, "2000" }) == invoke({
+                "./zig-out/bin/mahina",
+                stress .. ".lua",
+                "2000",
+            }))
     program("array", [[local n=tonumber(arg[1]) or 2 local a={}
 for i=1,n do a[i]=i*2 end
 local function sum(t) local s=0 for j=1,#t do s=s+t[j] end return s end

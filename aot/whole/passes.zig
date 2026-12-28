@@ -3,6 +3,8 @@ const std = @import("std");
 pub const Pass = enum { constants, allocation, induction, flags, narrow, fill, reduce, typed, pack };
 pub const Options = struct {
     disabled: ?Pass = null,
+    stress_gc: bool = false,
+    slab_bytes: i32 = 128 * 1024,
     changed: [std.enums.values(Pass).len]bool = @splat(false),
     pub fn enabled(self: *const Options, p: Pass) bool {
         return self.disabled != p;

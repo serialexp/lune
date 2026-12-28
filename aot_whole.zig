@@ -9,6 +9,16 @@ pub fn main(init: std.process.Init) !void {
     var options = passes.Options{};
     var report = false;
     const script = while (args.next()) |arg| {
+        if (std.mem.startsWith(u8, arg, "--slab-kib=")) {
+            const kib = try std.fmt.parseUnsigned(u32, arg[11..], 10);
+            if (kib < 8 or kib > 1024 or kib & (kib - 1) != 0) return error.InvalidSlabSize;
+            options.slab_bytes = @intCast(kib * 1024);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--stress-gc")) {
+            options.stress_gc = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--report-passes")) {
             report = true;
             continue;
