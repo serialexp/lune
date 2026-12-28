@@ -39,6 +39,23 @@ assert(F.read(pin .. "entry.S") == source)
 for name, digest in pairs(spec.hashes) do
     assert(F.digest(F.read(pin .. name)) == digest)
 end
+local feedback = require("aot.blind.cli-number-v1.feedback")
+local scores = {
+    median_ns = {},
+    range_ns = {},
+}
+local rows = {}
+for i, mode in ipairs(spec.modes) do
+    scores.median_ns[mode] = i
+    scores.range_ns[mode] = { 1, 100 }
+    rows[i] = mode .. "\tnative\t100\t200\t300\t400\t3\t3\t40\t3\t50\t" .. i .. "\t1\t100\n"
+end
+local text = table.concat(rows)
+assert(feedback(spec, text, scores):find("floor-exponent-offset=2097: 100 200 300 400 3", 1, true))
+assert(not pcall(feedback, spec, text .. rows[1], scores))
+assert(not pcall(feedback, spec, text:sub(#rows[1] + 1), scores))
+assert(not pcall(feedback, spec, (text:gsub("native", "other")), scores))
+assert(not pcall(feedback, spec, (text:gsub("\t400\t", "\tprivate\t")), scores))
 local scripts = require("aot.blind.int-arith-v1.scripts")
 assert(not pcall(scripts, "1 2 3 019\n", {
         modes = { "bad" },
