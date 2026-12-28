@@ -1,5 +1,15 @@
 -- mahina frozen-output gate — pin every benchmark's stdout to a committed digest.
 --
+-- `bench/run.mah` already proves the *cross-tier* half of mahina's determinism
+-- property: for each program, tier-0 / tier-1a / tier-1b stdout must be
+-- byte-identical (reported as `cross=ok`). That catches a JIT that computes
+-- something different from the interpreter.
+--
+-- It cannot catch a change that alters output *identically in every tier* — a
+-- numeric-semantics slip, a formatting change, a table-iteration-order change.
+-- For that you need output frozen against a reference from a known-good revision.
+-- This script is that half.
+--
 --   mahina tools/hashgate.mah                  # gate: re-run and diff vs refs
 --   mahina tools/hashgate.mah --generate       # regenerate refs from current binary
 --   mahina tools/hashgate.mah --filter nbody   # subset, same name matching as bench/run.mah
@@ -9,9 +19,56 @@
 -- Refs live in `bench/refs/output-hashes.tsv`, one row per (program, mode):
 --   name <TAB> mode <TAB> argv <TAB> rc <TAB> sha256(stdout)
 --
--- Digests are computed over raw stdout bytes (never UTF-8-decoded). Any binary
--- start failure, signal, timeout, output truncation, empty corpus, missing ref,
--- or mismatched digest fails the gate.
+-- Modes are `tools.lib.corpus`'s tiers — `t0` (bytecode), `trace` (tier-1a IR
+-- interpreter), `jit` (tier-1b native). Programs are discovered via
+-- `tools.lib.corpus.discover()`, so the corpus can never drift between tools.
+--
+-- Only stdout and the exit code are hashed (raw stdout bytes, never
+-- UTF-8-decoded). stderr carries diagnostics (`--time` nanoseconds, JIT
+-- receipts) that are legitimately run-to-run variable. Any binary start
+-- failure, signal, timeout, stderr truncation, empty corpus, missing ref, or
+-- mismatched digest fails the gate.
+--
+-- `--generate` runs every configuration twice and refuses to write a ref for any
+-- program whose own output is not reproducible, so an unstable program is caught
+-- when the reference is made rather than as a mystery gate failure later.
+--
+-- COVERAGE HOLE, CLOSED 2026-08-26 — kept on file because of what was under it.
+-- Five benchmarks (array3d and the four scimark kernels) used to print nothing,
+-- so their digest was sha256("") and pinned only an exit code, and `bench/run`'s
+-- cross-tier check was comparing "" == "" == "" while reporting `cross=ok` — on
+-- the float/array kernels the JIT leans on hardest. All five now print an exact
+-- integer checksum of their result state.
+--
+-- Closing it exposed a second defect the first had been hiding. `scimark_lib.lua`
+-- selects its RNG with `if jit and jit.status and jit.status()`, and the two
+-- branches are NOT equivalent generators — they agree on their first value and
+-- then diverge. LuaJIT took one branch and mahina the other, so the four scimark
+-- kernels had been running on DIFFERENT INPUT DATA in the two engines, and their
+-- `luajit=compatible` claim was not merely vacuous but unreachable. Nothing caught
+-- it precisely because the programs printed nothing. The lib now forces the
+-- portable branch (free: `rand` is setup-only for these kernels), and all four
+-- verifiably match LuaJIT bit-for-bit.
+--
+-- `report_coverage` below stays. It is no longer describing a known defect — it is
+-- a live tripwire, so that a benchmark added later with no output cannot silently
+-- recreate this.
+--
+-- WHY `--also-mahina` EXISTS (added 2026-08-26). The gate had only ever run a
+-- ReleaseFast binary, where `std.debug.assert` and the `@enumFromInt` safety check
+-- compile to nothing. Every such check in all 84 configurations was therefore going
+-- unexercised, and two real memory-safety bugs sat in the corpus undetected: a
+-- use-after-free of the tier-1a executor's value scratch, reached from `driveChain`
+-- by `--trace nsieve-bit.lua 6` and `--trace scimark-sparse.lua 3000`, which
+-- ReleaseFast survived only because the freed block still held its old contents.
+-- Passing a safety-checked build via `--also-mahina` runs the identical corpus with
+-- those checks live and gates it against the SAME refs — the two binaries must
+-- agree, which is the determinism claim applied across optimization modes. Digests
+-- are always generated from `--mahina` (the release binary the refs describe); the
+-- extra binaries are verified against them, never used to write them.
+--
+-- Assumes mahina is built:  zig build -Doptimize=ReleaseFast  (or pass --mahina).
+-- `just hashgate` builds and passes both legs.
 
 local _src = (arg and arg[0]) or ""
 local _dir = _src:match("^(.*)[/\\][^/\\]+$")
@@ -244,6 +301,8 @@ local function report_gate(diff, label)
     end
 end
 
+-- Runs from the program's own directory so `require("x")` resolves `./x.lua`,
+-- matching `bench/run.mah` and LuaJIT's run.sh.
 local function build_task_spec(mahina, bench, tier_flags, extra_flags, timeout_s)
     local spec = { mahina }
     for _, f in ipairs(tier_flags) do
@@ -283,6 +342,15 @@ local function fatal_reason(res)
     return nil
 end
 
+-- Run every (program, mode) under one binary.
+--
+-- `unstable` is only ever populated when reps > 1 — a program whose own output
+-- varies run to run cannot be a reference, and is worth catching there rather
+-- than as a mystery mismatch.
+--
+-- Programs marked `exclusive=true` run after the parallel pool has drained, one
+-- (program, mode) at a time, so a memory-heavy program never shares the machine
+-- with another run.
 local function observe(mahina, benches, extra_flags, jobs_n, reps, timeout_s)
     local tasks = {}
     local job_meta = {}
@@ -438,6 +506,11 @@ local function observe(mahina, benches, extra_flags, jobs_n, reps, timeout_s)
     return observed, unstable, errored, fatal_any, timings
 end
 
+-- Say plainly how much of the corpus the digests actually constrain.
+--
+-- A program that prints nothing hashes to sha256("") in every mode, so its rows
+-- pin the exit code and nothing else. Reported every run so the headline count
+-- is never read as more coverage than it is (see the module header comment).
 function M.report_coverage(observed)
     local silent_set = {}
     local empty_rows = 0
@@ -649,6 +722,9 @@ function M.main(argv)
         local label = fs.relpath(path, root)
         local obs, _, errs, _, leg_t = observe(path, benches, opts.flag, opts.jobs, 1, opts.timeout)
         also_timings[#also_timings + 1] = { label = label, t = leg_t }
+        -- A safety-checked build ABORTING is the whole point of this leg, and it
+        -- shows up as a non-zero rc against a ref that expects 0 — so surface the
+        -- panic text rather than leaving a bare digest mismatch to interpret.
         for _, e in ipairs(errs) do
             local want = refs[M.ref_key(e.name, e.mode)]
             local want_rc = want and want.rc or 0

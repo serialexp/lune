@@ -422,15 +422,47 @@ local function path_to_any(graph, root_file, forbidden)
     return nil
 end
 
--- Doc 54 P1: body-callout authority rule.
+-- --- Doc 54 P1: the body-callout authority rule ------------------------------
+--
+-- Inline native frame motion drops the old helpers' per-transition frame-
+-- identity re-verification on the strength of an episode-local invariant:
+-- nothing but the episode's own emitted code mutates `frames[]`/`depth`
+-- mid-episode. Native BODIES do make runtime callouts (allocation, string
+-- helpers, hash resolves), so the invariant's mechanical form is that no BODY
+-- callout carries frame-mutation authority: a C-ABI function reachable from a
+-- native page body must take `*Heap` or value operands, never `*Vm` or the
+-- episode ctx (`NativeSeedCtx`, which carries `vm`). The episode-BOUNDARY
+-- helpers legitimately hold that authority and are allowlisted by (file,
+-- name); adding a new `*Vm`/ctx-taking `callconv(.c)` function anywhere else
+-- fails this check instead of silently invalidating every dropped identity
+-- check.
 local CALLOUT_AUTHORITY_TYPES = { Vm = true, NativeSeedCtx = true }
 
 local EPISODE_BOUNDARY_ALLOWLIST = {
     ["interp.zig:nativeSeedFn"] = true,
+    -- (doc 54 P2 deleted `nativeSelfCallPush` — frame motion is fully
+    -- inline-emitted; the seed fn and the jit-debug assert callout are
+    -- the only remaining authority-bearing boundary helpers.)
     ["interp.zig:nativeFrameMotionAssert"] = true,
+    -- Doc 63 §5.8: the traced host-call shim. Reachable only from a
+    -- precise loop-root page (`recHostCall` records host calls only at
+    -- inline depth 0 of a loop-anchored root; `hostPlacementValid`),
+    -- which never emits frame motion. The guest code its callback runs
+    -- pushes frames only above `depth` and returns with `depth` and
+    -- `frames[0..depth]` as they were (a failure comes back as a status
+    -- and ends the episode through the precise error exit). What the
+    -- shim writes to the trace's own frame is tier-0's call-in-progress
+    -- state (`pc`, `in_flight`), not its identity.
     ["interp.zig:nativeHostCallFn"] = true,
+    -- (Doc 87 Phase 3 deleted `nativeGlueEnterFn` and `nativeGlueMoveFn` —
+    -- glue entry walls and frame motion are fully inline-emitted.)
 }
 
+-- Named `fn NAME(...) callconv(.c)` declarations with the identifiers
+-- appearing in their parameter list (names and types alike). Anonymous
+-- function-pointer TYPES (`*const fn (...) callconv(.c)`) have no name token
+-- and are deliberately not reported — they are boundary contract fields, not
+-- declarations.
 local function c_abi_functions_from_tokens(tokens)
     local found = {}
     local i = 1
@@ -459,6 +491,10 @@ local function c_abi_functions_from_tokens(tokens)
                 end
                 j = j + 1
             end
+            -- Between the parameter list and the body/semicolon sits the
+            -- return type, where a `callconv(.c)` marks the C ABI. A nested
+            -- fn-pointer PARAMETER's own callconv was consumed above and
+            -- cannot reach here.
             local is_c_abi = false
             local k = j
             while k <= n do
@@ -538,6 +574,10 @@ local TRANSITIVE_LEAVES = {
     "trace_region_topology.zig",
 }
 
+-- Execution and serialization consume code, never lifecycle records. Neither
+-- executor owns the other's semantics or shared result vocabulary.
+-- The runtime/stdlib capability cycle is tracked separately in doc 41;
+-- enforce the implemented direct contract, not that future transitive cut.
 local DIRECT_RULES = {
     {
         "nativegen.zig",
@@ -618,6 +658,8 @@ function M.check_boundaries(source_root)
 
     local trace_exec = fs.normpath(fs.join(root, "trace_exec.zig"))
     if graph[trace_exec] and #graph[trace_exec] > 0 then
+        -- This leaf has the stricter rule: even an otherwise harmless local
+        -- dependency is an ownership violation.
         violations[#violations
             + 1] = make_violation("trace_exec.zig must not depend on any project module", {
             trace_exec,
