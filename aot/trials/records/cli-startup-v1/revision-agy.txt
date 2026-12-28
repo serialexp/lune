@@ -1,0 +1,211 @@
+44ab8e6a8b37b141b64b9b4a1f7c16fc61d70e40867ca484485c6973c56e3eba
+entry.S
+	.text
+	.p2align 6
+	.globl validate_argv
+	.type validate_argv, @function
+validate_argv:
+	cmpq	$1, %rdi
+	jbe	.Lret0
+	movq	%rdx, %r10
+	leaq	8(%rsi), %r11
+	decq	%rdi
+
+	.p2align 4
+.Larg_loop:
+	movq	(%r11), %rsi
+	addq	$8, %r11
+.Lascii_loop:
+	movzbl	(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_0
+	movzbl	1(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_1
+	movzbl	2(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_2
+	movzbl	3(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_3
+	movzbl	4(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_4
+	movzbl	5(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_5
+	movzbl	6(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_6
+	movzbl	7(%rsi), %eax
+	testb	%al, %al
+	jle	.Lslow_7
+	addq	$8, %rsi
+	jmp	.Lascii_loop
+
+.Lslow_1:
+	addq	$1, %rsi
+	jmp	.Lslow_0
+.Lslow_2:
+	addq	$2, %rsi
+	jmp	.Lslow_0
+.Lslow_3:
+	addq	$3, %rsi
+	jmp	.Lslow_0
+.Lslow_4:
+	addq	$4, %rsi
+	jmp	.Lslow_0
+.Lslow_5:
+	addq	$5, %rsi
+	jmp	.Lslow_0
+.Lslow_6:
+	addq	$6, %rsi
+	jmp	.Lslow_0
+.Lslow_7:
+	addq	$7, %rsi
+.Lslow_0:
+	testl	%eax, %eax
+	jnz	.Lnon_ascii
+.Lnext_arg:
+	decq	%rdi
+	jnz	.Larg_loop
+.Lret0:
+	xorl	%eax, %eax
+	ret
+
+.Lascii_from_1:
+	incq	%rsi
+	jmp	.Lascii_loop
+
+	.p2align 4
+.Lmb_next:
+	movzbl	(%rsi), %eax
+	testb	%al, %al
+	jg	.Lascii_from_1
+	jz	.Lnext_arg
+.Lnon_ascii:
+	cmpl	$0xE0, %eax
+	jae	.Lmb_3_or_4
+	cmpl	$0xC2, %eax
+	jb	.Linvalid
+	cmpb	$-64, 1(%rsi)
+	jge	.Linvalid
+	addq	$2, %rsi
+	jmp	.Lmb_next
+
+	.p2align 4
+.Lmb_3_or_4:
+	cmpl	$0xF0, %eax
+	jae	.Lmb_4
+	movzbl	1(%rsi), %ecx
+	movl	$0x80, %edx
+	movl	$0x3F, %r8d
+	cmpl	$0xE0, %eax
+	movl	$0xA0, %r9d
+	cmovel	%r9d, %edx
+	movl	$0x1F, %r9d
+	cmovel	%r9d, %r8d
+	cmpl	$0xED, %eax
+	cmovel	%r9d, %r8d
+	subl	%edx, %ecx
+	cmpl	%r8d, %ecx
+	ja	.Linvalid
+	cmpb	$-64, 2(%rsi)
+	jge	.Linvalid
+	addq	$3, %rsi
+	jmp	.Lmb_next
+
+	.p2align 4
+.Lmb_4:
+	cmpl	$0xF4, %eax
+	ja	.Linvalid
+	movzbl	1(%rsi), %ecx
+	movl	$0x80, %edx
+	movl	$0x3F, %r8d
+	cmpl	$0xF0, %eax
+	movl	$0x90, %r9d
+	cmovel	%r9d, %edx
+	movl	$0x2F, %r9d
+	cmovel	%r9d, %r8d
+	cmpl	$0xF4, %eax
+	movl	$0x0F, %r9d
+	cmovel	%r9d, %r8d
+	subl	%edx, %ecx
+	cmpl	%r8d, %ecx
+	ja	.Linvalid
+	cmpb	$-64, 2(%rsi)
+	jge	.Linvalid
+	cmpb	$-64, 3(%rsi)
+	jge	.Linvalid
+	addq	$4, %rsi
+	jmp	.Lmb_next
+
+	.p2align 4
+.Linvalid:
+	testq	%r10, %r10
+	jz	.Lret2_no_pop
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%r12
+	movq	%r10, %r12
+	leaq	.Lerr_msg(%rip), %rbx
+	movl	$56, %ebp
+.Lwrite_loop:
+	movl	$2, %edi
+	movq	%rbx, %rsi
+	movq	%rbp, %rdx
+	call	*%r12
+	cmpq	$-4, %rax
+	je	.Lwrite_loop
+	testq	%rax, %rax
+	jle	.Lwrite_fail
+	cmpq	%rbp, %rax
+	ja	.Lwrite_fail
+	addq	%rax, %rbx
+	subq	%rax, %rbp
+	jnz	.Lwrite_loop
+	movl	$1, %eax
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+.Lwrite_fail:
+	movl	$2, %eax
+	popq	%r12
+	popq	%rbp
+	popq	%rbx
+	ret
+.Lret2_no_pop:
+	movl	$2, %eax
+	ret
+	.size validate_argv, .-validate_argv
+
+	.p2align 6
+	.globl cli_start
+	.type cli_start, @function
+cli_start:
+	xorl	%ebp, %ebp
+	movq	(%rsp), %rdi
+	leaq	8(%rsp), %rsi
+	leaq	.Lsys_write(%rip), %rdx
+	andq	$-16, %rsp
+	call	validate_argv
+	movl	%eax, %edi
+	movl	$60, %eax
+	syscall
+	ud2
+	.size cli_start, .-cli_start
+
+	.p2align 4
+.Lsys_write:
+	movslq	%edi, %rdi
+	movl	$1, %eax
+	syscall
+	ret
+
+	.section .rodata,"a",@progbits
+.Lerr_msg:
+	.ascii	"mahina: error: command-line argument is not valid UTF-8"
+	.byte	10
+
+	.section .note.GNU-stack,"",@progbits

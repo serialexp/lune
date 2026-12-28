@@ -1,0 +1,310 @@
+5d918d9f80e0bb39271952ee5669d0c17ee09e43524c76efd5f88d3fb4310b2c
+entry.S
+/* Strict UTF-8 argv validation and no-CRT process entry, x86-64-v3 SysV. */
+
+/* Shift-DFA states: each value is a bit offset in a 64-bit table row. */
+#define S_ERR 0
+#define S_ACC 6
+#define S_C1  12
+#define S_C2  18
+#define S_C3  24
+#define S_E0  30
+#define S_ED  36
+#define S_F0  42
+#define S_F4  48
+#define T(from, to) ((to) << (from))
+#define CONT (T(S_C1, S_ACC) | T(S_C2, S_C1) | T(S_C3, S_C2))
+
+/* Offsets of the small second-byte tables from .Ltable. */
+#define SECOND3 2048
+#define SECOND4 2064
+
+        /* Two ASCII bytes, one branch. The second load addresses the next
+           byte only if the first was 01..7F; otherwise it rereads the first,
+           so the branch sees the byte that stopped the scan. */
+        .macro  PAIR off, n
+        cmpb    %cl, \off(%rax)
+        setg    %r\n\()b
+        cmpb    %cl, \off(%rax,%r\n)
+        jle     .Lstop
+        .endm
+
+        .macro  TWO off
+        movzbl  \off(%rax), %r8d
+        subl    $0xC2, %r8d
+        cmpl    $29, %r8d
+        ja      .Lrunend
+        cmpb    $-64, \off+1(%rax)
+        jge     .Lrunend
+        .endm
+
+        /* An invalid second byte redirects the last load to the lead,
+           which is not a continuation, so one branch rejects either. */
+        .macro  THREE off
+        movzbl  \off(%rax), %r8d
+        subl    $0xE0, %r8d
+        cmpl    $15, %r8d
+        ja      .Lrunend
+        movzbl  \off+1(%rax), %r10d
+        movzbl  SECOND3(%r9,%r8), %r8d
+        shrl    $5, %r10d
+        btl     %r10d, %r8d
+        setc    %r8b
+        cmpb    $-64, \off(%rax,%r8,2)
+        jge     .Lrunend
+        .endm
+
+        .macro  FOUR off
+        movzbl  \off(%rax), %r8d
+        subl    $0xF0, %r8d
+        cmpl    $4, %r8d
+        ja      .Lrunend
+        movzbl  \off+1(%rax), %r10d
+        shrl    $4, %r10d
+        movzbl  SECOND4(%r9,%r10), %r10d
+        btl     %r8d, %r10d
+        setc    %r10b
+        cmpb    $-64, \off(%rax,%r10,2)
+        jge     .Lrunend
+        cmpb    $-64, \off+3(%rax)
+        jge     .Lrunend
+        .endm
+
+        .text
+
+        .p2align 6
+        .globl  validate_argv
+        .type   validate_argv, @function
+validate_argv:
+        cmpq    $1, %rdi
+        jbe     .Lok
+        leaq    (%rsi,%rdi,8), %rdi     /* end of argv */
+.Lfresh:
+        /* ASCII scan invariant: rcx = 0 and r8-r11 are each 0 or 1. */
+        xorl    %ecx, %ecx
+        xorl    %r8d, %r8d
+        xorl    %r9d, %r9d
+        xorl    %r10d, %r10d
+        xorl    %r11d, %r11d
+.Lnext:
+        addq    $8, %rsi
+        cmpq    %rdi, %rsi
+        je      .Lok
+        movq    (%rsi), %rax
+
+        .p2align 6
+.Lascii:
+        PAIR    0, 8
+        PAIR    2, 9
+        PAIR    4, 10
+        PAIR    6, 11
+        PAIR    8, 8
+        PAIR    10, 9
+        PAIR    12, 10
+        PAIR    14, 11
+        addq    $16, %rax
+        jmp     .Lascii
+
+.Lstop:
+        je      .Lnext                  /* equal means NUL */
+
+        /* rax is a scalar boundary; a non-ASCII byte is within 16 bytes. */
+        movl    $S_ACC, %r8d
+        leaq    .Ltable(%rip), %r9
+        movabsq $0x8080808080808080, %r11
+        movl    $3, %ecx                /* DFA blocks before trying a run */
+        .p2align 5
+.Ldfa:
+        .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        movzbl  \i(%rax), %r10d
+        testl   %r10d, %r10d
+        jz      .Lnul
+        shrxq   %r8, (%r9,%r10,8), %r8
+        .endr
+        addq    $16, %rax
+        testb   $63, %r8b
+        jz      .Lfail                  /* the error state is sticky */
+        /* These 16 bytes were already read and are all non-NUL. */
+        movq    -16(%rax), %r10
+        orq     -8(%rax), %r10
+        testq   %r11, %r10
+        jz      .Ltoascii
+        decl    %ecx
+        jnz     .Ldfa
+
+        /* Finish the current scalar, then try a same-length run. */
+.Lalign:
+        andl    $63, %r8d
+        jz      .Lfail
+        movzbl  (%rax), %r10d           /* the preceding byte is non-NUL */
+        cmpl    $S_ACC, %r8d
+        je      .Lchoose
+        testl   %r10d, %r10d
+        jz      .Lfail                  /* truncated scalar */
+        shrxq   %r8, (%r9,%r10,8), %r8
+        incq    %rax
+        jmp     .Lalign
+
+.Lchoose:
+        cmpl    $0xF0, %r10d
+        jae     .Lrun4
+        cmpl    $0xE0, %r10d
+        jae     .Lrun3
+        cmpl    $0xC2, %r10d
+        jae     .Lrun2
+
+        /* Runs never decide validity: rax is still a scalar boundary, and
+           the DFA rechecks from there. */
+.Lrunend:
+        movl    $S_ACC, %r8d
+        movl    $63, %ecx
+        jmp     .Ldfa
+
+.Ltoascii:
+        xorl    %ecx, %ecx
+        xorl    %r8d, %r8d
+        xorl    %r9d, %r9d
+        xorl    %r10d, %r10d
+        xorl    %r11d, %r11d
+        jmp     .Lascii
+
+.Lnul:
+        andl    $63, %r8d
+        cmpl    $S_ACC, %r8d
+        je      .Lfresh
+        jmp     .Lfail
+
+.Lok:
+        xorl    %eax, %eax
+        ret
+
+        .p2align 6
+.Lrun2:
+        TWO     0
+        TWO     2
+        TWO     4
+        TWO     6
+        TWO     8
+        TWO     10
+        TWO     12
+        TWO     14
+        addq    $16, %rax
+        jmp     .Lrun2
+
+        .p2align 6
+.Lrun3:
+        THREE   0
+        THREE   3
+        THREE   6
+        THREE   9
+        addq    $12, %rax
+        jmp     .Lrun3
+
+        .p2align 6
+.Lrun4:
+        FOUR    0
+        FOUR    4
+        FOUR    8
+        FOUR    12
+        addq    $16, %rax
+        jmp     .Lrun4
+
+.Lfail:
+        pushq   %rbx
+        pushq   %rbp
+        pushq   %r12                    /* rsp is now 16-byte aligned */
+        movq    %rdx, %rbx
+        leaq    .Lmessage(%rip), %rbp
+        movl    $56, %r12d
+.Lwrite:
+        movl    $2, %edi
+        movq    %rbp, %rsi
+        movq    %r12, %rdx
+        call    *%rbx
+        cmpq    $-4, %rax
+        je      .Lwrite
+        leaq    -1(%rax), %rcx
+        cmpq    %r12, %rcx
+        jae     .Lsinkbad               /* zero, negative, or over-length */
+        addq    %rax, %rbp
+        subq    %rax, %r12
+        jne     .Lwrite
+        movl    $1, %eax
+        jmp     .Lreturn
+.Lsinkbad:
+        movl    $2, %eax
+.Lreturn:
+        popq    %r12
+        popq    %rbp
+        popq    %rbx
+        ret
+        .size   validate_argv, .-validate_argv
+
+        .p2align 4
+.Lsyswrite:
+        movl    $1, %eax
+        syscall
+        ret
+
+        .p2align 4
+        .globl  cli_start
+        .type   cli_start, @function
+cli_start:
+        xorl    %ebp, %ebp
+        movq    (%rsp), %rdi
+        leaq    8(%rsp), %rsi
+        leaq    .Lsyswrite(%rip), %rdx
+        call    validate_argv
+        movl    %eax, %edi
+        movl    $60, %eax
+        syscall
+        ud2
+        .size   cli_start, .-cli_start
+
+        .section .rodata, "a", @progbits
+        .p2align 6
+.Ltable:
+        .rept 128                       /* 00..7F (00 is never looked up) */
+        .quad   T(S_ACC, S_ACC)
+        .endr
+        .rept 16                        /* 80..8F */
+        .quad   CONT | T(S_ED, S_C1) | T(S_F4, S_C2)
+        .endr
+        .rept 16                        /* 90..9F */
+        .quad   CONT | T(S_ED, S_C1) | T(S_F0, S_C2)
+        .endr
+        .rept 32                        /* A0..BF */
+        .quad   CONT | T(S_E0, S_C1) | T(S_F0, S_C2)
+        .endr
+        .rept 2                         /* C0..C1 */
+        .quad   0
+        .endr
+        .rept 30                        /* C2..DF */
+        .quad   T(S_ACC, S_C1)
+        .endr
+        .quad   T(S_ACC, S_E0)          /* E0 */
+        .rept 12                        /* E1..EC */
+        .quad   T(S_ACC, S_C2)
+        .endr
+        .quad   T(S_ACC, S_ED)          /* ED */
+        .rept 2                         /* EE..EF */
+        .quad   T(S_ACC, S_C2)
+        .endr
+        .quad   T(S_ACC, S_F0)          /* F0 */
+        .rept 3                         /* F1..F3 */
+        .quad   T(S_ACC, S_C3)
+        .endr
+        .quad   T(S_ACC, S_F4)          /* F4 */
+        .rept 11                        /* F5..FF */
+        .quad   0
+        .endr
+        /* SECOND3: indexed by lead - E0; bit (second >> 5) means allowed. */
+        .byte   0x20, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30
+        .byte   0x30, 0x30, 0x30, 0x30, 0x30, 0x10, 0x30, 0x30
+        /* SECOND4: indexed by second >> 4; bit (lead - F0) means allowed. */
+        .byte   0, 0, 0, 0, 0, 0, 0, 0
+        .byte   0x1E, 0x0F, 0x0F, 0x0F, 0, 0, 0, 0
+.Lmessage:
+        .ascii  "mahina: error: command-line argument is not valid UTF-8\n"
+
+        .section .note.GNU-stack, "", @progbits

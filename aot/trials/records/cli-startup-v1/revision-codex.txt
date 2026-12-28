@@ -1,0 +1,234 @@
+09c783b0705311559ca5b5eb1db30d736719ae010437f8996ebbb50fe43ca920
+entry.S
+.text
+.p2align 6
+.globl validate_argv
+.type validate_argv,@function
+validate_argv:
+    xorl    %eax, %eax
+    subq    $1, %rdi
+    jbe     .Lreturn
+    movq    %rsi, %r8
+
+.Lnext:
+    movq    8(%r8), %rsi
+    addq    $8, %r8
+
+.p2align 4
+.Lscan:
+    movzbl  (%rsi), %eax
+    testb   %al, %al
+    jle     .Lstop
+.Lascii1:
+    cmpb    $1, 1(%rsi)
+    jl      .Lat1
+    cmpb    $1, 2(%rsi)
+    jl      .Lat2
+    cmpb    $1, 3(%rsi)
+    jl      .Lat3
+    cmpb    $1, 4(%rsi)
+    jl      .Lat4
+    cmpb    $1, 5(%rsi)
+    jl      .Lat5
+    cmpb    $1, 6(%rsi)
+    jl      .Lat6
+    cmpb    $1, 7(%rsi)
+    jl      .Lat7
+    cmpb    $1, 8(%rsi)
+    jl      .Lat8
+    addq    $10, %rsi
+    cmpb    $1, -1(%rsi)
+    jge     .Lscan
+    jb      .Ldone
+    decq    %rsi
+    jmp     .Lreload
+
+.Lstop:
+    js      .Lhigh
+.Ldone:
+    decq    %rdi
+    jne     .Lnext
+    xorl    %eax, %eax
+.Lreturn:
+    ret
+
+.Lat1:
+    jb      .Ldone
+    addq    $1, %rsi
+    jmp     .Lreload
+.Lat2:
+    jb      .Ldone
+    addq    $2, %rsi
+    jmp     .Lreload
+.Lat3:
+    jb      .Ldone
+    addq    $3, %rsi
+    jmp     .Lreload
+.Lat4:
+    jb      .Ldone
+    addq    $4, %rsi
+    jmp     .Lreload
+.Lat5:
+    jb      .Ldone
+    addq    $5, %rsi
+    jmp     .Lreload
+.Lat6:
+    jb      .Ldone
+    addq    $6, %rsi
+    jmp     .Lreload
+.Lat7:
+    jb      .Ldone
+    addq    $7, %rsi
+    jmp     .Lreload
+.Lat8:
+    jb      .Ldone
+    addq    $8, %rsi
+
+.Lreload:
+    movzbl  (%rsi), %eax
+.Lhigh:
+    cmpb    $0xc2, %al
+    jb      .Linvalid
+    cmpb    $0xe0, %al
+    jae     .Lwide
+
+.Ltwo:
+    cmpb    $-64, 1(%rsi)
+    jge     .Linvalid
+    movzbl  2(%rsi), %eax
+    addq    $2, %rsi
+    leal    -194(%rax), %ecx
+    cmpl    $29, %ecx
+    jbe     .Ltwo
+
+.Lresume:
+    testb   %al, %al
+    js      .Lhigh
+    jne     .Lascii1
+    jmp     .Ldone
+
+.Lwide:
+    cmpb    $0xf0, %al
+    jae     .Lfour
+
+.p2align 4
+.Lthree:
+    cmpb    $0xe0, %al
+    je      .Le0
+    cmpb    $0xed, %al
+    je      .Led
+    cmpb    $-64, 1(%rsi)
+    jge     .Linvalid
+
+.Lthird:
+    cmpb    $-64, 2(%rsi)
+    jge     .Linvalid
+    movzbl  3(%rsi), %eax
+    addq    $3, %rsi
+    leal    -224(%rax), %ecx
+    cmpl    $15, %ecx
+    jbe     .Lthree
+    jmp     .Lresume
+
+.Le0:
+    movzbl  1(%rsi), %ecx
+    subb    $0xa0, %cl
+    cmpb    $0x1f, %cl
+    jbe     .Lthird
+    jmp     .Linvalid
+
+.Led:
+    cmpb    $-96, 1(%rsi)
+    jl      .Lthird
+    jmp     .Linvalid
+
+.Lfour:
+    cmpb    $0xf4, %al
+    ja      .Linvalid
+    je      .Lf4
+    cmpb    $0xf0, %al
+    je      .Lf0
+    cmpb    $-64, 1(%rsi)
+    jge     .Linvalid
+
+.Lfour_tail:
+    cmpb    $-64, 2(%rsi)
+    jge     .Linvalid
+    cmpb    $-64, 3(%rsi)
+    jge     .Linvalid
+    movzbl  4(%rsi), %eax
+    addq    $4, %rsi
+    cmpb    $0xf0, %al
+    jne     .Lresume
+
+.Lf0:
+    movzbl  1(%rsi), %ecx
+    subb    $0x90, %cl
+    cmpb    $0x2f, %cl
+    jbe     .Lfour_tail
+    jmp     .Linvalid
+
+.Lf4:
+    cmpb    $-112, 1(%rsi)
+    jl      .Lfour_tail
+
+.Linvalid:
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    movq    %rdx, %rbx
+    leaq    .Lmessage(%rip), %rbp
+    movl    $(.Lmessage_end-.Lmessage), %r12d
+
+.Lwrite:
+    movl    $2, %edi
+    movq    %rbp, %rsi
+    movl    %r12d, %edx
+    call    *%rbx
+    cmpq    %r12, %rax
+    je      .Ldelivered
+    testq   %rax, %rax
+    jle     .Lwrite_error
+    addq    %rax, %rbp
+    subq    %rax, %r12
+    jmp     .Lwrite
+
+.Lwrite_error:
+    cmpq    $-4, %rax
+    je      .Lwrite
+    movl    $2, %eax
+    jmp     .Lrestore
+
+.Ldelivered:
+    movl    $1, %eax
+.Lrestore:
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+.size validate_argv, .-validate_argv
+
+.p2align 4
+.globl cli_start
+.type cli_start,@function
+cli_start:
+    movq    (%rsp), %rdi
+    leaq    8(%rsp), %rsi
+    leaq    .Llinux_write(%rip), %rdx
+    call    validate_argv
+    movl    %eax, %edi
+    movl    $60, %eax
+    syscall
+    ud2
+.size cli_start, .-cli_start
+
+.Llinux_write:
+    movl    $1, %eax
+    syscall
+    ret
+
+.Lmessage:
+    .ascii  "mahina: error: command-line argument is not valid UTF-8\n"
+.Lmessage_end:
+
+.section .note.GNU-stack,"",@progbits
