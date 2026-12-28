@@ -146,6 +146,13 @@ pub const Builder = struct {
                     .mul => .mul,
                     .div => .div,
                     .mod => .mod,
+                    .idiv => .idiv,
+                    .band => .band,
+                    .bor => .bor,
+                    .bxor => .bxor,
+                    .shl => .shl,
+                    .shr => .shr,
+                    .sar => .sar,
                     else => return unsupported,
                 };
                 const x = reg(base + b);
@@ -156,7 +163,7 @@ pub const Builder = struct {
                 const tx = regs[b].kind;
                 const ty = if (form.shape == .rr) regs[c].kind else if (y == .int) ir.Kind.int else ir.Kind.float;
                 const ints = tx == .int and ty == .int;
-                regs[a] = .{ .kind = if (op == .div or tx == .float or ty == .float) .float else if (ints) .int else .numeric };
+                regs[a] = .{ .kind = if (ir.bitwise(op)) .int else if (op == .div or tx == .float or ty == .float) .float else if (ints) .int else .numeric };
                 try g.add(.{ .binary = .{ .dst = dst, .op = op, .left = if (form.shape == .kr) ty else tx, .right = if (form.shape == .kr) tx else ty, .x = if (form.shape == .kr) y else x, .y = if (form.shape == .kr) x else y } });
             } else if (bc.condBranchOf(ins, pc)) |br| {
                 const dest: Id = start + @as(Id, @intCast(br.target));
@@ -209,10 +216,12 @@ pub const Builder = struct {
                     regs[a] = regs[b];
                     try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b), .kind = regs[b].kind } });
                 },
-                .neg => {
+                .neg, .bnot => {
                     if (!regs[b].numeric()) return unsupported;
-                    regs[a] = .{ .kind = regs[b].kind };
-                    try g.add(.{ .binary = .{ .dst = dst, .x = .{ .int = 0 }, .y = reg(base + b), .op = .sub } });
+                    if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b } });
+                    const invert = ins.op == .bnot;
+                    regs[a] = .{ .kind = if (invert) .int else regs[b].kind };
+                    try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = .{ .int = -1 }, .op = if (invert) .bxor else .neg } });
                 },
                 .not => {
                     regs[a] = .{ .kind = .boolean };

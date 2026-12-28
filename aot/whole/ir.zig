@@ -21,7 +21,13 @@ pub const Type = struct {
     }
 };
 pub const Operand = union(enum) { reg: Id, int: i64, float: f64, boolean: bool, nil };
-pub const Binary = enum { add, sub, mul, div, mod, eq, ne, lt, le, gt, ge };
+pub const Binary = enum { add, sub, mul, div, idiv, mod, neg, band, bor, bxor, shl, shr, sar, eq, ne, lt, le, gt, ge };
+pub fn bitwise(op: Binary) bool {
+    return switch (op) {
+        .band, .bor, .bxor, .shl, .shr, .sar => true,
+        else => false,
+    };
+}
 pub const Inst = union(enum) {
     copy: struct { dst: Id, src: Operand, kind: Kind = .unknown },
     binary: struct { dst: Id, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },

@@ -222,7 +222,7 @@ const Code = struct {
                 try v.save(c.dst, .rax, .r8);
             },
             .binary => |b| {
-                const fail = if (b.op == .mod) try self.fault("attempt to perform integer division or modulo by zero at {s}:{d}", .{ self.path, self.line }) else null;
+                const fail = if (ir.bitwise(b.op)) try self.fault("number has no integer representation at {s}:{d}", .{ self.path, self.line }) else if (b.op == .mod or b.op == .idiv) try self.fault("attempt to perform integer division or modulo by zero at {s}:{d}", .{ self.path, self.line }) else null;
                 try v.binary(b.op, b.x, b.y, fail);
                 try v.save(b.dst, .rax, .r8);
             },

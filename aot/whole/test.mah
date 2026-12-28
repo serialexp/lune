@@ -65,6 +65,26 @@ for i=1,n do io.write("\rstep ",i) end print(" done")]], { "777" })
         local got = closed({ pipe, n })
         assert(got.code == want.code and string.decode(got.stderr) == string.decode(want.stderr))
     end
+    for i, n in ipairs({
+        "-9223372036854775808",
+        "-65",
+        "-64",
+        "-63",
+        "-1",
+        "0",
+        "1",
+        "63",
+        "64",
+        "9223372036854775807",
+    }) do
+        program("bits" .. i, [[local n=tonumber(arg[1]) or 0 local x=-59
+print(~n,x&n,n|x,n~x,x<<n,x>>n,x~>>n,n>>3,n<<4,n~>>3,n//-1,n//3,n%-3,-n)]], { n })
+    end
+    for i, n in ipairs({ "-0.0", "0.0", "-3.5", "1e400", "-1e400" }) do
+        program("sign" .. i, [[local n=tonumber(arg[1]) or 0 print(-n,1/(-n),n//2,4//n,n//0.0)]], {
+            n,
+        })
+    end
     program("dead", [[if false then print({}) end]], {})
     local recurrence = [[local n=tonumber(arg[2]) or 7
 local x=17
@@ -225,6 +245,9 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         { [[local n=tonumber(arg[1]) or 0 assert(n==3)]], "4" },
         { [[local x=tonumber(arg[1]) or 1 print("before") print(string.format("%8d",x))]], "1.5" },
         { [[local x=tonumber(arg[1]) or 1 print(4%x)]], "0" },
+        { [[local x=tonumber(arg[1]) or 1 print(4//x)]], "0" },
+        { [[local x=tonumber(arg[1]) or 1 print(~x)]], "2.0" },
+        { [[local x=tonumber(arg[1]) or 1 print(5&x)]], "2.75" },
         { [[local n=tonumber(arg[1]) or 1 local t={} for i=1,n do t[i]=i end print(t[n+1]+2)]], "3" },
         { [[local x=tonumber(arg[1]) or 1 for i=1,3,x do print(i) end]], "0" },
     }) do

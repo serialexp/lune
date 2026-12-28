@@ -78,6 +78,7 @@ pub const ValueCode = struct {
         const a = self.a;
         try self.load(l, .rax, .r8);
         try self.load(r, .rcx, .r9);
+        if (ir.bitwise(op)) return @import("bits.zig").emit(a, op, fail.?);
         const floating = try a.label();
         const done = try a.label();
         const cmp = switch (op) {
@@ -112,14 +113,15 @@ pub const ValueCode = struct {
                 .add => try a.addRegReg(.rax, .rcx),
                 .sub => try a.subRegReg(.rax, .rcx),
                 .mul => try a.imulRegReg(.rax, .rcx),
-                .mod => {
+                .neg => try a.negReg(.rax),
+                .mod, .idiv => {
                     const normal = try a.label();
                     const ready = try a.label();
                     try a.cmpRegImm32(.rcx, 0);
                     try a.jcc(.e, fail.?);
                     try a.cmpRegImm32(.rcx, -1);
                     try a.jcc(.ne, normal);
-                    try a.xorRegReg(.rdx, .rdx);
+                    if (op == .mod) try a.xorRegReg(.rdx, .rdx) else try a.negReg(.rax);
                     try a.jmp(ready);
                     a.bind(normal);
                     try a.cqo();
@@ -129,9 +131,9 @@ pub const ValueCode = struct {
                     try a.movRegReg(.r10, .rdx);
                     try a.xorRegReg(.r10, .rcx);
                     try a.jcc(.ns, ready);
-                    try a.addRegReg(.rdx, .rcx);
+                    if (op == .mod) try a.addRegReg(.rdx, .rcx) else try a.subRegImm32(.rax, 1);
                     a.bind(ready);
-                    try a.movRegReg(.rax, .rdx);
+                    if (op == .mod) try a.movRegReg(.rax, .rdx);
                 },
                 .div => unreachable,
                 else => {
@@ -164,6 +166,15 @@ pub const ValueCode = struct {
             .sub => try a.subsdRegReg(x.xmm0, x.xmm1),
             .mul => try a.mulsdRegReg(x.xmm0, x.xmm1),
             .div => try a.divsdRegReg(x.xmm0, x.xmm1),
+            .neg => {
+                try a.movRegImm64(.rcx, -9223372036854775808);
+                try a.xorRegReg(.rax, .rcx);
+                try a.movqXmmReg(x.xmm0, .rax);
+            },
+            .idiv => {
+                try a.divsdRegReg(x.xmm0, x.xmm1);
+                try a.code.appendSlice(a.gpa, &.{ 0x66, 0x0f, 0x3a, 0x0b, 0xc0, 1 }); // roundsd floor
+            },
             .mod => {
                 // fprem reduces in chunks; C2 reports incomplete reduction.
                 try a.movsdMemReg(.rsp, 0, x.xmm0);
