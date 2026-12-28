@@ -28,6 +28,7 @@ const FakeAio = struct {
     ops: std.ArrayList(Op) = .empty,
     /// Every `start` and `next`, so a test can prove a replay made none.
     calls: usize = 0,
+    cancelled: usize = 0,
 
     const Op = struct {
         id: AsyncHost.OpId,
@@ -76,7 +77,19 @@ const FakeAio = struct {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
-    const vtable: AsyncHost.VTable = .{ .start = &start, .next = &next };
+    const vtable: AsyncHost.VTable = .{ .start = &start, .next = &next, .cancel = &cancel };
+
+    fn cancel(ctx: *anyopaque, id: AsyncHost.OpId) void {
+        const self: *FakeAio = @ptrCast(@alignCast(ctx));
+        for (self.ops.items, 0..) |op, i| {
+            if (op.id == id and op.kind == .sleep) {
+                const removed = self.ops.orderedRemove(i);
+                self.freeOp(removed);
+                self.cancelled += 1;
+                return;
+            }
+        }
+    }
 
     fn start(ctx: *anyopaque, id: AsyncHost.OpId, request: AsyncHost.Request) bool {
         const self: *FakeAio = @ptrCast(@alignCast(ctx));
@@ -93,6 +106,7 @@ const FakeAio = struct {
                 op.path = self.gpa.dupe(u8, w.path) catch return false;
                 op.data = self.gpa.dupe(u8, w.data) catch return false;
             },
+            .proc_read => return false,
         }
         self.ops.append(self.gpa, op) catch return false;
         return true;
@@ -515,4 +529,134 @@ test "aio: a live restore with operations in flight refuses at the wait" {
         return;
     }
     return error.TestExpectedCut;
+}
+
+test "doc 95 §2: aio.any cancels timeout timer on early win (live and replay) and obeys tie-break/empty-list rules" {
+    const gpa = testing.allocator;
+    // Early win: aio.read finishes before a 10s sleep timeout.
+    // Countable proxy (Rule #22): fake.cancelled == 1, fake.ops.items.len == 0, vm.aio_inflight == 0.
+    {
+        var fake = FakeAio.init(gpa);
+        defer fake.deinit();
+        try fake.put("fast.txt", "hello");
+        const src: [:0]const u8 =
+            \\local t = aio.read("fast.txt")
+            \\local i = await aio.any({t}, 10)
+            \\print(i, await t)
+        ;
+        const rec = try run(gpa, .{ .aio = &fake, .mode = .record }, src);
+        defer rec.deinit(gpa);
+        try testing.expectEqualStrings("1\thello\n", rec.out);
+        try testing.expectEqual(@as(usize, 1), fake.cancelled);
+        try testing.expectEqual(@as(usize, 0), fake.ops.items.len);
+
+        // Replay must match byte-for-byte with zero host calls and zero leftover inflight ops.
+        const rep = try run(gpa, .{ .mode = .replay, .log = rec.log }, src);
+        defer rep.deinit(gpa);
+        try testing.expectEqualStrings(rec.out, rep.out);
+    }
+
+    // Timeout wins when sleep expires before slower sleep.
+    {
+        const kinds = try expectAio(&.{}, .{},
+            \\local slow = aio.sleep(10)
+            \\local i = await aio.any({slow}, 0.01)
+            \\print(i)
+            \\await slow
+            \\print("after")
+        , "nil\nafter\n");
+        gpa.free(kinds);
+    }
+
+    // Already-settled tie-break returns lowest 1-based index without starting a timer.
+    {
+        var fake = FakeAio.init(gpa);
+        defer fake.deinit();
+        const src: [:0]const u8 =
+            \\local async function fast(v) return v end
+            \\local a = fast("A")
+            \\local b = fast("B")
+            \\local i = await aio.any({a, b}, 10)
+            \\print(i, await a, await b)
+        ;
+        const rec = try run(gpa, .{ .aio = &fake, .mode = .record }, src);
+        defer rec.deinit(gpa);
+        try testing.expectEqualStrings("1\tA\tB\n", rec.out);
+        try testing.expectEqual(@as(usize, 0), fake.calls);
+        try testing.expectEqual(@as(usize, 0), fake.cancelled);
+    }
+
+    // Empty list with timeout sleeps for timeout and returns nil; without timeout raises.
+    {
+        const kinds = try expectAio(&.{}, .{},
+            \\local ok, err = pcall(aio.any, {})
+            \\print(ok, string.find(err, "empty list", 1, true) ~= nil)
+            \\print(await aio.any({}, 0.05))
+        , "false\ttrue\nnil\n");
+        gpa.free(kinds);
+    }
+
+    // Non-awaitable entry raises before starting any timer.
+    {
+        var fake = FakeAio.init(gpa);
+        defer fake.deinit();
+        const rec = try run(gpa, .{ .aio = &fake },
+            \\local ok, err = pcall(aio.any, { 42 }, 10)
+            \\print(ok, string.find(err, "not an awaitable", 1, true) ~= nil)
+        );
+        defer rec.deinit(gpa);
+        try testing.expectEqualStrings("false\ttrue\n", rec.out);
+        try testing.expectEqual(@as(usize, 0), fake.calls);
+    }
+}
+
+test "doc 95 §2: aio.any unlinks loser waiters on repeated races and still reports unobserved failing loser tasks" {
+    const gpa = testing.allocator;
+    // Racing the same long-running op 50 times must not grow its `waiters` list.
+    {
+        var fake = FakeAio.init(gpa);
+        defer fake.deinit();
+        try fake.put("f", "ok");
+        const src: [:0]const u8 =
+            \\local long = aio.sleep(100)
+            \\for k = 1, 50 do
+            \\    local short = aio.read("f")
+            \\    local idx = await aio.any({long, short})
+            \\    assert(idx == 2)
+            \\    assert(await short == "ok")
+            \\end
+            \\print(long.waiters and #long.waiters or 0)
+            \\await long
+            \\print("done")
+        ;
+        const r = try run(gpa, .{ .aio = &fake }, src);
+        defer r.deinit(gpa);
+        try testing.expectEqualStrings("0\ndone\n", r.out);
+    }
+
+    // A loser async task that fails later is NOT marked observed by aio.any
+    // and raises as an unobserved task error at idle.
+    {
+        var fake = FakeAio.init(gpa);
+        defer fake.deinit();
+        try fake.put("f", "win");
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        try vm.enableSystem(.{ .files = true, .clock = true });
+        try vm.enableAio(fake.host());
+        const src: [:0]const u8 =
+            \\local async function doomed()
+            \\    await aio.sleep(10)
+            \\    error("loser-boom")
+            \\end
+            \\local fast = aio.read("f")
+            \\local bad = doomed()
+            \\local i = await aio.any({fast, bad})
+            \\assert(i == 1)
+        ;
+        try testing.expectError(error.LuaError, util.compileRun(gpa, &vm, src));
+        const msg = interp.strBytes(vm.pending_error orelse return error.TestExpectedEqual) orelse return error.TestExpectedEqual;
+        try testing.expect(std.mem.indexOf(u8, msg, "unobserved task error") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "loser-boom") != null);
+    }
 }

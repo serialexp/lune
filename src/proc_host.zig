@@ -25,10 +25,23 @@ const std = @import("std");
 const builtin = @import("builtin");
 const seam = @import("system.zig");
 const mio = @import("io.zig");
+const proc_wait = @import("proc_wait.zig");
 
 const posix = std.posix;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
+/// Per-fd byte quantum per multiplexer / poll pass (doc 95 §6): prevents the
+/// old 64 KiB/call throttle while keeping 64 concurrent noisy jobs fair.
+pub const max_fd_quantum: usize = 256 * 1024;
+
+/// Options controlling host-level behavior of `runWith` / `Job.waitWith`.
+/// Signals belong to the CLI, not the library (doc 95 §9): `handle_signals`
+/// defaults to `false` so `libmahina` never touches `SIGINT`/`SIGTTOU` or
+/// `tcsetpgrp`.
+pub const RunOpts = struct {
+    handle_signals: bool = false,
+};
 
 /// Whether this target can spawn at all.
 pub const supported = switch (builtin.os.tag) {
@@ -145,7 +158,7 @@ fn signalName(sig: u32, buf: *[24]u8) []const u8 {
     return std.fmt.bufPrint(buf, "SIG{d}", .{sig}) catch "SIG?";
 }
 
-fn closeFd(fd: posix.fd_t) void {
+pub fn closeFd(fd: posix.fd_t) void {
     if (comptime !supported) return;
     _ = posix.system.close(fd);
 }
@@ -157,16 +170,17 @@ fn setNonblocking(fd: posix.fd_t) void {
     _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, flags | nb));
 }
 
-fn nowNs() u64 {
+pub fn nowNs() u64 {
     return @intCast(mio.monotonicNs());
 }
 
 /// How a start failure reads to the program.
-fn startClass(err: anyerror) seam.ErrorClass {
+pub fn startClass(err: anyerror) seam.ErrorClass {
     return switch (err) {
         error.FileNotFound, error.NotDir, error.InvalidExe => .not_found,
         error.AccessDenied, error.PermissionDenied => .permission_denied,
         error.IsDir => .is_a_directory,
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.TooManyOpenFiles => .too_many_open_files,
         else => .other,
     };
 }
@@ -192,6 +206,18 @@ fn searchPath(io: Io, path: []const u8, name: []const u8, cwd: ?[]const u8, buf:
         return candidate;
     }
     return null;
+}
+
+/// Package registry token env vars hidden from mahina programs and spawned
+/// children (doc 92 §8).
+pub fn isHiddenPackageEnv(name: []const u8) bool {
+    return std.mem.eql(u8, name, "MAHINA_TOKEN") or
+        std.mem.eql(u8, name, "MAHINA_TOKEN_ORIGIN");
+}
+
+pub fn stripHiddenPackageEnv(m: *std.process.Environ.Map) void {
+    _ = m.swapRemove("MAHINA_TOKEN");
+    _ = m.swapRemove("MAHINA_TOKEN_ORIGIN");
 }
 
 /// The process environment as a map, for a host that has none of its own.
@@ -241,53 +267,18 @@ const Deadline = struct {
         if (self.sent_kill and now >= self.kill_at + drain_grace_ns) self.give_up = true;
     }
 
-    /// Milliseconds the next `poll` may sleep.
-    fn pollTimeout(self: *const Deadline, now: u64) i32 {
+    /// Nanoseconds until the next deadline transition, or null if none.
+    pub fn nextTimeoutNs(self: *const Deadline, now: u64) ?u64 {
         const next: ?u64 = if (!self.timed_out)
             self.at
         else if (!self.sent_kill)
             self.term_at + term_grace_ns
+        else if (!self.give_up)
+            self.kill_at + drain_grace_ns
         else
-            self.kill_at + drain_grace_ns;
-        const t = next orelse return -1;
-        if (t <= now) return 0;
-        const ms = (t - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
-        return @intCast(@min(ms, std.math.maxInt(i32)));
-    }
-};
-
-/// Ctrl-C while a call waits (doc 75 §6, Q12): the terminal delivers SIGINT
-/// to mahina, the foreground group, not to the children in their own group.
-/// While any call is waiting, a handler records it and the wait forwards it
-/// to the children's group, then goes on waiting: the child may handle it, and
-/// the call ends however the child does. The disposition is process-wide, so
-/// it is installed by the first waiting call and restored by the last.
-const Interrupt = struct {
-    var flag: std.atomic.Value(bool) = .init(false);
-    var users: std.atomic.Value(u32) = .init(0);
-    var old: posix.Sigaction = undefined;
-
-    /// How long a wait sleeps between looks at the flag: a signal does not cut
-    /// short the `poll` below it (std retries it).
-    const check_ms: i32 = 50;
-
-    fn handler(_: posix.SIG) callconv(.c) void {
-        flag.store(true, .release);
-    }
-
-    fn acquire() void {
-        if (users.fetchAdd(1, .acq_rel) != 0) return;
-        const act: posix.Sigaction = .{ .handler = .{ .handler = handler }, .mask = posix.sigemptyset(), .flags = 0 };
-        posix.sigaction(.INT, &act, &old);
-    }
-
-    fn release() void {
-        if (users.fetchSub(1, .acq_rel) == 1) posix.sigaction(.INT, &old, null);
-    }
-
-    /// Whether Ctrl-C arrived since the last look; forwards it to `pgid`.
-    fn forward(pgid: posix.pid_t) void {
-        if (flag.swap(false, .acq_rel)) _ = posix.system.kill(-pgid, .INT);
+            null;
+        const t = next orelse return null;
+        return if (t <= now) 0 else t - now;
     }
 };
 
@@ -396,6 +387,10 @@ pub const Job = struct {
     gpa: Allocator,
     n: usize = 0,
     pids: [max_stages]Pid = undefined,
+    /// Whether each stage's exit has been observed (stage 0 is kept un-reaped
+    /// while captured pipes or later stages remain active so the kernel cannot
+    /// recycle `pgid == pids[0]`, doc 95 review H4).
+    stage_exited: [max_stages]bool = @splat(false),
     /// How each child ended, once it has been reaped.
     ended: [max_stages]?Reaped = @splat(null),
     pgid: Pid = 0,
@@ -413,6 +408,8 @@ pub const Job = struct {
     finished: bool = false,
     /// The pump hit an error that left the stream state unknown.
     failed: bool = false,
+    /// Failure classification when `failed == true` (e.g. `.too_many_open_files` on EMFILE, H3).
+    fail_class: seam.ErrorClass = .other,
 
     pub fn init(gpa: Allocator, cap: *Capture) Job {
         return .{ .gpa = gpa, .cap = cap, .dl = .{ .at = null } };
@@ -430,6 +427,11 @@ pub const Job = struct {
         return self.pgid;
     }
 
+    pub fn stagePids(self: *const Job, buf: *[max_stages]i32) []const i32 {
+        for (0..self.n) |i| buf[i] = @intCast(self.pids[i]);
+        return buf[0..self.n];
+    }
+
     /// Whether the job still has to be waited on.
     pub fn running(self: *const Job) bool {
         return !self.finished;
@@ -444,160 +446,390 @@ pub const Job = struct {
         return true;
     }
 
-    /// End the job now: SIGTERM, a moment to leave, then SIGKILL, and reap
-    /// everything. For a VM that is closing with children still running.
+    /// End the job now: SIGTERM, a moment to leave (OS-native wait, zero
+    /// sleep polling), then SIGKILL, and reap everything. For a VM that is
+    /// closing with children still running.
     pub fn terminate(self: *Job) void {
         if (comptime !supported) return;
         if (self.finished) return;
         _ = posix.system.kill(-self.pgid, .TERM);
-        const give_up = nowNs() + term_grace_ns;
-        var all = false;
-        while (!all and nowNs() < give_up) {
-            all = true;
-            for (0..self.n) |i| {
-                if (self.ended[i] == null) self.ended[i] = tryReap(self.pids[i]);
-                if (self.ended[i] == null) all = false;
-            }
-            if (!all) _ = posix.poll(&.{}, 5) catch {};
-        }
-        if (!all) _ = posix.system.kill(-self.pgid, .KILL);
-        var dl: Deadline = .{ .at = null };
-        for (0..self.n) |i| {
-            if (self.ended[i] == null) self.ended[i] = reap(self.pids[i], self.pgid, &dl, false);
-        }
+        self.reapWithGrace(term_grace_ns);
         self.pipes.closeAll();
         self.finished = true;
     }
 
-    /// Move the job along. Blocking: until every pipe has closed and every
-    /// child is reaped. Not blocking: one look at the pipes and the children.
-    /// True once the job is finished.
-    pub fn advance(self: *Job, block: bool, watch_stop: bool) bool {
-        if (self.finished) return true;
-        self.pump(block) catch {
-            // Out of memory or a poll fault: end the children rather than leak them.
+    pub fn allStagesReaped(self: *const Job) bool {
+        for (0..self.n) |i| {
+            if (self.ended[i] == null) return false;
+        }
+        return true;
+    }
+
+    /// True once every direct stage has reported exit (even if stage 0 is
+    /// deliberately held un-reaped until captured pipes close so `pgid` cannot
+    /// be recycled, doc 95 review H4).
+    pub fn allStagesExited(self: *const Job) bool {
+        for (0..self.n) |i| {
+            if (!self.stage_exited[i] and self.ended[i] == null) return false;
+        }
+        return true;
+    }
+
+    /// Record that stage `idx` exited. Non-leader stages (`idx > 0`) are reaped
+    /// blocking right away (handles macOS XNU `NOTE_EXIT`/`ESRCH` arriving
+    /// before zombie transition, H6); stage 0 (`pgid` leader) is held un-reaped
+    /// until `!pipesOpen() and allStagesExited()` so `-pgid` stays un-recyclable (H4).
+    pub fn noteStageExited(self: *Job, idx: usize) void {
+        self.stage_exited[idx] = true;
+        if (idx > 0 and self.ended[idx] == null) {
+            self.ended[idx] = reapBlocking(self.pids[idx], self.pgid, false);
+        }
+    }
+
+    pub fn reapStageBlocking(self: *Job, idx: usize) void {
+        self.stage_exited[idx] = true;
+        if (self.ended[idx] == null) self.ended[idx] = reapBlocking(self.pids[idx], self.pgid, false);
+    }
+
+    pub fn stepDeadline(self: *Job, now: u64) void {
+        self.dl.step(self.pgid, now);
+    }
+
+    pub fn nextDeadlineNs(self: *const Job, now: u64) ?u64 {
+        return self.dl.nextTimeoutNs(now);
+    }
+
+    pub fn pipesOpen(self: *const Job) bool {
+        return self.pipes.open();
+    }
+
+    pub fn closeAllPipes(self: *Job) void {
+        self.pipes.closeAll();
+    }
+
+    pub fn giveUpPipes(self: *const Job) bool {
+        return self.dl.give_up;
+    }
+
+    /// Reap remaining stages up to `grace_ns` using `proc_wait.Waiter`
+    /// (`pidfd_open`/`kqueue`), then `SIGKILL` any survivors and reap them.
+    fn reapWithGrace(self: *Job, grace_ns: u64) void {
+        for (0..self.n) |i| {
+            if (self.ended[i] == null) {
+                if (tryReap(self.pids[i], self.pgid, false)) |r| {
+                    self.ended[i] = r;
+                    self.stage_exited[i] = true;
+                }
+            }
+        }
+        if (self.allStagesReaped()) return;
+
+        const give_up = nowNs() + grace_ns;
+        if (proc_wait.Waiter.init(false)) |w_init| {
+            var waiter = w_init;
+            defer waiter.deinit();
+            var watches: [max_stages]proc_wait.ProcessWatch = @splat(.{});
+            defer for (0..self.n) |i| waiter.removeProcess(&watches[i]);
+            var ok_all = true;
+            for (0..self.n) |i| {
+                if (self.ended[i] != null) continue;
+                watches[i] = waiter.addProcess(self.pids[i], i) catch {
+                    ok_all = false;
+                    break;
+                };
+                if (watches[i].already_exited) {
+                    // Blocking reap on exit notification avoids macOS XNU
+                    // pre-zombie WNOHANG==0 hang (H6).
+                    self.ended[i] = reapBlocking(self.pids[i], self.pgid, false);
+                    self.stage_exited[i] = true;
+                }
+            }
+            if (ok_all) {
+                var evs: [16]proc_wait.Event = undefined;
+                while (!self.allStagesReaped()) {
+                    const now = nowNs();
+                    if (now >= give_up) break;
+                    const n_ev = waiter.wait(&evs, give_up - now) catch break;
+                    for (evs[0..n_ev]) |ev| {
+                        if (!ev.exited) continue;
+                        const idx: usize = @intCast(ev.token);
+                        if (idx < self.n and self.ended[idx] == null) {
+                            waiter.removeProcess(&watches[idx]);
+                            self.ended[idx] = reapBlocking(self.pids[idx], self.pgid, false);
+                            self.stage_exited[idx] = true;
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+
+        if (!self.allStagesReaped()) {
+            _ = posix.system.kill(-self.pgid, .KILL);
+            for (0..self.n) |i| {
+                if (self.ended[i] == null) {
+                    self.ended[i] = reapBlocking(self.pids[i], self.pgid, false);
+                    self.stage_exited[i] = true;
+                }
+            }
+        }
+    }
+
+    /// Move the job along synchronously until every captured pipe has closed
+    /// (or `dl.give_up` expired) and every stage is reaped, using `waiter`
+    /// (zero sleep polling, self-pipe SIGINT when `waiter.watch_sigint`).
+    pub fn waitOn(self: *Job, waiter: *proc_wait.Waiter, watch_stop: bool) void {
+        if (self.finished) return;
+        self.driveBlocking(waiter, watch_stop) catch |e| {
             _ = posix.system.kill(-self.pgid, .KILL);
             self.pipes.closeAll();
             self.failed = true;
+            self.fail_class = startClass(e);
+            for (0..self.n) |i| {
+                if (self.ended[i] == null) self.ended[i] = reapBlocking(self.pids[i], self.pgid, false);
+                self.stage_exited[i] = true;
+            }
+            self.finished = true;
+            return;
         };
-        if (self.pipes.open() and !self.dl.give_up and !self.failed) return false;
-        // The pipes are done with (closed, or given up on).
         self.pipes.closeAll();
-        for (0..self.n) |i| {
-            if (self.ended[i] != null) continue;
-            if (block) {
-                self.ended[i] = reap(self.pids[i], self.pgid, &self.dl, watch_stop);
-            } else {
-                self.dl.step(self.pgid, nowNs());
-                self.ended[i] = tryReap(self.pids[i]);
-                if (self.ended[i] == null) return false;
+        self.finished = true;
+    }
+
+    fn driveBlocking(self: *Job, waiter: *proc_wait.Waiter, watch_stop: bool) !void {
+        const pipes = &self.pipes;
+        // Register open pipes (tokens: 0 stdin, 1 stdout, 2+i stderr[i]).
+        var reg_stdin = false;
+        var reg_out = false;
+        var reg_errs: [max_stages]bool = @splat(false);
+        var watches: [max_stages]proc_wait.ProcessWatch = @splat(.{});
+        defer {
+            if (reg_stdin) if (pipes.stdin) |fd| waiter.removeFd(fd);
+            if (reg_out) if (pipes.out) |fd| waiter.removeFd(fd);
+            for (0..self.n) |i| {
+                if (reg_errs[i]) if (pipes.errs[i]) |fd| waiter.removeFd(fd);
+                waiter.removeProcess(&watches[i]);
             }
         }
+
+        if (pipes.stdin) |fd| {
+            try waiter.addFd(fd, 0, .{ .write = true });
+            reg_stdin = true;
+        }
+        if (pipes.out) |fd| {
+            try waiter.addFd(fd, 1, .{ .read = true });
+            reg_out = true;
+        }
+        for (0..self.n) |i| {
+            if (pipes.errs[i]) |fd| {
+                try waiter.addFd(fd, @intCast(2 + i), .{ .read = true });
+                reg_errs[i] = true;
+            }
+            if (!self.stage_exited[i] and self.ended[i] == null) {
+                watches[i] = try waiter.addProcess(self.pids[i], @intCast(100 + i));
+                if (watches[i].already_exited) {
+                    waiter.removeProcess(&watches[i]);
+                    self.noteStageExited(i);
+                }
+            }
+        }
+
+        var evs: [32]proc_wait.Event = undefined;
+        while (true) {
+            const now = nowNs();
+            self.dl.step(self.pgid, now);
+            if (self.dl.give_up and pipes.open()) {
+                if (reg_stdin) if (pipes.stdin) |fd| waiter.removeFd(fd);
+                if (reg_out) if (pipes.out) |fd| waiter.removeFd(fd);
+                for (0..self.n) |i| {
+                    if (reg_errs[i]) if (pipes.errs[i]) |fd| waiter.removeFd(fd);
+                    reg_errs[i] = false;
+                }
+                reg_stdin = false;
+                reg_out = false;
+                pipes.closeAll();
+            }
+            if (!pipes.open() and self.allStagesExited()) {
+                for (0..self.n) |i| {
+                    if (self.ended[i] == null) {
+                        waiter.removeProcess(&watches[i]);
+                        self.ended[i] = reapBlocking(self.pids[i], self.pgid, watch_stop);
+                    }
+                }
+                return;
+            }
+
+            // Interactive terminal foreground job (`watch_stop`) with no pipes:
+            // pidfd / kqueue NOTE_EXIT report exits, not SIGSTOP. Without a
+            // timeout, block directly in `wait4(WUNTRACED)`; with a timeout,
+            // poll `WUNTRACED` and cap `waiter.wait` at 25 ms so both SIGSTOP
+            // and timeout/SIGINT are observed promptly (M1).
+            if (watch_stop and !pipes.open()) {
+                if (self.dl.at == null and !self.dl.timed_out) {
+                    for (0..self.n) |i| {
+                        if (self.ended[i] == null) {
+                            waiter.removeProcess(&watches[i]);
+                            self.ended[i] = reapBlocking(self.pids[i], self.pgid, true);
+                            self.stage_exited[i] = true;
+                        }
+                    }
+                    return;
+                }
+                for (0..self.n) |i| {
+                    if (self.ended[i] == null and !self.stage_exited[i]) {
+                        if (tryReap(self.pids[i], self.pgid, true)) |r| {
+                            waiter.removeProcess(&watches[i]);
+                            self.ended[i] = r;
+                            self.stage_exited[i] = true;
+                        }
+                    }
+                }
+                if (self.allStagesExited()) {
+                    for (0..self.n) |i| {
+                        if (self.ended[i] == null) {
+                            waiter.removeProcess(&watches[i]);
+                            self.ended[i] = reapBlocking(self.pids[i], self.pgid, true);
+                        }
+                    }
+                    return;
+                }
+            }
+
+            var timeout_ns = self.dl.nextTimeoutNs(now);
+            if (watch_stop and !pipes.open()) {
+                const stop_poll_ns: u64 = 25 * std.time.ns_per_ms;
+                timeout_ns = if (timeout_ns) |t| @min(t, stop_poll_ns) else stop_poll_ns;
+            }
+            const n_ev = try waiter.wait(&evs, timeout_ns);
+            for (evs[0..n_ev]) |ev| {
+                if (ev.sigint) {
+                    _ = posix.system.kill(-self.pgid, .INT);
+                    continue;
+                }
+                if (ev.wakeup) continue;
+                if (ev.exited) {
+                    const idx: usize = @intCast(ev.token - 100);
+                    if (idx < self.n and !self.stage_exited[idx]) {
+                        waiter.removeProcess(&watches[idx]);
+                        self.noteStageExited(idx);
+                    }
+                    continue;
+                }
+                if (ev.token == 0) {
+                    if (pipes.stdin) |fd| {
+                        if (ev.err or ev.hup or !feedStdinQuantum(fd, self.input, &self.fed, max_fd_quantum)) {
+                            waiter.removeFd(fd);
+                            reg_stdin = false;
+                            closeFd(fd);
+                            pipes.stdin = null;
+                        }
+                    }
+                } else if (ev.token == 1) {
+                    if (pipes.out) |fd| {
+                        if (!try drainFdQuantum(self.gpa, fd, &self.cap.out, max_fd_quantum)) {
+                            waiter.removeFd(fd);
+                            reg_out = false;
+                            closeFd(fd);
+                            pipes.out = null;
+                        }
+                    }
+                } else if (ev.token >= 2 and ev.token < 2 + self.n) {
+                    const i: usize = @intCast(ev.token - 2);
+                    if (pipes.errs[i]) |fd| {
+                        if (!try drainFdQuantum(self.gpa, fd, &self.cap.errs.items[i], max_fd_quantum)) {
+                            waiter.removeFd(fd);
+                            reg_errs[i] = false;
+                            closeFd(fd);
+                            pipes.errs[i] = null;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-blocking pass over the job: drain up to `max_fd_quantum` (256 KiB)
+    /// per ready pipe fd, step the deadline, and non-blockingly reap any
+    /// exited stages. True once every pipe is closed (or `dl.give_up`) and
+    /// every stage is reaped.
+    pub fn poll(self: *Job) bool {
+        if (self.finished) return true;
+        self.pumpNonBlocking() catch {
+            _ = posix.system.kill(-self.pgid, .KILL);
+            self.pipes.closeAll();
+            self.failed = true;
+            for (0..self.n) |i| {
+                if (self.ended[i] == null) self.ended[i] = reapBlocking(self.pids[i], self.pgid, false);
+            }
+            self.finished = true;
+            return true;
+        };
+        if (self.dl.give_up) self.pipes.closeAll();
+        for (0..self.n) |i| {
+            if (self.ended[i] == null) {
+                if (i == 0 and self.pipes.open()) continue;
+                if (tryReap(self.pids[i], self.pgid, false)) |r| {
+                    self.ended[i] = r;
+                    self.stage_exited[i] = true;
+                }
+            }
+        }
+        if (self.pipes.open() or !self.allStagesReaped()) return false;
         self.finished = true;
         return true;
     }
 
-    /// Service the pipes until they have all closed (or the deadline gave up
-    /// on them), or for one pass when not `block`ing: feed the input, drain
-    /// the last stage's stdout and every stage's stderr into the tails.
-    fn pump(self: *Job, block: bool) !void {
+    fn pumpNonBlocking(self: *Job) !void {
         const pipes = &self.pipes;
-        const cap = self.cap;
-        var scratch: [64 * 1024]u8 = undefined;
-        // Which descriptor each poll entry is: 0 stdin, 1 stdout, 2 + i the
-        // stderr of stage i.
-        var fds: [max_stages + 2]posix.pollfd = undefined;
-        var which: [max_stages + 2]u8 = undefined;
-        while (pipes.open()) {
-            const now = nowNs();
-            self.dl.step(self.pgid, now);
-            Interrupt.forward(self.pgid);
-            if (self.dl.give_up) return;
-            var n: usize = 0;
-            if (pipes.stdin) |fd| {
-                fds[n] = .{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 };
-                which[n] = 0;
-                n += 1;
+        self.dl.step(self.pgid, nowNs());
+        if (self.dl.give_up or !pipes.open()) return;
+        if (pipes.stdin) |fd| {
+            if (!feedStdinQuantum(fd, self.input, &self.fed, max_fd_quantum)) {
+                closeFd(fd);
+                pipes.stdin = null;
             }
-            if (pipes.out) |fd| {
-                fds[n] = .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
-                which[n] = 1;
-                n += 1;
+        }
+        if (pipes.out) |fd| {
+            if (!try drainFdQuantum(self.gpa, fd, &self.cap.out, max_fd_quantum)) {
+                closeFd(fd);
+                pipes.out = null;
             }
-            for (pipes.errs, 0..) |p, i| {
-                const fd = p orelse continue;
-                fds[n] = .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
-                which[n] = @intCast(2 + i);
-                n += 1;
-            }
-            const wait_ms = self.dl.pollTimeout(now);
-            const sleep_ms: i32 = if (!block) 0 else if (wait_ms < 0 or wait_ms > Interrupt.check_ms) Interrupt.check_ms else wait_ms;
-            _ = try posix.poll(fds[0..n], sleep_ms);
-            for (fds[0..n], which[0..n]) |pf, w| {
-                if (pf.revents == 0) continue;
-                if (w == 0) {
-                    const fd = pipes.stdin.?;
-                    if (pf.revents & (posix.POLL.ERR | posix.POLL.HUP) != 0) {
-                        // The child closed its stdin early: not an error.
-                        closeFd(fd);
-                        pipes.stdin = null;
-                        continue;
-                    }
-                    const rc = posix.system.write(fd, self.input[self.fed..].ptr, self.input.len - self.fed);
-                    switch (posix.errno(rc)) {
-                        .SUCCESS => {
-                            self.fed += @intCast(rc);
-                            if (self.fed == self.input.len) {
-                                closeFd(fd);
-                                pipes.stdin = null;
-                            }
-                        },
-                        .AGAIN, .INTR => {},
-                        else => {
-                            closeFd(fd);
-                            pipes.stdin = null;
-                        },
-                    }
-                    continue;
-                }
-                const slot = if (w == 1) &pipes.out else &pipes.errs[w - 2];
-                const tail = if (w == 1) &cap.out else &cap.errs.items[w - 2];
-                const fd = slot.*.?;
-                const rc = posix.system.read(fd, &scratch, scratch.len);
-                switch (posix.errno(rc)) {
-                    .SUCCESS => {
-                        const got: usize = @intCast(rc);
-                        if (got == 0) {
-                            closeFd(fd);
-                            slot.* = null;
-                        } else try tail.push(self.gpa, scratch[0..got]);
-                    },
-                    .AGAIN, .INTR => {},
-                    else => {
-                        closeFd(fd);
-                        slot.* = null;
-                    },
+        }
+        for (0..self.n) |i| {
+            if (pipes.errs[i]) |fd| {
+                if (!try drainFdQuantum(self.gpa, fd, &self.cap.errs.items[i], max_fd_quantum)) {
+                    closeFd(fd);
+                    pipes.errs[i] = null;
                 }
             }
-            if (!block) return;
         }
     }
 
-    /// Block until the job ends. Ctrl-C meanwhile goes to its group.
+    /// Block until the job ends.
     pub fn wait(self: *Job) void {
-        Interrupt.acquire();
-        defer Interrupt.release();
-        _ = self.advance(true, false);
+        self.waitWith(false);
     }
 
-    /// One look at the job: whether it has ended.
-    pub fn poll(self: *Job) bool {
-        return self.advance(false, false);
+    pub fn waitWith(self: *Job, handle_signals: bool) void {
+        if (self.finished) return;
+        var waiter = proc_wait.Waiter.init(handle_signals) catch |e| {
+            _ = posix.system.kill(-self.pgid, .KILL);
+            self.pipes.closeAll();
+            self.failed = true;
+            self.fail_class = startClass(e);
+            for (0..self.n) |i| {
+                if (self.ended[i] == null) self.ended[i] = reapBlocking(self.pids[i], self.pgid, false);
+                self.stage_exited[i] = true;
+            }
+            self.finished = true;
+            return;
+        };
+        defer waiter.deinit();
+        self.waitOn(&waiter, false);
     }
 
     /// What the finished job did. Slices point into `cap`.
     pub fn result(self: *Job) seam.ProcResult {
-        if (self.failed) return .{ .fail = .{ .class = .other } };
+        if (self.failed) return .{ .fail = .{ .class = self.fail_class } };
         var truncated = self.stdout_captured and self.cap.out.dropped;
         for (0..self.n) |i| {
             const stderr_bytes: []const u8 = if (self.stderr_captured) blk: {
@@ -626,7 +858,9 @@ pub const Job = struct {
 const Reaped = union(enum) { exited: u32, signaled: u32 };
 
 /// The signal a name stands for (`"TERM"` or `"SIGTERM"`), or null.
+/// Restricted to `seam.isValidSignalName` so live hosts and replay agree on all targets.
 pub fn parseSignal(name: []const u8) ?posix.SIG {
+    if (!seam.isValidSignalName(name)) return null;
     const bare = if (std.mem.startsWith(u8, name, "SIG")) name[3..] else name;
     const info = @typeInfo(posix.SIG).@"enum";
     inline for (info.field_names, info.field_values) |field, value| {
@@ -636,15 +870,90 @@ pub fn parseSignal(name: []const u8) ?posix.SIG {
     return null;
 }
 
-/// One non-blocking look at whether `pid` has ended.
-fn tryReap(pid: posix.pid_t) ?Reaped {
+/// Drain a non-blocking pipe `fd` into `tail` up to `quantum` bytes or until
+/// `EAGAIN`/`EOF`. Returns `true` if `fd` stays open, `false` on EOF/error.
+pub fn drainFdQuantum(gpa: Allocator, fd: posix.fd_t, tail: *Tail, quantum: usize) Allocator.Error!bool {
+    var scratch: [64 * 1024]u8 = undefined;
+    var drained: usize = 0;
+    while (drained < quantum) {
+        const want = @min(scratch.len, quantum - drained);
+        const rc = posix.system.read(fd, &scratch, want);
+        switch (posix.errno(rc)) {
+            .SUCCESS => {
+                const got: usize = @intCast(rc);
+                if (got == 0) return false;
+                try tail.push(gpa, scratch[0..got]);
+                drained += got;
+            },
+            .AGAIN => return true,
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// Read and discard up to `quantum` bytes from a non-blocking pipe `fd`.
+/// Returns `true` if `fd` stays open (`EAGAIN` or quantum reached), `false` on EOF/error.
+pub fn drainDiscardQuantum(fd: posix.fd_t, quantum: usize) bool {
+    var scratch: [16 * 1024]u8 = undefined;
+    var drained: usize = 0;
+    while (drained < quantum) {
+        const want = @min(scratch.len, quantum - drained);
+        const rc = posix.system.read(fd, &scratch, want);
+        switch (posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return false;
+                drained += @intCast(rc);
+            },
+            .AGAIN => return true,
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// Write non-blocking stdin bytes from `input[fed.*..]` up to `quantum` bytes.
+/// Returns `true` if `fd` stays open, `false` once all bytes are sent or the
+/// child closed stdin (`EPIPE`/error).
+pub fn feedStdinQuantum(fd: posix.fd_t, input: []const u8, fed: *usize, quantum: usize) bool {
+    var sent: usize = 0;
+    while (fed.* < input.len and sent < quantum) {
+        const rem = input.len - fed.*;
+        const want = @min(rem, quantum - sent);
+        const rc = posix.system.write(fd, input[fed.*..].ptr, want);
+        switch (posix.errno(rc)) {
+            .SUCCESS => {
+                const wrote: usize = @intCast(rc);
+                fed.* += wrote;
+                sent += wrote;
+            },
+            .AGAIN => return true,
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    return fed.* < input.len;
+}
+
+/// One non-blocking look at whether `pid` has ended (exact PID only, never -1).
+pub fn tryReap(pid: posix.pid_t, pgid: posix.pid_t, watch_stop: bool) ?Reaped {
     while (true) {
         var status: if (builtin.link_libc) c_int else i32 = undefined;
-        const rc = posix.system.wait4(pid, &status, @intCast(posix.W.NOHANG), null);
+        var options: u32 = posix.W.NOHANG;
+        if (watch_stop) options |= posix.W.UNTRACED;
+        const rc = posix.system.wait4(pid, &status, @intCast(options), null);
         switch (posix.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return null;
                 const s: u32 = @bitCast(@as(i32, status));
+                if (watch_stop and (s & 0xff == 0x7f)) {
+                    const sig = (s >> 8) & 0xff;
+                    _ = posix.system.kill(-pgid, .KILL);
+                    _ = reapBlocking(pid, pgid, false);
+                    return .{ .signaled = sig };
+                }
                 if (posix.W.IFSIGNALED(s)) return .{ .signaled = @intFromEnum(posix.W.TERMSIG(s)) };
                 return .{ .exited = posix.W.EXITSTATUS(s) };
             },
@@ -655,20 +964,13 @@ fn tryReap(pid: posix.pid_t) ?Reaped {
     }
 }
 
-/// Wait for the child to end. With no deadline pending this blocks; with one
-/// it polls, escalating when the deadline passes. `pgid` is the group the
-/// deadline and Ctrl-C signal. With `watch_stop` (the child owns the
-/// terminal) a child that stops (Ctrl-Z) cannot be waited on for ever: until
-/// there is job control (doc 75 Phase 5) it is killed and reported as ended by
-/// the stopping signal.
-fn reap(pid: posix.pid_t, pgid: posix.pid_t, dl: *Deadline, watch_stop: bool) Reaped {
+/// Blocking wait on a single specific `pid` (never -1), used after `SIGKILL`
+/// or for interactive `watch_stop` jobs with no pipes and no timeout.
+fn reapBlocking(pid: posix.pid_t, pgid: posix.pid_t, watch_stop: bool) Reaped {
     var stopped_by: ?u32 = null;
     while (true) {
-        Interrupt.forward(pgid);
-        const blocking = dl.at == null and !dl.timed_out;
         var status: if (builtin.link_libc) c_int else i32 = undefined;
-        var options: u32 = if (blocking) 0 else posix.W.NOHANG;
-        if (watch_stop) options |= posix.W.UNTRACED;
+        const options: u32 = if (watch_stop) posix.W.UNTRACED else 0;
         const rc = posix.system.wait4(pid, &status, @intCast(options), null);
         switch (posix.errno(rc)) {
             .SUCCESS => if (rc != 0) {
@@ -684,13 +986,22 @@ fn reap(pid: posix.pid_t, pgid: posix.pid_t, dl: *Deadline, watch_stop: bool) Re
                 return .{ .exited = posix.W.EXITSTATUS(s) };
             },
             .INTR => continue,
-            // Already reaped: nothing more to learn.
             .CHILD => return .{ .exited = 0 },
             else => return .{ .exited = 0 },
         }
-        dl.step(pgid, nowNs());
-        _ = posix.poll(&.{}, 5) catch {};
     }
+}
+
+fn openOutFile(path: []const u8, append: bool, trunc: bool) posix.OpenError!posix.fd_t {
+    var flags: posix.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = trunc,
+        .APPEND = append,
+        .CLOEXEC = true,
+    };
+    if (@hasField(posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    return posix.openat(posix.AT.FDCWD, path, flags, 0o666);
 }
 
 /// Start `req` on `job`: every stage is launched before any is waited on, all
@@ -720,6 +1031,7 @@ pub fn start(job: *Job, io: Io, host_env: ?*const std.process.Environ.Map, req: 
         }
         if (host_env) |m| break :blk m;
         own_env = processEnviron(gpa) catch return .{ .class = .other };
+        stripHiddenPackageEnv(&own_env.?);
         break :blk &own_env.?;
     };
 
@@ -760,6 +1072,40 @@ pub fn start(job: *Job, io: Io, host_env: ?*const std.process.Environ.Map, req: 
         },
     };
 
+    // Redirected output files (doc 95 §3.2): opened relative to the parent's
+    // cwd with CLOEXEC, checked for same-(dev, ino) aliasing when both stdout
+    // and stderr target files (without truncating an existing file on error),
+    // and closed in the parent immediately after spawning all stages.
+    var stdout_file_fd: ?posix.fd_t = null;
+    defer if (stdout_file_fd) |fd| closeFd(fd);
+    var stderr_file_fd: ?posix.fd_t = null;
+    defer if (stderr_file_fd) |fd| closeFd(fd);
+    const both_files = req.stdout == .file and req.stderr == .file;
+    switch (req.stdout) {
+        .file => |f| {
+            stdout_file_fd = openOutFile(f.path, f.append, !f.append and !both_files) catch |e|
+                return .{ .stage = 0, .class = startClass(e) };
+        },
+        else => {},
+    }
+    switch (req.stderr) {
+        .file => |f| {
+            // Multi-stage pipeline stderr shares one open file description;
+            // O_APPEND ensures concurrent stage writes append atomically.
+            const use_append = f.append or n > 1;
+            stderr_file_fd = openOutFile(f.path, use_append, !f.append and !both_files) catch |e|
+                return .{ .stage = 0, .class = startClass(e) };
+        },
+        else => {},
+    }
+    if (both_files) {
+        if (proc_wait.sameOpenFile(stdout_file_fd.?, stderr_file_fd.?)) {
+            return .{ .stage = 0, .class = .same_output_file };
+        }
+        if (!req.stdout.file.append) proc_wait.truncateFd(stdout_file_fd.?);
+        if (!req.stderr.file.append) proc_wait.truncateFd(stderr_file_fd.?);
+    }
+
     cap.prepare(gpa, n, req.max_bytes) catch return .{ .class = .other };
 
     var pipes: Pipes = .{};
@@ -783,17 +1129,18 @@ pub fn start(job: *Job, io: Io, host_env: ?*const std.process.Environ.Map, req: 
         var w: ?posix.fd_t = null;
         var out_spawn: std.process.SpawnOptions.StdIo = undefined;
         var err_mode: std.process.SpawnOptions.StdIo = switch (req.stderr) {
-            .capture => .pipe,
+            .capture, .stream => .pipe,
             .discard => .ignore,
             .inherit => .inherit,
             .merge => .ignore,
+            .file => .{ .file = .{ .handle = stderr_file_fd.?, .flags = .{ .nonblocking = false } } },
         };
         if (!last) {
             // This stage's stdout is the next one's stdin.
             // std's pipe2 falls back to pipe() + F_SETFD where the platform has
             // no pipe2 (macOS); posix.system.pipe2 is void there.
-            const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch {
-                failure = .{ .stage = @intCast(i), .class = .other };
+            const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |e| {
+                failure = .{ .stage = @intCast(i), .class = startClass(e) };
                 break;
             };
             next_r = fds[0];
@@ -802,23 +1149,24 @@ pub fn start(job: *Job, io: Io, host_env: ?*const std.process.Environ.Map, req: 
             if (req.stderr == .merge) err_mode = out_spawn;
         } else {
             const out_mode: std.process.SpawnOptions.StdIo = switch (req.stdout) {
-                .capture => .pipe,
+                .capture, .stream => .pipe,
                 .discard => .ignore,
                 .inherit => .inherit,
+                .file => .{ .file = .{ .handle = stdout_file_fd.?, .flags = .{ .nonblocking = false } } },
                 .merge => unreachable,
             };
             out_spawn = out_mode;
-            if (req.stderr == .merge and req.stdout == .capture) {
+            if (req.stderr == .merge and (req.stdout == .capture or req.stdout == .stream)) {
                 // One pipe, both streams: this file reads it.
-                const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch {
-                    failure = .{ .stage = @intCast(i), .class = .other };
+                const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |e| {
+                    failure = .{ .stage = @intCast(i), .class = startClass(e) };
                     break;
                 };
                 merged = fds;
                 out_spawn = .{ .file = .{ .handle = fds[1], .flags = .{ .nonblocking = false } } };
                 err_mode = out_spawn;
             } else if (req.stderr == .merge) {
-                // stdout is not captured: stderr goes where stdout goes.
+                // stdout is not piped: stderr goes where stdout goes (file, discard, or inherit).
                 err_mode = out_mode;
             }
         }
@@ -856,10 +1204,19 @@ pub fn start(job: *Job, io: Io, host_env: ?*const std.process.Environ.Map, req: 
             pgid = pid;
             if (child.stdin) |f| pipes.stdin = f.handle;
         }
-        if (child.stderr) |f| pipes.errs[i] = f.handle;
+        if (child.stderr) |f| {
+            setNonblocking(f.handle);
+            pipes.errs[i] = f.handle;
+        }
         if (last) {
-            if (child.stdout) |f| pipes.out = f.handle;
-            if (merged) |m| pipes.out = m[0];
+            if (child.stdout) |f| {
+                setNonblocking(f.handle);
+                pipes.out = f.handle;
+            }
+            if (merged) |m| {
+                setNonblocking(m[0]);
+                pipes.out = m[0];
+            }
         }
         started += 1;
     }
@@ -868,13 +1225,16 @@ pub fn start(job: *Job, io: Io, host_env: ?*const std.process.Environ.Map, req: 
         if (prev_r) |fd| closeFd(fd);
         pipes.closeAll();
         if (started > 0) _ = posix.system.kill(-pgid, .KILL);
-        var dl: Deadline = .{ .at = null };
-        for (pids[0..started]) |pid| _ = reap(pid, pgid, &dl, false);
+        for (pids[0..started]) |pid| _ = reapBlocking(pid, pgid, false);
         return f;
     }
 
     job.n = n;
     job.pids = pids;
+    job.stage_exited = @splat(false);
+    job.ended = @splat(null);
+    job.failed = false;
+    job.fail_class = .other;
     job.pgid = pgid;
     job.pipes = pipes;
     job.stdout_captured = req.stdout == .capture;
@@ -899,18 +1259,33 @@ pub fn start(job: *Job, io: Io, host_env: ?*const std.process.Environ.Map, req: 
     return null;
 }
 
-/// Run `req` to completion. See `start`. The result points into `cap`.
+/// Run `req` to completion with default options (`handle_signals = false`).
 pub fn run(gpa: Allocator, io: Io, host_env: ?*const std.process.Environ.Map, req: seam.ProcRequest, cap: *Capture) seam.ProcResult {
+    return runWith(gpa, io, host_env, req, cap, .{});
+}
+
+/// Run `req` to completion. See `start`. The result points into `cap`.
+/// When `opts.handle_signals` is true (CLI only), installs the self-pipe
+/// `SIGINT` handler before spawning and hands the terminal foreground to an
+/// interactive `stdin = .inherit` child.
+pub fn runWith(
+    gpa: Allocator,
+    io: Io,
+    host_env: ?*const std.process.Environ.Map,
+    req: seam.ProcRequest,
+    cap: *Capture,
+    opts: RunOpts,
+) seam.ProcResult {
+    if (comptime !supported) return .{ .fail = .{ .class = .other } };
+    var waiter = proc_wait.Waiter.init(opts.handle_signals) catch |e| return .{ .fail = .{ .class = startClass(e) } };
+    defer waiter.deinit();
+
     var job = Job.init(gpa, cap);
     defer job.deinit();
     if (start(&job, io, host_env, req, false)) |fail| return .{ .fail = fail };
-    // Waiting from here on: Ctrl-C is the children's, and a child that reads
-    // the terminal is its foreground group.
-    Interrupt.acquire();
-    defer Interrupt.release();
-    var fg = Foreground.take(req.stdin == .inherit, job.pgid);
+    var fg = Foreground.take(opts.handle_signals and req.stdin == .inherit, job.pgid);
     defer fg.release();
-    _ = job.advance(true, fg.owns());
+    job.waitOn(&waiter, fg.owns());
     return job.result();
 }
 
@@ -982,22 +1357,140 @@ fn pidGone(pid: posix.pid_t) bool {
 
 test "[REQ-48.1] [REQ-48.2] Ctrl-C reaches the child's group, and the call ends as the child does" {
     if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
-    // A waiting call has installed the handler by the time the child signals
-    // us; hold it from here so the signal cannot arrive before that.
-    Interrupt.acquire();
-    defer Interrupt.release();
+    var cap: Capture = .{};
+    defer cap.deinit(testing.allocator);
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const r = runWith(testing.allocator, threaded.io(), null, .{
+        .stages = &.{&.{ "/bin/sh", "-c", "trap 'echo got; exit 7' INT; kill -INT $PPID; while :; do sleep 0.05; done" }},
+        .max_bytes = 64,
+        .timeout_ns = 20 * std.time.ns_per_s,
+    }, &cap, .{ .handle_signals = true });
+    try testing.expect(!r.done.timed_out);
+    try testing.expectEqual(@as(u32, 7), r.done.stages[0].status.exited);
+    try testing.expectEqualStrings("got\n", r.done.stdout);
+}
+
+test "doc 95 §9: run with handle_signals=false never touches SIGINT or SIGCHLD handlers" {
+    if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
+    var before_int: posix.Sigaction = undefined;
+    var before_chld: posix.Sigaction = undefined;
+    posix.sigaction(.INT, null, &before_int);
+    posix.sigaction(.CHLD, null, &before_chld);
+
     var cap: Capture = .{};
     defer cap.deinit(testing.allocator);
     var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const r = run(testing.allocator, threaded.io(), null, .{
-        .stages = &.{&.{ "/bin/sh", "-c", "trap 'echo got; exit 7' INT; kill -INT $PPID; while :; do sleep 0.05; done" }},
+        .stages = &.{&.{ "/bin/sh", "-c", "echo ok" }},
         .max_bytes = 64,
-        .timeout_ns = 20 * std.time.ns_per_s,
     }, &cap);
-    try testing.expect(!r.done.timed_out);
-    try testing.expectEqual(@as(u32, 7), r.done.stages[0].status.exited);
-    try testing.expectEqualStrings("got\n", r.done.stdout);
+    try testing.expectEqualStrings("ok\n", r.done.stdout);
+
+    var after_int: posix.Sigaction = undefined;
+    var after_chld: posix.Sigaction = undefined;
+    posix.sigaction(.INT, null, &after_int);
+    posix.sigaction(.CHLD, null, &after_chld);
+    try testing.expectEqual(before_int.handler.handler, after_int.handler.handler);
+    try testing.expectEqual(before_chld.handler.handler, after_chld.handler.handler);
+}
+
+test "doc 95 §6: job.poll drains up to 256 KiB per pass instead of throttling at 64 KiB" {
+    if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
+    var cap: Capture = .{};
+    defer cap.deinit(testing.allocator);
+    var job = Job.init(testing.allocator, &cap);
+    defer job.deinit();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    // Emit 256 KiB and exit; wait briefly for data to enter the pipe, then poll.
+    const fail = start(&job, threaded.io(), null, .{
+        .stages = &.{&.{ "/bin/sh", "-c", "head -c 262144 /dev/zero" }},
+        .max_bytes = 512 * 1024,
+        .timeout_ns = 10 * std.time.ns_per_s,
+    }, true);
+    try testing.expect(fail == null);
+    var polls: usize = 0;
+    var max_single_gain: usize = 0;
+    while (!job.poll()) {
+        const before = cap.out.buf.items.len;
+        // Let the producer refill the pipe slightly between polls.
+        _ = posix.poll(&.{}, 1) catch {};
+        _ = job.poll();
+        const gain = cap.out.buf.items.len - before;
+        if (gain > max_single_gain) max_single_gain = gain;
+        polls += 1;
+        if (polls > 2000) return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(@as(usize, 262144), job.result().done.stdout.len);
+    // With the old 64 KiB/call cap, a single poll could never read > 65536 bytes.
+    // On a fast kernel pipe, draining in a loop finishes 256 KiB in very few polls.
+    try testing.expect(polls <= 16);
+}
+
+test "doc 95 §6: RLIMIT_NOFILE exhaustion fails spawn cleanly and leaves running jobs intact" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    // Run inside a forked child so lowering RLIMIT_NOFILE cannot affect other tests.
+    const pid_rc = std.os.linux.fork();
+    const fork_pid: isize = @bitCast(pid_rc);
+    if (fork_pid < 0) return error.Unexpected;
+    if (fork_pid == 0) {
+        // Child: start one real job first, then exhaust almost all remaining FDs
+        // under a tight RLIMIT_NOFILE, verify a second spawn fails cleanly with
+        // .too_many_open_files, release dummy FDs, and verify job 1 completes.
+        const rc_exit: u8 = blk: {
+            var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{ .async_limit = .nothing });
+            defer threaded.deinit();
+            var cap1: Capture = .{};
+            defer cap1.deinit(std.heap.page_allocator);
+            var job1 = Job.init(std.heap.page_allocator, &cap1);
+            defer job1.deinit();
+            if (start(&job1, threaded.io(), null, .{
+                .stages = &.{&.{ "/bin/sh", "-c", "sleep 0.05; echo alive" }},
+                .max_bytes = 64,
+                .timeout_ns = 10 * std.time.ns_per_s,
+            }, true) != null) break :blk 2;
+
+            const lim = posix.getrlimit(.NOFILE) catch break :blk 3;
+            const low: u64 = 32;
+            const new_cur = @min(lim.cur, low);
+            posix.setrlimit(.NOFILE, .{ .cur = new_cur, .max = lim.max }) catch break :blk 4;
+
+            // Fill remaining FD slots with /dev/null until open fails with EMFILE.
+            var fillers: [64]posix.fd_t = @splat(-1);
+            var nfill: usize = 0;
+            while (nfill < fillers.len) {
+                const orc = posix.system.open("/dev/null", .{ .CLOEXEC = true }, 0);
+                if (posix.errno(orc) != .SUCCESS) break;
+                fillers[nfill] = @intCast(orc);
+                nfill += 1;
+            }
+
+            // Now a second spawn (pipeline requiring pipes + spawn) must fail
+            // cleanly with too_many_open_files (or other if spawn hits it).
+            var cap2: Capture = .{};
+            defer cap2.deinit(std.heap.page_allocator);
+            var job2 = Job.init(std.heap.page_allocator, &cap2);
+            defer job2.deinit();
+            const f2 = start(&job2, threaded.io(), null, .{
+                .stages = &.{ &.{ "/bin/sh", "-c", "echo a" }, &.{ "/bin/sh", "-c", "cat" } },
+                .max_bytes = 64,
+            }, true);
+            if (f2 == null) break :blk 5;
+            if (f2.?.class != .too_many_open_files) break :blk 6;
+
+            // Release filler FDs so Waiter can open epoll/eventfd/pidfd and wait on job1.
+            for (fillers[0..nfill]) |fd| _ = posix.system.close(fd);
+            job1.wait();
+            const r1 = job1.result();
+            if (r1 != .done or !std.mem.eql(u8, r1.done.stdout, "alive\n")) break :blk 7;
+            break :blk 0;
+        };
+        std.os.linux.exit_group(rc_exit);
+    }
+    const reaped = reapBlocking(@intCast(fork_pid), @intCast(fork_pid), false);
+    try testing.expectEqual(Reaped{ .exited = 0 }, reaped);
 }
 
 test "[REQ-49.1] a timeout ends the program and everything it started" {
@@ -1015,6 +1508,134 @@ test "[REQ-49.1] a timeout ends the program and everything it started" {
     const line = std.mem.trimEnd(u8, r.done.stdout, "\n");
     const grandchild = try std.fmt.parseInt(posix.pid_t, line, 10);
     try testing.expect(pidGone(grandchild));
+}
+
+test "doc 95 §3.2: file redirection (truncate, append, merge, pipeline, same-file symlink refusal, open error)" {
+    if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io_inst = threaded.io();
+
+    var out_buf: [256]u8 = undefined;
+    var err_buf: [256]u8 = undefined;
+    var sym_buf: [256]u8 = undefined;
+    var rel_buf: [256]u8 = undefined;
+    const out_path = try std.fmt.bufPrint(&out_buf, ".zig-cache/tmp/{s}/out.txt", .{&tmp.sub_path});
+    const err_path = try std.fmt.bufPrint(&err_buf, ".zig-cache/tmp/{s}/err.txt", .{&tmp.sub_path});
+    const sym_path = try std.fmt.bufPrint(&sym_buf, ".zig-cache/tmp/{s}/out-link.txt", .{&tmp.sub_path});
+    const rel_path = try std.fmt.bufPrint(&rel_buf, ".zig-cache/tmp/{s}/./out.txt", .{&tmp.sub_path});
+
+    var cap: Capture = .{};
+    defer cap.deinit(testing.allocator);
+
+    // 1. Single command: stdout and stderr to separate files (truncate).
+    {
+        const r = run(testing.allocator, io_inst, null, .{
+            .stages = &.{&.{ "/bin/sh", "-c", "printf 'first-out'; printf 'first-err' >&2" }},
+            .stdout = .{ .file = .{ .path = out_path, .append = false } },
+            .stderr = .{ .file = .{ .path = err_path, .append = false } },
+            .max_bytes = 64,
+        }, &cap);
+        try testing.expect(r == .done);
+        try testing.expect(!r.done.stdout_captured);
+        try testing.expect(!r.done.stderr_captured);
+        const o1 = try tmp.dir.readFileAlloc(io_inst, "out.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(o1);
+        const e1 = try tmp.dir.readFileAlloc(io_inst, "err.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(e1);
+        try testing.expectEqualStrings("first-out", o1);
+        try testing.expectEqualStrings("first-err", e1);
+    }
+
+    // 2. Append = true appends without truncating; append = false truncates.
+    {
+        const r = run(testing.allocator, io_inst, null, .{
+            .stages = &.{&.{ "/bin/sh", "-c", "printf '+more'" }},
+            .stdout = .{ .file = .{ .path = out_path, .append = true } },
+            .stderr = .discard,
+            .max_bytes = 64,
+        }, &cap);
+        try testing.expect(r == .done);
+        const o2 = try tmp.dir.readFileAlloc(io_inst, "out.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(o2);
+        try testing.expectEqualStrings("first-out+more", o2);
+    }
+
+    // 3. Same-file refusal via relative alias and symlink MUST NOT truncate existing content!
+    {
+        const r_rel = run(testing.allocator, io_inst, null, .{
+            .stages = &.{&.{ "/bin/sh", "-c", "echo boom" }},
+            .stdout = .{ .file = .{ .path = out_path, .append = false } },
+            .stderr = .{ .file = .{ .path = rel_path, .append = false } },
+            .max_bytes = 64,
+        }, &cap);
+        try testing.expect(r_rel == .fail);
+        try testing.expectEqual(seam.ErrorClass.same_output_file, r_rel.fail.class);
+
+        try tmp.dir.symLink(io_inst, "out.txt", "out-link.txt", .{});
+        const r_sym = run(testing.allocator, io_inst, null, .{
+            .stages = &.{&.{ "/bin/sh", "-c", "echo boom" }},
+            .stdout = .{ .file = .{ .path = out_path, .append = false } },
+            .stderr = .{ .file = .{ .path = sym_path, .append = false } },
+            .max_bytes = 64,
+        }, &cap);
+        try testing.expect(r_sym == .fail);
+        try testing.expectEqual(seam.ErrorClass.same_output_file, r_sym.fail.class);
+
+        const kept = try tmp.dir.readFileAlloc(io_inst, "out.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(kept);
+        try testing.expectEqualStrings("first-out+more", kept);
+    }
+
+    // 4. stdout = { file = p } with stderr = .merge writes both to the shared fd.
+    {
+        const r = run(testing.allocator, io_inst, null, .{
+            .stages = &.{&.{ "/bin/sh", "-c", "printf 'A'; printf 'B' >&2" }},
+            .stdout = .{ .file = .{ .path = out_path, .append = false } },
+            .stderr = .merge,
+            .max_bytes = 64,
+        }, &cap);
+        try testing.expect(r == .done);
+        const merged = try tmp.dir.readFileAlloc(io_inst, "out.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(merged);
+        try testing.expectEqualStrings("AB", merged);
+    }
+
+    // 5. Pipeline: stdout redirects last stage; stderr shares one fd across all stages.
+    {
+        const r = run(testing.allocator, io_inst, null, .{
+            .stages = &.{
+                &.{ "/bin/sh", "-c", "printf 'hello'; printf 'E1\n' >&2" },
+                &.{ "/bin/sh", "-c", "cat; printf ' world'; printf 'E2\n' >&2" },
+            },
+            .stdout = .{ .file = .{ .path = out_path, .append = false } },
+            .stderr = .{ .file = .{ .path = err_path, .append = false } },
+            .max_bytes = 64,
+        }, &cap);
+        try testing.expect(r == .done);
+        const po = try tmp.dir.readFileAlloc(io_inst, "out.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(po);
+        const pe = try tmp.dir.readFileAlloc(io_inst, "err.txt", testing.allocator, .unlimited);
+        defer testing.allocator.free(pe);
+        try testing.expectEqualStrings("hello world", po);
+        try testing.expect(std.mem.indexOf(u8, pe, "E1\n") != null);
+        try testing.expect(std.mem.indexOf(u8, pe, "E2\n") != null);
+    }
+
+    // 6. Open failure fails before spawning any child.
+    {
+        var missing_buf: [256]u8 = undefined;
+        const missing_path = try std.fmt.bufPrint(&missing_buf, ".zig-cache/tmp/{s}/no-such-dir/out.txt", .{&tmp.sub_path});
+        const r = run(testing.allocator, io_inst, null, .{
+            .stages = &.{&.{ "/bin/sh", "-c", "echo never" }},
+            .stdout = .{ .file = .{ .path = missing_path, .append = false } },
+            .max_bytes = 64,
+        }, &cap);
+        try testing.expect(r == .fail);
+        try testing.expectEqual(seam.ErrorClass.not_found, r.fail.class);
+    }
 }
 
 /// Start `script` as a background job with its stdout captured, and wait
@@ -1065,6 +1686,36 @@ test "[REQ-50.3] closing the VM kills a job that ignores SIGTERM" {
     try testing.expect(groupGone(pgid));
 }
 
+test "doc 95 review M1: watch_stop observes SIGSTOP promptly even when timeout is set" {
+    if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
+    var threaded = mio.signalSafeThreaded(testing.allocator);
+    defer threaded.deinit();
+    var cap: Capture = .{};
+    defer cap.deinit(testing.allocator);
+    var job = Job.init(testing.allocator, &cap);
+    defer job.deinit();
+
+    const fail = start(&job, threaded.io(), null, .{
+        .stages = &.{&.{ "/bin/sh", "-c", "kill -STOP $$" }},
+        .stdin = .empty,
+        .stdout = .discard,
+        .stderr = .discard,
+        .max_bytes = 64,
+        .timeout_ns = 10 * std.time.ns_per_s,
+    }, false);
+    try testing.expect(fail == null);
+    const pgid = job.pid();
+    var waiter = try proc_wait.Waiter.init(false);
+    defer waiter.deinit();
+    job.waitOn(&waiter, true);
+    const r = job.result();
+    try testing.expect(r == .done);
+    try testing.expect(!r.done.timed_out);
+    try testing.expect(r.done.stages[0].status == .signaled);
+    try testing.expectEqualStrings("SIGSTOP", r.done.stages[0].status.signaled);
+    try testing.expect(groupGone(pgid));
+}
+
 test "proc_host: spawn (own_input = true) copies mutable stdin bytes at call time (doc 94 §2.4)" {
     if (!supported or builtin.os.tag == .windows) return error.SkipZigTest;
     var threaded = Io.Threaded.init(testing.allocator, .{});
@@ -1100,9 +1751,13 @@ test "proc_host: vm proc.spawn copies mutable guest bytes stdin at call time (do
     const compiler = @import("compiler.zig");
     const diag = @import("diag.zig");
     const host_system = @import("host_system.zig");
+    const aio_host = @import("aio_host.zig");
 
     var real_sys = host_system.RealSystem.init(gpa, mio.hostIo(), null);
     defer real_sys.deinit();
+    var host = aio_host.AioHost.init(gpa, mio.hostIo());
+    defer host.deinit();
+    host.env_sys = &real_sys;
 
     var out_buf: [256]u8 = undefined;
     var sink = mio.Writer.fixed(&out_buf);
@@ -1111,6 +1766,7 @@ test "proc_host: vm proc.spawn copies mutable guest bytes stdin at call time (do
     vm.out = &sink;
     vm.system = real_sys.system();
     try vm.enableSystem(.{ .proc = true });
+    try vm.enableAio(host.host());
 
     const source =
         \\local b = bytes.from_table({ 65, 66, 67, 68 })

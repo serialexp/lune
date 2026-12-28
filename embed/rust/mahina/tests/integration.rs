@@ -496,6 +496,94 @@ fn proc_group_installs_proc_run_only_when_enabled() {
     let vm = Vm::with_config(Config { system: System::PROC, ..Config::default() }).unwrap();
     assert_eq!(vm.eval("return type(proc.run)", "t").unwrap()[0].as_str().unwrap().as_bytes(), b"function");
     assert!(System::ALL.contains(System::PROC));
+    // Doc 95 §9: without an AsyncHost, proc.spawn / proc.spawn_pipe fail cleanly.
+    let res = vm
+        .eval(
+            "local ok1, e1 = pcall(proc.spawn, {'true'})\n\
+             local ok2, e2 = pcall(proc.spawn_pipe, {{'true'}, {'true'}})\n\
+             return ok1, string.find(e1, 'this host runs no asynchronous operations', 1, true) ~= nil, \
+                    ok2, string.find(e2, 'this host runs no asynchronous operations', 1, true) ~= nil",
+            "t",
+        )
+        .unwrap();
+    assert_eq!(res[0], Value::Bool(false));
+    assert_eq!(res[1], Value::Bool(true));
+    assert_eq!(res[2], Value::Bool(false));
+    assert_eq!(res[3], Value::Bool(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn proc_run_in_embedder_preserves_host_signal_handlers_and_unrelated_children() {
+    use std::ffi::c_int;
+    extern "C" fn dummy_handler(_sig: c_int) {}
+    extern "C" {
+        fn signal(sig: c_int, handler: usize) -> usize;
+    }
+    const SIGINT: c_int = 2;
+    const SIGPIPE: c_int = 13;
+    #[cfg(target_os = "linux")]
+    const SIGCHLD: c_int = 17;
+    #[cfg(target_os = "macos")]
+    const SIGCHLD: c_int = 20;
+    #[cfg(target_os = "linux")]
+    const SIGIO: c_int = 29;
+    #[cfg(target_os = "macos")]
+    const SIGIO: c_int = 23;
+
+    struct RestoreSignals {
+        old_int: usize,
+        old_chld: usize,
+        old_pipe: usize,
+        old_io: usize,
+    }
+    impl Drop for RestoreSignals {
+        fn drop(&mut self) {
+            unsafe {
+                signal(SIGINT, self.old_int);
+                signal(SIGCHLD, self.old_chld);
+                signal(SIGPIPE, self.old_pipe);
+                signal(SIGIO, self.old_io);
+            }
+        }
+    }
+
+    let handler_addr = dummy_handler as *const () as usize;
+    let _guard = unsafe {
+        let old_int = signal(SIGINT, handler_addr);
+        let old_chld = signal(SIGCHLD, handler_addr);
+        let old_pipe = signal(SIGPIPE, handler_addr);
+        let old_io = signal(SIGIO, handler_addr);
+        RestoreSignals { old_int, old_chld, old_pipe, old_io }
+    };
+
+    // Spawn an unrelated host child that exits quickly with code 42 so it is
+    // sitting as a zombie when libmahina runs proc.run/proc.pipe.
+    let mut host_child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 42"])
+        .spawn()
+        .expect("spawn unrelated host child");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let vm = Vm::with_config(Config { system: System::PROC, ..Config::default() }).unwrap();
+    let out = vm
+        .eval("local r = proc.run({'/bin/sh', '-c', 'printf embed-ok'}) return r.stdout:decode()", "t")
+        .unwrap();
+    assert_eq!(out[0].as_str().unwrap().as_bytes(), b"embed-ok");
+
+    // Verify libmahina did not alter SIGINT, SIGCHLD, SIGPIPE, or SIGIO dispositions.
+    let cur_int = unsafe { signal(SIGINT, handler_addr) };
+    let cur_chld = unsafe { signal(SIGCHLD, handler_addr) };
+    let cur_pipe = unsafe { signal(SIGPIPE, handler_addr) };
+    let cur_io = unsafe { signal(SIGIO, handler_addr) };
+    assert_eq!(cur_int, handler_addr, "libmahina modified host SIGINT handler");
+    assert_eq!(cur_chld, handler_addr, "libmahina modified host SIGCHLD handler");
+    assert_eq!(cur_pipe, handler_addr, "libmahina modified host SIGPIPE handler");
+    assert_eq!(cur_io, handler_addr, "libmahina modified host SIGIO handler");
+
+    // Verify libmahina did not reap the host's unrelated child process.
+    let status = host_child.wait().expect("unrelated host child must still be reapable by host");
+    assert_eq!(status.code(), Some(42));
 }
 
 // ---- doc 73 §7.5: tasks and host operations --------------------------------

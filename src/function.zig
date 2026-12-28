@@ -620,6 +620,15 @@ pub const EffectKind = enum(u8) {
     /// Doc 93 §5.1: `fs.remove_all`. Single byte record (`0` removed, `1` missing,
     /// `2` + class + offending UTF-8 path).
     fs_remove_all = 28,
+    /// Doc 95 §7: `proc.spawn` / `proc.spawn_pipe` start outcome as one byte
+    /// record: tag 0 + stage count + i32 LE PIDs on success, or tag 1 + stage
+    /// + ErrorClass on start failure.
+    proc_spawn = 29,
+    /// Doc 95 §7: `job:kill([signal])` boolean outcome (true = sent, false = already finished).
+    proc_kill = 30,
+    /// Doc 95 §7: `job:poll()` non-blocking completion count `k`, immediately
+    /// followed by `k` (`aio_complete`, `aio_result`) pairs.
+    aio_poll = 31,
 };
 
 /// Doc 63 §5.9 (Q4): the disturb count at which a native stops being traced.

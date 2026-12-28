@@ -416,38 +416,49 @@ local function observe(mahina, benches, extra_flags, jobs_n, reps, timeout_s)
     })
     local pool_wall_ns = os.nsclock() - t_pool0
 
-    -- Stream any large-stdout jobs directly into sha256sum via proc.pipe so
-    -- arbitrarily large outputs (e.g. io_write's 100 MiB) never truncate or
-    -- materialize as Lua byte-array tables.
+    -- Stream any large-stdout jobs in parallel into sha256sum via
+    -- proc.spawn_pipe so arbitrarily large outputs (e.g. io_write's 100 MiB)
+    -- never truncate or materialize in Lua memory.
     if #truncated_reruns > 0 then
         local tp0 = os.nsclock()
-        for _, item in ipairs(truncated_reruns) do
+        local pipe_tasks = {}
+        local pipe_labels = {}
+        for i, item in ipairs(truncated_reruns) do
             pipe_fallbacks = pipe_fallbacks + 1
-            local pres = digest.pipe_sha256(item.spec, {
+            local pspec, label = digest.pipe_sha256_spec(item.spec, {
                 cwd = item.spec.cwd,
                 timeout = timeout_s,
                 max_bytes = PIPE_STDERR_MAX_BYTES,
             })
-            prog_ns_sum = prog_ns_sum + (pres.elapsed_ns or 0)
-            local fatal = nil
-            if pres.start_error then
-                fatal = "failed to start: " .. pres.start_error
-            elseif pres.timed_out then
-                fatal = "timed out"
-            elseif pres.signal then
-                fatal = "killed by signal " .. pres.signal
-            elseif pres.truncated then
-                fatal = "stderr truncated (> " .. tostring(PIPE_STDERR_MAX_BYTES) .. " bytes)"
-            elseif pres.hash_error then
-                fatal = pres.hash_error
-            end
-            item.runs.items[item.rep] = {
-                rc = pres.code,
-                digest = pres.digest,
-                err = pres.stderr:decode("replace"),
-                fatal = fatal,
-            }
+            pipe_tasks[i] = { spec = pspec, pipeline = true, exclusive = item.runs.bench.exclusive }
+            pipe_labels[i] = label
         end
+        pool.run(pipe_tasks, {
+            jobs = jobs_n,
+            on_done = function(i, _, raw_res)
+                local item = truncated_reruns[i]
+                local pres = digest.finish_pipe_sha256(raw_res, pipe_labels[i], raw_res.elapsed_ns)
+                prog_ns_sum = prog_ns_sum + (pres.elapsed_ns or 0)
+                local fatal = nil
+                if pres.start_error then
+                    fatal = "failed to start: " .. pres.start_error
+                elseif pres.timed_out then
+                    fatal = "timed out"
+                elseif pres.signal then
+                    fatal = "killed by signal " .. pres.signal
+                elseif pres.truncated then
+                    fatal = "stderr truncated (> " .. tostring(PIPE_STDERR_MAX_BYTES) .. " bytes)"
+                elseif pres.hash_error then
+                    fatal = pres.hash_error
+                end
+                item.runs.items[item.rep] = {
+                    rc = pres.code,
+                    digest = pres.digest,
+                    err = pres.stderr:decode("replace"),
+                    fatal = fatal,
+                }
+            end,
+        })
         pipe_wall_ns = os.nsclock() - tp0
     end
 

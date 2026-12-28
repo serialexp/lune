@@ -29,6 +29,7 @@ const parser = @import("parser.zig");
 const diag = @import("diag.zig");
 const lineedit = @import("lineedit.zig");
 const mio = @import("io.zig");
+const proc_wait = @import("proc_wait.zig");
 const Vm = interp.Vm;
 
 // ---------------------------------------------------------------------------
@@ -558,7 +559,7 @@ pub const Session = struct {
         const kept = &self.chunks.items[self.chunks.items.len - 1];
         const outer_len = self.scope.items.len;
         var closure: ?*function.Closure = null;
-        vm.heap.clearInterrupt(); // a Ctrl-C that missed its line is stale
+        vm.clearInterrupted(); // a Ctrl-C that missed its line is stale
         const result = vm.runLine(kept.proto, self.cells.items, &closure);
         mio.flush();
         if (closure) |cl| try self.adopt(kept, cl, outer_len);
@@ -569,7 +570,7 @@ pub const Session = struct {
             }
             if (e == error.Interrupted) {
                 try self.err.writeAll("interrupted\n");
-                vm.heap.clearInterrupt();
+                vm.clearInterrupted();
                 vm.pending_error = null;
                 vm.unwindTo(0, 0);
                 return .done;
@@ -683,23 +684,21 @@ pub const Terminal = if (tty_supported) struct {
 /// is off and the editor sees the byte). The handler can only reach the heap
 /// through a global, so the REPL registers its VM's here.
 const Sigint = struct {
-    var heap: std.atomic.Value(?*gc.Heap) = .init(null);
-
-    fn handler(_: posix.SIG) callconv(.c) void {
-        if (heap.load(.acquire)) |h| h.requestInterrupt();
+    fn onSigint(ctx: ?*anyopaque) void {
+        if (ctx) |p| {
+            const h: *gc.Heap = @ptrCast(@alignCast(p));
+            h.requestInterrupt();
+        }
     }
 
     fn install(h: *gc.Heap) void {
         if (!tty_supported) return;
-        heap.store(h, .release);
-        const act: posix.Sigaction = .{ .handler = .{ .handler = handler }, .mask = posix.sigemptyset(), .flags = 0 };
-        posix.sigaction(.INT, &act, null);
+        proc_wait.SigIntHub.acquireInterrupt(&onSigint, h);
     }
 
     fn uninstall() void {
         if (!tty_supported) return;
-        posix.sigaction(.INT, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
-        heap.store(null, .release);
+        proc_wait.SigIntHub.releaseInterrupt();
     }
 };
 

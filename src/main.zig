@@ -542,6 +542,7 @@ fn replMain(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.io
     };
     defer vm.deinit();
     var real_sys = mahina.host_system.RealSystem.init(gpa, io, env_map);
+    real_sys.handle_signals = true;
     defer real_sys.deinit();
     var aio_host = mahina.aio_host.AioHost.init(thread_gpa, io);
     defer aio_host.deinit();
@@ -984,9 +985,11 @@ fn configureVm(vm: *mahina.interp.Vm, topts: TraceOpts, real_sys: *mahina.host_s
         mahina.io.eprint("mahina: error: vm init failed: {s}\n", .{@errorName(err)});
         return 1;
     };
-    // Doc 73 §7.6: `aio`'s operations, on worker threads started by the
-    // first file operation. Deinit (before the VM's) drops what is still in
-    // flight when the program ends.
+    // Doc 73 §7.6 & doc 95 §4: `aio`'s operations (file workers + lazy process
+    // multiplexer). Forward `real_sys`'s active env and CLI signal setting.
+    aio_host.env_sys = real_sys;
+    aio_host.handle_signals = real_sys.handle_signals;
+    aio_host.interrupt_heap = if (real_sys.handle_signals) vm.heap else null;
     vm.enableAio(aio_host.host()) catch |err| {
         mahina.io.eprint("mahina: error: vm init failed: {s}\n", .{@errorName(err)});
         return 1;
@@ -1043,6 +1046,7 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     };
     defer vm.deinit();
     var real_sys = mahina.host_system.RealSystem.init(gpa, io, env_map);
+    real_sys.handle_signals = true;
     defer real_sys.deinit();
     var aio_host = mahina.aio_host.AioHost.init(thread_gpa, io);
     defer aio_host.deinit();
@@ -1107,6 +1111,8 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     var status: u8 = 0;
     if (run_outcome) |_| {} else |err| if (err == error.Exit) {
         status = @truncate(@as(u32, @bitCast(vm.exit_status)));
+    } else if (err == error.Interrupted) {
+        return 130;
     } else {
         // Located, Lua-style message + call chain from the un-popped frame stack.
         var fault_arena = std.heap.ArenaAllocator.init(gpa);

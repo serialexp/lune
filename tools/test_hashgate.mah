@@ -290,6 +290,42 @@ T.test(
     end
 )
 
+T.test(
+    "pool runs parallel and exclusive pipeline tasks via proc.spawn_pipe and preserves stages",
+    function()
+        local pspec1, label1 = digest.pipe_sha256_spec({ "sh", "-c", "printf 'abc'" })
+        local pspec2, label2 = digest.pipe_sha256_spec({ "sh", "-c", "printf 'xyz'; exit 5" })
+        local results = pool.run(
+            {
+                { spec = pspec1, pipeline = true },
+                { spec = pspec2, pipeline = true },
+                {
+                    spec = {
+                        { "sh", "-c", "printf 'hello'" },
+                        { "cat" },
+                    },
+                    pipeline = true,
+                    exclusive = true,
+                },
+            },
+            { jobs = 2 }
+        )
+        local d1 = digest.finish_pipe_sha256(results[1], label1)
+        T.eq(d1.ok, true)
+        T.eq(d1.code, 0)
+        T.eq(d1.digest, bytes.sha256("abc"):hex())
+
+        local d2 = digest.finish_pipe_sha256(results[2], label2)
+        T.eq(d2.ok, false)
+        T.eq(d2.code, 5)
+        T.eq(d2.digest, bytes.sha256("xyz"):hex())
+
+        T.eq(results[3].ok, true)
+        T.eq(results[3].stdout:decode("replace"), "hello")
+        T.eq(#results[3].stages, 2)
+    end
+)
+
 -- --- live negative gate tests against tools/hashgate.mah ---
 
 T.test(

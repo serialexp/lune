@@ -45,7 +45,7 @@ pub const VirtualAio = struct {
         return .{ .ctx = self, .vtable = &vtable };
     }
 
-    const vtable: AsyncHost.VTable = .{ .start = &start, .next = &next };
+    const vtable: AsyncHost.VTable = .{ .start = &start, .next = &next, .cancel = &cancel };
 
     fn of(ctx: *anyopaque) *VirtualAio {
         return @ptrCast(@alignCast(ctx));
@@ -59,8 +59,19 @@ pub const VirtualAio = struct {
                 self.seq += 1;
             },
             .read, .write => self.refused.append(self.gpa, id) catch return false,
+            .proc_read => return false,
         }
         return true;
+    }
+
+    fn cancel(ctx: *anyopaque, id: AsyncHost.OpId) void {
+        const self = of(ctx);
+        for (self.timers.items, 0..) |t, idx| {
+            if (t.id == id) {
+                _ = self.timers.popIndex(idx);
+                return;
+            }
+        }
     }
 
     fn next(ctx: *anyopaque) AsyncHost.Completion {

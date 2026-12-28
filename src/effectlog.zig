@@ -125,9 +125,14 @@ pub const EffectLog = struct {
     /// replay resolves `require()` without reading manifests or disk.
     pkg_map_owned: ?pkg_map.OwnedPackageMap = null,
     pkg_map: pkg_map.PackageMap = .{},
+    /// Record-mode effect-log byte reservations per in-flight `aio` OpId
+    /// (kept off the Lua heap so `Vm.aio_ops` records are identical across
+    /// off/record/replay, doc 95 L6).
+    aio_reserved: std.AutoHashMapUnmanaged(u64, usize) = .empty,
 
     pub fn deinit(self: *EffectLog, gpa: std.mem.Allocator) void {
         if (self.pkg_map_owned) |*pm| pm.deinit();
+        self.aio_reserved.deinit(gpa);
         self.entries.deinit(gpa);
         self.bytes.deinit(gpa);
     }

@@ -576,8 +576,12 @@ entry's fatal error, the free is still refused.
   config, adapted behind one `io.Writer` in capi (Rule Z-2).
 - **Clock/random:** default to the CLI's real sources (`main.zig:389,393`);
   overridable in config for deterministic embedding.
-- **Env/args/fs:** default absent (`EnvUnavailable`/`FsUnavailable` on use);
-  setters mirror `HostEnv`/`FsSource` directly.
+- **Env/args/fs/proc:** default absent (`EnvUnavailable`/`FsUnavailable` on use;
+  `proc` nil unless `MH_SYSTEM_PROC` / `System::PROC` is enabled); setters mirror
+  `HostEnv`/`FsSource` directly. With `System::PROC` enabled and no `AsyncHost`,
+  `proc.run` and `proc.pipe` run synchronously (never installing process-wide
+  `SIGINT`/`SIGCHLD` handlers or calling `waitpid(-1)`), while `proc.spawn` and
+  `proc.spawn_pipe` raise `"this host runs no asynchronous operations"` (doc 95 §9).
 - **Effect mode:** v1 embeds with `effect_mode = .off`. With ≥1 registered
   host fn, **both `.record` and `.replay` are refused** (codex #10,
   antigravity #9) — at registration time if the mode is already set, at mode

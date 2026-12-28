@@ -139,7 +139,11 @@ typedef uint64_t mh_ref;
 #define MH_SYSTEM_TIME   (1u << 3) /* os.time, os.date */
 #define MH_SYSTEM_CLOCK  (1u << 4) /* os.clock, os.nsclock */
 #define MH_SYSTEM_RANDOM (1u << 5) /* an OS seed for math.random (off: fixed seed) */
-#define MH_SYSTEM_PROC   (1u << 6) /* proc.run: running other programs */
+#define MH_SYSTEM_PROC   (1u << 6) /* proc.run/proc.pipe work synchronously;
+                                       proc.spawn/proc.spawn_pipe require an
+                                       async host (otherwise they raise
+                                       "this host runs no asynchronous
+                                       operations", doc 95 §9) */
 #define MH_SYSTEM_ALL    0x7Fu
 
 /* VM creation options. Zero-initialize (or pass NULL) for defaults.

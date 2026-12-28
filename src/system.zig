@@ -160,6 +160,10 @@ pub const ErrorClass = enum(u8) {
     symlink_loop = 12,
     /// Built-in depth or entry limit reached (`fs.walk`, `fs.list`, `fs.glob`).
     limit_exceeded = 13,
+    /// Opening a file, pipe, or process descriptor hit the OS descriptor limit.
+    too_many_open_files = 14,
+    /// `stdout` and `stderr` redirected to the same underlying file (doc 95 §3.2).
+    same_output_file = 15,
 
     pub fn text(self: ErrorClass) []const u8 {
         return switch (self) {
@@ -176,6 +180,8 @@ pub const ErrorClass = enum(u8) {
             .not_a_directory => "not a directory",
             .symlink_loop => "too many levels of symbolic links",
             .limit_exceeded => "limit exceeded",
+            .too_many_open_files => "too many open files",
+            .same_output_file => "stdout and stderr cannot redirect to the same file; use stderr = \"merge\" instead",
         };
     }
 };
@@ -311,15 +317,6 @@ pub const HostSystem = struct {
         /// Run a program to completion (doc 75). Blocks. The result's slices
         /// are valid until the next host call.
         proc: ?*const fn (ctx: *anyopaque, req: ProcRequest) ProcResult = null,
-        /// Start a program in the background (`proc.spawn`, doc 75 Phase 3)
-        /// and return at once. The host owns the job from here: it ends the
-        /// ones still running when the VM closes.
-        proc_spawn: ?*const fn (ctx: *anyopaque, req: ProcRequest) ProcSpawned = null,
-        /// Look at a background job; with `block`, wait for it to end. A
-        /// finished job answers the same every time, until the VM closes.
-        proc_job: ?*const fn (ctx: *anyopaque, job: ProcJobId, block: bool) ProcJobState = null,
-        /// Signal a background job's whole process group, by name.
-        proc_kill: ?*const fn (ctx: *anyopaque, job: ProcJobId, signal: []const u8) ProcKill = null,
 
         // ---- time ----
         /// Wall-clock seconds since the Unix epoch.
@@ -344,8 +341,14 @@ pub const ProcStdin = union(enum) {
     inherit,
 };
 
+/// Output file redirection target (`stdout`/`stderr = { file = path, append = false }`, doc 95 §3.2).
+pub const ProcFileOut = struct {
+    path: []const u8,
+    append: bool = false,
+};
+
 /// Where a child's stdout or stderr goes.
-pub const ProcOut = enum {
+pub const ProcOut = union(enum) {
     /// Captured, keeping the latest `max_bytes`.
     capture,
     discard,
@@ -353,6 +356,10 @@ pub const ProcOut = enum {
     inherit,
     /// stderr only: into stdout's stream (`2>&1`).
     merge,
+    /// Direct kernel file redirection (opened relative to the parent's cwd).
+    file: ProcFileOut,
+    /// Streaming read via `job:read_stdout` / `job:read_stderr` (background jobs only).
+    stream,
 };
 
 /// The most stages one `proc.pipe` has.
@@ -416,23 +423,14 @@ pub const ProcFail = struct {
     class: ErrorClass,
 };
 
-/// A background job's number, assigned by the host.
-pub const ProcJobId = u32;
-
 /// A background program that started, or why it could not be.
 pub const ProcSpawned = union(enum) {
-    job: struct { id: ProcJobId, pid: i32 },
+    job: struct {
+        pid: i32,
+        /// Stage PIDs (length == request.stages.len, borrowed until the next host call).
+        pids: []const i32 = &.{},
+    },
     fail: ProcFail,
-};
-
-pub const ProcJobState = union(enum) {
-    running,
-    done: ProcDone,
-    /// The host has no such job (it was never spawned here, or the VM was
-    /// restored from a snapshot).
-    gone,
-    /// The job could not be followed (out of memory).
-    fail: ErrorClass,
 };
 
 pub const ProcKill = enum {
@@ -450,16 +448,78 @@ pub const ProcResult = union(enum) {
     fail: ProcFail,
 };
 
+/// Wire-record tags and flags for `proc_run` and background-job `aio_result`
+/// completions (doc 75 §4, doc 95 §7), shared between `stdlib/proc.zig` and
+/// `aio_host.zig`.
+pub const proc_tag_done: u8 = 0;
+pub const proc_tag_start_failed: u8 = 1;
+pub const proc_tag_no_async_host: u8 = 2;
+
+/// Portable POSIX.1-2008 signal names accepted by `job:kill([signal])` on both
+/// live hosts and deterministic replay (with or without a `"SIG"` prefix).
+pub fn isValidSignalName(name: []const u8) bool {
+    const bare = if (std.mem.startsWith(u8, name, "SIG")) name[3..] else name;
+    const valid = [_][]const u8{
+        "HUP",  "INT",  "QUIT", "ILL",  "TRAP", "ABRT", "BUS",  "FPE",
+        "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "CHLD",
+        "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",  "XCPU", "XFSZ",
+        "VTALRM", "PROF", "WINCH", "IO", "SYS",
+    };
+    for (valid) |v| {
+        if (std.mem.eql(u8, bare, v)) return true;
+    }
+    return false;
+}
+pub const proc_flag_truncated: u8 = 1;
+pub const proc_flag_stdout: u8 = 2;
+pub const proc_flag_stderr: u8 = 4;
+pub const proc_flag_timed_out: u8 = 8;
+
+fn appendProcU32(gpa: std.mem.Allocator, list: *std.ArrayList(u8), v: u32) std.mem.Allocator.Error!void {
+    try list.appendSlice(gpa, &std.mem.toBytes(std.mem.nativeToLittle(u32, v)));
+}
+
+pub fn encodeProcFailure(gpa: std.mem.Allocator, fail: ProcFail, list: *std.ArrayList(u8)) std.mem.Allocator.Error!void {
+    try list.append(gpa, proc_tag_start_failed);
+    try list.append(gpa, @intCast(fail.stage));
+    try list.append(gpa, @intFromEnum(fail.class));
+}
+
+pub fn encodeProcDone(gpa: std.mem.Allocator, done: ProcDone, list: *std.ArrayList(u8)) std.mem.Allocator.Error!void {
+    var flags: u8 = 0;
+    if (done.truncated) flags |= proc_flag_truncated;
+    if (done.stdout_captured) flags |= proc_flag_stdout;
+    if (done.stderr_captured) flags |= proc_flag_stderr;
+    if (done.timed_out) flags |= proc_flag_timed_out;
+    try list.append(gpa, proc_tag_done);
+    try list.append(gpa, @intCast(done.stages.len));
+    try list.append(gpa, flags);
+    try appendProcU32(gpa, list, @intCast(done.stdout.len));
+    try list.appendSlice(gpa, done.stdout);
+    for (done.stages) |st| {
+        const signaled: u8, const code: u32, const sig: []const u8 = switch (st.status) {
+            .exited => |c| .{ 0, c, "" },
+            .signaled => |name| .{ 1, 0, name },
+        };
+        try list.append(gpa, signaled);
+        try appendProcU32(gpa, list, code);
+        try list.append(gpa, @intCast(sig.len));
+        try list.appendSlice(gpa, sig);
+        try appendProcU32(gpa, list, @intCast(st.stderr.len));
+        try list.appendSlice(gpa, st.stderr);
+    }
+}
+
 /// Called once per variable by `HostSystem.VTable.environ`.
 pub const EnvVisitFn = *const fn (visit_ctx: *anyopaque, name: []const u8, value: []const u8) void;
 
-/// The host side of `aio` (doc 73 §7.6): operations that run while the
-/// program goes on, each awaited as a `pending` task. The VM numbers them
-/// (`OpId`, a deterministic counter) and hands each to `start`; `next`
-/// gives back the finished ones, one at a time, in whatever order they
-/// finished. Called only in `off`/`record`: a replay takes the completions
-/// from the log and never starts anything. Only the CLI has one
-/// (`aio_host.zig`); an embedder makes its own operations with
+/// The host side of `aio` (doc 73 §7.6, doc 95 §4): operations that run while
+/// the program goes on, each awaited as a `pending` task. The VM numbers them
+/// (`OpId`, a deterministic counter) and hands each to `start` / `procSpawn`;
+/// `next` (blocking) and `tryNext` (O(1) non-blocking) return finished ones
+/// in whatever order they finished. Called only in `off`/`record`: a replay
+/// takes the completions from the log and never starts anything. Only the CLI
+/// has one (`aio_host.zig`); an embedder makes its own operations with
 /// `mh_pending_new`.
 pub const AsyncHost = struct {
     ctx: *anyopaque,
@@ -476,14 +536,18 @@ pub const AsyncHost = struct {
         read: []const u8,
         /// Write `data` to `path`, replacing the file or (`append`) at its end.
         write: struct { path: []const u8, data: []const u8, append: bool },
+        /// Read up to `max_len` bytes from a background job's `"stream"` pipe (doc 95 §3.3).
+        proc_read: struct { job_op_id: OpId, is_stderr: bool, max_len: usize },
     };
 
-    /// How an operation ended: a sleep or a write finished, a read's
-    /// contents (borrowed until the next `next`), or a failure.
+    /// How an operation ended: a sleep or a write finished, a read/job's
+    /// contents (borrowed until the next `next`/`tryNext`), a failure, or CLI
+    /// Ctrl-C interruption (doc 95 §8 Q3a).
     pub const Outcome = union(enum) {
         done,
         bytes: []const u8,
         fail: ErrorClass,
+        interrupted,
     };
 
     pub const Completion = struct { id: OpId, outcome: Outcome };
@@ -495,6 +559,18 @@ pub const AsyncHost = struct {
         /// Block until an operation has finished and return it. The VM
         /// calls it only with operations in flight.
         next: *const fn (ctx: *anyopaque) Completion,
+        /// Non-blocking pop of an already-finished operation (O(1), zero syscalls).
+        tryNext: ?*const fn (ctx: *anyopaque) ?Completion = null,
+        /// Cancel an in-flight timer (`aio.any` early win, doc 95 §2).
+        cancel: ?*const fn (ctx: *anyopaque, id: OpId) void = null,
+        /// Spawn a background process job under `id` (`proc.spawn`/`proc.spawn_pipe`).
+        procSpawn: ?*const fn (ctx: *anyopaque, id: OpId, req: ProcRequest) ProcSpawned = null,
+        /// Signal a background job's process group by its `OpId`.
+        procKill: ?*const fn (ctx: *anyopaque, id: OpId, signal: []const u8) ProcKill = null,
+        /// Close a `"stream"` pipe early (doc 95 §3.3).
+        procCloseStream: ?*const fn (ctx: *anyopaque, id: OpId, is_stderr: bool) void = null,
+        /// Clear any pending CLI `SIGINT` interruption flag (REPL line reset).
+        clearInterrupt: ?*const fn (ctx: *anyopaque) void = null,
     };
 };
 

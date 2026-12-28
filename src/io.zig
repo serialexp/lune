@@ -229,6 +229,17 @@ pub fn hostIo() Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
+/// A single-threaded `std.Io.Threaded` backed by `gpa` that never installs
+/// or restores `SIGIO` / `SIGPIPE` signal handlers (unlike `Threaded.init`,
+/// which mutates process-wide signal dispositions for the call's lifetime).
+/// Safe in `libmahina` and across concurrent host threads (doc 95 §9).
+pub fn signalSafeThreaded(gpa: std.mem.Allocator) std.Io.Threaded {
+    if (is_freestanding) @compileError("no threaded Io on freestanding");
+    var t: std.Io.Threaded = .init_single_threaded;
+    t.allocator = gpa;
+    return t;
+}
+
 /// The host's monotonic clock in nanoseconds from an unspecified start
 /// (`CLOCK_MONOTONIC` on Linux, `CLOCK_UPTIME_RAW` on macOS, QPC on Windows):
 /// what the CLI and libmahina hand `Vm.setClockSource`.

@@ -422,6 +422,7 @@ const core_natives = [_]BaseNative{
     .{ .name = "getenv", .func = &nativeGetenv, .effect = .getenv, .module = "os", .field = "getenv", .groups = .{ .env = true } },
     // Doc 73 §7.5: the task library's own (`Vm.loadTaskLib`), no global.
     .{ .name = "task.host_wait", .func = &nativeHostWait, .manual = true },
+    .{ .name = "task.host_cancel", .func = &nativeHostCancel, .manual = true },
     // (`io.write`/`io.flush` moved to `stdlib/io.zig` with the rest of `io`,
     // keeping their serialized names; `tonumber` and `string.format` to
     // `stdlib/basic.zig` and `stdlib/string.zig`.)
@@ -1367,6 +1368,10 @@ pub const Vm = struct {
     /// (0: none). A recording that would grow past it fails with the
     /// non-catchable `EffectLogLimit`; entries are never dropped.
     effect_log_limit: usize = default_effect_log_limit,
+    /// Doc 95 §7: refundable worst-case bytes reserved in `record` mode for
+    /// in-flight background jobs and streaming reads, subtracted at settlement
+    /// before the actual encoded bytes are appended.
+    effect_log_reserved: usize = 0,
     /// Doc 65 §4.4: whether a failed `io`/`os` call raises or returns Lua's
     /// `nil, msg, code`. Pinned into the log at the first host operation
     /// that can fail (`noteIoErrorMode`), so a replay under the other mode
@@ -1757,7 +1762,7 @@ pub const Vm = struct {
     /// `task_lib`'s functions by index (`stdlib/task.lua`'s return):
     /// the intrinsics' first, in `ast.Intrinsic` order, then the drain,
     /// then the host's.
-    pub const TaskFn = enum(u8) { spawn = 1, wait, drain, pending, settle, tick, result, call, enter };
+    pub const TaskFn = enum(u8) { spawn = 1, wait, drain, pending, settle, tick, result, call, enter, task_key, job_wait, race, tag_key, job_meta_key, resolved_nil };
     comptime {
         std.debug.assert(@backingInt(TaskFn.spawn) == @backingInt(ast.Intrinsic.task_spawn) + 1);
         std.debug.assert(@backingInt(TaskFn.wait) == @backingInt(ast.Intrinsic.task_await) + 1);
@@ -1790,7 +1795,7 @@ pub const Vm = struct {
         std.debug.assert(n == 1);
         const last = self.loaded_chunks.items.len - 1;
         markSystem(@constCast(self.loaded_chunks.items[last].chunk.proto));
-        const names = .{ "coroutine.create", "coroutine.resume", "coroutine.yield", "coroutine.running", "coroutine.status", "coroutine.close", "error", "select", "table.unpack", "type", "rawget", "task.host_wait" };
+        const names = .{ "coroutine.create", "coroutine.resume", "coroutine.yield", "coroutine.running", "coroutine.status", "coroutine.close", "error", "select", "table.unpack", "type", "rawget", "task.host_wait", "task.host_cancel" };
         var args: [names.len]Value = undefined;
         // No safepoint until `callValue` has them in its window.
         inline for (names, &args) |name, *arg| arg.* = Value.heap(&(try self.heap.newNativeFrom(templateOf(name))).header);
@@ -2905,6 +2910,16 @@ pub const Vm = struct {
         try stdpackage.syncLoaded(self);
     }
 
+    /// Clear both the GC safepoint interrupt flag and any pending `AsyncHost`
+    /// `SIGINT` latch (used by the REPL between lines so a stale Ctrl-C never
+    /// aborts the next command).
+    pub fn clearInterrupted(self: *Vm) void {
+        self.heap.clearInterrupt();
+        if (self.aio) |host| {
+            if (host.vtable.clearInterrupt) |f| f(host.ctx);
+        }
+    }
+
     /// Reopen the files a keyframe restore left detached (doc 65 §4.1, Q7),
     /// for a VM that resumes live straight after the session it was captured
     /// from — a restart after a crash. Each file is reopened by path only if
@@ -3552,7 +3567,7 @@ pub const Vm = struct {
             .self_located = true,
         };
         if (err == Error.ProcNotRecordable) return .{
-            .message = try arena.dupe(u8, "this proc.run inherits the terminal's stdio, which a recording cannot replay; capture or discard it, or run without --emit-effects"),
+            .message = try arena.dupe(u8, "this proc call inherits the terminal's stdio, which a recording cannot replay; capture or discard it, or run without --emit-effects"),
             .self_located = true,
         };
         if (err == Error.IoErrorModeMismatch) return .{
@@ -3867,21 +3882,46 @@ pub const Vm = struct {
         const o = bc_names.originOf(proto, @intCast(pc), reg) orelse return "";
         const kind = @tagName(o.kind);
         if (v.isNil()) if (self.absentSystemMember(o)) |groups| {
-            // At most two groups install any one name.
-            var names: [2][]const u8 = .{ "", "" };
+            const max_groups = std.enums.values(system.Group).len;
+            var names: [max_groups][]const u8 = undefined;
             var n: usize = 0;
             for (std.enums.values(system.Group)) |g| {
                 if (!groups.has(g)) continue;
-                std.debug.assert(n < names.len);
                 names[n] = @tagName(g);
                 n += 1;
             }
             const sep = if (o.table_global != null) "." else "";
-            return concatInto(arena, buf, &.{
-                " (",                        kind,     " '",                                 o.name,         "'; ",
-                o.table_global orelse "",    sep,      o.name,                               " needs the '", names[0],
-                if (n > 1) "' or '" else "", names[1], "' " ++ missing_system_phrase ++ ")",
-            });
+            var parts: [10 + max_groups * 2][]const u8 = undefined;
+            var p: usize = 0;
+            parts[p] = " (";
+            p += 1;
+            parts[p] = kind;
+            p += 1;
+            parts[p] = " '";
+            p += 1;
+            parts[p] = o.name;
+            p += 1;
+            parts[p] = "'; ";
+            p += 1;
+            parts[p] = o.table_global orelse "";
+            p += 1;
+            parts[p] = sep;
+            p += 1;
+            parts[p] = o.name;
+            p += 1;
+            parts[p] = " needs the '";
+            p += 1;
+            for (0..n) |i| {
+                if (i > 0) {
+                    parts[p] = if (i + 1 == n) "' or '" else "', '";
+                    p += 1;
+                }
+                parts[p] = names[i];
+                p += 1;
+            }
+            parts[p] = "' " ++ missing_system_phrase ++ ")";
+            p += 1;
+            return concatInto(arena, buf, parts[0..p]);
         };
         return concatInto(arena, buf, &.{ " (", kind, " '", o.name, "')" });
     }
@@ -17230,7 +17270,7 @@ pub const LogError = error{ OutOfMemory, EffectLogLimit };
 /// history budget in memory (`EffectLog.held`, which the entry grows by at
 /// least `size`).
 fn chargeEffectLog(self: *Vm, size: usize) error{EffectLogLimit}!void {
-    if (self.effect_log_limit != 0 and self.effect_log.encoded + size > self.effect_log_limit) return error.EffectLogLimit;
+    if (self.effect_log_limit != 0 and self.effect_log.encoded +| self.effect_log_reserved +| size > self.effect_log_limit) return error.EffectLogLimit;
     if (self.debug) |d| if (self.effect_log.held() +| size >= d.log_mark) {
         d.next_event_step = 0;
     };
@@ -17828,6 +17868,16 @@ fn nativeHostWait(ctx: *anyopaque, args: []const Value) anyerror!Value {
     };
     try hw.wait(hw.ctx, vm);
     return Value.boolean(true);
+}
+
+/// Doc 95 §2 `task.host_cancel(op_id)`: cancel an internal `aio.any` timeout
+/// timer immediately on early win (live and replay).
+fn nativeHostCancel(ctx: *anyopaque, args: []const Value) anyerror!Value {
+    const vm: *Vm = @ptrCast(@alignCast(ctx));
+    if (args.len >= 1 and args[0].isInt() and args[0].asInt() >= 0) {
+        try stdaio.cancel(vm, @intCast(args[0].asInt()));
+    }
+    return Value.nil();
 }
 
 fn nativeWarn(ctx: *anyopaque, args: []const Value) anyerror!Value {

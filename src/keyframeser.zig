@@ -219,7 +219,10 @@ pub const schema = @import("gen/trace_schema.zig");
 /// `bytes`) and `HeapSha256` (obj_type 13: streaming SHA-256 hasher);
 /// `Keyframe` gained `bytes_metatable_id` and `sha256_metatable_id` (1-based
 /// optional ids right after `rng_metatable_id`).
-pub const snapshot_format_version: u32 = 34;
+/// v35 (doc 95 §7): `Vm.aio_ops` carries background process jobs and stream
+/// read discriminants (`proc_job = 6`, `proc_read_out = 7`, `proc_read_err = 8`)
+/// alongside `sleep`/`read`/`write`/`append`.
+pub const snapshot_format_version: u32 = 35;
 
 /// Empty `PkgMap` wire value, for hand-built test keyframes.
 pub const no_pkg_map: schema.PkgMap = effectser.no_pkg_map;

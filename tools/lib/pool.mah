@@ -1,8 +1,7 @@
--- Bounded parallel subprocess pool over `proc.spawn` + `job:poll()` + `aio.sleep`.
--- Mahina has no `proc.wait_any` / async process primitive yet, so active jobs
--- are polled on a short interval (draining their pipes on every poll) and
--- backfilled as soon as any slot finishes. Tasks marked `exclusive = true` run
--- one at a time after the parallel pool drains.
+-- Bounded parallel subprocess pool over `proc.spawn` / `proc.spawn_pipe` +
+-- event-driven `await job` (doc 95). Tasks marked `exclusive = true` run one
+-- at a time after the parallel pool drains. Tasks marked `pipeline = true`
+-- treat `task.spec` as a multi-stage pipeline (`proc.spawn_pipe` / `proc.pipe`).
 
 local M = {}
 
@@ -37,7 +36,7 @@ local function make_result(raw, start_error, elapsed_ns)
             elapsed_ns = elapsed_ns,
         }
     end
-    return {
+    local out = {
         ok = raw.ok,
         code = raw.code,
         signal = raw.signal,
@@ -48,12 +47,17 @@ local function make_result(raw, start_error, elapsed_ns)
         stderr = raw.stderr or bytes.new(0),
         elapsed_ns = elapsed_ns,
     }
+    if raw.stages ~= nil then
+        out.stages = raw.stages
+    end
+    return out
 end
 
-function M.run_one(spec)
+function M.run_one(spec, opts)
     local req = normalize_spec(spec)
+    local runner = (opts and opts.pipeline) and proc.pipe or proc.run
     local t0 = os.nsclock()
-    local ok, raw = pcall(proc.run, req)
+    local ok, raw = pcall(runner, req)
     local elapsed = os.nsclock() - t0
     if not ok then
         return make_result(nil, raw, elapsed)
@@ -67,7 +71,6 @@ function M.run(tasks, opts)
     if max_jobs < 1 then
         max_jobs = 1
     end
-    local poll_interval = opts.poll_interval or 0.002
     local on_done = opts.on_done
 
     local parallel_idx = {}
@@ -81,66 +84,49 @@ function M.run(tasks, opts)
     end
 
     local results = {}
-    local active = {}
     local next_pos = 1
 
-    local function launch_next()
-        while #active < max_jobs and next_pos <= #parallel_idx do
+    local async function worker()
+        while next_pos <= #parallel_idx do
             local idx = parallel_idx[next_pos]
             next_pos = next_pos + 1
             local task = tasks[idx]
             local req = normalize_spec(task.spec)
+            local spawner = task.pipeline and proc.spawn_pipe or proc.spawn
             local t0 = os.nsclock()
-            local ok, job_or_err = pcall(proc.spawn, req)
+            local ok, job_or_err = pcall(spawner, req)
+            local res
             if not ok then
-                local res = make_result(nil, job_or_err, os.nsclock() - t0)
-                results[idx] = res
-                if on_done then
-                    on_done(idx, task, res)
-                end
+                res = make_result(nil, job_or_err, os.nsclock() - t0)
             else
-                active[#active + 1] = { idx = idx, task = task, job = job_or_err, t0 = t0 }
+                local wok, waited = pcall(function()
+                    return await job_or_err
+                end)
+                if not wok then
+                    res = make_result(nil, waited, os.nsclock() - t0)
+                else
+                    res = make_result(waited, nil, os.nsclock() - t0)
+                end
+            end
+            results[idx] = res
+            if on_done then
+                on_done(idx, task, res)
             end
         end
     end
 
-    launch_next()
-    while #active > 0 do
-        local progressed = false
-        local i = 1
-        while i <= #active do
-            local entry = active[i]
-            local ok, polled = pcall(entry.job.poll, entry.job)
-            if not ok then
-                local res = make_result(nil, polled, os.nsclock() - entry.t0)
-                results[entry.idx] = res
-                table.remove(active, i)
-                progressed = true
-                if on_done then
-                    on_done(entry.idx, entry.task, res)
-                end
-            elseif polled ~= nil then
-                local res = make_result(polled, nil, os.nsclock() - entry.t0)
-                results[entry.idx] = res
-                table.remove(active, i)
-                progressed = true
-                if on_done then
-                    on_done(entry.idx, entry.task, res)
-                end
-            else
-                i = i + 1
-            end
-        end
-        if progressed then
-            launch_next()
-        else
-            await aio.sleep(poll_interval)
-        end
+    local worker_count = math.min(max_jobs, #parallel_idx)
+    local workers = {}
+    for w = 1, worker_count do
+        workers[w] = worker()
+    end
+    for w = 1, #workers do
+        await workers[w]
     end
 
     for _, idx in ipairs(exclusive_idx) do
         local task = tasks[idx]
-        local res = M.run_one(task.spec)
+        local res = M.run_one(task.spec, { pipeline = task.pipeline })
         results[idx] = res
         if on_done then
             on_done(idx, task, res)

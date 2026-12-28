@@ -17,13 +17,6 @@ const fs_host = @import("fs_host.zig");
 const Io = std.Io;
 const HostSystem = seam.HostSystem;
 
-/// A background program and what it has written so far; boxed so the job's
-/// pointer to its capture stays put.
-const JobBox = struct {
-    job: proc_host.Job,
-    cap: proc_host.Capture,
-};
-
 pub const RealSystem = struct {
     gpa: std.mem.Allocator,
     io: Io,
@@ -49,9 +42,10 @@ pub const RealSystem = struct {
     zone: ?ZoneSource = null,
     /// What the last `proc` result points into (doc 75).
     proc_capture: proc_host.Capture = .{},
-    /// Background programs (`proc.spawn`), by the number the VM holds.
-    jobs: std.AutoHashMapUnmanaged(seam.ProcJobId, *JobBox) = .empty,
-    next_job: seam.ProcJobId = 1,
+    /// CLI-only signal forwarding (`SIGINT` self-pipe and terminal foreground):
+    /// `false` in `libmahina` so an embedder's signal handlers are never
+    /// modified (doc 95 §9).
+    handle_signals: bool = false,
     /// Reusable scratch for `fs_host` borrowed slices (doc 93).
     fs_scratch: fs_host.Scratch = .{},
 
@@ -65,15 +59,6 @@ pub const RealSystem = struct {
         self.fs_scratch.deinit(self.gpa);
         if (self.owned_env) |*m| m.deinit();
         self.proc_capture.deinit(self.gpa);
-        // Programs still running when the VM closes do not outlive it.
-        var job_it = self.jobs.valueIterator();
-        while (job_it.next()) |box| {
-            box.*.job.terminate();
-            box.*.job.deinit();
-            box.*.cap.deinit(self.gpa);
-            self.gpa.destroy(box.*);
-        }
-        self.jobs.deinit(self.gpa);
         if (self.zone) |*z| z.deinit(self.gpa);
         var it = self.handles.valueIterator();
         while (it.next()) |h| {
@@ -106,9 +91,6 @@ pub const RealSystem = struct {
         .chdir = &chdir,
         .getcwd = &getcwd,
         .proc = if (proc_host.supported) &procRun else null,
-        .proc_spawn = if (proc_host.supported) &procSpawn else null,
-        .proc_job = if (proc_host.supported) &procJob else null,
-        .proc_kill = if (proc_host.supported) &procKill else null,
         .open = &open,
         .tmpfile = &tmpfile,
         .fill = &fill,
@@ -132,21 +114,15 @@ pub const RealSystem = struct {
     }
 
     /// Package registry token env vars hidden from mahina programs (doc 92 §8).
-    fn isHiddenPackageEnv(name: []const u8) bool {
-        return std.mem.eql(u8, name, "MAHINA_TOKEN") or
-            std.mem.eql(u8, name, "MAHINA_TOKEN_ORIGIN");
-    }
+    const isHiddenPackageEnv = proc_host.isHiddenPackageEnv;
+    const stripHiddenPackageEnv = proc_host.stripHiddenPackageEnv;
 
-    fn stripHiddenPackageEnv(m: *std.process.Environ.Map) void {
-        _ = m.swapRemove("MAHINA_TOKEN");
-        _ = m.swapRemove("MAHINA_TOKEN_ORIGIN");
-    }
-
-    /// Sanitized environment map for spawned children (`proc.run` / `proc.spawn`).
-    /// Never fails open: if hidden package token variables are present and cloning
-    /// fails with `OutOfMemory`, returns `error.OutOfMemory` so the caller refuses
-    /// to spawn rather than leaking credentials to a child process.
-    fn activeEnvForProc(self: *RealSystem) std.mem.Allocator.Error!?*std.process.Environ.Map {
+    /// Sanitized environment map for spawned children (`proc.run` / `proc.pipe` /
+    /// `proc.spawn` / `proc.spawn_pipe`). Never fails open: if hidden package
+    /// token variables are present and cloning fails with `OutOfMemory`, returns
+    /// `error.OutOfMemory` so the caller refuses to spawn rather than leaking
+    /// credentials to a child process.
+    pub fn activeEnvForProc(self: *RealSystem) std.mem.Allocator.Error!?*std.process.Environ.Map {
         if (self.owned_env) |*m| return m;
         if (self.env_map) |m| {
             if (m.get("MAHINA_TOKEN") != null or m.get("MAHINA_TOKEN_ORIGIN") != null) {
@@ -777,58 +753,18 @@ pub const RealSystem = struct {
         const child_env = self.activeEnvForProc() catch return .{ .fail = .{ .class = .other } };
         // Starting a child allocates through the Io's own allocator, which the
         // shared `io` (the C API passes the failing global one) may not have:
-        // so the call runs on a private, threadless Io over this host's gpa.
-        var threaded: std.Io.Threaded = .init(self.gpa, .{ .async_limit = .nothing });
+        // so the call runs on a private, threadless, signal-safe Io over this
+        // host's gpa (`init_single_threaded` never touches SIGIO/SIGPIPE).
+        var threaded = mio.signalSafeThreaded(self.gpa);
         defer threaded.deinit();
-        return proc_host.run(self.gpa, threaded.io(), child_env, req, &self.proc_capture);
-    }
-
-    /// `proc.spawn` (doc 75 Phase 3): start the programs and keep the job.
-    fn procSpawn(ctx: *anyopaque, req: seam.ProcRequest) seam.ProcSpawned {
-        const self = of(ctx);
-        const child_env = self.activeEnvForProc() catch return .{ .fail = .{ .class = .other } };
-        var threaded: std.Io.Threaded = .init(self.gpa, .{ .async_limit = .nothing });
-        defer threaded.deinit();
-        const box = self.gpa.create(JobBox) catch return .{ .fail = .{ .class = .other } };
-        box.cap = .{};
-        box.job = proc_host.Job.init(self.gpa, &box.cap);
-        if (proc_host.start(&box.job, threaded.io(), child_env, req, true)) |fail| {
-            box.job.deinit();
-            box.cap.deinit(self.gpa);
-            self.gpa.destroy(box);
-            return .{ .fail = fail };
-        }
-        const id = self.next_job;
-        self.jobs.put(self.gpa, id, box) catch {
-            box.job.terminate();
-            box.job.deinit();
-            box.cap.deinit(self.gpa);
-            self.gpa.destroy(box);
-            return .{ .fail = .{ .class = .other } };
-        };
-        self.next_job += 1;
-        return .{ .job = .{ .id = id, .pid = box.job.pid() } };
-    }
-
-    fn procJob(ctx: *anyopaque, id: seam.ProcJobId, block: bool) seam.ProcJobState {
-        const self = of(ctx);
-        const box = self.jobs.get(id) orelse return .gone;
-        const finished = if (block) blk: {
-            box.job.wait();
-            break :blk true;
-        } else box.job.poll();
-        if (!finished) return .running;
-        return switch (box.job.result()) {
-            .done => |d| .{ .done = d },
-            .fail => |f| .{ .fail = f.class },
-        };
-    }
-
-    fn procKill(ctx: *anyopaque, id: seam.ProcJobId, signal: []const u8) seam.ProcKill {
-        const self = of(ctx);
-        const box = self.jobs.get(id) orelse return .gone;
-        const sig = proc_host.parseSignal(signal) orelse return .bad_signal;
-        return if (box.job.signal(sig)) .sent else .finished;
+        return proc_host.runWith(
+            self.gpa,
+            threaded.io(),
+            child_env,
+            req,
+            &self.proc_capture,
+            .{ .handle_signals = self.handle_signals },
+        );
     }
 
     fn getenv(ctx: *anyopaque, name: []const u8) ?[]const u8 {
@@ -1125,6 +1061,7 @@ test "proc forwards Ctrl-C to the children's group and goes on waiting" {
     if (!proc_host.supported or builtin.os.tag == .windows) return error.SkipZigTest;
     var sys = RealSystem.init(testing.allocator, mio.hostIo(), null);
     defer sys.deinit();
+    sys.handle_signals = true;
     // The child signals its parent once the wait is certainly under way, as a
     // terminal's Ctrl-C would: only the parent receives it.
     const r = RealSystem.procRun(&sys, .{
@@ -1133,58 +1070,6 @@ test "proc forwards Ctrl-C to the children's group and goes on waiting" {
     });
     try testing.expectEqualStrings("SIGINT", r.done.stages[0].status.signaled);
     try testing.expect(!r.done.timed_out);
-}
-
-test "proc jobs run in the background, are looked at, and end with the host" {
-    if (!proc_host.supported or builtin.os.tag == .windows) return error.SkipZigTest;
-    var sys = RealSystem.init(testing.allocator, mio.hostIo(), null);
-    defer sys.deinit();
-    const quick = RealSystem.procSpawn(&sys, .{
-        .stages = &.{&.{ "/bin/sh", "-c", "read x; echo got $x; exit 2" }},
-        .stdin = .{ .bytes = "in\n" },
-        .max_bytes = 64,
-    }).job;
-    // It is a separate process: a second job can run beside it.
-    const slow = RealSystem.procSpawn(&sys, .{
-        .stages = &.{&.{ "/bin/sh", "-c", "sleep 30" }},
-        .max_bytes = 64,
-    }).job;
-    try testing.expect(quick.pid > 0 and slow.pid > 0 and quick.pid != slow.pid);
-
-    const done = RealSystem.procJob(&sys, quick.id, true).done;
-    try testing.expectEqualStrings("got in\n", done.stdout);
-    try testing.expectEqual(@as(u32, 2), done.stages[0].status.exited);
-    // A finished job answers the same again, and cannot be signalled.
-    try testing.expectEqualStrings("got in\n", RealSystem.procJob(&sys, quick.id, false).done.stdout);
-    try testing.expectEqual(seam.ProcKill.finished, RealSystem.procKill(&sys, quick.id, "TERM"));
-
-    try testing.expect(RealSystem.procJob(&sys, slow.id, false) == .running);
-    try testing.expectEqual(seam.ProcKill.bad_signal, RealSystem.procKill(&sys, slow.id, "NOPE"));
-    try testing.expectEqual(seam.ProcKill.sent, RealSystem.procKill(&sys, slow.id, "SIGTERM"));
-    const killed = RealSystem.procJob(&sys, slow.id, true).done;
-    try testing.expectEqualStrings("SIGTERM", killed.stages[0].status.signaled);
-    try testing.expect(RealSystem.procJob(&sys, 999, false) == .gone);
-}
-
-test "proc jobs still running when the host closes are ended, and a job's timeout is enforced on look" {
-    if (!proc_host.supported or builtin.os.tag == .windows) return error.SkipZigTest;
-    var pid: i32 = 0;
-    {
-        var sys = RealSystem.init(testing.allocator, mio.hostIo(), null);
-        defer sys.deinit();
-        pid = RealSystem.procSpawn(&sys, .{
-            .stages = &.{&.{ "/bin/sh", "-c", "sleep 30" }},
-            .max_bytes = 64,
-        }).job.pid;
-        const limited = RealSystem.procSpawn(&sys, .{
-            .stages = &.{&.{ "/bin/sh", "-c", "sleep 30" }},
-            .max_bytes = 64,
-            .timeout_ns = 50_000_000,
-        }).job;
-        try testing.expect(RealSystem.procJob(&sys, limited.id, true).done.timed_out);
-    }
-    // The host's deinit reaped it: there is no such child to signal any more.
-    try testing.expect(std.posix.system.kill(pid, @enumFromInt(0)) != 0);
 }
 
 test "setenv gives the program its own environment: getenv, environ and the children read it" {
@@ -1328,7 +1213,11 @@ test "doc 92 §8: MAHINA_TOKEN hiding fails closed under OOM" {
         .fail => |f| try testing.expectEqual(seam.ErrorClass.other, f.class),
         .done => return error.TestUnexpectedResult,
     }
-    switch (RealSystem.procSpawn(&sys, req)) {
+    var aio = @import("aio_host.zig").AioHost.init(testing.allocator, mio.hostIo());
+    defer aio.deinit();
+    aio.env_sys = &sys;
+    const ah = aio.host();
+    switch (ah.vtable.procSpawn.?(ah.ctx, 1, req)) {
         .fail => |f| try testing.expectEqual(seam.ErrorClass.other, f.class),
         .job => return error.TestUnexpectedResult,
     }

@@ -285,7 +285,9 @@ impl System {
     pub const CLOCK: System = System(sys::MH_SYSTEM_CLOCK);
     /// An OS seed for `math.random` (off: a fixed seed).
     pub const RANDOM: System = System(sys::MH_SYSTEM_RANDOM);
-    /// `proc.run`: running other programs.
+    /// `proc.run` and `proc.pipe` work synchronously; `proc.spawn` and
+    /// `proc.spawn_pipe` require an async host (without one, they raise
+    /// `"this host runs no asynchronous operations"`, doc 95 §9).
     pub const PROC: System = System(sys::MH_SYSTEM_PROC);
     pub const ALL: System = System(sys::MH_SYSTEM_ALL);
 

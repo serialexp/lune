@@ -1,17 +1,17 @@
 # 95 — Process jobs, pipelines, redirection, and async waiting — Design
 
-Status: approved, not yet implemented
+Status: Phases 0–5b + post-implementation review fixes complete in shadow (`/home/bart/Projects/lune-shadow-jobs-v2`, rebased onto `main` `bbe4c83c` after docs 93 & 94)
 Owner: Bart
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 Extends `docs/design/75-process-spawn-and-shell.md` (`proc`) and
 `docs/design/73-coroutines.md` §7 (`async`/`await`, `aio`). Coordinated with
 `docs/design/94-bytes.md` (`bytes`) on the binary-data contract (§3.5).
 
-Format and `EffectKind` numbers below are provisional against the current
-`lune-packages` baseline (effect format 14, highest `EffectKind` 23, snapshot
-format 32). Planned landing order is docs 93, 94, 95, 96; whoever lands later
-renumbers.
+Format and `EffectKind` numbers below are finalized on top of docs 93 & 94
+(`bbe4c83c`): `EffectFile` v16, `EffectKind` `proc_spawn = 29`, `proc_kill = 30`,
+`aio_poll = 31`, `ErrorClass` `too_many_open_files = 14`, `same_output_file = 15`,
+and `SnapshotFile` v35.
 
 ## Implementation status
 
@@ -33,44 +33,116 @@ does not block on doc 94; streaming reads and the switch to `bytes` land last
   background jobs, and default `"capture"` on `proc.spawn`/`proc.spawn_pipe`
   (verified matching `agent-ui`'s `proc.spawn` in
   `crates/mahina-script/src/spec.rs`).
-
-### Outstanding
-
-- [ ] **Phase 0 — OS wait wrapper and drain fixes.** Single platform wrapper
-  (`src/proc_wait.zig`, Rule Z-2): Linux `std.os.linux.pidfd_open` +
-  `epoll_wait` (no pre-5.3 fallback: Zig 0.17.0 requires Linux >= 5.10),
-  macOS/BSD `kqueue` (`EVFILT.PROC`/`NOTE.EXIT`), Windows IOCP + waitable
-  process `HANDLE` + Job Objects; CLI-only self-pipe `SIGINT` (never installed
-  by `libmahina`); zero 5 ms `reap()` sleep; fair 256 KiB/fd drain loop fixing
-  the 64 KiB/call `job:poll()` throttle; clean `RLIMIT_NOFILE` failure
-  handling (§5, §6, §9). *(macOS and Windows cross-compiled on Linux; not yet
-  executed on macOS/Windows runners.)*
-- [ ] **Phase 1 — File redirection.** `stdout = { file = path, append = false }`
-  and `stderr = { file = path, append = false }` on `proc.run`, `proc.pipe`,
-  `proc.spawn`, and `proc.spawn_pipe`; direct kernel fd redirection; refuse
-  two separate `{ file }` tables targeting the same file (point to `"merge"`)
-  (§3.2).
-- [ ] **Phase 2 — Background pipelines (`proc.spawn_pipe`).** Multi-stage
-  pipelines in background jobs with shared process group, `pipefail`/`SIGPIPE`
-  semantics, and `r.stages` in the result table (§3.1).
-- [ ] **Phase 3 — Unified async jobs, `aio.any`, record/replay, embedders, and
-  LSP.** Background jobs backed by `AioHost`'s single lazy multiplexer thread
-  and `task.pending()` awaitables (`await job`, Lua `job:wait()`, O(1)
-  `job:poll()`, index-only `aio.any(list [, timeout])` with timer cancellation
-  and loser waiter cleanup); `drain()` keep-alive distinction; `proc.spawn`
-  default `"capture"`; `EffectKind` `proc_spawn`, `proc_kill`, `aio_poll` with
-  refundable log reservations; `Vm.aio_ops` job kinds; update embedding docs
+- [x] **Phase 0 — OS wait wrapper and drain fixes (`380c888e`).** Single platform
+  wrapper (`src/proc_wait.zig`, Rule Z-2): Linux `std.os.linux.pidfd_open` +
+  `epoll_wait` (natively tested), macOS/BSD `kqueue` (`EVFILT.PROC`/`NOTE.EXIT`,
+  cross-compiled only, not executed on macOS/BSD), and a cross-compiled-only
+  Windows IOCP + Job Object skeleton (`WindowsJob`, unwired: no overlapped pipe
+  I/O, `watch_sigint` ignored, and `proc_host.supported` remains `false` on
+  Windows); CLI-only self-pipe `SIGINT` (never installed by `libmahina`); zero
+  5 ms `reap()` sleep; fair 256 KiB/fd drain loop; clean `RLIMIT_NOFILE`
+  failure handling (§5, §6, §9).
+- [x] **Phase 1 — File redirection (`62b57b0b`).** `stdout = { file = path,
+  append = false }` and `stderr = { file = path, append = false }` on
+  `proc.run`, `proc.pipe`, `proc.spawn`, and `proc.spawn_pipe`; direct kernel
+  fd redirection; refuses two separate `{ file }` tables targeting the same
+  file (points to `"merge"`) (§3.2).
+- [x] **Phase 2 — Background pipelines (`85acbc31`).** `proc.spawn_pipe`
+  multi-stage pipelines in background jobs with shared process group,
+  `pipefail`/`SIGPIPE` semantics, and `r.stages` in the result table (§3.1).
+- [x] **Phase 3 — Unified async jobs, `aio.any`, record/replay, embedders, and
+  LSP (`5d882504`, GC-rooting fix `49158b22`).** Background jobs backed by
+  `AioHost`'s single lazy multiplexer thread and `task.pending()` awaitables
+  (`await job`, Lua `job:wait()`, O(1) `job:poll()`, index-only
+  `aio.any(list [, timeout])` with timer cancellation and loser waiter cleanup);
+  `drain()` keep-alive distinction; `proc.spawn` default `"capture"`;
+  `EffectKind` `proc_spawn = 29`, `proc_kill = 30`, `aio_poll = 31` (EffectFile
+  v16, SnapshotFile v35, `ErrorClass` `too_many_open_files = 14`,
+  `same_output_file = 15`, renumbered after docs 93–94) with
+  refundable log reservations; `Vm.aio_ops` job kinds; updated embedding docs
   (`include/mahina.h`, `embed/rust/mahina/`, doc 59), Rust/C tests (incl.
   signal-disposition & PID-isolation test), `docs/lua-stdlib-inventory.csv`,
-  and `src/lsp/` knowledge (§2, §4, §7, §8, §9).
-- [ ] **Phase 4 — Streaming output.** `stdout = "stream"` and `stderr = "stream"`
-  on background jobs; `await job:read_stdout([n])`, `await job:read_stderr([n])`,
-  `job:close_stdout()`, `job:close_stderr()`, pull-based kernel back-pressure,
-  and per-chunk recording/replay (§3.3, §6).
-- [ ] **Phase 5 — `bytes` convergence (doc 94) & tool migration.** Return
-  `bytes` for captured streams and streaming chunks, accept `string | bytes`
-  for `stdin` (copied at spawn), drop plain-table byte arrays (§3.5); migrate
-  `tools/lib/pool.mah` and `tools/hashgate.mah` with before/after timings.
+  and comptime `src/lsp/stdlib_db.zig` (§2, §4, §7, §8, §9).
+- [x] **Phase 4 — Streaming output (`b4e5022b`).** `stdout = "stream"` and
+  `stderr = "stream"` on background jobs; `await job:read_stdout([n])`,
+  `await job:read_stderr([n])`, `job:close_stdout()`, `job:close_stderr()`,
+  pull-based kernel back-pressure, and per-chunk recording/replay with
+  refundable reservations and mid-stream keyframe restore (§3.3, §6).
+- [x] **Phase 5a — Tool migration, shadow gates & before/after timings (`9002ab82`..`a0102d40`).**
+  Migrated `tools/lib/pool.mah` to async worker tasks awaiting `proc.spawn` /
+  `proc.spawn_pipe` directly (zero `aio.sleep` polling), factored
+  `tools/lib/digest.mah` (`pipe_sha256_spec` / `finish_pipe_sha256`), migrated
+  `tools/hashgate.mah` truncated reruns to parallel `proc.spawn_pipe` via
+  `pool.run`, updated DAP golden transcripts for +4 startup heap object IDs
+  (`8d1e54b8`), fixed Windows `OVERLAPPED` cross-compile (`0a2c9241`), and
+  replaced per-spawn `std.Io.Threaded` init/deinit with a single lazy
+  `gpa`-backed `AioHost.proc_io` (`35db043c`, `a0102d40`).
+  All gates green in `/home/bart/Projects/lune-shadow-jobs`: `just embed-test`
+  (full `just test` + 53/53 Rust integration tests + doctest), `just hashgate`
+  (234/234 digests × ReleaseFast & Debug), `zig build wasm`, `viz` Vitest
+  (12 files / 136 tests), `just fuzz 0-49 --variants` (550 programs × 9 modes ×
+  3 binaries, 0 diffs/hangs/errors), and cross-compiles `aarch64-macos` &
+  `x86_64-windows` *(cross-compiled on Linux only, not executed on macOS/Windows)*.
+  ReleaseFast before/after timings vs `2ad95842`: 16 MiB `pool.run` capture
+  555.6 ms → 27.6 ms (**20.11×**), 100 MiB `stdout={file}` 41.5 ms (~2.4 GiB/s),
+  100 MiB `proc.spawn_pipe` → `sha256sum` 55.5 ms (~1.8 GiB/s), 16 MiB
+  `stdout="stream"` 15.9 ms, `hashgate --filter io_write` (3 × 100 MiB)
+  3,514.1 ms → 141.2 ms (**24.88×**), full `hashgate` (234 runs)
+  10,104 ms → 8,693 ms (**1.16×**), 64 × `/bin/true` (`jobs=16`)
+  16.1 ms → 20.3 ms (min 18.6 ms; +4 ms total across 64 spawns from
+  `pidfd_open`/`epoll_ctl`/cross-thread wakeup).
+
+- [x] **Post-implementation review fixes (`1cfb8286`, `6e843f0a`, `e038ce2a`).**
+  Addressed all findings from the doc 95 review (H1–H6, M1–M5, L1–L6, and test
+  gaps):
+  - **H1 + H2 + M5 + L3 (`1cfb8286`):** Unified ref-counted `SIGINT` hub
+    (`proc_wait.SigIntHub`) shared by `repl.zig` and `AioHost`; dynamic
+    `setWatchSigInt(hasUnsettledJobs)` disarmed before waking the VM on last
+    job settlement; multiplexer stays alive after `SIGINT` and publishes
+    `interrupted_pending` + torn-down job completions atomically under one lock;
+    `mio.signalSafeThreaded` removes `SIGIO`/`SIGPIPE` handler clobbering in
+    `proc.run`/`AioHost`; BSD `removeFd` passes a 2-slot receipt buffer to
+    `kevent`; Rust embedder test checks `SIGINT`/`SIGCHLD`/`SIGPIPE`/`SIGIO`.
+  - **H3 + H4 + H6 + M1 + M4 + L4 (`6e843f0a`):** Up-front Linux `pidfd_open`
+    in `procSpawn` (`EMFILE`/`ENFILE` returns `.too_many_open_files` with zero
+    zombies) and `failAddEntry` on any mux watch/map failure; leader stage 0
+    held un-reaped until all pipes reach EOF and all stages exit (`alive=false`
+    under mutex before final blocking reap), guaranteeing PGID non-recycling
+    while `kill(-pgid)` or `teardownAll` can still run; blocking `waitpid(pid, 0)`
+    after OS exit notifications (H6 macOS XNU, verified by reading and
+    `aarch64-macos` cross-compile only); `driveBlocking` polls `WUNTRACED`
+    under `watch_stop` even with a timeout and kills `-pgid` cleanly (M1);
+    `waiter.wait` error marks `proc_dead` and tears down/settles all ops (M4);
+    pre-allocated OOM-free completion nodes (`done_node`) and `encodeJobResult`
+    `defer` fix (L4).
+  - **H5 + M2 + M3 + L1 + L2 + L4 + L6 (`e038ce2a`):** Deterministic portable
+    POSIX signal validation (`system.isValidSignalName`) before replay and
+    `proc_tag_no_async_host` spawn recording/replay (H5); pre-spawn op
+    registration and object allocation with `abortUnstarted` rollback (M2, L4);
+    immutable private `meta_rec` in `Vm.aio_ops[id][3]` and protected
+    metatable (`__metatable = "job"`) so mutating or wiping a job handle never
+    corrupts settlement or host methods (M3); raw length + `rawget` in
+    `aio.any` / `task.race` (L1); `defer`-patched `aio_poll` count on midway
+    error/interrupt (L2); off-heap `EffectLog.aio_reserved` so `Vm.aio_ops`
+    records stay 3-slot across off/record/replay (L6).
+
+- [x] **Phase 5b — `bytes` convergence & rebase onto `main` (`bbe4c83c`).**
+  Captured `stdout`/`stderr`/`stages[i].stderr` and streaming
+  `read_stdout`/`read_stderr` chunks return `bytes` (via `io.byteArray`);
+  `stdin` accepts `string | bytes | { file = path } | { inherit = true }`
+  (copied eagerly at spawn) and rejects plain byte-array tables (§3.5);
+  `tools/lib/pool.mah`, `tools/lib/digest.mah`, `tools/hashgate.mah`,
+  `tools/test_hashgate.mah`, `tools/fuzz/runner.mah`, and `tools/test_fuzz_jit.mah`
+  switched to `bytes` and `SNAPSHOT_VERSION = 35`; renumbered `EffectFile` v16,
+  `SnapshotFile` v35, `EffectKind` 29–31, `ErrorClass` 14–15; regenerated
+  `src/asm/offsets_x64.inc` for both safety modes and updated DAP golden
+  transcripts.
+
+### Outstanding
+- [ ] **Windows process spawning.** `src/proc_wait.zig` currently holds only a
+  cross-compiled IOCP + Job Object skeleton (`WindowsJob`); `proc_host.supported`
+  remains `false` on Windows until spawning, overlapped pipe I/O, and
+  `SetConsoleCtrlHandler` wiring are implemented and tested on a Windows runner.
 - [ ] **Defer.** Interactive `stdin = "stream"` (`job:write_stdin`/`close_stdin`),
   PTY allocation, and `docs/design/75-process-spawn-and-shell.md` Phase 5 shell
   ergonomics.
@@ -417,9 +489,13 @@ not read concurrently.
 ### 3.4 `job:kill([signal])`
 
 Unchanged surface (`"TERM"` default; `"INT"`, `"SIGKILL"`, etc. — signals
-`-pgid` on POSIX, `TerminateJobObject` on Windows). Because the multiplexer
-reaps exited stages immediately on OS notification (§5), `job:kill()` returns
-`false` once the process group has exited and never signals a recycled PID.
+`-pgid` on POSIX, `TerminateJobObject` on Windows once wired). Non-leader
+stages (`idx > 0`) are reaped immediately on OS exit notification, while the
+process-group leader (`pids[0] == pgid`) is held un-reaped until all captured
+pipes reach EOF and all stages have exited, then `alive` is cleared under the
+multiplexer lock before the final blocking reap. That keeps `pgid` pinned so
+`job:kill()` and `teardownAll()` can signal surviving descendants even after
+the leader exits, and never signals a recycled PID.
 
 ### 3.5 Shared byte buffer contract (with `docs/design/94-bytes.md`)
 
@@ -494,9 +570,9 @@ and installs **no** `SIGCHLD` handler anywhere:
 
 | Platform | Pipe I/O | Process exit | Wakeup / CLI Ctrl-C | Process group |
 |---|---|---|---|---|
-| **Linux** | `epoll_wait` (`EPOLLIN`/`EPOLLOUT`) | `std.os.linux.pidfd_open(pid, 0)` (syscall 434) watched in `epoll` (`EPOLLIN`), then `waitpid(pid, WNOHANG)` | `eventfd` for VM commands; CLI-only non-blocking self-pipe written in `SIGINT` handler | `pgid = pids[0]`, `kill(-pgid, sig)` |
-| **macOS / BSD** | `std.c.kqueue()` + `std.posix.system.kevent` (`EVFILT.READ` / `EVFILT.WRITE`) | `EVFILT.PROC` with `NOTE.EXIT \| EV_ONESHOT` per stage PID (`ESRCH` at register → immediate `waitpid(pid, WNOHANG)`) | `EVFILT.USER` for VM commands; CLI-only non-blocking self-pipe for `SIGINT` | `pgid = pids[0]`, `kill(-pgid, sig)` |
-| **Windows** | Overlapped pipes on an I/O Completion Port (`CreateIoCompletionPort` / `GetQueuedCompletionStatus`) | Process `HANDLE` (`std.process.Child.id`) via `RegisterWaitForSingleObject` posting an exit packet to the IOCP (no 64-handle `WaitForMultipleObjects` cap) | `PostQueuedCompletionStatus` for VM commands and CLI-only `SetConsoleCtrlHandler` Ctrl-C | Per-job Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `TerminateJobObject`) |
+| **Linux** | `epoll_wait` (`EPOLLIN`/`EPOLLOUT`) | `std.os.linux.pidfd_open(pid, 0)` (syscall 434) opened at spawn and watched in `epoll` (`EPOLLIN`), then blocking `waitpid(pid, 0)` | `eventfd` for VM commands; CLI-only non-blocking self-pipe written in `SIGINT` handler | `pgid = pids[0]`, `kill(-pgid, sig)` |
+| **macOS / BSD** | `std.c.kqueue()` + `std.posix.system.kevent` (`EVFILT.READ` / `EVFILT.WRITE`) | `EVFILT.PROC` with `NOTE.EXIT \| EV_ONESHOT` per stage PID (`ESRCH` at register → blocking `waitpid(pid, 0)`) | `EVFILT.USER` for VM commands; CLI-only non-blocking self-pipe for `SIGINT` | `pgid = pids[0]`, `kill(-pgid, sig)` |
+| **Windows** *(skeleton only; `proc_host.supported = false`)* | Target design: overlapped pipes on an IOCP (`CreateIoCompletionPort` / `GetQueuedCompletionStatus`, not yet wired) | `RegisterWaitForSingleObject` posting to IOCP (`proc_wait.zig` skeleton, unwired) | `PostQueuedCompletionStatus` wakeup (`watch_sigint` / `SetConsoleCtrlHandler` not yet wired) | Per-job Windows Job Object (`WindowsJob` skeleton in `proc_wait.zig`, unwired) |
 
 Notes verified against pinned Zig 0.17.0 stdlib (Rule Z-1):
 
@@ -517,11 +593,12 @@ Notes verified against pinned Zig 0.17.0 stdlib (Rule Z-1):
   the 5 ms `reap()` sleep and 50 ms `Interrupt.check_ms`; Windows is disabled
   (`proc_host.supported = false`).
 - **After doc 95:** Linux runs the full test, `RLIMIT_NOFILE`, stress, and
-  fuzz suites natively. macOS (`aarch64-macos` / `x86_64-macos`) and Windows
-  (`x86_64-windows`) backends are **cross-compiled** from Linux (`zig build
-  -Dtarget=...`) as part of the gate, and explicitly flagged in
-  `## Implementation status` and reports as **not run on target OS** until
-  executed on macOS/Windows CI runners.
+  fuzz suites natively. macOS (`aarch64-macos`) is implemented and
+  **cross-compiled** from Linux (`zig build -Dtarget=aarch64-macos`), and
+  remains **unexecuted on macOS** until run on a macOS runner. On Windows
+  (`x86_64-windows`), `proc_host.supported` remains `false`; `src/proc_wait.zig`
+  holds only a cross-compiled IOCP + Job Object skeleton with overlapped pipe
+  I/O and `watch_sigint` not yet wired, and remains **unexecuted on Windows**.
 
 **Zero sleep loops:**
 
@@ -591,12 +668,12 @@ Checked at `proc.spawn`/`proc.spawn_pipe` before anything runs (doc 75 §5.1):
   sessions):** `"inherit"` on any stream (`stdin = { inherit = true }`,
   `stdout = "inherit"`, `stderr = "inherit"`).
 
-### Effect log (`effect_format_version` provisional 14 → 15)
+### Effect log (`effect_format_version` 15 → 16)
 
-Adds three `EffectKind` values (provisional 24–26, renumbered if docs 93–94 add
-effects first) and reuses existing `aio_complete` (17) and `aio_result` (18):
+Adds three `EffectKind` values (`29`–`31`, after doc 93's `24`–`28`) and reuses
+existing `aio_complete` (17) and `aio_result` (18):
 
-- **`proc_spawn` (24)** (`bytes`): logged at `proc.spawn`/`proc.spawn_pipe`.
+- **`proc_spawn` (29)** (`bytes`): logged at `proc.spawn`/`proc.spawn_pipe`.
   On success, encodes `tag = 0`, stage count `n`, and the `n` real OS PIDs
   (`i32` LE each) so `job.pid`/`job.pids` replay byte-identically without
   spawning. On start failure, encodes `tag = 1`, `stage`, `ErrorClass`.
@@ -609,10 +686,10 @@ effects first) and reuses existing `aio_complete` (17) and `aio_result` (18):
 - **Streaming reads:** each `job:read_stdout`/`read_stderr` allocates an `OpId`
   from `Vm.aio_next_id` and logs `aio_complete` (17) + `aio_result` (18):
   `bytes` for a chunk, `nil` for EOF, or `ErrorClass` on I/O failure.
-- **`proc_kill` (25)** (`bool`): logged at `job:kill(sig)` (`true` = signal
+- **`proc_kill` (30)** (`bool`): logged at `job:kill(sig)` (`true` = signal
   sent, `false` = already finished). Replay returns the logged boolean without
   signaling anything.
-- **`aio_poll` (26)** (`int`): logged at `job:poll()`. Records the count `k` of
+- **`aio_poll` (31)** (`int`): logged at `job:poll()`. Records the count `k` of
   ready completions drained non-blockingly by `tryNext()`, followed immediately
   in the log by those `k` `(aio_complete, aio_result)` pairs. Replay reads `k`
   and settles exactly `k` completions before checking the job's state.
@@ -645,7 +722,7 @@ a later `io`/`aio` read of that file replays from its own logged file effect.
 - For `"stream"` reads, each `read_stdout([n])`/`read_stderr([n])` reserves
   `min(n, 64 KiB)` before reading and refunds unused bytes on settlement.
 
-### Keyframes (`snapshot_format_version` provisional 32 → 33)
+### Keyframes (`snapshot_format_version` 34 → 35)
 
 No new top-level keyframe fields are needed:
 

@@ -65,10 +65,13 @@ pub const schema = @import("gen/trace_schema.zig");
 /// so replay resolves `require()` without reading manifests or disk.
 /// v14 (doc 92 §5.2): `file_exists` (23), a boolean existence check for
 /// ambiguity detection during `require` without reading file contents.
-/// v15 (doc 93 §5.1, provisional): `fs_stat` (24), `fs_list` (25),
+/// v15 (doc 93 §5.1): `fs_stat` (24), `fs_list` (25),
 /// `cpu_count` (26), `fs_probe` (27), `fs_remove_all` (28), plus `ErrorClass`
 /// additions 11–13 (`not_a_directory`, `symlink_loop`, `limit_exceeded`).
-pub const effect_format_version: u32 = 15;
+/// v16 (doc 95 §7): `proc_spawn` (29), `proc_kill` (30), and `aio_poll` (31)
+/// for recordable/replayable background process jobs and streaming reads, plus
+/// `ErrorClass` additions 14–15 (`too_many_open_files`, `same_output_file`).
+pub const effect_format_version: u32 = 16;
 
 pub const no_pkg_map: schema.PkgMap = .{ .has_project_root = 0, .owners = &.{} };
 
@@ -188,7 +191,7 @@ const Shape = enum {
 
 fn resultShapeOf(kind: EffectKind) Shape {
     return switch (kind) {
-        .random_seed, .unicode_version, .wall_clock, .io_error_mode, .aio_complete, .cpu_count => .int,
+        .random_seed, .unicode_version, .wall_clock, .io_error_mode, .aio_complete, .cpu_count, .aio_poll => .int,
         .local_zone => .zone,
         .clock => .number,
         .getenv, .file_read => .string_or_nil,
@@ -198,9 +201,9 @@ fn resultShapeOf(kind: EffectKind) Shape {
         .file_read_op => .read_value,
         .aio_result => .nil_bytes_or_fail,
         .environ, .fs_list, .fs_remove_all => .bytes_only,
-        .proc_run, .fs_stat => .bytes_or_fail,
+        .proc_run, .fs_stat, .proc_spawn => .bytes_or_fail,
         .host => .session_only,
-        .file_exists, .fs_probe => .boolean,
+        .file_exists, .fs_probe, .proc_kill => .boolean,
     };
 }
 
@@ -408,6 +411,11 @@ test "doc 65 host-operation results round-trip, failures as their class" {
         Effect.of(.aio_result, Value.nil()),
         Effect.of(.aio_complete, Value.int(2)),
         .{ .kind = .aio_result, .result = .{ .fail = .is_a_directory } },
+        // Doc 95 §7: background job kill and non-blocking poll count.
+        Effect.of(.proc_kill, Value.boolean(true)),
+        Effect.of(.proc_kill, Value.boolean(false)),
+        Effect.of(.aio_poll, Value.int(0)),
+        Effect.of(.aio_poll, Value.int(3)),
     });
 }
 
@@ -636,6 +644,13 @@ test "a result whose type contradicts its kind is rejected at decode (corrupt lo
         .{ .kind = .aio_complete, .result = fail },
         .{ .kind = .aio_result, .result = int1 },
         .{ .kind = .aio_result, .result = str },
+        // Doc 95: proc_spawn is bytes/fail, proc_kill is boolean, aio_poll is int.
+        .{ .kind = .proc_spawn, .result = int1 },
+        .{ .kind = .proc_spawn, .result = nil },
+        .{ .kind = .proc_kill, .result = int1 },
+        .{ .kind = .proc_kill, .result = fail },
+        .{ .kind = .aio_poll, .result = nil },
+        .{ .kind = .aio_poll, .result = fail },
     };
     for (cases) |c| {
         const file: schema.EffectFile = .{ .version = effect_format_version, .effects = &.{

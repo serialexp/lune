@@ -208,6 +208,7 @@ test {
     _ = system;
     _ = host_system;
     _ = @import("fs_host.zig");
+    _ = @import("proc_wait.zig");
     _ = @import("proc_host.zig");
     _ = lineedit;
     _ = repl;

@@ -46,6 +46,7 @@ pub fn classOf(err: anyerror) seam.ErrorClass {
         error.Unseekable => .not_seekable,
         error.NotOpenForReading => .not_readable,
         error.NotOpenForWriting => .not_writable,
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => .too_many_open_files,
         else => .other,
     };
 }
