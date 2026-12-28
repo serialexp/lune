@@ -1,6 +1,6 @@
 # 91 — Objects in standalone native programs
 
-Status: partial — scalar globals and native controls landed; managed objects outstanding
+Status: partial — generated collection, tables and captured cells landed; native call frames outstanding
 Owner: Bart + agents
 Last updated: 2026-12-28
 
@@ -8,15 +8,18 @@ Last updated: 2026-12-28
 
 ### Done
 
-- [x] **Shared lowering.** Mutable payload/tag homes, CFG type joins and disjoint inlined calls exist on experiment/aot. These are not yet GC maps.
+- [x] **Shared lowering.** Mutable payload/tag homes, CFG type joins and disjoint inlined calls exist on experiment/aot. Precise maps are computed separately on the lowered graph.
 - [x] **Globals.** Scalar script globals and direct global functions without an emitted heap or collector (`aot/whole/globals.zig`).
 - [x] **Baseline.** Measure allocation, field lookup, hashing and iterative marking on small and large heaps ([local controls](../../aot/blind/objects-v1/README.md)).
 
+- [x] **Values and roots.** Generated slab allocation and iterative tracing use live tagged slot maps. `aot/whole/test.mah` exercises collection before every allocation.
+- [x] **Tables.** Checked growth, mixed layouts, nested constructors and cycles use stable headers and tagged backing storage.
+- [x] **Environments.** Closures share traced cells; methods evaluate their receiver once. The first indirect-call implementation expands bounded alternatives, not the native ABI below.
+
 ### Outstanding
 
-- [ ] **Values and roots.** Add precise safe points, emitted allocation and tracing; verify stress mode.
-- [ ] **Tables.** Generate checked growth, mixed layouts, nested constructors, canonical next/pairs and ipairs.
-- [ ] **Calls.** Add environments, shared captured cells, indirect calls and methods.
+- [ ] **Calls.** Replace candidate expansion with a single native body per Proto, checked recursive frames, open spans, varargs and cross-frame roots. Make direct calls and bounded inlining optional optimizations.
+- [ ] **Traversal.** Generate canonical next/pairs and ipairs; retain the runtime-string-key traversal refusal.
 - [ ] **Errors and metatables.** Add protected call edges and metamethod dispatch.
 - [ ] **Text.** Add dynamic strings, conversions, comparisons, patterns and string/table library operations.
 - [ ] **Input.** Generate file operations, reads, line iterators and close paths.
@@ -77,11 +80,20 @@ Keep ID assignment and key comparison behind separate replaceable operations.
 Preserve relative creation order of objects, including stack objects. Check
 constant string interning order against CLI startup names and bytecode constants.
 No simulation of GC timing: a dynamic key dying and being re-interned can
-change its tier-zero order. Pending Bart's decision refuse traversal that may
-see runtime string keys and refuse table, function and file identity output.
+change its tier-zero order. Refuse traversal that may see runtime string keys.
+Bart's 2026-12-28 decision replaces the output refusal: assign printed IDs on
+first conversion, independently of allocation and key identity (master
+`5eab9a42`). Do not simulate intern lifetimes.
 Test remaining traversals under ASLR, stress and ordinary collection.
 
 ## Native control transfers
+
+Steering, 2026-12-28: compile every callable Proto once. Never expand the
+set of possible callees at an indirect site; load the entry from the actual
+closure. A direct target may use register arguments or a bounded inline copy;
+exhausting a specialization budget leaves the ordinary tagged call. Propagate
+result, effect and collection summaries to a fixed point through cycles. The
+scaling checks are chains and table dispatch at 10, 100 and 1000 functions.
 
 Use an explicit bounded value stack and check register capacity and the
 200-frame limit (`src/interp.zig:185`) before pushing even an inlined call.
