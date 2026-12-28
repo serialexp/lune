@@ -43,6 +43,7 @@ fmt: build
 # Unit tests for the mahina-written CLI tools (plain tier-0).
 test-tools: build
     ./zig-out/bin/mahina tools/test_hashgate.mah
+    ./zig-out/bin/mahina tools/test_bench_tools.mah
 
 # Enforce the implemented JIT dependency boundaries, including scanner tests.
 check-jit-boundaries: build
@@ -65,13 +66,13 @@ check-version:
 hostcall-acceptance optimize="ReleaseFast":
     bash tools/hostcall-acceptance.sh {{optimize}}
 
-# Args pass through to bench/run.py: just bench --filter str / --reps 7 / --no-luajit
+# Args pass through to bench/run.mah: just bench --filter str / --reps 7 / --no-luajit
 # Run the benchmark suite (rebuilds ReleaseFast first, so never a stale Debug binary).
 bench *args: release
-    python3 bench/run.py {{args}}
+    ./zig-out/bin/mahina bench/run.mah {{args}}
 
 # Frozen-output gate: every benchmark's stdout must match the digests committed
-# in bench/refs/. This is the half `bench/run.py` cannot do — it proves the tiers
+# in bench/refs/. This is the half `bench/run.mah` cannot do — it proves the tiers
 # agree with each OTHER, which a change that moves all three identically still
 # passes. Builds ReleaseFast first because the refs were generated that way.
 #
@@ -99,9 +100,9 @@ fuzz *args: release
 
 # Args pass through: just glue-census --filter loop_ring / --tsv out.tsv
 # Doc 87 Phase 0: what tier 0 does between one loop's trace and the next, for
-# every bench row (tools/glue-census.py). Runs against the ReleaseFast CLI.
+# every bench row (tools/glue-census.mah). Runs against the ReleaseFast CLI.
 glue-census *args: release
-    python3 tools/glue-census.py zig-out/bin/mahina {{args}}
+    ./zig-out/bin/mahina tools/glue-census.mah zig-out/bin/mahina {{args}}
 
 # Copy this tree to DEST for an A/B shadow build (baseline binaries), stripping
 # .zig-cache/zig-out so the shadow build can never reuse THIS tree's artifacts.

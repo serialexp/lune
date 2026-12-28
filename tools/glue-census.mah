@@ -1,0 +1,520 @@
+-- Doc 87 Phase 0: the glue census over the bench board.
+--
+-- Runs every bench row once under `--trace --jit-native --glue-census` and
+-- tabulates what tier 0 did between one loop's trace and the next (the "glue"
+-- doc 87 wants to record). `just glue-census` builds ReleaseFast and runs this.
+--
+-- usage: mahina tools/glue-census.mah BIN [--filter SUB] [--jobs N] [--tsv FILE]
+--
+-- Columns of the board table, per row:
+--   visits   loop traces entered from tier 0 (one per visit of a loop)
+--   midloop  visits that went on inside their loop: the trace left through
+--            a guard and tier 0 took the next trip
+--   lost     visits whose frame went away unseen (an error, a coroutine)
+--   inside   visits left by a `return` from inside the loop
+--   ended    visits whose loop ended with tier 0 watching (a window opened)
+--   ->hdr    windows whose first event is a loop header in the same
+--            function (the loop around this one goes round)
+--   ->call   windows whose first event is a call (the function goes on)
+--   ->ret    windows whose first event is a return: the loop-done exits
+--            that are followed by a return
+--   joined   ... of which reached another loop's trace within 8 events
+--   v1       ... of which are the two shapes doc 87 section 5 designs for:
+--            numeric `for` at both ends, one return and one call (RC, or
+--            RBC through the caller's own loop header), and none of the
+--            frame kinds section 7 leaves out
+--   for/for_in/while/repeat   `->ret` split by the kind of the loop that ended
+-- The tables after it split `->ret` and `joined` further. A window's frame
+-- kinds are those of every event in it, not of its first return alone.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local args = require("tools.lib.args")
+local bytes = require("tools.lib.bytes")
+local corpus = require("tools.lib.corpus")
+local fs = require("tools.lib.fs")
+local pool = require("tools.lib.pool")
+
+local M = {}
+
+M.LOOPS = { "for", "for_in", "while", "repeat" }
+local LOOP_SET = { ["for"] = true, for_in = true, ["while"] = true, ["repeat"] = true }
+
+M.V1_FLAGS = {
+    "ret_vararg",
+    "ret_protected",
+    "ret_all",
+    "ret_dynamic",
+    "ret_upvalues",
+    "land_vararg",
+    "land_protected",
+    "call_vararg",
+    "call_protected",
+    "call_native",
+    "meta",
+    "host",
+    "untracked",
+}
+
+local V1_ALLOWED_FLAGS = { ret_dynamic = true }
+local MAX_CAPTURE_BYTES = 64 * 1024 * 1024
+
+local function count_char(s, ch)
+    local c = 0
+    for i = 1, #s do
+        if s:sub(i, i) == ch then
+            c = c + 1
+        end
+    end
+    return c
+end
+
+function M.is_ret(w)
+    return w.shape:sub(1, 1) == "R"
+end
+
+function M.is_joined(w)
+    return M.is_ret(w) and LOOP_SET[w.to] == true
+end
+
+local function bad_flags(w)
+    local out = {}
+    for f in pairs(w.flags) do
+        if not V1_ALLOWED_FLAGS[f] then
+            out[#out + 1] = f
+        end
+    end
+    table.sort(out)
+    return out
+end
+
+function M.is_v1(w)
+    if not M.is_joined(w) or w.from ~= "for" or w.to ~= "for" then
+        return false
+    end
+    if #bad_flags(w) > 0 then
+        return false
+    end
+    local shape = w.shape
+    if shape:find("O", 1, true) then
+        return false
+    end
+    local rets = count_char(shape, "R")
+    local calls = count_char(shape, "C")
+    if rets ~= 1 or (calls ~= 0 and calls ~= 1) then
+        return false
+    end
+    return shape:sub(1, 1) == "R" and (calls == 0 or shape:sub(-1) == "C")
+end
+
+function M.why_not_v1(w)
+    local bad = bad_flags(w)
+    if #bad > 0 then
+        return "frame:" .. table.concat(bad, "+")
+    end
+    if w.from ~= "for" or w.to ~= "for" then
+        return string.format("kind:%s>%s", w.from, w.to)
+    end
+    local rets = count_char(w.shape, "R")
+    local calls = count_char(w.shape, "C")
+    if w.shape:find("O", 1, true) then
+        return "one-shot trace between"
+    end
+    if rets ~= 1 or (calls ~= 0 and calls ~= 1) then
+        return string.format("frames:%dR%dC", rets, calls)
+    end
+    return "shape:" .. w.shape
+end
+
+function M.row_count(row, pred)
+    local total = 0
+    for _, w in ipairs(row.windows) do
+        if pred(w) then
+            total = total + w.n
+        end
+    end
+    return total
+end
+
+function M.parse(name, text)
+    local row = {
+        name = name,
+        rc = 0,
+        err = "",
+        stats = {},
+        windows = {},
+    }
+    local idx = 1
+    local len = #text
+    while idx <= len do
+        local nl = text:find("\n", idx, true)
+        local line
+        if nl then
+            line = text:sub(idx, nl - 1)
+            idx = nl + 1
+        else
+            line = text:sub(idx)
+            idx = len + 1
+        end
+        if line:sub(-1) == "\r" then
+            line = line:sub(1, -2)
+        end
+        local prefix = "[jit] glue: "
+        if line:sub(1, #prefix) == prefix then
+            local body = line:sub(#prefix + 1)
+            local sp = body:find(" ", 1, true)
+            local what = sp and body:sub(1, sp - 1) or body
+            local rest = sp and body:sub(sp + 1) or ""
+            local kv = {}
+            for k, v in rest:gmatch("([%w_]+)=(%S+)") do
+                kv[k] = v
+            end
+            if what == "visits" or what == "armed" then
+                for k, v in pairs(kv) do
+                    row.stats[k] = (row.stats[k] or 0) + tonumber(v)
+                end
+            elseif what == "window" then
+                local flags = {}
+                if kv.flags and kv.flags ~= "-" then
+                    for f in kv.flags:gmatch("[^+]+") do
+                        flags[f] = true
+                    end
+                end
+                row.windows[#row.windows + 1] = {
+                    n = tonumber(kv.n),
+                    from = kv.from,
+                    to = kv.to,
+                    self = kv.self == "1",
+                    same_proto = kv.same_proto == "1",
+                    shape = kv.shape == "-" and "" or kv.shape,
+                    flags = flags,
+                }
+            end
+        end
+    end
+    return row
+end
+
+local function pct(part, whole)
+    if whole == 0 then
+        return "-"
+    end
+    return string.format("%.0f%%", 100.0 * part / whole)
+end
+
+local function sorted_counter(counter, limit)
+    local items = {}
+    for k, v in pairs(counter) do
+        items[#items + 1] = { k = k, v = v }
+    end
+    table.sort(items, function(a, b)
+        if a.v ~= b.v then
+            return a.v > b.v
+        end
+        return a.k < b.k
+    end)
+    if limit and #items > limit then
+        local trimmed = {}
+        for i = 1, limit do
+            trimmed[i] = items[i]
+        end
+        return trimmed
+    end
+    return items
+end
+
+local function sorted_flag_list(flag_set)
+    local list = {}
+    for f in pairs(flag_set) do
+        list[#list + 1] = f
+    end
+    table.sort(list)
+    return list
+end
+
+function M.main(argv)
+    local root = fs.repo_root(arg and arg[0], 1)
+    local opts = args.parse(
+        {
+            prog = "tools/glue-census.mah",
+            description = "Doc 87 Phase 0: the glue census over the bench board.",
+            positionals = {
+                { name = "binary", metavar = "BIN", help = "path to mahina binary" },
+            },
+            options = {
+                { flag = "--filter", name = "filter", default = "", help = "only rows whose name contains this" },
+                {
+                    flag = "--jobs",
+                    name = "jobs",
+                    type = "int",
+                    default = 4,
+                    help = "parallel runs (default 4)",
+                },
+                { flag = "--tsv", name = "tsv", default = nil, help = "also write every window as a TSV line" },
+            },
+        },
+        argv
+    )
+
+    local binary = fs.abspath(opts.binary)
+    if not fs.exists(binary) then
+        io.stderr:write("mahina binary not found at " .. binary .. "\n")
+        return 1
+    end
+
+    local benches = corpus.discover(opts.filter, 1.0, root)
+    if #benches == 0 then
+        io.stderr:write("no @bench programs found\n")
+        return 1
+    end
+
+    local tasks = {}
+    for i, b in ipairs(benches) do
+        local cmd = {
+            binary,
+            "--trace",
+            "--jit-native",
+            "--glue-census",
+            b.path,
+        }
+        for _, a in ipairs(b.argv) do
+            cmd[#cmd + 1] = a
+        end
+        cmd.cwd = fs.dirname(b.path)
+        cmd.stdout = "null"
+        cmd.stderr = "capture"
+        cmd.max_bytes = MAX_CAPTURE_BYTES
+        cmd.check = false
+        tasks[i] = { spec = cmd, exclusive = b.exclusive }
+    end
+
+    local results = pool.run(tasks, { jobs = opts.jobs })
+    local rows = {}
+    local bad = {}
+    local not_jit_debug = false
+    for i, b in ipairs(benches) do
+        local res = results[i]
+        local text = bytes.decode_lossy(res.stderr)
+        local row = M.parse(b.name, text)
+        row.rc = res.code or -1
+        if res.start_error then
+            row.err = "start failed: " .. res.start_error
+        elseif res.timed_out then
+            row.err = "timed out"
+        elseif res.signal then
+            row.err = "killed by " .. res.signal
+        elseif text:find("has no effect in this binary", 1, true) then
+            row.err = "not a jit-debug build"
+            not_jit_debug = true
+        elseif not res.ok then
+            local lines = {}
+            for line in text:gmatch("[^\r\n]+") do
+                lines[#lines + 1] = line
+            end
+            local tail = {}
+            for j = math.max(1, #lines - 1), #lines do
+                tail[#tail + 1] = lines[j]
+            end
+            row.err = table.concat(tail, " | ")
+        end
+        rows[i] = row
+        if row.err ~= "" then
+            bad[#bad + 1] = row
+        end
+    end
+
+    for _, r in ipairs(bad) do
+        io.stderr:write(string.format("FAILED %s: rc=%d %s\n", r.name, r.rc, r.err))
+    end
+    if not_jit_debug then
+        io.stderr:write("the census needs a -Djit-debug=true build\n")
+        return 1
+    end
+
+    local head = {
+        "row", "visits", "midloop", "lost", "inside", "ended", "->hdr", "->call", "->ret", "joined",
+        "v1", "for", "for_in", "while", "repeat",
+    }
+    local fmt_head = "%-24s" .. string.rep(" %8s", 10) .. " " .. string.rep(" %7s", 4)
+    local fmt_row = "%-24s" .. string.rep(" %8d", 10) .. " " .. string.rep(" %7d", 4)
+    print(string.format(fmt_head, table.unpack(head)))
+
+    local total = {}
+    for i = 2, #head do
+        total[head[i]] = 0
+    end
+    for _, r in ipairs(rows) do
+        local s = r.stats
+        local ret = M.row_count(r, M.is_ret)
+        local joined = M.row_count(r, M.is_joined)
+        local v1 = M.row_count(r, M.is_v1)
+        local vals = {
+            s.loop or 0,
+            (s.reentered or 0) + (s.continued or 0) + (s.superseded or 0),
+            (s.lost or 0) + (s.unknown or 0),
+            s.ret_inside or 0,
+            s.opened or 0,
+            M.row_count(r, function(w)
+                return w.shape:sub(1, 1) == "B"
+            end),
+            M.row_count(r, function(w)
+                return w.shape:sub(1, 1) == "C"
+            end),
+            ret,
+            joined,
+            v1,
+        }
+        for _, kind in ipairs(M.LOOPS) do
+            vals[#vals + 1] = M.row_count(r, function(w)
+                return M.is_ret(w) and w.from == kind
+            end)
+        end
+        for i = 1, #vals do
+            local k = head[i + 1]
+            total[k] = total[k] + vals[i]
+        end
+        print(string.format(fmt_row, r.name, table.unpack(vals)))
+    end
+    local tot_vals = {}
+    for i = 2, #head do
+        tot_vals[i - 1] = total[head[i]]
+    end
+    print(string.format(fmt_row, "TOTAL", table.unpack(tot_vals)))
+
+    print("")
+    print("windows that start with a return, by the frame kinds seen in them")
+    print("(all rows; a window can show several):")
+    local kinds_seen = {}
+    local plain = 0
+    for _, r in ipairs(rows) do
+        for _, w in ipairs(r.windows) do
+            if M.is_ret(w) then
+                local has_flag = false
+                for f in pairs(w.flags) do
+                    has_flag = true
+                    kinds_seen[f] = (kinds_seen[f] or 0) + w.n
+                end
+                if not has_flag then
+                    plain = plain + w.n
+                end
+            end
+        end
+    end
+    print(string.format("  %9d  none", plain))
+    for _, f in ipairs(M.V1_FLAGS) do
+        print(string.format("  %9d  %s", kinds_seen[f] or 0, f))
+    end
+
+    print("")
+    print("joined windows outside v1, by the first thing that keeps them out")
+    print("(rows with at least 100 such windows; reasons under 1% of a row left out):")
+    for _, r in ipairs(rows) do
+        local joined = M.row_count(r, M.is_joined)
+        local v1 = M.row_count(r, M.is_v1)
+        if joined - v1 >= 100 then
+            local why = {}
+            for _, w in ipairs(r.windows) do
+                if M.is_joined(w) and not M.is_v1(w) then
+                    local reason = M.why_not_v1(w)
+                    why[reason] = (why[reason] or 0) + w.n
+                end
+            end
+            print(string.format("  %s: joined=%d v1=%d (%s)", r.name, joined, v1, pct(v1, joined)))
+            for _, item in ipairs(sorted_counter(why)) do
+                if item.v * 100 >= joined then
+                    print(string.format("      %9d %4s  %s", item.v, pct(item.v, joined), item.k))
+                end
+            end
+        end
+    end
+
+    print("")
+    print("frames a joined window crosses (returns, calls), all rows:")
+    local frames = {}
+    local all_joined = 0
+    for _, r in ipairs(rows) do
+        for _, w in ipairs(r.windows) do
+            if M.is_joined(w) then
+                local rets = count_char(w.shape, "R")
+                local calls = count_char(w.shape, "C")
+                local key = string.format("%d:%d", rets, calls)
+                frames[key] = (frames[key] or 0) + w.n
+                all_joined = all_joined + w.n
+            end
+        end
+    end
+    for _, item in ipairs(sorted_counter(frames, 12)) do
+        local rets, calls = item.k:match("^(%d+):(%d+)$")
+        print(
+            string.format(
+                "  %9d %4s  %d return(s), %d call(s)",
+                item.v,
+                pct(item.v, all_joined),
+                tonumber(rets),
+                tonumber(calls)
+            )
+        )
+    end
+
+    print("")
+    print(
+        "returns after a loop that did not reach another loop (ret - joined), by how the window closed:"
+    )
+    local closed = {}
+    for _, r in ipairs(rows) do
+        for _, w in ipairs(r.windows) do
+            if M.is_ret(w) and not M.is_joined(w) then
+                closed[w.to] = (closed[w.to] or 0) + w.n
+            end
+        end
+    end
+    for _, item in ipairs(sorted_counter(closed)) do
+        print(string.format("  %9d  %s", item.v, item.k))
+    end
+
+    if opts.tsv then
+        local out_lines = { "row\tn\tfrom\tto\tself\tsame_proto\tshape\tflags" }
+        for _, r in ipairs(rows) do
+            local ws = {}
+            for i, w in ipairs(r.windows) do
+                ws[i] = w
+            end
+            table.sort(ws, function(a, b)
+                if a.n ~= b.n then
+                    return a.n > b.n
+                end
+                return a.shape < b.shape
+            end)
+            for _, w in ipairs(ws) do
+                local fl = sorted_flag_list(w.flags)
+                out_lines[#out_lines + 1] = table.concat(
+                    {
+                        r.name,
+                        tostring(w.n),
+                        w.from,
+                        w.to,
+                        w.self and "1" or "0",
+                        w.same_proto and "1" or "0",
+                        w.shape ~= "" and w.shape or "-",
+                        #fl > 0 and table.concat(fl, "+") or "-",
+                    },
+                    "\t"
+                )
+            end
+        end
+        fs.write_text(opts.tsv, table.concat(out_lines, "\n") .. "\n")
+    end
+
+    return #bad > 0 and 1 or 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "glue-census.mah" then
+    os.exit(M.main())
+end
+
+return M

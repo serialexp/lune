@@ -1,0 +1,609 @@
+-- JIT board: per-program instruction/cycle counts, native code size, stack
+-- traffic and exit-snapshot census under `--jit-native` (doc 89 Phase 0).
+--
+--     mahina tools/jit_board.mah --out base.tsv                 # measure corpus
+--     mahina tools/jit_board.mah --out new.tsv --filter scimark # a subset
+--     mahina tools/jit_board.mah --compare base.tsv new.tsv     # per-row deltas + geomean
+--     mahina tools/jit_board.mah --out off.tsv --flag=--jit-no-committed-exits
+--
+-- Columns (one row per @bench program, discovered through tools.lib.corpus):
+--   instr       min instructions:u over --reps runs (load-independent)
+--   cycles      min cycles:u over the same runs (trust only on a quiet machine)
+--   code        total bytes of native code (`--dump-native` "compiled, N bytes")
+--   traces      traces compiled natively
+--   rsp_ops     instructions with an `rsp`-based memory operand (objdump of the
+--               `--dump-native` hex): spill/reload traffic, the proxy for
+--               register pressure (doc 89 B2)
+--   snap_b      exit snapshot bytes (`--jit-counters` "exit snapshots: bytes=")
+--   attach      exits attachable today (`exit attach: attachable=`)
+--   refused     census of refused exits, `reason:n,...` (`none` if none)
+--   compile_kc  TSC kilocycles spent in native compiles, from one `--jit-counters`
+--               run ("native compiles: ... cycles:"); 0 off x86-64. Compile
+--               time is wall-clock-like, so compare on a quiet machine (doc 89
+--               §8's 10% budget on the largest traces).
+--   in_place    carried slots updated in their homes over all carried slots,
+--               `n/m`, both deopt modes summed (`--jit-counters` "in-place ...")
+--   kept_by     why the rest copy at the back edge, `reason:n,...` (`none`)
+--   committed   traces on doc 89's committed contract over all traces, `n/m`
+--               (`--jit-counters` "committed: traces="; `-` with the switch off)
+--   c_refused   why the rest are not, `reason:n,...` (`none`)
+--
+-- Instructions are the number that gates (doc 89 §8); cycles are recorded for
+-- context. The census columns come from `--jit-counters`, not `--jit-stats`:
+-- coverage turns entry patching off, so a `--jit-stats` run can record other
+-- traces than the timed runs. Runs from each program's own directory, like
+-- bench/run.mah and tools/hashgate.mah.
+-- Assumes a ReleaseFast binary: `just release` first (or pass --mahina).
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local args = require("tools.lib.args")
+local bytes = require("tools.lib.bytes")
+local corpus = require("tools.lib.corpus")
+local fs = require("tools.lib.fs")
+local pool = require("tools.lib.pool")
+
+local M = {}
+
+M.COLUMNS = {
+    "name", "instr", "cycles", "code", "traces", "rsp_ops", "snap_b", "attach", "refused",
+    "compile_kc", "in_place", "kept_by", "committed", "c_refused",
+}
+
+local MAX_CAPTURE_BYTES = 64 * 1024 * 1024
+
+local function split_lines(text)
+    local out = {}
+    local idx = 1
+    local len = #text
+    while idx <= len do
+        local nl = text:find("\n", idx, true)
+        local line
+        if nl then
+            line = text:sub(idx, nl - 1)
+            idx = nl + 1
+        else
+            line = text:sub(idx)
+            idx = len + 1
+        end
+        if line:sub(-1) == "\r" then
+            line = line:sub(1, -2)
+        end
+        out[#out + 1] = line
+    end
+    return out
+end
+
+local function split_tabs(line)
+    local parts = {}
+    local n = 0
+    local i = 1
+    local len = #line
+    while true do
+        local s = line:find("\t", i, true)
+        if not s then
+            n = n + 1
+            parts[n] = line:sub(i, len)
+            break
+        end
+        n = n + 1
+        parts[n] = line:sub(i, s - 1)
+        i = s + 1
+    end
+    return parts
+end
+
+function M.fmt_commas(n)
+    local s = string.format("%d", n)
+    local sign = ""
+    if s:sub(1, 1) == "-" then
+        sign = "-"
+        s = s:sub(2)
+    end
+    local rev = s:reverse():gsub("(%d%d%d)", "%1,")
+    local formatted = rev:reverse():gsub("^,", "")
+    return sign .. formatted
+end
+
+function M.in_place_census(stats)
+    local done = 0
+    local carried = 0
+    local kept = {}
+    for _, line in ipairs(split_lines(stats)) do
+        local mode, n, m, reasons = line:match("in%-place (%a+):%s+(%d+)/(%d+); kept by: (.*)$")
+        if mode == "ordinary" or mode == "committed" then
+            done = done + tonumber(n)
+            carried = carried + tonumber(m)
+            for part in reasons:gmatch("%S+") do
+                if part ~= "none" then
+                    local key, val = part:match("^([^=]+)=(.+)$")
+                    if key and val then
+                        kept[key] = (kept[key] or 0) + tonumber(val)
+                    end
+                end
+            end
+        end
+    end
+    local keys = {}
+    for k in pairs(kept) do
+        keys[#keys + 1] = k
+    end
+    table.sort(keys)
+    local parts = {}
+    for i, k in ipairs(keys) do
+        parts[i] = string.format("%s:%d", k, kept[k])
+    end
+    local kept_by = #parts > 0 and table.concat(parts, ",") or "none"
+    return string.format("%d/%d", done, carried), kept_by
+end
+
+function M.native_bytes(dump)
+    local chunks = {}
+    for _, line in ipairs(split_lines(dump)) do
+        local addr, hex_part = line:match("^  ([0-9a-f]+): ([0-9a-f ]+)$")
+        if addr and #addr >= 4 then
+            local ok_hex = true
+            for tok in hex_part:gmatch("%S+") do
+                if #tok ~= 2 or not tok:match("^[0-9a-f][0-9a-f]$") then
+                    ok_hex = false
+                    break
+                end
+            end
+            if ok_hex then
+                chunks[#chunks + 1] = bytes.from_hex(hex_part)
+            end
+        end
+    end
+    local out = {}
+    local k = 0
+    for _, chunk in ipairs(chunks) do
+        for i = 1, #chunk do
+            k = k + 1
+            out[k] = chunk[i]
+        end
+    end
+    return out
+end
+
+function M.parse_compiled_sizes(dump)
+    local sizes = {}
+    for _, line in ipairs(split_lines(dump)) do
+        local n = line:match("^trace #%d+: compiled, (%d+) bytes of x86%-64")
+        if n then
+            sizes[#sizes + 1] = tonumber(n)
+        end
+    end
+    return sizes
+end
+
+function M.parse_counters(stats)
+    local snap_b = 0
+    local attach = 0
+    local refused = "none"
+    local compile_kc = 0
+    local committed = "-"
+    local c_refused = "-"
+
+    local snap = stats:match("exit snapshots:%s+traces=%d+ snaps=%d+ slots=%d+ bytes=(%d+)")
+    if snap then
+        snap_b = tonumber(snap)
+    end
+    for _, line in ipairs(split_lines(stats)) do
+        local att_n, att_ref = line:match("exit attach:%s+attachable=(%d+).-refused: (.*)$")
+        if att_n then
+            attach = tonumber(att_n)
+            local trimmed = att_ref:gsub("^%s+", ""):gsub("%s+$", "")
+            if trimmed ~= "none" and trimmed ~= "" then
+                local parts = {}
+                for p in trimmed:gmatch("%S+") do
+                    parts[#parts + 1] = p:gsub("=", ":")
+                end
+                refused = table.concat(parts, ",")
+            end
+            break
+        end
+    end
+    local comp = stats:match("native compiles:%s+%d+ %(bails: %d+; cycles: (%d+)%)")
+    if comp then
+        compile_kc = tonumber(comp) // 1000
+    end
+    local in_place, kept_by = M.in_place_census(stats)
+    for _, line in ipairs(split_lines(stats)) do
+        local c1, c2, cref = line:match("committed:%s+traces=(%d+)/(%d+).*; refused: (.*)$")
+        if c1 then
+            committed = string.format("%s/%s", c1, c2)
+            local parts = {}
+            for p in cref:gmatch("%S+") do
+                parts[#parts + 1] = p:gsub("=", ":")
+            end
+            c_refused = table.concat(parts, ",")
+            break
+        end
+    end
+    return {
+        snap_b = snap_b,
+        attach = attach,
+        refused = refused,
+        compile_kc = compile_kc,
+        in_place = in_place,
+        kept_by = kept_by,
+        committed = committed,
+        c_refused = c_refused,
+    }
+end
+
+local function perf_counts(mahina, bench, flags)
+    local cmd = {
+        "perf",
+        "stat",
+        "-x",
+        ",",
+        "-e",
+        "instructions:u,cycles:u",
+        mahina,
+    }
+    for _, f in ipairs(flags) do
+        cmd[#cmd + 1] = f
+    end
+    cmd[#cmd + 1] = bench.path
+    for _, a in ipairs(bench.argv) do
+        cmd[#cmd + 1] = a
+    end
+    cmd.cwd = fs.dirname(bench.path)
+    cmd.stdout = "null"
+    cmd.stderr = "capture"
+    cmd.max_bytes = MAX_CAPTURE_BYTES
+    cmd.check = false
+    local res = pool.run_one(cmd)
+    local err_text = bytes.decode_lossy(res.stderr)
+    if res.start_error then
+        error(bench.name .. ": failed to start perf: " .. res.start_error)
+    end
+    if not res.ok then
+        local tail = #err_text > 400 and err_text:sub(-400) or err_text
+        error(
+            string.format(
+                "%s: rc=%s signal=%s: %s",
+                bench.name,
+                tostring(res.code),
+                tostring(res.signal),
+                tail
+            )
+        )
+    end
+    local counts = {}
+    for _, line in ipairs(split_lines(err_text)) do
+        local parts = {}
+        local i = 1
+        while true do
+            local s = line:find(",", i, true)
+            if not s then
+                parts[#parts + 1] = line:sub(i)
+                break
+            end
+            parts[#parts + 1] = line:sub(i, s - 1)
+            i = s + 1
+        end
+        if #parts > 2 then
+            local ev = parts[3]
+            if ev:sub(1, 12) == "instructions" or ev:sub(1, 6) == "cycles" then
+                local key = ev:match("^([^:]+)")
+                counts[key] = tonumber(parts[1])
+            end
+        end
+    end
+    if not counts.instructions or not counts.cycles then
+        error(bench.name .. ": missing perf counters in stderr: " .. err_text)
+    end
+    return counts.instructions, counts.cycles
+end
+
+local function run_text(mahina, bench, flags)
+    local cmd = { mahina }
+    for _, f in ipairs(flags) do
+        cmd[#cmd + 1] = f
+    end
+    cmd[#cmd + 1] = bench.path
+    for _, a in ipairs(bench.argv) do
+        cmd[#cmd + 1] = a
+    end
+    -- Both `--dump-native` and `--jit-counters` write exclusively to stderr;
+    -- discard stdout so large-output benchmarks like `io_write` (100 MiB) do
+    -- not materialize byte arrays or truncate.
+    cmd.cwd = fs.dirname(bench.path)
+    cmd.stdout = "null"
+    cmd.stderr = "capture"
+    cmd.max_bytes = MAX_CAPTURE_BYTES
+    cmd.check = false
+    local res = pool.run_one(cmd)
+    return bytes.decode_lossy(res.stderr)
+end
+
+function M.count_rsp_ops_from_disasm(dis)
+    local n = 0
+    for _, line in ipairs(split_lines(dis)) do
+        if line:find("(%rsp)", 1, true) or line:find("(%rsp,", 1, true) then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+local function rsp_operand_count(code)
+    if #code == 0 then
+        return 0
+    end
+    local tmp = os.tmpname()
+    local ok, count = pcall(function()
+        fs.write_bytes(tmp, code)
+        local r = proc.run({
+            "objdump",
+            "-D",
+            "-b",
+            "binary",
+            "-m",
+            "i386:x86-64",
+            tmp,
+            stdout = "capture",
+            stderr = "capture",
+            max_bytes = MAX_CAPTURE_BYTES,
+        })
+        return M.count_rsp_ops_from_disasm(bytes.decode_lossy(r.stdout))
+    end)
+    pcall(os.remove, tmp)
+    if not ok then
+        error(count, 0)
+    end
+    return count
+end
+
+local function measure(mahina, bench, reps, extra)
+    local base = { "--jit-native" }
+    for _, f in ipairs(extra) do
+        base[#base + 1] = f
+    end
+    local instr, cycles = nil, nil
+    for _ = 1, reps do
+        local i, c = perf_counts(mahina, bench, base)
+        if instr == nil or i < instr then
+            instr = i
+        end
+        if cycles == nil or c < cycles then
+            cycles = c
+        end
+    end
+    local dump_flags = {}
+    for i = 1, #base do
+        dump_flags[i] = base[i]
+    end
+    dump_flags[#dump_flags + 1] = "--dump-native"
+    local dump = run_text(mahina, bench, dump_flags)
+    local sizes = M.parse_compiled_sizes(dump)
+    local total_code = 0
+    for _, sz in ipairs(sizes) do
+        total_code = total_code + sz
+    end
+    local rsp_ops = rsp_operand_count(M.native_bytes(dump))
+
+    local stats_flags = {}
+    for i = 1, #base do
+        stats_flags[i] = base[i]
+    end
+    stats_flags[#stats_flags + 1] = "--jit-counters"
+    local stats = run_text(mahina, bench, stats_flags)
+    local c = M.parse_counters(stats)
+
+    return {
+        name = bench.name,
+        instr = instr,
+        cycles = cycles,
+        code = total_code,
+        traces = #sizes,
+        rsp_ops = rsp_ops,
+        snap_b = c.snap_b,
+        attach = c.attach,
+        refused = c.refused,
+        compile_kc = c.compile_kc,
+        in_place = c.in_place,
+        kept_by = c.kept_by,
+        committed = c.committed,
+        c_refused = c.c_refused,
+    }
+end
+
+function M.format_tsv(rows)
+    local lines = { table.concat(M.COLUMNS, "\t") }
+    for _, r in ipairs(rows) do
+        local vals = {}
+        for i, col in ipairs(M.COLUMNS) do
+            vals[i] = tostring(r[col])
+        end
+        lines[#lines + 1] = table.concat(vals, "\t")
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+function M.parse_tsv(text)
+    local lines = split_lines(text)
+    if #lines == 0 then
+        return {}, {}
+    end
+    local header = split_tabs(lines[1])
+    local rows = {}
+    local order = {}
+    for i = 2, #lines do
+        if lines[i] ~= "" then
+            local parts = split_tabs(lines[i])
+            local row = {}
+            for j, col in ipairs(header) do
+                row[col] = parts[j] or ""
+            end
+            rows[row.name] = row
+            order[#order + 1] = row.name
+        end
+    end
+    return rows, order
+end
+
+function M.pct(a, b)
+    if a == 0 then
+        return 0.0
+    end
+    return (b - a) / a * 100.0
+end
+
+local function compile_delta(b, w)
+    if b.compile_kc == nil or w.compile_kc == nil or b.compile_kc == "" or w.compile_kc == "" then
+        return "n/a"
+    end
+    return string.format("%+.1f", M.pct(tonumber(b.compile_kc), tonumber(w.compile_kc)))
+end
+
+function M.format_compare(base, base_order, new_rows, new_path)
+    local lines = {}
+    local logs = {}
+    lines[#lines + 1] = string.format(
+        "%-24s %8s %8s %7s %9s %8s %9s",
+        "program",
+        "instr%",
+        "cycles%",
+        "code%",
+        "rsp_ops",
+        "snap_b%",
+        "compile%"
+    )
+    for _, n in ipairs(base_order) do
+        local w = new_rows[n]
+        if w then
+            local b = base[n]
+            local bi, wi = tonumber(b.instr), tonumber(w.instr)
+            local di = M.pct(bi, wi)
+            logs[#logs + 1] = math.log(wi / bi)
+            lines[#lines + 1] = string.format(
+                "%-24s %+8.2f %+8.2f %+7.1f %+9d %+8.1f %9s",
+                n,
+                di,
+                M.pct(tonumber(b.cycles), tonumber(w.cycles)),
+                M.pct(tonumber(b.code), tonumber(w.code)),
+                tonumber(w.rsp_ops) - tonumber(b.rsp_ops),
+                M.pct(tonumber(b.snap_b), tonumber(w.snap_b)),
+                compile_delta(b, w)
+            )
+        end
+    end
+    for _, n in ipairs(base_order) do
+        if not new_rows[n] then
+            lines[#lines + 1] = string.format("%-24s missing from %s", n, new_path)
+        end
+    end
+    if #logs > 0 then
+        local sum = 0.0
+        for _, v in ipairs(logs) do
+            sum = sum + v
+        end
+        lines[#lines + 1] = string.format(
+            "\ngeomean instructions: %+.3f%% over %d rows",
+            (math.exp(sum / #logs) - 1.0) * 100.0,
+            #logs
+        )
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+function M.main(argv)
+    local root = fs.repo_root(arg and arg[0], 1)
+    local default_mahina = os.getenv("MAHINA") or fs.join(root, "zig-out", "bin", "mahina")
+
+    local opts = args.parse(
+        {
+            prog = "tools/jit_board.mah",
+            description = "mahina JIT board (doc 89 Phase 0)",
+            options = {
+                { flag = "--out", name = "out", default = nil, help = "write the board TSV here" },
+                {
+                    flag = "--compare",
+                    name = "compare",
+                    nargs = 2,
+                    metavar = { "BASE", "NEW" },
+                    help = "diff two boards",
+                },
+                {
+                    flag = "--filter",
+                    name = "filter",
+                    default = "",
+                    help = "only programs whose name contains this",
+                },
+                {
+                    flag = "--reps",
+                    name = "reps",
+                    type = "int",
+                    default = 3,
+                    help = "best-of-N perf reps (default 3)",
+                },
+                { flag = "--mahina", name = "mahina", default = default_mahina, help = "path to mahina binary" },
+                {
+                    flag = "--flag",
+                    name = "flag",
+                    kind = "append",
+                    metavar = "FLAG",
+                    help = "extra mahina flag for every run (repeatable), e.g. --flag=--jit-no-committed-exits",
+                },
+            },
+        },
+        argv
+    )
+
+    if opts.compare then
+        local base, base_order = M.parse_tsv(fs.read_text(opts.compare[1]))
+        local new_rows = M.parse_tsv(fs.read_text(opts.compare[2]))
+        io.write(M.format_compare(base, base_order, new_rows, opts.compare[2]))
+        return 0
+    end
+    if not opts.out then
+        io.stderr:write("tools/jit_board.mah: error: --out or --compare is required\n")
+        return 2
+    end
+    local mahina = fs.abspath(opts.mahina)
+    if not fs.exists(mahina) then
+        io.stderr:write("mahina binary not found at " .. mahina .. "\n")
+        return 1
+    end
+    local benches = corpus.discover(opts.filter, 1.0, root)
+    if #benches == 0 then
+        io.stderr:write("no @bench programs found\n")
+        return 1
+    end
+    local rows = {}
+    for _, bench in ipairs(benches) do
+        local row = measure(mahina, bench, opts.reps, opts.flag)
+        print(
+            string.format(
+                "%-24s instr=%14s code=%7d traces=%3d rsp_ops=%5d refused=%s in_place=%s kept_by=%s",
+                row.name,
+                M.fmt_commas(row.instr),
+                row.code,
+                row.traces,
+                row.rsp_ops,
+                row.refused,
+                row.in_place,
+                row.kept_by
+            )
+        )
+        io.flush()
+        rows[#rows + 1] = row
+    end
+    fs.write_text(opts.out, M.format_tsv(rows))
+    print(string.format("wrote %d rows to %s", #rows, opts.out))
+    return 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "jit_board.mah" then
+    os.exit(M.main())
+end
+
+return M

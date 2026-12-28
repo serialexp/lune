@@ -120,13 +120,13 @@ jobs:
           LUAJIT: /home/runner/mahina-ci-tools/luajit/src/luajit
         run: |
           set -eu
-          python3 bench/run.py \
+          ./zig-out/bin/mahina bench/run.mah \
             --reps "${{ inputs.reps }}" \
             --scale "${{ inputs.scale }}" \
             --filter "${{ inputs.filter }}" \
             --no-save \
             --json bench-rows.json
-          python3 tools/bench_profile.py bench-rows.json profile.json
+          ./zig-out/bin/mahina tools/bench_profile.mah bench-rows.json profile.json
 
       - uses: actions/profile@v1
         with:

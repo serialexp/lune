@@ -47,6 +47,7 @@ jobs:
               ./zig-out/bin/mahina tools/test_jit_boundaries.mah
               ./zig-out/bin/mahina tools/check-jit-boundaries.mah
               ./zig-out/bin/mahina tools/test_hashgate.mah
+              ./zig-out/bin/mahina tools/test_bench_tools.mah
               time zig build test -Dtest-shards="$(nproc)" -Dtest-junit="$PWD/test-results" --summary all
           - name: formatted sources
             run: |

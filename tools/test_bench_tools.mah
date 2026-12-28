@@ -1,0 +1,233 @@
+-- Unit tests for pure parts of bench/run.mah, tools/bench_profile.mah,
+-- tools/jit_board.mah, and tools/glue-census.mah.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local bench_run = require("bench.run")
+local bench_profile = require("tools.bench_profile")
+local glue_census = require("tools.glue-census")
+local jit_board = require("tools.jit_board")
+local json_fmt = require("tools.lib.json_fmt")
+local T = require("tools.lib.test")
+
+T.test("bench/run.mah row formatting, exec_ns, res%, and TSV output", function()
+    T.eq(bench_run.parse_exec_ns("executed in 1234567 ns\n"), 1234567)
+    T.eq(bench_run.parse_exec_ns("no timing"), nil)
+    T.eq(bench_run.parse_res_pct("ran as a trace:   98.7% of run\n"), 98.7)
+
+    local line = bench_run.format_row_line(
+        "str_format",
+        "ok",
+        "ok",
+        521.8,
+        100.0,
+        25.0,
+        99.2,
+        3072,
+        4096,
+        2048
+    )
+    T.ok(line:find("str_format", 1, true))
+    T.ok(line:find("4.0x", 1, true))
+    T.ok(line:find("99.2", 1, true))
+    T.ok(line:find("3.0", 1, true))
+
+    local tsv = bench_run.format_tsv(
+        {
+            {
+                name = "demo",
+                argv = "10",
+                cross = "ok",
+                luajit = "skip",
+                t0 = "1.000",
+                jit = "0.500",
+                lj = "",
+                execns_t0 = 1000,
+                execns_jit = 500,
+                mem_t0 = 2048,
+                mem_jit = 2048,
+                mem_lj = "",
+                res = "95.0",
+            },
+        },
+        "abc1234",
+        "20261228-120000",
+        5,
+        1.0
+    )
+    T.ok(tsv:find("# mahina bench suite  rev=abc1234", 1, true))
+    T.ok(
+        tsv:find("demo\t10\t-\tok\tskip\t1.000\t0.500\t\t1000\t500\t2048\t2048\t\t95.0\n", 1, true)
+    )
+end)
+
+T.test("bench_profile.build converts rows to Gothab V1 schema with contract rules", function()
+    local blob = {
+        rev = "deadbeef",
+        reps = 5,
+        mem_reps = 3,
+        scale = 1.0,
+        filter = "",
+        have_luajit = true,
+        rows = {
+            {
+                name = "alpha",
+                cross = "ok",
+                luajit = "ok",
+                t0 = "20.000",
+                jit = "10.000",
+                lj = "2.000",
+                mem_t0 = 1000,
+                mem_jit = 2000,
+                mem_lj = 500,
+                res = "97.5",
+            },
+            {
+                name = "broken",
+                cross = "ERR",
+                luajit = "-",
+                t0 = "",
+                jit = "",
+                lj = "",
+                mem_t0 = "",
+                mem_jit = "",
+                mem_lj = "",
+                res = "",
+            },
+        },
+    }
+    local report = bench_profile.build(blob)
+    T.eq(report.schema_version, 1)
+    T.eq(report.profile, "bench-suite")
+    T.eq(report.workload.parameters.rev, "deadbeef")
+    T.eq(#report.contract.rules, 4) -- unfiltered includes suite.benchmarks >= 75
+
+    local by_name = {}
+    for _, m in ipairs(report.measurements) do
+        by_name[m.name] = m
+    end
+    T.eq(by_name["alpha.jit_vs_lj"].value, 500.0)
+    T.eq(by_name["alpha.jit_vs_lj"].unit, "percent")
+    T.eq(by_name["alpha.t0.maxrss"].value, 1000 * 1024.0)
+    T.eq(by_name["alpha.t0.maxrss"].unit, "bytes")
+    T.eq(by_name["suite.benchmarks"].value, 2.0)
+    T.eq(by_name["suite.errors"].value, 1.0)
+    T.eq(by_name["suite.jit_wall_total"].value, 10.0)
+
+    -- Filtered run omits suite.benchmarks >= MIN_BENCHMARKS rule.
+    blob.filter = "alpha"
+    local filtered = bench_profile.build(blob)
+    T.eq(#filtered.contract.rules, 3)
+
+    -- Round-trip through pretty JSON encoder.
+    local encoded = json_fmt.encode(report, { indent = 2 })
+    local decoded = json.decode(encoded)
+    T.eq(decoded.schema_version, 1)
+    T.eq(#decoded.contract.rules, 4)
+end)
+
+T.test("jit_board parsing, in_place_census, hex bytes, TSV round-trip and compare", function()
+    T.eq(jit_board.fmt_commas(123456789), "123,456,789")
+    T.eq(jit_board.fmt_commas(999), "999")
+
+    local stats = table.concat(
+        {
+            "exit snapshots: traces=2 snaps=4 slots=10 bytes=256",
+            "exit attach: attachable=3 skipped=1 refused: cap=2 side=1",
+            "native compiles: 2 (bails: 0; cycles: 45000)",
+            "in-place ordinary: 4/6; kept by: alias=1 live=1",
+            "in-place committed: 2/3; kept by: alias=1",
+            "committed: traces=2/2 exits=3; refused: none",
+        },
+        "\n"
+    )
+    local c = jit_board.parse_counters(stats)
+    T.eq(c.snap_b, 256)
+    T.eq(c.attach, 3)
+    T.eq(c.refused, "cap:2,side:1")
+    T.eq(c.compile_kc, 45)
+    T.eq(c.in_place, "6/9")
+    T.eq(c.kept_by, "alias:2,live:1")
+    T.eq(c.committed, "2/2")
+    T.eq(c.c_refused, "none")
+
+    local dump = "trace #1: compiled, 4 bytes of x86-64\n  0000: 90 c3 48 89\n"
+    T.eq(jit_board.parse_compiled_sizes(dump), { 4 })
+    T.eq(jit_board.native_bytes(dump), { 0x90, 0xc3, 0x48, 0x89 })
+    T.eq(
+        jit_board.count_rsp_ops_from_disasm(
+            "  0: mov (%rsp),%rax\n  4: add 8(%rsp,%rcx),%rax\n  8: ret\n"
+        ),
+        2
+    )
+
+    local tsv1 = jit_board.format_tsv({
+        {
+            name = "a",
+            instr = 1000,
+            cycles = 500,
+            code = 100,
+            traces = 1,
+            rsp_ops = 10,
+            snap_b = 64,
+            attach = 1,
+            refused = "none",
+            compile_kc = 20,
+            in_place = "1/1",
+            kept_by = "none",
+            committed = "1/1",
+            c_refused = "none",
+        },
+    })
+    local tsv2 = jit_board.format_tsv({
+        {
+            name = "a",
+            instr = 900,
+            cycles = 450,
+            code = 110,
+            traces = 1,
+            rsp_ops = 8,
+            snap_b = 64,
+            attach = 1,
+            refused = "none",
+            compile_kc = 22,
+            in_place = "1/1",
+            kept_by = "none",
+            committed = "1/1",
+            c_refused = "none",
+        },
+    })
+    local b, order = jit_board.parse_tsv(tsv1)
+    local w = jit_board.parse_tsv(tsv2)
+    local cmp = jit_board.format_compare(b, order, w, "new.tsv")
+    T.ok(cmp:find("-10.00", 1, true))
+    T.ok(cmp:find("geomean instructions: -10.000% over 1 rows", 1, true))
+end)
+
+T.test("glue-census parsing and v1 classification", function()
+    local text = table.concat(
+        {
+            "[jit] glue: visits loop=10 reentered=2 continued=1 superseded=0 lost=0 unknown=0 ret_inside=1 opened=6",
+            "[jit] glue: window n=4 from=for to=for self=0 same_proto=1 shape=RC flags=ret_dynamic",
+            "[jit] glue: window n=2 from=while to=for self=0 same_proto=0 shape=RC flags=-",
+            "[jit] glue: window n=1 from=for to=for self=0 same_proto=0 shape=ROC flags=-",
+            "[jit] glue: window n=3 from=for to=for self=0 same_proto=0 shape=RC flags=meta+host",
+        },
+        "\n"
+    )
+    local row = glue_census.parse("demo", text)
+    T.eq(row.stats.loop, 10)
+    T.eq(#row.windows, 4)
+    T.eq(glue_census.is_v1(row.windows[1]), true)
+    T.eq(glue_census.is_v1(row.windows[2]), false)
+    T.eq(glue_census.why_not_v1(row.windows[2]), "kind:while>for")
+    T.eq(glue_census.why_not_v1(row.windows[3]), "one-shot trace between")
+    T.eq(glue_census.why_not_v1(row.windows[4]), "frame:host+meta")
+end)
+
+T.run("tools/test_bench_tools.mah")

@@ -26,6 +26,16 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: `proc.spawn` runs only a single command (no pipeline stages) and `stdout = "capture"` copies bytes into a Lua byte-array table (8-byte `Value` per byte, capped by `max_bytes`); `proc.pipe` streams unlimited bytes between processes via OS pipes but is synchronous only. There is no `stdout = { file = path }` redirection either.
   - *Workaround*: run normal jobs in parallel via `proc.spawn` with a 1 MiB capture cap, and re-run any truncated job synchronously through `proc.pipe({ prog, hash_cmd })` so stdout streams directly into `sha256sum`.
   - *Suggested API*: allow pipeline stages in `proc.spawn`, support file redirection (`stdout = { file = path }`), and/or provide a compact 1-byte-per-element `Bytes` buffer type.
+- **Pretty-printed / sorted-key JSON encoding** (`tools/lib/json_fmt.mah`, `bench/run.mah`, `tools/bench_profile.mah`):
+  - *Needed*: 2-space indented JSON output matching Python's `json.dump(..., indent=2)` (with deterministic key ordering and optional `sort_keys`).
+  - *Mahina now*: `json.encode(v)` emits compact single-line JSON only, with no options table for indentation or key sorting.
+  - *Workaround*: hand-written `tools/lib/json_fmt.mah` wrapping `json.encode` for scalar escaping and formatting arrays/objects with 2-space indentation.
+  - *Suggested API*: `json.encode(v, { indent = 2, sort_keys = true })`.
+- **Regex alternation & non-Lua-pattern matching** (`tools/jit_board.mah`, `tools/glue-census.mah`, `tools/lib/corpus.mah`):
+  - *Needed*: alternation (`in-place (ordinary|committed)`, `(?:"([^"]*)"|(\S+))`), word boundaries (`\b`), and multi-match regex scanning.
+  - *Mahina now*: Lua-style string patterns only (no `|`, no `(?:...)`, no `\b`).
+  - *Workaround*: hand-written character/token parsers and multi-branch `string.match` loops.
+  - *Suggested API*: optional `regex` module (RE2/linear-time engine) for CLI scripts and log parsers.
 - **Waiting for whichever of several `proc.spawn` jobs finishes first** (`tools/lib/pool.mah`, `tools/hashgate.mah`):
   - *Needed*: bounded parallel worker pool (`ThreadPoolExecutor`) that backfills a slot as soon as any running child exits while draining its pipes.
   - *Mahina now*: `proc.spawn` exposes only per-job `job:wait()` and non-blocking `job:poll()`; `aio` supports sleep and file I/O, not subprocesses.

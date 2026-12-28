@@ -16,13 +16,13 @@ deterministic checksum.
 ## Running
 
 ```sh
-zig build -Doptimize=ReleaseFast        # the runner needs a release mahina
-python3 bench/run.py                     # whole suite
-python3 bench/run.py --filter str        # only programs whose name contains 'str'
-python3 bench/run.py --reps 7            # best-of-7 timing (default 5)
-python3 bench/run.py --scale 0.1         # scale the first integer arg (quick run)
-python3 bench/run.py --no-luajit         # skip the LuaJIT comparison
-python3 bench/run.py --no-save           # don't write a results snapshot
+zig build -Doptimize=ReleaseFast                    # the runner needs a release mahina
+./zig-out/bin/mahina bench/run.mah                  # whole suite
+./zig-out/bin/mahina bench/run.mah --filter str     # only programs whose name contains 'str'
+./zig-out/bin/mahina bench/run.mah --reps 7         # best-of-7 timing (default 5)
+./zig-out/bin/mahina bench/run.mah --scale 0.1      # scale the first integer arg (quick run)
+./zig-out/bin/mahina bench/run.mah --no-luajit      # skip the LuaJIT comparison
+./zig-out/bin/mahina bench/run.mah --no-save        # don't write a results snapshot
 ```
 
 LuaJIT defaults to `~/Projects/LuaJIT/src/luajit` (override with `--luajit` or

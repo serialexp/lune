@@ -1,0 +1,624 @@
+-- mahina benchmark-suite runner.
+--
+-- Discovers every `bench/**/*.{mah,lua}` program carrying a `-- @bench`
+-- metadata line (via `tools.lib.corpus`), runs it across mahina's execution
+-- tiers (tier-0 bytecode, tier-1a IR-interp, tier-1b native) and — where the
+-- program stays inside LuaJIT's stdlib surface — against LuaJIT, and reports
+-- two things at once:
+--
+--   * correctness — do all of mahina's tiers agree byte-for-byte (the
+--     determinism property), and does mahina match LuaJIT where parity is
+--     claimed; and
+--   * how far behind LuaJIT we are — best-of-N wall-clock per engine plus the
+--     mahina/LuaJIT slowdown ratio, native residency (`--jit-stats`), and peak
+--     memory (kernel max RSS) per engine from dedicated non-timed runs.
+--
+-- Each run also writes a row-per-program TSV under bench/results/ (timestamped
+-- + git-rev stamped) so the suite accumulates a history.
+--
+-- Metadata line (comment starting with `-- @bench`):
+--   args=       literal argv passed to the program (space-split; may be empty)
+--   luajit=     compatible — diff mahina vs LuaJIT and time both;
+--               skip       — mahina-only (5.4 surface LuaJIT lacks); cross-tier only
+--   luajit_src= optional alternate source (relative to this file) that LuaJIT
+--               runs instead of this file when the mahina file uses 5.4 syntax
+--               LuaJIT can't parse (e.g. native bitwise operators) but an
+--               equivalent LuaJIT-idiomatic source (`bit.*`) produces identical
+--               output. mahina always runs this file.
+--   name=       optional display name (defaults to the path stem)
+--   exclusive=  true — the program needs the machine to itself (e.g. a safety-
+--               checked Debug build of co_many holds ~14 GB, since std fills
+--               every allocation it hands out); tools/hashgate.mah runs it
+--               alone, one tier at a time, after everything else.
+--
+-- Usage:
+--     mahina bench/run.mah                 # whole suite, default sizes
+--     mahina bench/run.mah --filter str    # only programs whose name contains 'str'
+--     mahina bench/run.mah --reps 7        # best-of-7 timing (default 5)
+--     mahina bench/run.mah --scale 0.1     # scale first integer arg (quick run)
+--     mahina bench/run.mah --no-luajit     # skip LuaJIT entirely
+--     mahina bench/run.mah --no-save       # don't write a results TSV
+--     mahina bench/run.mah --json out.json # also emit the rows as JSON
+--
+-- Assumes mahina is built ReleaseFast:  zig build -Doptimize=ReleaseFast
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local args = require("tools.lib.args")
+local bytes = require("tools.lib.bytes")
+local corpus = require("tools.lib.corpus")
+local digest = require("tools.lib.digest")
+local fs = require("tools.lib.fs")
+local json_fmt = require("tools.lib.json_fmt")
+local pool = require("tools.lib.pool")
+
+local M = {}
+
+local TIME_BIN = "/usr/bin/time"
+local MAX_CAPTURE_BYTES = 1 * 1024 * 1024
+
+local function build_cmd(bin, flags, script_path, argv)
+    local cmd = { bin }
+    for _, f in ipairs(flags) do
+        cmd[#cmd + 1] = f
+    end
+    cmd[#cmd + 1] = script_path
+    for _, a in ipairs(argv) do
+        cmd[#cmd + 1] = a
+    end
+    return cmd
+end
+
+local function make_req(cmd, cwd, stdout_mode, stderr_mode, max_bytes)
+    local req = {}
+    for i = 1, #cmd do
+        req[i] = cmd[i]
+    end
+    req.cwd = cwd
+    req.stdout = stdout_mode or "capture"
+    req.stderr = stderr_mode or "capture"
+    req.max_bytes = max_bytes or MAX_CAPTURE_BYTES
+    req.check = false
+    return req
+end
+
+local function outputs_equal(a, b)
+    local da = type(a) == "table" and a._digest or nil
+    local db = type(b) == "table" and b._digest or nil
+    if da == nil and db == nil then
+        return bytes.equal(a, b)
+    end
+    if da == nil then
+        da = digest.sha256_bytes(a)
+    end
+    if db == nil then
+        db = digest.sha256_bytes(b)
+    end
+    return da == db
+end
+
+function M.parse_exec_ns(stderr_text)
+    local ns = stderr_text:match("executed in (%d+) ns")
+    if ns then
+        return tonumber(ns)
+    end
+    return nil
+end
+
+function M.parse_res_pct(stderr_text)
+    local pct = stderr_text:match("ran as a trace:%s+([%d%.]+)%% of run")
+    if pct then
+        return tonumber(pct)
+    end
+    return nil
+end
+
+local function run_once(cmd, want_time, cwd, capture_stdout)
+    local cap_out = capture_stdout ~= false
+    local res = pool.run_one(
+        make_req(
+            cmd,
+            cwd,
+            cap_out and "capture" or "null",
+            "capture",
+            cap_out and MAX_CAPTURE_BYTES or (256 * 1024)
+        )
+    )
+    if cap_out
+        and res.truncated
+        and not res.start_error
+        and not res.timed_out
+        and not res.signal then
+        local pres = digest.pipe_sha256(cmd, { cwd = cwd, max_bytes = 256 * 1024 })
+        local perr = bytes.decode_lossy(pres.stderr)
+        local exec_ns = want_time and M.parse_exec_ns(perr) or nil
+        local failed_msg = nil
+        if pres.start_error then
+            failed_msg = "start failed: " .. pres.start_error
+        elseif pres.timed_out then
+            failed_msg = "timed out"
+        elseif pres.signal then
+            failed_msg = "killed by " .. pres.signal
+        elseif pres.truncated then
+            failed_msg = "stderr truncated"
+        elseif pres.hash_error then
+            failed_msg = pres.hash_error
+        elseif not pres.ok then
+            failed_msg = corpus.short(perr)
+        end
+        return pres.ok and not failed_msg, { _digest = pres.digest }, perr, exec_ns, failed_msg
+    end
+    local err_text = bytes.decode_lossy(res.stderr)
+    local exec_ns = nil
+    if want_time then
+        exec_ns = M.parse_exec_ns(err_text)
+    end
+    local failed_msg = nil
+    if res.start_error then
+        failed_msg = "start failed: " .. res.start_error
+    elseif res.timed_out then
+        failed_msg = "timed out"
+    elseif res.signal then
+        failed_msg = "killed by " .. res.signal
+    elseif res.truncated then
+        failed_msg = "output truncated"
+    elseif not res.ok then
+        local out_text = bytes.decode_lossy(res.stdout)
+        failed_msg = corpus.short(err_text ~= "" and err_text or out_text)
+    end
+    return res.ok and not failed_msg, res.stdout, err_text, exec_ns, failed_msg
+end
+
+-- Best-of-N full-process wall time in ms (same timed interval as bench/run.py).
+local function time_best(cmd, reps, cwd)
+    local best = nil
+    for _ = 1, reps do
+        local req = make_req(cmd, cwd, "null", "null")
+        local t0 = os.nsclock()
+        proc.run(req)
+        local dt = (os.nsclock() - t0) / 1e6
+        if best == nil or dt < best then
+            best = dt
+        end
+    end
+    return best
+end
+
+-- Best-of-N peak RSS in KB via GNU `/usr/bin/time -f %M -o <tmpfile>`.
+local function mem_best(cmd, reps, cwd)
+    if not fs.exists(TIME_BIN) then
+        return nil
+    end
+    local best = nil
+    for _ = 1, reps do
+        local tmp = os.tmpname()
+        local kb = nil
+        local ok = pcall(function()
+            local tcmd = {
+                TIME_BIN,
+                "-f",
+                "%M",
+                "-o",
+                tmp,
+                "--",
+            }
+            for i = 1, #cmd do
+                tcmd[#tcmd + 1] = cmd[i]
+            end
+            proc.run(make_req(tcmd, cwd, "null", "null"))
+            local content = fs.read_text(tmp)
+            local last = nil
+            for line in content:gmatch("[^\r\n]+") do
+                last = line
+            end
+            if last and last:match("^%d+$") then
+                kb = tonumber(last)
+            end
+        end)
+        pcall(os.remove, tmp)
+        if ok and kb ~= nil then
+            if best == nil or kb < best then
+                best = kb
+            end
+        end
+    end
+    return best
+end
+
+function M.format_header()
+    local hdr = string.format(
+        "%-16s %-7s %-7s %9s %9s %9s %7s %7s %6s %7s %7s %7s",
+        "program",
+        "cross",
+        "luajit",
+        "t0 ms",
+        "jit ms",
+        "lj ms",
+        "jit/lj",
+        "t0/lj",
+        "res%",
+        "t0 MB",
+        "jit MB",
+        "lj MB"
+    )
+    return hdr, string.rep("-", #hdr)
+end
+
+local function fmt_mb(kb)
+    if kb == nil then
+        return "-"
+    end
+    return string.format("%.1f", kb / 1024.0)
+end
+
+function M.format_row_line(
+    name,
+    cross_s,
+    lj_status,
+    t0_ms,
+    jit_ms,
+    lj_ms,
+    res_pct,
+    mem_t0,
+    mem_jit,
+    mem_lj
+)
+    local jit_lj = (lj_ms and lj_ms ~= 0) and string.format("%.1fx", jit_ms / lj_ms) or "-"
+    local t0_lj = (lj_ms and lj_ms ~= 0) and string.format("%.1fx", t0_ms / lj_ms) or "-"
+    local lj_s = lj_ms and string.format("%.1f", lj_ms) or "-"
+    local res_s = res_pct and string.format("%.1f", res_pct) or "-"
+    return string.format(
+        "%-16s %-7s %-7s %9.1f %9.1f %9s %7s %7s %6s %7s %7s %7s",
+        name,
+        cross_s,
+        lj_status,
+        t0_ms,
+        jit_ms,
+        lj_s,
+        jit_lj,
+        t0_lj,
+        res_s,
+        fmt_mb(mem_t0),
+        fmt_mb(mem_jit),
+        fmt_mb(mem_lj)
+    )
+end
+
+function M.format_tsv(rows, rev, stamp, reps, scale)
+    local cols = {
+        "program",
+        "args",
+        "luajit_mode",
+        "cross",
+        "luajit_match",
+        "mahina_t0_ms",
+        "mahina_jit_ms",
+        "luajit_ms",
+        "mahina_t0_execns",
+        "mahina_jit_execns",
+        "mahina_t0_maxrss_kb",
+        "mahina_jit_maxrss_kb",
+        "luajit_maxrss_kb",
+        "mahina_jit_res_pct",
+    }
+    local function cell(v)
+        if v == nil or v == json.null then
+            return ""
+        end
+        return tostring(v)
+    end
+    local lines = {
+        string.format(
+            "# mahina bench suite  rev=%s  stamp=%s  reps=%d  scale=%s",
+            rev,
+            stamp,
+            reps,
+            tostring(scale)
+        ),
+        table.concat(cols, "\t"),
+    }
+    for _, r in ipairs(rows) do
+        lines[#lines + 1] = table.concat(
+            {
+                cell(r.name),
+                cell(r.argv),
+                "-",
+                cell(r.cross),
+                cell(r.luajit),
+                cell(r.t0),
+                cell(r.jit),
+                cell(r.lj),
+                cell(r.execns_t0),
+                cell(r.execns_jit),
+                cell(r.mem_t0),
+                cell(r.mem_jit),
+                cell(r.mem_lj),
+                cell(r.res),
+            },
+            "\t"
+        )
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+function M.main(argv)
+    local root = fs.repo_root(arg and arg[0], 1)
+    local default_mahina = os.getenv("MAHINA") or fs.join(root, "zig-out", "bin", "mahina")
+    local default_luajit = os.getenv("LUAJIT") or fs.expanduser("~/Projects/LuaJIT/src/luajit")
+
+    local opts = args.parse(
+        {
+            prog = "bench/run.mah",
+            description = "mahina benchmark-suite runner",
+            options = {
+                {
+                    flag = "--filter",
+                    name = "filter",
+                    default = "",
+                    help = "only run programs whose name contains this",
+                },
+                {
+                    flag = "--reps",
+                    name = "reps",
+                    type = "int",
+                    default = 5,
+                    help = "best-of-N timing reps (default 5)",
+                },
+                {
+                    flag = "--mem-reps",
+                    name = "mem_reps",
+                    type = "int",
+                    default = 3,
+                    help = "best-of-N dedicated memory (max-RSS) reps (default 3)",
+                },
+                {
+                    flag = "--scale",
+                    name = "scale",
+                    type = "number",
+                    default = 1.0,
+                    help = "scale first integer arg",
+                },
+                { flag = "--mahina", name = "mahina", default = default_mahina, help = "path to mahina binary" },
+                { flag = "--luajit", name = "luajit", default = default_luajit, help = "path to luajit binary" },
+                { flag = "--no-luajit", name = "no_luajit", kind = "flag", help = "skip LuaJIT comparison" },
+                { flag = "--no-save", name = "no_save", kind = "flag", help = "do not write a results TSV" },
+                {
+                    flag = "--no-jit-stats",
+                    name = "no_jit_stats",
+                    kind = "flag",
+                    help = "skip the per-bench --jit-stats run behind the res% column",
+                },
+                {
+                    flag = "--json",
+                    name = "json",
+                    default = "",
+                    metavar = "PATH",
+                    help = "also write the rows as JSON (machine-readable twin of the TSV)",
+                },
+            },
+        },
+        argv
+    )
+
+    local mahina = fs.abspath(opts.mahina)
+    local luajit = fs.abspath(fs.expanduser(opts.luajit))
+    if not fs.exists(mahina) then
+        io.stderr:write(
+            string.format(
+                "mahina binary not found at %s\n  build it: zig build -Doptimize=ReleaseFast\n",
+                mahina
+            )
+        )
+        return 1
+    end
+    local have_lj = (not opts.no_luajit) and fs.exists(luajit)
+    if not opts.no_luajit and not have_lj then
+        io.stderr:write(
+            string.format("note: LuaJIT not found at %s — parity columns skipped\n\n", luajit)
+        )
+    end
+
+    local benches = corpus.discover(opts.filter, opts.scale, root)
+    if #benches == 0 then
+        io.stderr:write("no @bench programs found\n")
+        return 1
+    end
+
+    local rows = {}
+    print(string.format("mahina  = %s", opts.mahina))
+    print(string.format("luajit= %s", have_lj and opts.luajit or "(disabled)"))
+    print(string.format("reps  = %d   scale = %s\n", opts.reps, tostring(opts.scale)))
+    local hdr, sep = M.format_header()
+    print(hdr)
+    print(sep)
+    io.flush()
+
+    for _, b in ipairs(benches) do
+        local bench_dir = fs.dirname(b.path)
+        local outs = {}
+        local bad_tier, bad_msg = nil, nil
+        for _, tier in ipairs(corpus.TIER_ORDER) do
+            local cmd = build_cmd(mahina, corpus.TIERS[tier], b.path, b.argv)
+            local ok, out_b, _, _, fail_msg = run_once(cmd, false, bench_dir)
+            outs[tier] = out_b
+            if not ok and not bad_tier then
+                bad_tier = tier
+                bad_msg = fail_msg
+            end
+        end
+        if bad_tier then
+            print(string.format("%-16s ERROR in %s: %s", b.name, bad_tier, bad_msg))
+            io.flush()
+            rows[#rows + 1] = {
+                name = b.name,
+                cross = "ERR",
+                luajit = "-",
+                t0 = "",
+                jit = "",
+                lj = "",
+                argv = table.concat(b.argv, " "),
+                execns_t0 = "",
+                execns_jit = "",
+                mem_t0 = "",
+                mem_jit = "",
+                mem_lj = "",
+                res = "",
+            }
+        else
+            local cross_ok = outputs_equal(outs.t0, outs.trace) and outputs_equal(outs.t0, outs.jit)
+            local lj_status = "skip"
+            if b.luajit == "compatible" and have_lj then
+                local ok, lj_out = run_once(
+                    build_cmd(luajit, {}, b:lj_path(), b.argv),
+                    false,
+                    bench_dir
+                )
+                if not ok then
+                    lj_status = "ERR"
+                else
+                    lj_status = outputs_equal(lj_out, outs.t0) and "ok" or "DIFF"
+                end
+            elseif b.luajit == "compatible" and not have_lj then
+                lj_status = "n/a"
+            end
+
+            local t0_ms = time_best(build_cmd(mahina, {}, b.path, b.argv), opts.reps, bench_dir)
+            local jit_ms = time_best(
+                build_cmd(mahina, { "--jit-native" }, b.path, b.argv),
+                opts.reps,
+                bench_dir
+            )
+            local lj_ms = nil
+            if b.luajit == "compatible" and have_lj then
+                lj_ms = time_best(build_cmd(luajit, {}, b:lj_path(), b.argv), opts.reps, bench_dir)
+            end
+
+            local _, _, _, execns_t0 = run_once(
+                build_cmd(mahina, { "--time" }, b.path, b.argv),
+                true,
+                bench_dir,
+                false
+            )
+            local _, _, _, execns_jit = run_once(
+                build_cmd(mahina, { "--time", "--jit-native" }, b.path, b.argv),
+                true,
+                bench_dir,
+                false
+            )
+
+            local mem_t0 = mem_best(build_cmd(mahina, {}, b.path, b.argv), opts.mem_reps, bench_dir)
+            local mem_jit = mem_best(
+                build_cmd(mahina, { "--jit-native" }, b.path, b.argv),
+                opts.mem_reps,
+                bench_dir
+            )
+            local mem_lj = nil
+            if b.luajit == "compatible" and have_lj then
+                mem_lj = mem_best(
+                    build_cmd(luajit, {}, b:lj_path(), b.argv),
+                    opts.mem_reps,
+                    bench_dir
+                )
+            end
+
+            local res_pct = nil
+            if not opts.no_jit_stats then
+                local _, _, stats_err = run_once(
+                    build_cmd(mahina, { "--trace", "--jit-native", "--jit-stats" }, b.path, b.argv),
+                    false,
+                    bench_dir,
+                    false
+                )
+                res_pct = M.parse_res_pct(stats_err)
+            end
+
+            local cross_s = cross_ok and "ok" or "MISMATCH"
+            print(
+                M.format_row_line(
+                    b.name,
+                    cross_s,
+                    lj_status,
+                    t0_ms,
+                    jit_ms,
+                    lj_ms,
+                    res_pct,
+                    mem_t0,
+                    mem_jit,
+                    mem_lj
+                )
+            )
+            io.flush()
+
+            rows[#rows + 1] = {
+                name = b.name,
+                cross = cross_s,
+                luajit = lj_status,
+                t0 = string.format("%.3f", t0_ms),
+                jit = string.format("%.3f", jit_ms),
+                lj = lj_ms and string.format("%.3f", lj_ms) or "",
+                argv = table.concat(b.argv, " "),
+                execns_t0 = execns_t0 or "",
+                execns_jit = execns_jit or "",
+                mem_t0 = mem_t0 ~= nil and mem_t0 or json.null,
+                mem_jit = mem_jit ~= nil and mem_jit or json.null,
+                mem_lj = mem_lj ~= nil and mem_lj or "",
+                res = res_pct and string.format("%.1f", res_pct) or "",
+            }
+        end
+    end
+
+    if not opts.no_save then
+        local results_dir = fs.join(root, "bench", "results")
+        fs.mkdir_p(results_dir)
+        local rev = fs.git_rev(root)
+        local stamp = os.date("%Y%m%d-%H%M%S")
+        local out_path = fs.join(results_dir, string.format("%s-%s.tsv", stamp, rev))
+        local tsv = M.format_tsv(rows, rev, stamp, opts.reps, opts.scale)
+        fs.write_text(out_path, tsv)
+        fs.write_text(fs.join(results_dir, "latest.tsv"), tsv)
+        print(string.format("\nwrote %s  (+ bench/results/latest.tsv)", fs.relpath(out_path, root)))
+    end
+
+    if opts.json ~= "" then
+        local blob = {
+            rev = fs.git_rev(root),
+            reps = opts.reps,
+            mem_reps = opts.mem_reps,
+            scale = opts.scale,
+            filter = opts.filter,
+            have_luajit = have_lj,
+            rows = #rows > 0 and rows or json.empty_array,
+        }
+        fs.write_text(opts.json, json_fmt.encode(blob, { indent = 2, sort_keys = true }))
+        print("wrote " .. opts.json)
+    end
+
+    local bad = {}
+    for _, r in ipairs(rows) do
+        if r.cross ~= "ok" or r.luajit == "DIFF" or r.luajit == "ERR" then
+            bad[#bad + 1] = string.format("%s(%s/%s)", r.name, r.cross, r.luajit)
+        end
+    end
+    if #bad > 0 then
+        print(
+            string.format(
+                "\n%d program(s) with a correctness flag: %s",
+                #bad,
+                table.concat(bad, ", ")
+            )
+        )
+        return 1
+    end
+    return 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "run.mah" then
+    os.exit(M.main())
+end
+
+return M

@@ -46,7 +46,7 @@ The asymmetry is the point. Several planned divergences (freezable shapes,
 optional type annotations) are *syntax*, so a file using them does not merely
 behave differently under `lua` — it fails to parse. Calling such a file `.lua`
 would be false. Equally, the LuaJIT parity benchmarks under `bench/` are
-genuinely Lua programs and stay `.lua` permanently, which is why `bench/run.py`
+genuinely Lua programs and stay `.lua` permanently, which is why `bench/run.mah`
 rejects a `.mah` file that claims `luajit=compatible`.
 
 Today every program in the tree is still valid Lua, so nothing is `.mah` yet.

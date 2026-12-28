@@ -1,0 +1,78 @@
+-- Pretty-printed (and optionally key-sorted) JSON encoder built on mahina's
+-- built-in `json.encode` for scalar escaping.
+
+local M = {}
+
+local function is_array(t)
+    if t == json.empty_array then
+        return true, 0
+    end
+    local n = #t
+    local count = 0
+    for k, _ in pairs(t) do
+        count = count + 1
+        if type(k) ~= "number" or math.type(k) ~= "integer" or k < 1 or k > n then
+            return false, 0
+        end
+    end
+    if count == 0 then
+        return false, 0
+    end
+    return count == n, n
+end
+
+local function encode_value(v, indent, level, sort_keys)
+    if v == nil or v == json.null then
+        return "null"
+    end
+    if v == json.empty_array then
+        return "[]"
+    end
+    local tv = type(v)
+    if tv == "boolean" or tv == "number" or tv == "string" then
+        return json.encode(v)
+    end
+    if tv ~= "table" then
+        error("json_fmt: unsupported type " .. tv)
+    end
+    local arr, n = is_array(v)
+    local pad = string.rep(" ", indent * (level + 1))
+    local close_pad = string.rep(" ", indent * level)
+    if arr then
+        if n == 0 then
+            return "[]"
+        end
+        local items = {}
+        for i = 1, n do
+            items[i] = pad .. encode_value(v[i], indent, level + 1, sort_keys)
+        end
+        return "[\n" .. table.concat(items, ",\n") .. "\n" .. close_pad .. "]"
+    end
+    local keys = {}
+    for k, _ in pairs(v) do
+        if type(k) ~= "string" then
+            error("json_fmt: object key must be string, got " .. type(k))
+        end
+        keys[#keys + 1] = k
+    end
+    if #keys == 0 then
+        return "{}"
+    end
+    if sort_keys then
+        table.sort(keys)
+    end
+    local items = {}
+    for i, k in ipairs(keys) do
+        items[i] = pad .. json.encode(k) .. ": " .. encode_value(v[k], indent, level + 1, sort_keys)
+    end
+    return "{\n" .. table.concat(items, ",\n") .. "\n" .. close_pad .. "}"
+end
+
+function M.encode(v, opts)
+    opts = opts or {}
+    local indent = opts.indent or 2
+    local sort_keys = opts.sort_keys == true
+    return encode_value(v, indent, 0, sort_keys) .. "\n"
+end
+
+return M

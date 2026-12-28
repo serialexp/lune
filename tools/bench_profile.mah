@@ -1,0 +1,183 @@
+-- Convert `bench/run.mah --json` output into a Gothab V1 profile report.
+--
+-- The benchmark runner stays schema-agnostic (it emits its own rows verbatim);
+-- this script owns everything Gothab-specific — measurement naming, the unit
+-- vocabulary, and the contract.
+--
+-- Usage:
+--     mahina bench/run.mah --json bench.json ...
+--     mahina tools/bench_profile.mah bench.json profile.json
+--
+-- Units are restricted by the V1 schema to ms, s, bytes, 1/s, percent, count
+-- and cores, so ratios are expressed as percentages: `spectral-norm.jit_vs_lj
+-- = 500` means mahina's native tier took 5.0x LuaJIT's wall-clock on that
+-- program.
+--
+-- What the contract does and does not assert:
+--   * every program's three mahina tiers (tier-0, tier-1a, tier-1b) must agree
+--     byte-for-byte — that is the determinism property, not a speed target;
+--   * every program claiming LuaJIT parity must match LuaJIT byte-for-byte;
+--   * no program may fail to run; and
+--   * discovery must still find at least as many programs as it did when the
+--     threshold was last set, so a silently-broken glob fails loudly instead of
+--     reporting a suspiciously fast empty suite.
+--
+-- It deliberately carries NO timing thresholds: thresholds are only meaningful
+-- once repeated runs on the same hardware class establish that pool's normal
+-- run-to-run noise. The timings are still recorded as measurements, which is
+-- what makes establishing that noise band possible.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local fs = require("tools.lib.fs")
+local json_fmt = require("tools.lib.json_fmt")
+
+local M = {}
+
+-- Bump when discovery legitimately grows; a drop below this fails the contract.
+M.MIN_BENCHMARKS = 75
+
+local function kb_to_bytes(kb)
+    if kb == nil or kb == "" or kb == json.null then
+        return nil
+    end
+    local n = tonumber(kb)
+    if n == nil then
+        return nil
+    end
+    return n * 1024.0
+end
+
+local function num(value)
+    if value == nil or value == "" or value == json.null then
+        return nil
+    end
+    return tonumber(value)
+end
+
+function M.build(blob)
+    local rows = blob.rows or {}
+    local measurements = {}
+
+    local function add(name, value, unit)
+        if value == nil then
+            return
+        end
+        measurements[#measurements + 1] = { name = name, value = value, unit = unit }
+    end
+
+    local cross_mismatches = 0
+    local luajit_diffs = 0
+    local errors = 0
+    local jit_total_ms = 0.0
+
+    for _, row in ipairs(rows) do
+        local name = row.name
+        if row.cross == "ERR" then
+            errors = errors + 1
+        else
+            if row.cross ~= "ok" then
+                cross_mismatches = cross_mismatches + 1
+            end
+            if row.luajit == "DIFF" or row.luajit == "ERR" then
+                luajit_diffs = luajit_diffs + 1
+            end
+
+            local t0_ms = num(row.t0)
+            local jit_ms = num(row.jit)
+            local lj_ms = num(row.lj)
+
+            add(name .. ".t0.wall", t0_ms, "ms")
+            add(name .. ".jit.wall", jit_ms, "ms")
+            add(name .. ".lj.wall", lj_ms, "ms")
+            if jit_ms ~= nil and lj_ms ~= nil and lj_ms ~= 0 then
+                add(name .. ".jit_vs_lj", 100.0 * jit_ms / lj_ms, "percent")
+            end
+            if t0_ms ~= nil and lj_ms ~= nil and lj_ms ~= 0 then
+                add(name .. ".t0_vs_lj", 100.0 * t0_ms / lj_ms, "percent")
+            end
+            add(name .. ".native_residency", num(row.res), "percent")
+            add(name .. ".t0.maxrss", kb_to_bytes(row.mem_t0), "bytes")
+            add(name .. ".jit.maxrss", kb_to_bytes(row.mem_jit), "bytes")
+            add(name .. ".lj.maxrss", kb_to_bytes(row.mem_lj), "bytes")
+
+            if jit_ms ~= nil then
+                jit_total_ms = jit_total_ms + jit_ms
+            end
+        end
+    end
+
+    add("suite.benchmarks", #rows * 1.0, "count")
+    add("suite.cross_mismatches", cross_mismatches * 1.0, "count")
+    add("suite.luajit_diffs", luajit_diffs * 1.0, "count")
+    add("suite.errors", errors * 1.0, "count")
+    add("suite.jit_wall_total", jit_total_ms, "ms")
+
+    local rules = {
+        { measurement = "suite.cross_mismatches", comparison = "lte", value = 0, unit = "count" },
+        { measurement = "suite.luajit_diffs", comparison = "lte", value = 0, unit = "count" },
+        { measurement = "suite.errors", comparison = "lte", value = 0, unit = "count" },
+    }
+    if not blob.filter or blob.filter == "" then
+        rules[#rules + 1] = {
+            measurement = "suite.benchmarks",
+            comparison = "gte",
+            value = M.MIN_BENCHMARKS,
+            unit = "count",
+        }
+    end
+
+    return {
+        schema_version = 1,
+        profile = "bench-suite",
+        workload = {
+            name = "mahina-bench-suite",
+            parameters = {
+                rev = blob.rev,
+                reps = blob.reps,
+                mem_reps = blob.mem_reps,
+                scale = blob.scale,
+                have_luajit = blob.have_luajit,
+            },
+        },
+        contract = { rules = rules },
+        measurements = #measurements > 0 and measurements or json.empty_array,
+    }
+end
+
+function M.main(argv)
+    local list = argv or {}
+    if not argv and arg then
+        for i = 1, #arg do
+            list[i] = arg[i]
+        end
+    end
+    if #list ~= 2 then
+        io.stderr:write("usage: bench_profile.mah <run.mah --json output> <profile.json>\n")
+        return 1
+    end
+    local blob = json.decode(fs.read_text(list[1]))
+    local report = M.build(blob)
+    fs.write_text(list[2], json_fmt.encode(report, { indent = 2, sort_keys = false }))
+    local m_count = report.measurements == json.empty_array and 0 or #report.measurements
+    print(
+        string.format(
+            "wrote %s: %d measurements, %d contract rules",
+            list[2],
+            m_count,
+            #report.contract.rules
+        )
+    )
+    return 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "bench_profile.mah" then
+    os.exit(M.main())
+end
+
+return M
