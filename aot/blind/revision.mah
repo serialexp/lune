@@ -129,7 +129,7 @@ function M.evidence(spec, provider, dir, name, sha)
         end
     end
     local first = reports[1]
-    if spec.id == "cli-number-v1" or spec.id == "int-arith-v1" then
+    if spec.id == "cli-number-v1" or spec.id == "int-arith-v1" or spec.id == "dense-alloc-v1" then
         lines[#lines + 1] = require("aot.blind.cli-number-v1.feedback")(
             spec,
             F.read(dir .. "/native.tsv"),

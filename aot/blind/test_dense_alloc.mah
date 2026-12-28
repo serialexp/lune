@@ -3,7 +3,7 @@ local spec = require("aot.blind.workloads").get("dense-alloc-v1")
 local sandbox = require("aot.blind.sandbox")
 local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
 assert(
-    spec.local_only
+    not spec.local_only
         and spec.dense_routes
         and spec.mask_agy
         and spec.freestanding_flags
@@ -11,10 +11,15 @@ assert(
 )
 assert(#spec.modes == 49 and not sandbox.validName(spec, "entry.zig"))
 local root = F.cmd({ "mktemp", "-d", ".zig-cache/alloc.XXXXXXXX" })
-local ok, err = pcall(require("aot.blind.invitations").invite, spec, "claude", root, 1, function()
+local ok, err = pcall(require("aot.blind.invitations").invite, spec, "grok", root, 1, function()
     error("unexpected provider")
 end)
-assert(not ok and tostring(err):find("local controls only", 1, true))
+assert(not ok and tostring(err):find("unauthorized route", 1, true))
+local pin = "aot/trials/records/dense-alloc-v1/"
+assert(F.read(pin .. "entry.S") == F.read(spec.reference))
+for name, sha in pairs(spec.hashes) do
+    assert(F.digest(F.read(pin .. name)) == sha)
+end
 local scripts = require("aot.blind.dense-alloc-v1.scripts")
 local h = dofile("../aot-open-corpus/capability/host.lua")
 sandbox.compiled(spec, spec.reference, function(exe, meta, link)
