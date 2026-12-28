@@ -47,6 +47,7 @@ pub const io = @import("io.zig");
 /// referenced by the wasm build).
 pub const system = @import("system.zig");
 pub const host_system = @import("host_system.zig");
+pub const proc_host = @import("proc_host.zig");
 /// The REPL (doc 75 §6): the session logic and the line editor under it.
 pub const lineedit = @import("lineedit.zig");
 pub const repl = @import("repl.zig");
@@ -116,6 +117,13 @@ pub const stdlib_basic = @import("stdlib/basic.zig");
 pub const stdlib_string = @import("stdlib/string.zig");
 pub const stdlib_bytes = @import("stdlib/bytes.zig");
 pub const stdlib_pattern = @import("stdlib/pattern.zig");
+/// Pure, host-free regular expression engine (doc 96 §1).
+pub const regex = @import("regex.zig");
+/// GC heap object & per-VM LRU cache for compiled regexes (doc 96 §1.6).
+pub const regex_obj = @import("regex_obj.zig");
+pub const stdlib_regex = @import("stdlib/regex.zig");
+pub const stdlib_testing = @import("stdlib/testing.zig");
+pub const test_record = @import("test_record.zig");
 /// Exact binary64 → decimal conversion backing `string.format`'s `%f`/`%e`/`%g`.
 pub const stdlib_decimal = @import("stdlib/decimal.zig");
 
@@ -253,6 +261,8 @@ test {
     _ = bytecode;
     _ = compiler;
     _ = interp;
+    _ = regex;
+    _ = @import("interp_regex_test.zig");
     _ = trace;
     _ = @import("trace_candidate.zig");
     _ = @import("trace_finalize_test.zig");

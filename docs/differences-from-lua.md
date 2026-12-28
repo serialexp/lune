@@ -150,8 +150,8 @@ division or modulo by zero".
 - A chunk run by `dofile` can yield; Lua raises "attempt to yield across a
   C-call boundary". Through a builtin (`pcall(dofile, path)`) it still
   cannot.
-- A `string.gsub` function replacement can yield; Lua raises "attempt to
-  yield across a C-call boundary". Through a builtin
+- A `string.gsub` or `regex.replace` function replacement can yield; Lua raises
+  "attempt to yield across a C-call boundary". Through a builtin
   (`pcall(string.gsub, s, p, f)`) it still cannot.
 
 ## Calls
@@ -224,11 +224,25 @@ What follows from that:
 - **`tostring`** ignores `__name` (**not yet supported**).
 - **`warn`** is on from the start and prints `mahina warning: …`; the Lua
   interpreter starts with warnings off.
+- **`regex`** is a built-in linear-time-per-search regular expression library
+  (RE2 / Rust `regex` subset: alternation `|`, non-capturing `(?:...)` and
+  named `(?<name>...)` groups, bounded quantifiers `{m,n}`, word boundaries
+  `\b`, and inline flags `(?ims)`). Backreferences, lookaround, and
+  possessive/atomic constructs are refused at compile time. Shorthands `\d`,
+  `\w`, `\s`, and `\b` are ASCII; `i` / `(?i)` uses Unicode 16.0.0 Simple Case
+  Folding (`CaseFolding.txt` statuses `C + S`, so `'s'`/`'S'`/`'ſ'` and
+  `'k'`/`'K'`/`'K'` fold together) and pins the `unicode_version` session
+  effect. Every single search (`is_match`, `find`, `match`) is guaranteed
+  `O(N * M)` worst-case time where `N` is input length and `M` is compiled
+  instruction count; global iteration (`matches`, `replace`, `split`) is
+  `O(N^2 * M)` worst case (same as RE2 and Rust `regex`, e.g. `a.*b|a` on
+  `"aaaa..."` scans to the end before settling on `"a"`). All indices are
+  1-based Unicode code-point indices.
 - **`require`** is caller-owned (doc 92 §5). It resolves what a name means
   before looking in `package.loaded`, in four steps: (1) names ending in
   `.mah` or `.lua` are direct file paths relative to the caller's root (dots
   are not mapped; `..`, absolute paths, and `:` are errors, including without
-  a `mahina.toml`); (2) built-ins (`_G`, `package`, `coroutine`, `string`, `table`, `math`, `os`, `io`, `fs`, `json`, `bytes`, `debug`, `proc`, `aio`; built-ins never fall through to `package.searchers`, dependencies, or local files — neither when a system group like `fs`/`proc`/`aio` is disabled nor when the script clears an enabled built-in from `package.loaded`, though `package.preload[name]` can still supply a replacement, whereas Lua would fall through to `package.searchers`) and `package.preload`; (3) the caller's
+  a `mahina.toml`); (2) built-ins (`_G`, `package`, `coroutine`, `string`, `table`, `math`, `os`, `io`, `fs`, `json`, `bytes`, `regex`, `testing`, `debug`, `proc`, `aio`; built-ins never fall through to `package.searchers`, dependencies, or local files — neither when a system group like `fs`/`proc`/`aio` is disabled nor when the script clears an enabled built-in from `package.loaded`, though `package.preload[name]` can still supply a replacement, whereas Lua would fall through to `package.searchers`) and `package.preload`; (3) the caller's
   declared package dependencies (short names; no fall-through on miss);
   (4) `package.searchers` for the project (default `package.path`:
   `./?.mah;./?/init.mah;./?.lua;./?/init.lua`), or the package's own root

@@ -27,6 +27,7 @@ const mahina = @import("mahina");
 const viz_assets = @import("viz_assets");
 const viz_server = @import("viz_server.zig");
 const fmt_cli = @import("fmt_cli.zig");
+const test_cli = @import("test_cli.zig");
 const pkg_http = @import("pkg_http.zig");
 const pkg_registry = @import("pkg_registry.zig");
 const pkg_cli = @import("pkg_cli.zig");
@@ -68,6 +69,8 @@ const usage =
     \\  mahina lsp                      run the language server on stdin/stdout
     \\                                  (`mahina lsp --help`; a script named
     \\                                  `lsp` runs as `./lsp`)
+    \\  mahina test [options] [paths]   discover and run test files in isolated
+    \\                                  workers (`mahina test --help`)
     \\  mahina install [--locked]       install packages from mahina.toml / lockfile
     \\  mahina add <spec> [--as name]   add a dependency and install
     \\  mahina remove <name>            remove a dependency and update lockfile
@@ -353,6 +356,7 @@ pub fn main(init: std.process.Init) u8 {
     if (pending) |arg| if (std.mem.eql(u8, arg, "lsp")) return lspMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "dap")) return dapMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "fmt")) return fmtMain(init, &it);
+    if (pending) |arg| if (std.mem.eql(u8, arg, "test")) return test_cli.main(block_cache.allocator(), init.gpa, init.io, init.environ_map, &it);
     if (pending) |arg| if (pkg_cli.isSubcommand(arg)) return pkgCliMain(init, arg, &it);
 
     // Leading options precede the script / `-e`; the first non-option argument
@@ -606,9 +610,10 @@ const viz_usage =
     \\on it, also re-read on every page load.
     \\
     \\options:
-    \\  --port <N>   listen on port N (default: any free port)
-    \\  --no-open    print the URL but don't open a browser
-    \\  -h, --help   show this help
+    \\  --port <N>       listen on port N (default: any free port)
+    \\  --no-open        print the URL but don't open a browser
+    \\  --replay <path>  verify and open a saved recording directory or .mahinaeff
+    \\  -h, --help       show this help
     \\
 ;
 
@@ -756,6 +761,10 @@ const DapEnv = struct {
     pkg_proj: mahina.pkg.project.LoadResult = .none,
     /// Formatted project-load error owned across the `configure` return.
     pkg_err: ?[]u8 = null,
+    /// Parsed `run.json` manifest when replaying a saved recording (doc 96 §3.7).
+    rec_manifest: ?mahina.test_record.OwnedRunManifest = null,
+    /// Resolved `effects.mahinaeff` path owned across launch.
+    rec_effects_path: ?[]u8 = null,
 
     fn deinitPkg(self: *DapEnv) void {
         self.pkg_proj.deinit(self.gpa);
@@ -764,12 +773,71 @@ const DapEnv = struct {
             self.gpa.free(e);
             self.pkg_err = null;
         }
+        if (self.rec_manifest) |*m| {
+            m.deinit();
+            self.rec_manifest = null;
+        }
+        if (self.rec_effects_path) |p| {
+            self.gpa.free(p);
+            self.rec_effects_path = null;
+        }
+    }
+
+    fn resolveLaunch(ctx: *anyopaque, arena: std.mem.Allocator, cfg: *mahina.dap.adapter.LaunchConfig) ?[]const u8 {
+        const self: *DapEnv = @ptrCast(@alignCast(ctx));
+        const input = cfg.recordingDir orelse cfg.effectsFile orelse return null;
+
+        self.deinitPkg();
+        const resolved = mahina.test_record.resolveRecording(self.gpa, self.io, input) catch |err| {
+            self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: cannot open recording '{s}': {s}", .{ input, @errorName(err) }) catch return "launch: cannot open recording";
+            return self.pkg_err.?;
+        };
+        self.rec_effects_path = resolved.effects_path;
+        defer if (resolved.manifest_path) |mp| self.gpa.free(mp);
+
+        if (resolved.manifest_path) |man_path| {
+            const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, man_path, self.gpa, .limited(8 * 1024 * 1024)) catch |err| {
+                self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: cannot read '{s}': {s}", .{ man_path, @errorName(err) }) catch return "launch: cannot read run.json";
+                return self.pkg_err.?;
+            };
+            defer self.gpa.free(bytes);
+
+            var owned = mahina.test_record.parseRunManifest(self.gpa, bytes) catch |err| {
+                self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: invalid '{s}': {s}", .{ man_path, @errorName(err) }) catch return "launch: invalid run.json";
+                return self.pkg_err.?;
+            };
+            const verify = mahina.test_record.verifySourcesOnDisk(self.gpa, self.io, owned.manifest) catch {
+                owned.deinit();
+                return "launch: out of memory verifying sources";
+            };
+            switch (verify) {
+                .ok => {},
+                .mismatch => |msg| {
+                    owned.deinit();
+                    self.pkg_err = msg;
+                    return self.pkg_err.?;
+                },
+            }
+            const m = owned.manifest;
+            if (cfg.cwd == null and m.cwd.len > 0) cfg.cwd = arena.dupe(u8, m.cwd) catch return "launch: out of memory";
+            if (cfg.program == null and m.file.len > 0) cfg.program = arena.dupe(u8, m.file) catch return "launch: out of memory";
+            if (cfg.stopAtSafepoint == null and !cfg.stopOnEntry and m.failed_cases.len > 0 and m.failed_cases[0].fail_safepoint > 0) {
+                cfg.stopAtSafepoint = m.failed_cases[0].fail_safepoint;
+            }
+            self.rec_manifest = owned;
+        }
+        return null;
     }
 
     /// `Hooks.configure`: apply a launch configuration to the idle VM.
     fn configure(ctx: *anyopaque, vm: *mahina.interp.Vm, cfg: mahina.dap.adapter.LaunchConfig) ?[]const u8 {
         const self: *DapEnv = @ptrCast(@alignCast(ctx));
+        const is_replay = self.rec_effects_path != null;
         var topts: TraceOpts = .{};
+        if (self.rec_manifest) |*rm| {
+            topts.system = rm.manifest.system_groups;
+            topts.lua_io_errors = rm.manifest.engine_flags.lua_io_errors;
+        }
         if (cfg.system) |groups| {
             topts.system = mahina.system.Groups.parse(groups) orelse
                 return "launch: `system` must be all, none, or a comma-separated list of files, stdio, env, time, clock, random";
@@ -780,11 +848,47 @@ const DapEnv = struct {
         if (self.stdin) |old| old.close(self.io);
         self.stdin = stdin;
         self.real_sys.stdin_file = stdin;
-        const argv = self.gpa.alloc([]const u8, cfg.args.len + 1) catch return "launch: out of memory";
+
+        const argv = blk: {
+            if (self.rec_manifest) |*rm| {
+                if (rm.manifest.argv.len > 0 and cfg.args.len == 0) {
+                    const a = self.gpa.alloc([]const u8, rm.manifest.argv.len) catch return "launch: out of memory";
+                    @memcpy(a, rm.manifest.argv);
+                    break :blk a;
+                }
+            }
+            const a = self.gpa.alloc([]const u8, cfg.args.len + 1) catch return "launch: out of memory";
+            a[0] = cfg.program orelse "";
+            @memcpy(a[1..], cfg.args);
+            break :blk a;
+        };
         defer self.gpa.free(argv);
-        argv[0] = cfg.program orelse "";
-        @memcpy(argv[1..], cfg.args);
         if (configureVm(vm, topts, &self.real_sys, &self.aio_host, argv) != null) return "launch: the VM could not be configured; see the adapter's stderr";
+
+        if (is_replay) {
+            if (self.rec_manifest) |*rm| {
+                vm.test_config = rm.manifest.test_config;
+                if (!rm.manifest.package_map.isEmpty()) {
+                    vm.setPackageMap(rm.manifest.package_map, null) catch |err| {
+                        self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: invalid recorded package map: {s}", .{@errorName(err)}) catch return "launch: invalid recorded package map";
+                        return self.pkg_err.?;
+                    };
+                }
+            }
+            const eff_path = self.rec_effects_path.?;
+            const eff_bytes = std.Io.Dir.cwd().readFileAlloc(self.io, eff_path, self.gpa, .limited(256 * 1024 * 1024)) catch |err| {
+                self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: cannot read '{s}': {s}", .{ eff_path, @errorName(err) }) catch return "launch: cannot read effects file";
+                return self.pkg_err.?;
+            };
+            defer self.gpa.free(eff_bytes);
+            mahina.effectser.decodeInto(vm.effect_log, vm.gpa, eff_bytes) catch |err| {
+                self.pkg_err = std.fmt.allocPrint(self.gpa, "launch: invalid effects file '{s}': {s}", .{ eff_path, @errorName(err) }) catch return "launch: invalid effects file";
+                return self.pkg_err.?;
+            };
+            vm.effect_mode = .replay;
+            return null;
+        }
+
         self.deinitPkg();
         if (cfg.program) |prog| {
             const pkg_cache_root = pkgCacheDir(self.gpa, self.environ_map);
@@ -866,7 +970,7 @@ fn dapMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
     defer env.aio_host.deinit();
     defer env.real_sys.deinit();
     defer if (env.stdin) |f| f.close(init.io);
-    return mahina.dap.stdio.run(gpa, init.io, &vm, channel, .{ .ctx = &env, .configure = DapEnv.configure, .renew = DapEnv.renew }, .{}) catch |err| {
+    return mahina.dap.stdio.run(gpa, init.io, &vm, channel, .{ .ctx = &env, .resolve_launch = DapEnv.resolveLaunch, .configure = DapEnv.configure, .renew = DapEnv.renew }, .{}) catch |err| {
         mahina.io.eprint("mahina dap: error: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -912,6 +1016,12 @@ fn vizMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
             };
         } else if (std.mem.eql(u8, arg, "--no-open")) {
             opts.open_browser = false;
+        } else if (std.mem.eql(u8, arg, "--replay")) {
+            const p = it.next() orelse {
+                mahina.io.eprint("mahina viz: error: --replay requires a recording directory or .mahinaeff path\n", .{});
+                return 2;
+            };
+            opts.replay_path = p;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             mahina.io.eprint("mahina viz: error: unknown option '{s}'\n{s}", .{ arg, viz_usage });
             return 2;
@@ -927,6 +1037,19 @@ fn vizMain(init: std.process.Init, it: *std.process.Args.Iterator) u8 {
         } else {
             opts.program_path = arg;
         }
+    }
+    if (opts.replay_path) |rp| {
+        var err_msg: ?[]u8 = null;
+        defer if (err_msg) |m| init.gpa.free(m);
+        const check_json = viz_server.buildReplayJson(init.gpa, init.io, rp, &err_msg) catch |err| {
+            if (err_msg) |m| {
+                mahina.io.eprint("mahina viz: {s}\n", .{m});
+            } else {
+                mahina.io.eprint("mahina viz: error: {s}\n", .{@errorName(err)});
+            }
+            return 1;
+        };
+        init.gpa.free(check_json);
     }
     if (!viz_assets.embedded) {
         mahina.io.eprint("mahina viz: error: this build has no web UI; build with `just cli` " ++
@@ -1093,6 +1216,12 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     // valid here.
     if (diags.count() > 0) reportDiagnostics(name, &diags);
 
+    // Standalone `mahina foo_test.mah` support (doc 96 §3.3, §3.4): zero heap
+    // cost unless the script calls `require("testing")`.
+    var standalone_sink = test_cli.StandaloneSink{ .io = io, .file = name };
+    vm.test_config.file = name;
+    vm.test_event_sink = standalone_sink.sink();
+
     // --- run --- (a program's `print` output reaches stdout via Vm.out == null)
     // Bracket the VM execution alone with the monotonic clock for `--time`;
     // parse/compile above and emit below are excluded.
@@ -1109,7 +1238,9 @@ fn runSource(gpa: std.mem.Allocator, thread_gpa: std.mem.Allocator, io: mahina.i
     // and artifacts below still go out (`run` has unwound the stack), and the
     // status becomes the process's. C's `exit` keeps the low 8 bits.
     var status: u8 = 0;
-    if (run_outcome) |_| {} else |err| if (err == error.Exit) {
+    if (run_outcome) |_| {
+        if (vm.test_summary.failed > 0) status = 1;
+    } else |err| if (err == error.Exit) {
         status = @truncate(@as(u32, @bitCast(vm.exit_status)));
     } else if (err == error.Interrupted) {
         return 130;
@@ -1398,6 +1529,7 @@ test "cli smoke" {
 test {
     _ = viz_server;
     _ = fmt_cli;
+    _ = test_cli;
     _ = pkg_http;
     _ = pkg_registry;
     _ = pkg_cli;

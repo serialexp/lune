@@ -41,6 +41,9 @@ pub const ObjectType = enum(u8) {
     bytes = 12,
     /// An incremental SHA-256 hasher (`bytes_obj.zig`, doc 94 §6).
     sha256 = 13,
+    /// A compiled regular expression (`regex_obj.zig`, doc 96 §1.6).
+    /// Provisional ordinal (doc 95 lands before 96).
+    regex = 14,
     _,
 };
 

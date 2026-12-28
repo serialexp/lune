@@ -1,0 +1,489 @@
+-- Built-in pure-mahina testing harness (doc 96 §3.3, §3.6).
+-- Loaded lazily on first `require("testing")`.
+--
+-- Receives the two internal host observation/config natives as chunk varargs
+-- (never reads env vars, clock(), or filesystem; executes identically under
+-- `mahina test`, standalone `mahina`, `mahina viz --replay`, and `mahina dap`).
+
+local testing_config, testing_emit = ...
+
+local file_name, filters, list_only, fail_fast = testing_config()
+
+local ASSERT_TAG = {}
+local SKIP_TAG = {}
+
+local running = false
+local any_failed = false
+
+local function matches_filter(name)
+    if #filters == 0 then
+        return true
+    end
+    local full = file_name .. "::" .. name
+    for i = 1, #filters do
+        if string.find(full, filters[i], 1, true) ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+local function is_harness_line(line)
+    return string.find(line, "[testing]:", 1, true) ~= nil
+end
+
+local function extract_location(tb)
+    if type(tb) ~= "string" then
+        return ""
+    end
+    for line in string.gmatch(tb, "[^\n]+") do
+        if not is_harness_line(line) then
+            local loc = string.match(line, "^%s*([^:%s][^:]*:%d+):")
+            if loc ~= nil then
+                return loc
+            end
+        end
+    end
+    return ""
+end
+
+local function filter_traceback(tb)
+    if type(tb) ~= "string" then
+        return ""
+    end
+    local kept = {}
+    for line in string.gmatch(tb, "[^\n]+") do
+        if not is_harness_line(line) and line ~= "stack traceback:" then
+            -- Stop once we hit the runner xpcall/C boundary if frames already collected.
+            if string.find(line, "[C]: in function 'xpcall'", 1, true) ~= nil then
+                break
+            end
+            kept[#kept + 1] = line
+        end
+    end
+    if #kept <= 1 then
+        return ""
+    end
+    return "stack traceback:\n" .. table.concat(kept, "\n")
+end
+
+local function raise_assert(msg)
+    local tb = debug.traceback(nil, 2)
+    local loc = extract_location(tb)
+    local filtered = filter_traceback(tb)
+    error({ tag = ASSERT_TAG, message = msg, location = loc, traceback = filtered }, 0)
+end
+
+local function fmt_key(k)
+    if type(k) == "string" then
+        if string.match(k, "^[%a_][%w_]*$") ~= nil then
+            return k
+        end
+        return "[" .. string.format("%q", k) .. "]"
+    end
+    return "[" .. tostring(k) .. "]"
+end
+
+local function sorted_keys(tbl)
+    local num_keys = {}
+    local str_keys = {}
+    local other_keys = {}
+    for k, _ in pairs(tbl) do
+        local tk = type(k)
+        if tk == "number" then
+            num_keys[#num_keys + 1] = k
+        elseif tk == "string" then
+            str_keys[#str_keys + 1] = k
+        else
+            other_keys[#other_keys + 1] = k
+        end
+    end
+    table.sort(num_keys)
+    table.sort(str_keys)
+    local out = {}
+    for i = 1, #num_keys do
+        out[#out + 1] = num_keys[i]
+    end
+    for i = 1, #str_keys do
+        out[#out + 1] = str_keys[i]
+    end
+    for i = 1, #other_keys do
+        out[#out + 1] = other_keys[i]
+    end
+    return out
+end
+
+local function is_pure_array(tbl, keys)
+    if #keys == 0 then
+        return true
+    end
+    for i = 1, #keys do
+        if keys[i] ~= i then
+            return false
+        end
+    end
+    return true
+end
+
+local function fmt_val(v, seen, depth)
+    local tv = type(v)
+    if tv == "string" then
+        return string.format("%q", v)
+    end
+    if tv ~= "table" then
+        return tostring(v)
+    end
+    if seen[v] then
+        return "<cycle>"
+    end
+    if depth >= 4 then
+        return "{...}"
+    end
+    seen[v] = true
+    local keys = sorted_keys(v)
+    local parts = {}
+    if is_pure_array(v, keys) then
+        for i = 1, #keys do
+            if i > 16 then
+                parts[#parts + 1] = "... (" .. tostring(#keys) .. " items)"
+                break
+            end
+            parts[#parts + 1] = fmt_val(v[i], seen, depth + 1)
+        end
+    else
+        for i = 1, #keys do
+            if i > 16 then
+                parts[#parts + 1] = "... (" .. tostring(#keys) .. " keys)"
+                break
+            end
+            local k = keys[i]
+            parts[#parts + 1] = fmt_key(k) .. " = " .. fmt_val(v[k], seen, depth + 1)
+        end
+    end
+    seen[v] = nil
+    return "{" .. table.concat(parts, ", ") .. "}"
+end
+
+local function pretty(v)
+    return fmt_val(v, {}, 0)
+end
+
+local function deep_eq_impl(a, b, seen)
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    local prev = seen[a]
+    if prev ~= nil then
+        return prev == b
+    end
+    seen[a] = b
+    for k, av in pairs(a) do
+        local bv = b[k]
+        if bv == nil and av ~= nil then
+            return false
+        end
+        if not deep_eq_impl(av, bv, seen) then
+            return false
+        end
+    end
+    for k, _ in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+local function deep_eq(a, b)
+    return deep_eq_impl(a, b, {})
+end
+
+local function table_diff(actual, expected)
+    local lines = {}
+    local seen = {}
+    local keys_e = sorted_keys(expected)
+    for i = 1, #keys_e do
+        local k = keys_e[i]
+        seen[k] = true
+        if not deep_eq(actual[k], expected[k]) then
+            lines[#lines + 1] = "  key "
+                .. fmt_key(k)
+                .. ": expected "
+                .. pretty(expected[k])
+                .. ", got "
+                .. pretty(actual[k])
+        end
+        if #lines >= 8 then
+            break
+        end
+    end
+    if #lines < 8 then
+        local keys_a = sorted_keys(actual)
+        for i = 1, #keys_a do
+            local k = keys_a[i]
+            if not seen[k] then
+                lines[#lines + 1] = "  extra key " .. fmt_key(k) .. " = " .. pretty(actual[k])
+                if #lines >= 8 then
+                    break
+                end
+            end
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+local function multiline_diff(actual, expected)
+    local al = {}
+    for line in string.gmatch(actual .. "\n", "([^\n]*)\n") do
+        al[#al + 1] = line
+    end
+    local el = {}
+    for line in string.gmatch(expected .. "\n", "([^\n]*)\n") do
+        el[#el + 1] = line
+    end
+    local max_n = #al
+    if #el > max_n then
+        max_n = #el
+    end
+    local out = {}
+    for i = 1, max_n do
+        if al[i] ~= el[i] then
+            out[#out + 1] = "  line " .. tostring(i) .. ":"
+            out[#out + 1] = "    expected: " .. pretty(el[i])
+            out[#out + 1] = "    got:      " .. pretty(al[i])
+            if #out >= 12 then
+                break
+            end
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+local M = {}
+
+function M.ok(cond, msg)
+    if not cond then
+        raise_assert(msg or ("expected truthy value, got " .. pretty(cond)))
+    end
+end
+
+function M.eq(actual, expected, msg)
+    if deep_eq(actual, expected) then
+        return
+    end
+    local header = msg and (msg .. ": ") or ""
+    local ta = type(actual)
+    local te = type(expected)
+    if ta ~= te then
+        raise_assert(
+            header
+                .. "expected "
+                .. pretty(expected)
+                .. " ("
+                .. te
+                .. "), got "
+                .. pretty(actual)
+                .. " ("
+                .. ta
+                .. ")"
+        )
+    end
+    if ta == "table" then
+        local diff = table_diff(actual, expected)
+        if diff ~= "" then
+            raise_assert(header .. "tables differ:\n" .. diff)
+        end
+    elseif ta == "string"
+        and (string.find(actual, "\n", 1, true) ~= nil
+            or string.find(expected, "\n", 1, true) ~= nil) then
+        local diff = multiline_diff(actual, expected)
+        if diff ~= "" then
+            raise_assert(header .. "strings differ:\n" .. diff)
+        end
+    end
+    raise_assert(header .. "expected " .. pretty(expected) .. ", got " .. pretty(actual))
+end
+
+function M.ne(actual, unexpected, msg)
+    if deep_eq(actual, unexpected) then
+        local header = msg and (msg .. ": ") or ""
+        raise_assert(header .. "expected value to differ from " .. pretty(unexpected))
+    end
+end
+
+function M.near(actual, expected, tol, msg)
+    local header = msg and (msg .. ": ") or ""
+    if type(actual) ~= "number" or type(expected) ~= "number" or type(tol) ~= "number" then
+        raise_assert(header .. "near requires numbers (actual, expected, tol)")
+    end
+    if actual ~= actual or expected ~= expected or tol ~= tol or tol < 0 then
+        raise_assert(
+            header
+                .. "expected "
+                .. tostring(expected)
+                .. " +/- "
+                .. tostring(tol)
+                .. ", got "
+                .. tostring(actual)
+        )
+    end
+    local diff = math.abs(actual - expected)
+    if diff > tol then
+        raise_assert(
+            header
+                .. "expected "
+                .. tostring(expected)
+                .. " +/- "
+                .. tostring(tol)
+                .. ", got "
+                .. tostring(actual)
+                .. " (diff "
+                .. tostring(diff)
+                .. ")"
+        )
+    end
+end
+
+function M.err(fn, expected, msg)
+    local header = msg and (msg .. ": ") or ""
+    if type(fn) ~= "function" then
+        raise_assert(header .. "t.err expects a function as argument 1")
+    end
+    local ok, err = pcall(function()
+        local r = fn()
+        if type(r) == "table" then
+            await r
+        end
+    end)
+    if ok then
+        raise_assert(header .. "expected error, but function succeeded")
+    end
+    if expected ~= nil then
+        local err_str = tostring(err)
+        if type(expected) == "string" then
+            if string.find(err_str, expected, 1, true) == nil then
+                raise_assert(
+                    header
+                        .. "expected error containing "
+                        .. string.format("%q", expected)
+                        .. ", got "
+                        .. string.format("%q", err_str)
+                )
+            end
+        elseif regex.is_regex(expected) then
+            if not expected:is_match(err_str) then
+                raise_assert(
+                    header
+                        .. "expected error matching "
+                        .. tostring(expected)
+                        .. ", got "
+                        .. string.format("%q", err_str)
+                )
+            end
+        else
+            raise_assert(header .. "t.err argument 2 must be a string or Regex")
+        end
+    end
+end
+
+function M.fail(msg)
+    raise_assert(msg or "test failed")
+end
+
+function M.skip(name_or_reason, fn)
+    if fn ~= nil then
+        if type(name_or_reason) ~= "string" or type(fn) ~= "function" then
+            error("testing.skip(name, fn) expects (string, function)", 2)
+        end
+        if running then
+            error("testing: nested t.skip() is not allowed", 2)
+        end
+        if not matches_filter(name_or_reason) then
+            return
+        end
+        if list_only then
+            testing_emit("case_list", name_or_reason, "", "", "")
+            return
+        end
+        testing_emit("case_skip", name_or_reason, "", "skipped", "")
+        return
+    end
+    if not running then
+        error(
+            "testing.skip(reason) must be called inside a test body (or pass a function as argument 2)",
+            2
+        )
+    end
+    error({ tag = SKIP_TAG, reason = name_or_reason or "skipped" }, 0)
+end
+
+local function capture_error(e)
+    if type(e) == "table" and (e.tag == ASSERT_TAG or e.tag == SKIP_TAG) then
+        return e
+    end
+    local tb = debug.traceback(nil, 2)
+    local loc = extract_location(tb)
+    local filtered = filter_traceback(tb)
+    return { tag = ASSERT_TAG, message = tostring(e), location = loc, traceback = filtered }
+end
+
+function M.test(name, fn)
+    if type(name) ~= "string" then
+        error("testing.test(name, fn): name must be a string", 2)
+    end
+    if type(fn) ~= "function" then
+        error("testing.test(name, fn): fn must be a function", 2)
+    end
+    if running then
+        error("testing: nested t.test() is not allowed", 2)
+    end
+    if not matches_filter(name) then
+        return
+    end
+    if list_only then
+        testing_emit("case_list", name, "", "", "")
+        return
+    end
+    if fail_fast and any_failed then
+        return
+    end
+
+    testing_emit("case_start", name, "", "", "")
+    running = true
+    local ok, err = xpcall(
+        function()
+            local r = fn()
+            if type(r) == "table" then
+                await r
+            end
+        end,
+        capture_error
+    )
+    running = false
+
+    if ok then
+        testing_emit("case_pass", name, "", "", "")
+        return
+    end
+    if type(err) == "table" and err.tag == SKIP_TAG then
+        testing_emit("case_skip", name, "", tostring(err.reason or "skipped"), "")
+        return
+    end
+    any_failed = true
+    if type(err) == "table" then
+        testing_emit(
+            "case_fail",
+            name,
+            err.location or "",
+            err.message or "test failed",
+            err.traceback or ""
+        )
+    else
+        testing_emit("case_fail", name, "", tostring(err), "")
+    end
+end
+
+return M

@@ -130,7 +130,7 @@ test "gc: a string only a trace's constant pool names is swept as in tier-0 (doc
         \\for k = 1, 5000 do local junk = {} end
         \\local again = tostring(7)
         \\print({})
-    , "2000\ntable: 0x1\n", .{ .next_heap_id = .{ 0x14de, 0x1cad } });
+    , "2000\ntable: 0x1\n", .{ .next_heap_id = .{ 0x1502, 0x1cd1 } });
 }
 
 // Doc 61 §8 determinism. Each program leaves a heap value in a register
@@ -192,15 +192,15 @@ const cli_hotloop = (trace.TraceConfig{}).hotloop;
 // Pins the entry-replay linked flush; a committed loop-done takes its exit
 // side instead (doc 89 §6.15 item 8).
 test "doc 61 §8: a linked numeric-for whose body leaves a dead string agrees in every tier" {
-    try expectProgramTuned(linkedForSource(""), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .inspect = &LoopDone.linked, .next_heap_id = .{ 0x14fb, 0x198d } });
+    try expectProgramTuned(linkedForSource(""), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .inspect = &LoopDone.linked, .next_heap_id = .{ 0x151f, 0x19b1 } });
 }
 
 test "doc 61 §8: the same linked numeric-for over a non-maskable proto declines the flush and agrees" {
-    try expectProgramTuned(linkedForSource("unmask(f)\n"), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .setup = &util.installUnmask, .inspect = &LoopDone.declined, .next_heap_id = .{ 0x14fd, 0x198f } });
+    try expectProgramTuned(linkedForSource("unmask(f)\n"), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .committed_exits = false, .setup = &util.installUnmask, .inspect = &LoopDone.declined, .next_heap_id = .{ 0x1521, 0x19b3 } });
 }
 
 test "doc 89: a committed loop-done over a non-maskable proto links, and every tier agrees" {
-    try expectProgramTuned(linkedForSource("unmask(f)\n"), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .setup = &util.installUnmask, .inspect = &LoopDone.linkedCommitted, .next_heap_id = .{ 0x14fd, 0x198f } });
+    try expectProgramTuned(linkedForSource("unmask(f)\n"), "2040\ntable: 0x1\n", .{ .hotloop = cli_hotloop, .setup = &util.installUnmask, .inspect = &LoopDone.linkedCommitted, .next_heap_id = .{ 0x1521, 0x19b3 } });
 }
 
 /// The native leg reached the chain's call A: a linked burst ran the inner
@@ -259,7 +259,7 @@ test "doc 61 §8: a φ the dead-φ filter drops leaves the same heap in every ti
         \\for k = 1, 5000 do local junk = {} end
         \\local x = string.char(1400)
         \\print({})
-    , "table: 0x1\n", .{ .next_heap_id = .{ 0x1800, 0x1800 } });
+    , "table: 0x1\n", .{ .next_heap_id = .{ 0x1824, 0x1824 } });
 }
 
 /// Doc 61 §9b witness: an ordinary (non-precise) allocating trace ran, and
@@ -295,7 +295,7 @@ test "doc 61 §9b: an allocating trace's dropped φ leaves the same heap in ever
         \\for k = 1, 5000 do local junk = {} end
         \\local x = tostring(1400)
         \\print({})
-    , "table: 0x1\n", .{ .inspect = &ranAllocatingTrace, .next_heap_id = .{ 0x166c, 0xb11c } });
+    , "table: 0x1\n", .{ .inspect = &ranAllocatingTrace, .next_heap_id = .{ 0x1690, 0xb140 } });
 }
 
 // Site 3's exit-snapshot programs live with the register probe

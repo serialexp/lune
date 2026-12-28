@@ -51,6 +51,9 @@ const ast = @import("ast.zig");
 const stdmath = @import("stdlib/math.zig");
 const stdtable = @import("stdlib/table.zig");
 const stdjson = @import("stdlib/json.zig");
+const stdregex = @import("stdlib/regex.zig");
+const stdtesting = @import("stdlib/testing.zig");
+const regex_obj = @import("regex_obj.zig");
 const native_act = @import("native_act.zig");
 const stdbase = @import("stdlib/base.zig");
 const stdbasic = @import("stdlib/basic.zig");
@@ -333,7 +336,7 @@ pub const mahina_version = "mahina 0.0.0";
 pub const base_natives = core_natives ++ stdmath.natives ++ stdrng.natives ++ stdtable.natives ++
     stdbase.natives ++ stdbasic.natives ++ stdstring.natives ++ stdbytes.natives ++ stderrors.natives ++
     stddebug.natives ++ stdload.natives ++ stdpackage.natives ++ stdio.natives ++ stdos.natives ++
-    stdfs.natives ++ stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives ++ stdjson.natives;
+    stdfs.natives ++ stdproc.natives ++ stdcoroutine.natives ++ stdaio.natives ++ stdjson.natives ++ stdregex.natives ++ stdtesting.natives;
 
 comptime {
     // `pure ⇒ !effect` (doc 17, H-4 / 9-A(i)). `pure` and `effect` are independent
@@ -1018,7 +1021,13 @@ pub const DebugHooks = struct {
     /// keyframe can be taken here, which a replay resumes at the entry's
     /// first record.
     idle: ?*const fn (ctx: *anyopaque, vm: *Vm) std.mem.Allocator.Error!void = null,
+    /// Doc 96 §1.3: called periodically from long-running natives (`Vm.pollInterrupt`)
+    /// to drain pending requests, honor terminate, and pause in place without
+    /// touching the VM heap, `safepoint_seq`, keyframes, stepping, or breakpoints.
+    native_poll: ?*const fn (ctx: *anyopaque, vm: *Vm) Error!void = null,
 
+    /// The `flags` bit a client's pause (or entry stop) sets.
+    pub const flag_pause: u32 = 1 << 0;
     /// The `flags` bit that keeps `check` running until it clears
     /// `raise_seen`.
     pub const flag_raise_seen: u32 = 1 << 5;
@@ -1027,6 +1036,8 @@ pub const DebugHooks = struct {
     /// §9.4), since a terminate chosen at an error stop may meet no
     /// prologue before the entry returns.
     pub const flag_terminate: u32 = 1 << 1;
+    /// The `flags` bit indicating the transport has queued requests.
+    pub const flag_requests: u32 = 1 << 2;
 
     pub fn terminateRequested(self: *const DebugHooks) bool {
         return self.flags.load(.acquire) & flag_terminate != 0;
@@ -1480,6 +1491,15 @@ pub const Vm = struct {
     /// The PRNG methods (`r:float`, `r:int`, …), `rng_metatable`'s `__index`:
     /// `stdrng.methods_module` installs here (`getOrCreateModuleTable`).
     rng_methods: ?*table.Table = null,
+    /// The shared metatable of every compiled regex (doc 96 §1.6): `__index` is
+    /// the hidden `@regex` methods table, `__tostring` is `@regex_tostring`,
+    /// `__metatable` is `"regex"`. Built by `initRegexSupport`; a VM-level root.
+    regex_metatable: ?*table.Table = null,
+    /// The compiled regex methods (`re:find`, …), `regex_metatable`'s `__index`.
+    regex_methods: ?*table.Table = null,
+    /// Off-heap per-VM LRU cache of compiled regex programs (doc 96 §1.6).
+    /// Unobservable to GC, heap IDs, pacing, and keyframes.
+    regex_cache: regex_obj.RegexCache = .{},
     /// The natives the library hands back to the program (`function.
     /// LibNative`), filled by `defineNative` and the keyframe restorer.
     /// VM-level roots, so they survive the program dropping every other
@@ -1613,6 +1633,11 @@ pub const Vm = struct {
     pkg_map_set: bool = false,
     pkg_map_restored: bool = false,
     pkg_map_locked: bool = false,
+    /// Doc 96 §3.4: host-provided configuration, accumulated pass/fail counts,
+    /// and pure host observation sink for the built-in `testing` module.
+    test_config: stdtesting.TestConfig = .{},
+    test_summary: stdtesting.TestSummary = .{},
+    test_event_sink: ?stdtesting.EventSink = null,
 
     /// One `safepoint_lines` entry: the 1-based source line of a safepoint's
     /// pending instruction (0 = no span) and the `Proto.id` it is in, which
@@ -1855,7 +1880,31 @@ pub const Vm = struct {
         try vm.initMetatableSupport();
         try vm.initIoStreams();
         try vm.initRngMetatable();
+        try vm.initRegexSupport();
         return vm;
+    }
+
+    /// Build the shared metatable for compiled regex values (doc 96 §1.6).
+    fn initRegexSupport(self: *Vm) Error!void {
+        const methods = try self.getOrCreateModuleTable(stdregex.methods_module);
+        const rmt = try self.heap.newTable();
+        try rmt.set(self.gpa, self.mm.index, Value.heap(&methods.header));
+        try rmt.set(self.gpa, self.mm.tostring, self.libNative(.regex_tostring));
+        try rmt.set(self.gpa, try self.heap.internValue("__metatable"), try self.heap.internValue("regex"));
+        self.regex_metatable = rmt;
+    }
+
+    /// Periodic interrupt & debugger poll for long-running natives (doc 96 §1.3).
+    /// Zero allocations and zero effects on an uninterrupted run.
+    pub fn pollInterrupt(self: *Vm) Error!void {
+        if (self.heap.interruptPending()) return Error.Interrupted;
+        if (self.debug) |d| {
+            const f = d.flags.load(.acquire);
+            if (f & DebugHooks.flag_terminate != 0) return Error.DebugTerminated;
+            if (f & (DebugHooks.flag_pause | DebugHooks.flag_requests) != 0) {
+                if (d.native_poll) |np| try np(d.ctx, self);
+            }
+        }
     }
 
     /// The file metatable and the output streams every VM has (doc 65 §4.1):
@@ -2138,6 +2187,7 @@ pub const Vm = struct {
             self.current = null;
         }
         self.clearUncaughtFault();
+        self.regex_cache.deinit(self.gpa);
         self.pkg_resolved.deinit(self.gpa);
         if (self.pkg_map_owned) |*pm| pm.deinit();
         self.trace.deinit();
@@ -3028,6 +3078,10 @@ pub const Vm = struct {
         if (std.mem.eql(u8, name, stdbytes.sha256_methods_module)) {
             if (self.sha256_methods == null) self.sha256_methods = try self.heap.newTable();
             return self.sha256_methods.?;
+        }
+        if (std.mem.eql(u8, name, stdregex.methods_module)) {
+            if (self.regex_methods == null) self.regex_methods = try self.heap.newTable();
+            return self.regex_methods.?;
         }
         const key = try self.heap.internValue(name);
         const existing = self.globals.get(key);
@@ -4887,6 +4941,7 @@ pub const Vm = struct {
             .require => return stdpackage.requireSync(self, seed, args, results_out),
             .tostring => return tostringSync(self, seed, args, results_out),
             .print => return printSync(self, seed, args),
+            .regex_replace => return stdregex.replaceSync(self, seed, args, results_out),
         }
     }
 
@@ -5656,6 +5711,8 @@ pub const Vm = struct {
         if (self.file_methods) |t| cb(ctx, &t.header);
         if (self.rng_metatable) |rmt| cb(ctx, &rmt.header);
         if (self.rng_methods) |t| cb(ctx, &t.header);
+        if (self.regex_metatable) |rmt| cb(ctx, &rmt.header);
+        if (self.regex_methods) |t| cb(ctx, &t.header);
         for (self.lib_natives) |n| if (n) |nat| cb(ctx, &nat.header);
         if (self.io_input) |f| cb(ctx, &f.header);
         if (self.io_output) |f| cb(ctx, &f.header);
@@ -14350,6 +14407,7 @@ pub const Vm = struct {
                     .require => stdpackage.requireStep(vm, regs),
                     .tostring => tostringStep(vm, regs),
                     .print => printStep(vm, regs),
+                    .regex_replace => stdregex.replaceStep(vm, regs),
                 } catch |e| return parkErr(st, e);
                 switch (next) {
                     .call => {
@@ -16107,6 +16165,7 @@ pub const Vm = struct {
             .sha256 => self.sha256_metatable,
             .file => self.file_metatable,
             .rng => self.rng_metatable,
+            .regex => self.regex_metatable,
             else => null,
         };
     }

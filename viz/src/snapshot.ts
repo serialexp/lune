@@ -97,6 +97,8 @@ function heapRefDisplay(id: number, obj: HeapObjectOutput | undefined, number: b
     }
     case "HeapSha256":
       return label("sha256");
+    case "HeapRegex":
+      return label("regex");
     default:
       return `#${id}`;
   }

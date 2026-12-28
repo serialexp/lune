@@ -498,7 +498,93 @@ export fn mahina_replay(src_ptr: u32, src_len: u32, eff_ptr: u32, eff_len: u32, 
         break :blk p[0..@as(usize, args_len)];
     };
 
-    replayRun(res, src, eff, args_blob, stop_after) catch |err| {
+    replayRun(res, src, eff, args_blob, stop_after, .{}) catch |err| {
+        res.status = 1;
+        if (res.diag.len == 0) {
+            if (gpa.dupe(u8, @errorName(err))) |name| {
+                res.diag = bufFromSlice(name);
+            } else |_| {}
+        }
+    };
+    return res;
+}
+
+const ReplayConfig = struct {
+    system_groups: mahina.system.Groups = playground_groups,
+    lua_io_errors: bool = false,
+    test_config_json: []const u8 = "",
+    pkg_map_json: []const u8 = "",
+};
+
+fn sliceFromPtr(ptr: u32, len: u32) []const u8 {
+    if (len == 0) return &[_]u8{};
+    const p: [*]const u8 = @ptrFromInt(@as(usize, ptr));
+    return p[0..@as(usize, len)];
+}
+
+/// Extended deterministic step-replay (doc 96 §3.7): accepts the recorded
+/// `system_groups` bitmask, `lua_io_errors`, `test_config` JSON, and
+/// `package_map` JSON so CLI / `mahina test --record` recordings replay
+/// byte-identically in the browser.
+export fn mahina_replay_ex(
+    src_ptr: u32,
+    src_len: u32,
+    eff_ptr: u32,
+    eff_len: u32,
+    args_ptr: u32,
+    args_len: u32,
+    stop_after: u32,
+    sys_mask: u32,
+    lua_io_errors: u32,
+    tc_ptr: u32,
+    tc_len: u32,
+    pm_ptr: u32,
+    pm_len: u32,
+) ?*ReplayResult {
+    const res = gpa.create(ReplayResult) catch return null;
+    res.* = .{};
+    const cfg = ReplayConfig{
+        .system_groups = mahina.test_record.systemGroupsFromMask(sys_mask),
+        .lua_io_errors = lua_io_errors != 0,
+        .test_config_json = sliceFromPtr(tc_ptr, tc_len),
+        .pkg_map_json = sliceFromPtr(pm_ptr, pm_len),
+    };
+    replayRun(res, sliceFromPtr(src_ptr, src_len), sliceFromPtr(eff_ptr, eff_len), sliceFromPtr(args_ptr, args_len), stop_after, cfg) catch |err| {
+        res.status = 1;
+        if (res.diag.len == 0) {
+            if (gpa.dupe(u8, @errorName(err))) |name| {
+                res.diag = bufFromSlice(name);
+            } else |_| {}
+        }
+    };
+    return res;
+}
+
+/// Build the step-replay index, disassembly, and chunk list for an already
+/// recorded CLI/test effect log (used by `mahina viz --replay <dir>`).
+export fn mahina_index_replay(
+    src_ptr: u32,
+    src_len: u32,
+    eff_ptr: u32,
+    eff_len: u32,
+    args_ptr: u32,
+    args_len: u32,
+    sys_mask: u32,
+    lua_io_errors: u32,
+    tc_ptr: u32,
+    tc_len: u32,
+    pm_ptr: u32,
+    pm_len: u32,
+) ?*Result {
+    const res = gpa.create(Result) catch return null;
+    res.* = .{};
+    const cfg = ReplayConfig{
+        .system_groups = mahina.test_record.systemGroupsFromMask(sys_mask),
+        .lua_io_errors = lua_io_errors != 0,
+        .test_config_json = sliceFromPtr(tc_ptr, tc_len),
+        .pkg_map_json = sliceFromPtr(pm_ptr, pm_len),
+    };
+    indexRecordedReplay(res, sliceFromPtr(src_ptr, src_len), sliceFromPtr(eff_ptr, eff_len), sliceFromPtr(args_ptr, args_len), cfg) catch |err| {
         res.status = 1;
         if (res.diag.len == 0) {
             if (gpa.dupe(u8, @errorName(err))) |name| {
@@ -521,7 +607,114 @@ export fn mahina_free_replay_result(res: ?*ReplayResult) void {
     gpa.destroy(r);
 }
 
-fn replayRun(res: *ReplayResult, source: []const u8, eff_bytes: []const u8, args_blob: []const u8, stop_after: u32) !void {
+fn applyReplayConfig(vm: *mahina.interp.Vm, arena: std.mem.Allocator, cfg: ReplayConfig) !void {
+    vm.io_errors = if (cfg.lua_io_errors) .lua else .raise;
+    try vm.enableSystem(cfg.system_groups);
+    try vm.enableAio(null);
+    if (cfg.test_config_json.len > 0) {
+        vm.test_config = try mahina.test_record.parseTestConfigJson(arena, cfg.test_config_json);
+    }
+    if (cfg.pkg_map_json.len > 0) {
+        const pm = try mahina.test_record.parsePackageMapJson(arena, cfg.pkg_map_json);
+        if (!pm.isEmpty()) try vm.setPackageMap(pm, null);
+    }
+}
+
+fn indexRecordedReplay(res: *Result, source: []const u8, eff_bytes: []const u8, args_blob: []const u8, cfg: ReplayConfig) !void {
+    var cfg_arena = std.heap.ArenaAllocator.init(gpa);
+    defer cfg_arena.deinit();
+
+    const src0 = try gpa.allocSentinel(u8, source.len, 0);
+    defer gpa.free(src0);
+    @memcpy(src0, source);
+
+    var diags = Diagnostics.init(gpa);
+    defer diags.deinit();
+    var tree = mahina.parser.parse(gpa, src0, &diags) catch {
+        res.status = 1;
+        res.diag = bufFromSlice(try renderDiagnostics(&diags));
+        return;
+    };
+    defer tree.deinit();
+    if (diags.hasErrors()) {
+        res.status = 1;
+        res.diag = bufFromSlice(try renderDiagnostics(&diags));
+        return;
+    }
+
+    var vm = try mahina.interp.Vm.init(gpa);
+    defer vm.deinit();
+    try applyReplayConfig(&vm, cfg_arena.allocator(), cfg);
+
+    var out_buf: [64 * 1024]u8 = undefined;
+    var sink = mahina.io.Writer.fixed(&out_buf);
+    vm.out = &sink;
+
+    vm.effect_mode = .replay;
+    if (eff_bytes.len > 0) {
+        try mahina.effectser.decodeInto(vm.effect_log, vm.gpa, eff_bytes);
+    }
+    vm.setRecordSafepointLines(true);
+    vm.setSuspendCtl(.{ .after_safepoints = safepoint_cap });
+
+    const argv = try parseArgv(args_blob);
+    defer gpa.free(argv);
+    var chunk = mahina.compiler.compileWithOptions(gpa, vm.heap, src0, tree.root, &diags, .{
+        .known_globals = &mahina.interp.builtin_global_names,
+        .chunk_name = chunkName(argv),
+    }) catch {
+        res.status = 1;
+        res.diag = bufFromSlice(try renderDiagnostics(&diags));
+        return;
+    };
+    defer chunk.deinit();
+    if (diags.hasErrors()) {
+        res.status = 1;
+        res.diag = bufFromSlice(try renderDiagnostics(&diags));
+        return;
+    }
+    if (argv.len > 0) try vm.populateArgs(argv);
+
+    const capped: bool = if (vm.start(chunk.proto)) |outcome|
+        outcome == .suspended
+    else |err| blk: {
+        // Recordings of failing/timed-out tests may end in a runtime error or
+        // finish after assertion failures: still return the recorded safepoint
+        // index so the visualiser can step up to the failure!
+        if (vm.describeFault(err, gpa)) |fault| {
+            res.diag = bufFromSlice(@constCast(fault.message));
+            res.error_proto_id = fault.proto_id;
+            res.error_line = fault.line;
+            res.error_start = fault.start;
+            res.error_end = fault.end;
+            res.backtrace = bufFromSlice(encodeBacktrace(fault.frames) catch &.{});
+            gpa.free(fault.frames);
+        } else |_| {}
+        break :blk false;
+    };
+    const lines = vm.safepoint_lines.items;
+    res.safepoint_count = @intCast(lines.len);
+    res.safepoint_capped = if (capped) 1 else 0;
+    if (lines.len > 0) {
+        var blob = try gpa.alloc(u8, lines.len * 12);
+        for (lines, 0..) |sl, i| {
+            std.mem.writeInt(u32, blob[i * 12 ..][0..4], sl.proto_id, .little);
+            std.mem.writeInt(u32, blob[i * 12 + 4 ..][0..4], sl.line, .little);
+            std.mem.writeInt(u32, blob[i * 12 + 8 ..][0..4], @intFromBool(sl.stoppable), .little);
+        }
+        res.safepoint_lines = bufFromSlice(blob);
+    }
+    res.stdout = bufFromSlice(try gpa.dupe(u8, sink.buffered()));
+    res.effects = bufFromSlice(try gpa.dupe(u8, eff_bytes));
+    res.status = 0;
+    buildDisasm(res, chunk.proto, &vm);
+    buildChunks(res, chunk.proto, &vm);
+}
+
+fn replayRun(res: *ReplayResult, source: []const u8, eff_bytes: []const u8, args_blob: []const u8, stop_after: u32, cfg: ReplayConfig) !void {
+    var cfg_arena = std.heap.ArenaAllocator.init(gpa);
+    defer cfg_arena.deinit();
+
     const src0 = try gpa.allocSentinel(u8, source.len, 0);
     defer gpa.free(src0);
     @memcpy(src0, source);
@@ -544,8 +737,7 @@ fn replayRun(res: *ReplayResult, source: []const u8, eff_bytes: []const u8, args
     var vm = try mahina.interp.Vm.init(gpa);
     defer vm.deinit();
     // The recording's natives, installed in the recording's order (object ids).
-    try vm.enableSystem(playground_groups);
-    try vm.enableAio(null);
+    try applyReplayConfig(&vm, cfg_arena.allocator(), cfg);
 
     var out_buf: [64 * 1024]u8 = undefined;
     var sink = mahina.io.Writer.fixed(&out_buf);

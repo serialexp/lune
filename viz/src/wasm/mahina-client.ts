@@ -8,7 +8,7 @@
 // test suite imports `store.ts` (which imports this) and must not touch
 // `Worker`. Only a real run in the browser stands the worker up.
 
-import type { MahinaRunResult, MahinaReplayResult, MahinaFormatResult, SourceFile } from "./mahina";
+import type { MahinaRunResult, MahinaReplayResult, MahinaFormatResult, ReplayOptions, SourceFile } from "./mahina";
 
 /** The wasm URL: `${base}mahina.wasm` resolved against the *page* URL to an
  *  absolute URL, so dev and built bases both work. It must be absolute before
@@ -87,10 +87,14 @@ class MahinaWorkerClient {
     return this.#call<MahinaFormatResult>({ method: "format", src });
   }
 
-  replay(src: string, effects: Uint8Array, stopAfter: number, argv: string[] = []): Promise<MahinaReplayResult> {
+  replay(src: string, effects: Uint8Array, stopAfter: number, argv: string[] = [], opts?: ReplayOptions): Promise<MahinaReplayResult> {
     // The effects blob is owned by the store (frozen for the whole replay
     // session), so DON'T transfer it — the worker gets a structured-clone copy.
-    return this.#call<MahinaReplayResult>({ method: "replay", src, effects, stopAfter, argv });
+    return this.#call<MahinaReplayResult>({ method: "replay", src, effects, stopAfter, argv, opts });
+  }
+
+  indexReplay(src: string, effects: Uint8Array, argv: string[] = [], opts?: ReplayOptions): Promise<MahinaRunResult> {
+    return this.#call<MahinaRunResult>({ method: "indexReplay", src, effects, argv, opts });
   }
 
   /** Stop whatever the worker is doing (a runaway `while true do end`): the VM

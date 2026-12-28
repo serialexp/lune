@@ -48,6 +48,8 @@ const Sha256Obj = @import("bytes_obj.zig").Sha256Obj;
 const rng_mod = @import("rng.zig");
 const Rng = rng_mod.Rng;
 const RngObject = rng_mod.RngObject;
+const Regex = @import("regex_obj.zig").Regex;
+const regex = @import("regex.zig");
 const stack_mem = @import("stack_mem.zig");
 const GcHeader = object.GcHeader;
 const GcColor = object.GcColor;
@@ -1283,6 +1285,31 @@ pub const Heap = struct {
         }
     }
 
+    /// Allocate a compiled regex heap object (doc 96 §1.6), link it into the
+    /// heap, and charge its deterministic `program_bytes` to GC pacing
+    /// identically on cache hit and miss.
+    pub fn newRegex(
+        self: *Heap,
+        pattern: *String,
+        flags: regex.Flags,
+        program: *regex.CompiledProgram,
+    ) std.mem.Allocator.Error!*Regex {
+        const r = try Regex.create(self.gpa, pattern, flags, program);
+        self.link(&r.header);
+        self.chargeRegex(r);
+        return r;
+    }
+
+    /// Charge GC pacing for a newly created or restored `Regex` object
+    /// (`stringUnits(program_bytes)`).
+    pub fn chargeRegex(self: *Heap, r: *Regex) void {
+        const units = stringUnits(r.program.program_bytes);
+        if (units > r.charged) {
+            self.chargeString(units - r.charged);
+            r.charged = units;
+        }
+    }
+
     /// Register a new coroutine object (doc 73; `coroutine.newThread`).
     pub fn linkThread(self: *Heap, h: *GcHeader) void {
         self.link(h);
@@ -1475,6 +1502,7 @@ pub const Heap = struct {
             // Leaves: no heap children. A `File`'s path is owned bytes;
             // `Bytes` holds raw u8s.
             .string, .file, .bytebuf, .rng, .bytes, .sha256 => {},
+            .regex => self.markHeader(&Regex.fromHeader(h).pattern.header),
             // A `Native`'s name is a borrowed/static slice, not a heap
             // String; its bound values (`coroutine.wrap`'s coroutine) are
             // its only children.
@@ -1661,6 +1689,11 @@ fn destroyObject(heap: *Heap, h: *GcHeader) void {
             b.destroy(gpa);
         },
         .sha256 => Sha256Obj.fromHeader(h).destroy(gpa),
+        .regex => {
+            const r = Regex.fromHeader(h);
+            heap.string_debt -= r.charged;
+            r.destroy(gpa);
+        },
         .thread => heap.thread_ops.?.destroy(heap, h),
         // typed_array (Phase 9b) and host (embedding) are not heap-allocated
         // here yet.

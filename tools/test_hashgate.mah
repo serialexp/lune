@@ -12,7 +12,7 @@ local corpus = require("tools.lib.corpus")
 local digest = require("tools.lib.digest")
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
-local T = require("tools.lib.test")
+local T = require("testing")
 local hashgate = require("tools.hashgate")
 
 local ROOT = fs.repo_root(arg and arg[0], 1)
@@ -101,7 +101,7 @@ T.test("args.parse_argv handles flags, values, =values, append, nargs, positiona
             { flag = "--compare", name = "compare", nargs = 2 },
         },
     }
-    local opts, err = args.parse_argv(spec, {
+    local res = args.parse_argv(spec, {
         "--generate",
         "--reps",
         "7",
@@ -113,7 +113,8 @@ T.test("args.parse_argv handles flags, values, =values, append, nargs, positiona
         "b.tsv",
         "mybin",
     })
-    T.eq(err, nil)
+    T.eq(res.ok, true)
+    local opts = res.values
     T.eq(opts.generate, true)
     T.eq(opts.reps, 7)
     T.eq(opts.scale, 0.5)
@@ -121,10 +122,14 @@ T.test("args.parse_argv handles flags, values, =values, append, nargs, positiona
     T.eq(opts.compare, { "a.tsv", "b.tsv" })
     T.eq(opts.bin, "mybin")
 
-    local _, bad = args.parse_argv(spec, { "--reps", "notanint" })
-    T.ok(bad and bad:find("expected integer", 1, true))
-    local _, unk = args.parse_argv(spec, { "--nope" })
-    T.ok(unk and unk:find("unrecognized option", 1, true))
+    local bad = args.parse_argv(spec, { "--reps", "notanint" })
+    T.eq(bad.ok, false)
+    T.eq(bad.kind, "error")
+    T.ok(bad.message:find("expected integer", 1, true) ~= nil)
+    local unk = args.parse_argv(spec, { "--nope" })
+    T.eq(unk.ok, false)
+    T.eq(unk.kind, "error")
+    T.ok(unk.message:find("unrecognized option", 1, true) ~= nil)
 end)
 
 -- --- corpus metadata parsing & name matching ---
@@ -517,5 +522,3 @@ T.test(
         end
     end
 )
-
-T.run("tools/test_hashgate.mah")

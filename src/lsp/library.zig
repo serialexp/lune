@@ -12,6 +12,8 @@ const resolve = @import("../resolve.zig");
 const system = @import("../system.zig");
 const token = @import("../token.zig");
 const analysis_mod = @import("analysis.zig");
+const exports = @import("exports.zig");
+const pkg_resolve = @import("../pkg_resolve.zig");
 const stdlib_db = @import("stdlib_db.zig");
 
 const Analysis = analysis_mod.Analysis;
@@ -108,14 +110,24 @@ fn offered(e: *const stdlib_db.Entry) bool {
     return std.mem.eql(u8, e.status, "implemented") or std.mem.eql(u8, e.status, "partial");
 }
 
+/// Resolve a library head name at `pos`: returns `name` directly if it is a
+/// global, or the built-in module name if it is a `local m = require("<builtin>")`
+/// alias; returns null when a non-builtin local shadows the name.
+fn resolveLibName(an: *const Analysis, name: []const u8, pos: u32) ?[]const u8 {
+    if (!isLocal(an, name, pos)) return name;
+    const mod = exports.moduleOfName(an, name, pos) orelse return null;
+    return if (pkg_resolve.isBuiltinModule(mod)) mod else null;
+}
+
 /// The name the identifier at `id` is a reference to, as the table spells it:
-/// `string.format` for the `format` after `string.`, else the bare name. Null
-/// when the head is a local.
+/// `string.format` for the `format` after `string.` (or `s.format` when `local
+/// s = require("string")`), else the bare name. Null when the head is a
+/// shadowing local.
 fn qualifiedName(a: std.mem.Allocator, an: *const Analysis, id: ast.Span) std.mem.Allocator.Error!?[]const u8 {
     const src = an.source;
     if (headOfDot(src, id.start)) |head| {
-        if (isLocal(an, src[head.start..head.end], head.start)) return null;
-        return try std.fmt.allocPrint(a, "{s}.{s}", .{ src[head.start..head.end], src[id.start..id.end] });
+        const lib = resolveLibName(an, src[head.start..head.end], head.start) orelse return null;
+        return try std.fmt.allocPrint(a, "{s}.{s}", .{ lib, src[id.start..id.end] });
     }
     if (isLocal(an, src[id.start..id.end], id.start)) return null;
     return src[id.start..id.end];
@@ -139,8 +151,7 @@ pub fn members(a: std.mem.Allocator, an: *const Analysis, offset: u32, enabled: 
     var p: usize = @min(offset, src.len);
     while (p > 0 and isIdentByte(src[p - 1])) p -= 1;
     const head = headOfDot(src, p) orelse return &.{};
-    const lib = src[head.start..head.end];
-    if (isLocal(an, lib, head.start)) return &.{};
+    const lib = resolveLibName(an, src[head.start..head.end], head.start) orelse return &.{};
     var out: std.ArrayList(Member) = .empty;
     for (stdlib_db.entries) |*e| {
         if (!offered(e) or !stdlib_db.available(e, enabled)) continue;
@@ -216,8 +227,16 @@ pub fn callAt(a: std.mem.Allocator, an: *const Analysis, offset: u32) std.mem.Al
         const open = stack.items[i];
         if (open.tag != .lparen) continue;
         const name = calleeBefore(an.source, open.at) orelse return null;
-        if (isLocal(an, headOf(name), @intCast(open.at - name.len))) return null;
-        const entry = stdlib_db.lookup(name) orelse return null;
+        const head = headOf(name);
+        const start_pos: u32 = @intCast(open.at - name.len);
+        const lookup_name: []const u8 = if (head.len < name.len and name[head.len] == '.') blk: {
+            const lib = resolveLibName(an, head, start_pos) orelse return null;
+            break :blk if (std.mem.eql(u8, lib, head)) name else try std.fmt.allocPrint(a, "{s}{s}", .{ lib, name[head.len..] });
+        } else blk: {
+            if (isLocal(an, head, start_pos)) return null;
+            break :blk name;
+        };
+        const entry = stdlib_db.lookup(lookup_name) orelse return null;
         if (entry.signature.len == 0) return null;
         return .{ .entry = entry, .active = open.commas };
     }

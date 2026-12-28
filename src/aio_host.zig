@@ -448,6 +448,12 @@ pub const AioHost = struct {
             self.mutex.unlock(self.io);
             return .{ .id = 0, .outcome = .interrupted };
         }
+        if (self.interrupt_heap) |h| {
+            if (h.interruptPending()) {
+                self.mutex.unlock(self.io);
+                return .{ .id = 0, .outcome = .interrupted };
+            }
+        }
         const popped = self.done.pop();
         self.mutex.unlock(self.io);
         if (popped) |j| {
@@ -476,17 +482,28 @@ pub const AioHost = struct {
                 self.interrupted_pending = false;
                 return .{ .id = 0, .outcome = .interrupted };
             }
+            if (self.interrupt_heap) |h| {
+                if (h.interruptPending()) return .{ .id = 0, .outcome = .interrupted };
+            }
             if (self.done.pop()) |j| {
                 if (j.outcome != .interrupted) self.outstanding -= 1;
                 self.last = j;
                 return .{ .id = j.id, .outcome = j.outcome };
             }
+            const wake_cap: ?i96 = if (self.interrupt_heap != null)
+                self.now() + 50 * std.time.ns_per_ms
+            else
+                null;
             if (self.timers.peek()) |t| {
                 if (t.deadline <= self.now()) {
                     _ = self.timers.pop();
                     return .{ .id = t.id, .outcome = .done };
                 }
-                const deadline: Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = t.deadline }, .clock = .awake };
+                const target = if (wake_cap) |cap| @min(t.deadline, cap) else t.deadline;
+                const deadline: Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = target }, .clock = .awake };
+                self.finished.waitTimeout(self.io, &self.mutex, .{ .deadline = deadline }) catch {};
+            } else if (wake_cap) |cap| {
+                const deadline: Io.Clock.Timestamp = .{ .raw = .{ .nanoseconds = cap }, .clock = .awake };
                 self.finished.waitTimeout(self.io, &self.mutex, .{ .deadline = deadline }) catch {};
             } else {
                 self.finished.waitUncancelable(self.io, &self.mutex);

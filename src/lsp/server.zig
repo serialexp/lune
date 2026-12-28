@@ -3492,3 +3492,24 @@ test "packages(§5.6): hot-reload on mahina.toml, lockfile, and path dep manifes
     try testing.expectEqual(@as(usize, 3), cf.dep_manifest_reads);
 }
 
+test "lsp: built-in testing module resolves via require for hover and completion" {
+    var h = Harness.init(.{});
+    defer h.deinit();
+    _ = try h.send(0,
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"workspaceFolders":[{"uri":"file:///w","name":"w"}]}}
+    );
+    _ = try openDoc(&h, 1, "file:///w/sample_test.mah",
+        \\local t = require("testing")
+        \\t.eq(1, 1)
+        \\
+    );
+    const hov = try requestAt(&h, 2, "file:///w/sample_test.mah", "textDocument/hover", 1, 3);
+    const content = hov.object.get("result").?.object.get("contents").?.object.get("value").?.string;
+    try testing.expect(std.mem.indexOf(u8, content, "testing.eq") != null);
+
+    const comp = try requestAt(&h, 3, "file:///w/sample_test.mah", "textDocument/completion", 1, 2);
+    try testing.expect(itemNamed(comp, "test") != null);
+    try testing.expect(itemNamed(comp, "eq") != null);
+    try testing.expect(itemNamed(comp, "err") != null);
+}
+

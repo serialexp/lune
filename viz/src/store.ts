@@ -6,7 +6,7 @@ import { createStore, unwrap } from "solid-js/store";
 import { decodeTraceFile, decodeExecLogFile, decodeCoverageFile, type TraceExecLogOutput, type CoverageFileOutput, type CoverageAnchorOutput } from "./decode";
 import { viewsOf, type TraceView, type SourcePoint } from "./disasm";
 import { flattenExec, type ExecStep } from "./exec";
-import { type MahinaRunResult, type MahinaReplayResult, type MahinaDiagnostic, type BacktraceFrame, type ProtoDisasm, type RunChunk, type SourceFile } from "./wasm/mahina";
+import { type MahinaRunResult, type MahinaReplayResult, type MahinaDiagnostic, type BacktraceFrame, type ProtoDisasm, type ReplayOptions, type RunChunk, type SourceFile } from "./wasm/mahina";
 import { normalizePath } from "./paths";
 import { mahinaWorker, StoppedError } from "./wasm/mahina-client";
 import { runNative } from "./native";
@@ -73,6 +73,7 @@ interface VizState {
   replayEffects: Uint8Array | null;
   replaySource: string;
   replayArgv: string[];
+  replayOptions: ReplayOptions | null;
   /** The files the last run compiled, one per chunk (index = chunk index; 0 is
    *  the entry). Names the file of every proto id; see `runFileOf`. */
   runFiles: RunFile[];
@@ -331,6 +332,7 @@ const [state, setState] = createStore<VizState>({
   replayEffects: null,
   replaySource: "",
   replayArgv: [],
+  replayOptions: null,
   runFiles: [],
   safepointCount: 0,
   safepointCapped: false,
@@ -658,6 +660,7 @@ function applyWasmResult(result: MahinaRunResult, fileName: string, ran: RunInpu
     replayEffects: result.effects,
     replaySource: ran.source,
     replayArgv: ran.argv,
+    replayOptions: null,
     runFiles,
     // A read-only tab of the previous run may be gone now.
     activePath: state.files.some((f) => f.path === state.activePath) || runFiles.some((f) => f.path === state.activePath)
@@ -828,7 +831,7 @@ export function setReplayPos(pos: number): void {
     try {
       // postMessage structured-clones its arguments, and a Proxy can't be
       // cloned: the store hands arrays out wrapped, so unwrap the argv.
-      const rs = await mahinaWorker().replay(state.replaySource, state.replayEffects!, k, unwrap(state.replayArgv));
+      const rs = await mahinaWorker().replay(state.replaySource, state.replayEffects!, k, unwrap(state.replayArgv), state.replayOptions ? { ...state.replayOptions } : undefined);
       if (req !== replayRequest) return;
       const view = decodeSnapshot(rs.keyframe, rs.locals);
       setState({ replayState: rs, replayView: view });
@@ -1058,6 +1061,98 @@ export async function loadProjectFromUrl(url: string): Promise<void> {
     const { files, entry } = projectWorkspace(payload);
     replaceWorkspace(files, entry);
     if (payload.truncated) setState("sourceError", payload.truncated);
+  } catch (e) {
+    setState("sourceError", e instanceof Error ? e.message : String(e));
+  }
+}
+
+/** Payload served at `GET /replay` by `mahina viz --replay <dir>` (doc 96 §3.7). */
+export interface ReplayPayload {
+  entry: string;
+  files: SourceFile[];
+  effects_b64: string;
+  argv: string[];
+  system_groups_mask: number;
+  lua_io_errors: boolean;
+  test_config_json: string;
+  package_map_json: string;
+  initial_safepoint: number;
+  timed_out: boolean;
+}
+
+export function decodeBase64Bytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** Fetch a verified recording from `url` (`mahina viz --replay <dir>` serves
+ *  `/replay`), index its safepoints in wasm, and open the step-replay panel
+ *  positioned on `initial_safepoint` (the failing assertion or timeout). */
+export async function loadReplayFromUrl(url: string): Promise<void> {
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      let msg = `fetch ${url}: ${resp.status} ${resp.statusText}`;
+      try {
+        const body = (await resp.json()) as { error?: string };
+        if (body.error) msg = body.error;
+      } catch {
+        // ignore JSON parse error on non-JSON responses
+      }
+      throw new Error(msg);
+    }
+    const payload = (await resp.json()) as ReplayPayload;
+    const { files, entry } = projectWorkspace({ entry: payload.entry, files: payload.files });
+    replaceWorkspace(files, entry);
+    const entryFile = files.find((f) => f.path === entry)!;
+    const effects = decodeBase64Bytes(payload.effects_b64);
+    const opts: ReplayOptions = {
+      systemGroupsMask: payload.system_groups_mask,
+      luaIoErrors: payload.lua_io_errors,
+      testConfigJson: payload.test_config_json,
+      pkgMapJson: payload.package_map_json,
+    };
+    const result = await mahinaWorker().indexReplay(entryFile.text, effects, payload.argv, opts);
+    if (result.status !== 0) {
+      setState("sourceError", result.diagnostics || "replay indexing failed");
+      return;
+    }
+    const runFiles = resolveRunFiles(result.chunks, entry, entryFile.text, files);
+    setState({
+      fileName: entry,
+      stdout: result.stdout,
+      runError: null,
+      sourceError: null,
+      disasm: result.disasm,
+      replayEffects: effects,
+      replaySource: entryFile.text,
+      replayArgv: payload.argv,
+      replayOptions: opts,
+      replayState: null,
+      replayView: null,
+      replayBaseGlobals: null,
+      runFiles,
+      safepointCount: result.safepointCount,
+      safepointCapped: result.safepointCapped,
+      safepointLines: result.safepointLines,
+      safepointProtos: result.safepointProtos,
+      safepointStoppable: result.safepointStoppable,
+      safepointNested: countUnstoppable(result.safepointStoppable),
+    });
+    if (result.safepointCount > 0) {
+      const stops = buildStops(state.grain, stepIndex(), memoFileKey());
+      let targetPos = 0;
+      if (payload.initial_safepoint > 0) {
+        for (let i = 0; i < stops.length; i++) {
+          if (stops[i] <= payload.initial_safepoint) targetPos = i;
+          else break;
+        }
+      }
+      setState({ replayActive: true, replayStops: stops, replayPos: targetPos });
+      setReplayPos(targetPos);
+    }
   } catch (e) {
     setState("sourceError", e instanceof Error ? e.message : String(e));
   }

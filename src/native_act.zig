@@ -61,6 +61,8 @@ pub const Kind = enum(u8) {
     tostring,
     /// `print`, from the first argument whose `__tostring` is a Lua function.
     print,
+    /// `regex.replace` / `re:replace` with a function replacement (doc 96 §1.6).
+    regex_replace,
 };
 
 /// An activation's register layout: the native's parameters (bound as a
@@ -115,6 +117,10 @@ fn layoutOf(kind: Kind) Layout {
         .print => .{ .params = 0, .words = 1, .call_args = 1, .results = 0, .vararg = true, .module = "", .name = "print" },
         // path; the chunk is called with no arguments
         .dofile => .{ .params = 1, .words = 0, .call_args = 0, .results = 0, .tail = true, .module = "", .name = "dofile" },
+        // re_or_pat, s, repl, limit; ByteBuf + 7 integer state words (copy_byte,
+        // next_byte, next_cp, prev_nonempty_end, count, limit, pending_end).
+        // Calls `repl(match_table)` with 1 argument and returns `(new_string, count)`.
+        .regex_replace => .{ .params = 4, .words = 8, .call_args = 1, .results = 2, .module = "regex", .name = "replace" },
     };
 }
 

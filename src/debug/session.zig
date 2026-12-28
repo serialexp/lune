@@ -39,11 +39,11 @@ const Value = @import("../value.zig").Value;
 pub const Flags = struct {
     /// Stop at the next stoppable point (a `pause` request, or the entry
     /// stop).
-    pub const pause: u32 = 1 << 0;
+    pub const pause: u32 = interp.DebugHooks.flag_pause;
     /// End the program at the next prologue (`terminate`, `disconnect`).
     pub const terminate: u32 = interp.DebugHooks.flag_terminate;
     /// The transport holds requests that arrived while the program ran.
-    pub const requests: u32 = 1 << 2;
+    pub const requests: u32 = interp.DebugHooks.flag_requests;
     /// Some breakpoint is set, bound or pending: test every prologue's pc,
     /// and watch for chunks loading.
     pub const breakpoints: u32 = 1 << 3;
@@ -272,6 +272,10 @@ pub const Session = struct {
     stopped_at: ?Location = null,
     /// The next stop for `Flags.pause` reports `.entry`.
     entry_pending: bool = false,
+    /// Optional one-shot safepoint target (`LaunchConfig.stopAtSafepoint`,
+    /// doc 96 §3.7): stops the run with `.pause` at the first stoppable
+    /// prologue with `vm.safepoint_seq >= target`.
+    stop_at_safepoint: ?u64 = null,
     breakpoints: breakpoints.Table,
     /// How many of `vm.loaded_chunks` the breakpoint table has indexed.
     /// Every chunk the VM compiles at runtime, a keyframe restore's
@@ -345,6 +349,7 @@ pub const Session = struct {
                 .host_returned = &hostReturned,
                 .diverged = &diverged,
                 .idle = &idle,
+                .native_poll = &nativePoll,
             },
             .entry_pending = opts.stop_on_entry,
             .breakpoints = .init(gpa),
@@ -429,9 +434,21 @@ pub const Session = struct {
     /// already record.
     pub fn startRecording(self: *Session, opts: history.Options) void {
         std.debug.assert(self.hist == null);
+        const replaying = self.vm.effect_mode == .replay;
         self.hist = .init(self.gpa, opts);
-        self.vm.shareEffectLog(&self.hist.?.log);
-        self.vm.effect_mode = .record;
+        if (replaying) {
+            // Preserve the pre-loaded replay EffectLog so time-travel history
+            // (keyframes + stepBack + reverseContinue) replays over the saved
+            // recording without touching external host effects (doc 96 §3.7).
+            self.hist.?.log = self.vm.effect_log.*;
+            self.vm.effect_log.* = .{};
+            self.vm.shareEffectLog(&self.hist.?.log);
+            self.vm.effect_mode = .replay;
+            self.hist.?.log_mark = std.math.maxInt(usize);
+        } else {
+            self.vm.shareEffectLog(&self.hist.?.log);
+            self.vm.effect_mode = .record;
+        }
         self.vm.effect_log_limit = 0;
         self.vm.pkg_map_locked = true;
         // Borrow the now-immutable map into the session's shared log so
@@ -446,8 +463,14 @@ pub const Session = struct {
     /// the log has grown its share of the budget (§6.3).
     pub fn armHistory(self: *Session) void {
         const h = &self.hist.?;
-        self.hooks.next_event_step = h.next_due;
-        self.hooks.log_mark = h.log_mark;
+        self.hooks.next_event_step = if (self.stop_at_safepoint) |s| @min(h.next_due, s) else h.next_due;
+        self.hooks.log_mark = if (self.vm.effect_mode == .replay) std.math.maxInt(usize) else h.log_mark;
+    }
+
+    /// Schedule a one-shot stop at or after `step` (`LaunchConfig.stopAtSafepoint`).
+    pub fn setStopAtSafepoint(self: *Session, step: u64) void {
+        self.stop_at_safepoint = step;
+        self.hooks.next_event_step = @min(self.hooks.next_event_step, step);
     }
 
     /// Detach from the VM, which then runs undebugged again. Not while the
@@ -477,6 +500,7 @@ pub const Session = struct {
         self.hooks.raise_seen = false;
         self.stepping = null;
         self.entry_pending = false;
+        self.stop_at_safepoint = null;
         self.exception_filters = .{ .uncaught = false, .caught = false };
     }
 
@@ -749,18 +773,68 @@ pub const Session = struct {
             };
         }
         const stepped = f & Flags.step != 0 and self.stepDone(fresh);
+        const hit_safepoint = if (self.stop_at_safepoint) |target| blk: {
+            if (vm.safepoint_seq >= target) {
+                self.stop_at_safepoint = null;
+                if (self.hist != null) self.armHistory() else self.hooks.next_event_step = std.math.maxInt(u64);
+                break :blk true;
+            }
+            break :blk false;
+        } else false;
         // One stop per prologue: a breakpoint here also answers a pause or
         // ends a step, and a pause ends a step.
-        if (hits != null or f & Flags.pause != 0 or stepped) {
+        if (hits != null or f & Flags.pause != 0 or stepped or hit_safepoint) {
             if (f & Flags.pause != 0) _ = self.hooks.flags.fetchAnd(~Flags.pause, .acq_rel);
             const reason: Reason = if (hits != null)
                 .breakpoint
             else if (f & Flags.pause != 0)
                 (if (self.entry_pending) .entry else .pause)
+            else if (hit_safepoint)
+                .pause
             else
                 .step;
             self.entry_pending = false;
             try self.stop(.{ .reason = reason, .hits = hits orelse &.{} }, .{ .proto = proto, .pc = pc, .thread = vm.current, .frame = vm.depth - 1 });
+        }
+    }
+
+    /// `DebugHooks.native_poll` (doc 96 §1.3): called periodically from long-
+    /// running natives (`Vm.pollInterrupt`) to drain pending requests, honor
+    /// terminate, and pause in place without touching the heap, `safepoint_seq`,
+    /// keyframes, stepping, or breakpoints.
+    fn nativePoll(ctx: *anyopaque, vm: *Vm) Error!void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (self.trip) |t| if (t.vm != null) return;
+        std.debug.assert(vm == self.vm);
+        var f = self.hooks.flags.load(.acquire);
+        if (f & Flags.requests != 0) {
+            _ = self.hooks.flags.fetchAnd(~Flags.requests, .acq_rel);
+            if (self.driver.requests) |take| take(self.driver.ctx, self);
+            f = self.hooks.flags.load(.acquire);
+        }
+        if (f & Flags.terminate != 0) {
+            self.stepping = null;
+            return Error.DebugTerminated;
+        }
+        if (f & Flags.pause != 0) {
+            _ = self.hooks.flags.fetchAnd(~Flags.pause, .acq_rel);
+            // Find the innermost stoppable Lua frame so the debugger stops at
+            // the call site (`frame.pc -| 1`) rather than an internal activation.
+            var idx = vm.depth;
+            while (idx > 0) {
+                idx -= 1;
+                const fr = vm.frames[idx];
+                if (stoppable(fr.closure.proto)) {
+                    self.entry_pending = false;
+                    try self.stop(.{ .reason = .pause }, .{
+                        .proto = fr.closure.proto,
+                        .pc = fr.pc -| 1,
+                        .thread = vm.current,
+                        .frame = idx,
+                    });
+                    return;
+                }
+            }
         }
     }
 

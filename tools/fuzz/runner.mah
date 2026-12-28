@@ -14,7 +14,7 @@ local Gen = require("tools.fuzz.generate")
 local M = {}
 
 -- Must match `snapshot_format_version` in `src/keyframeser.zig`.
-M.SNAPSHOT_VERSION = 35
+M.SNAPSHOT_VERSION = 36
 
 local MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 local SUPPORTED_FLAGS_CACHE = {}
@@ -142,7 +142,7 @@ end
 
 -- Zero `vm_state.safepoint_seq` (the only tier-dependent SnapshotFile field).
 --
--- Supports only the current SnapshotFile format (`M.SNAPSHOT_VERSION`, v35).
+-- Supports only the current SnapshotFile format (`M.SNAPSHOT_VERSION`, v36).
 -- Checks the leading u32 version field first and raises an error naming both
 -- versions for any other format.
 --

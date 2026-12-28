@@ -10,6 +10,7 @@ import {
   loadSourceBytes,
   loadDroppedFile,
   loadProjectFromUrl,
+  loadReplayFromUrl,
   setScriptArgs,
   stopRun,
   formatActive,
@@ -61,6 +62,8 @@ export default function App() {
     if (src) void loadFromUrl(src);
     const project = params.get("project");
     if (project) void loadProjectFromUrl(project);
+    const replay = params.get("replay");
+    if (replay) void loadReplayFromUrl(replay);
   });
 
   // Ctrl/⌘+Enter runs (Ctrl/⌘+Shift+Enter: Run both) from anywhere, the editor

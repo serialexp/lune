@@ -8,7 +8,7 @@ if _dir then
 end
 
 local fs = require("tools.lib.fs")
-local T = require("tools.lib.test")
+local T = require("testing")
 local junit = require("tools.junit-merge")
 local gen_ucd = require("tools.gen_unicode_case")
 local embed_run = require("bench.embed.run")
@@ -79,11 +79,34 @@ T.test(
         T.eq(l[0x00C0], 0x00E0)
         T.eq(u[0x00E0], 0x00C0)
 
+        -- CaseFolding C+S filter (skips F and T)
+        local fold_sample = gen_ucd.parse_case_folding_text(
+            table.concat(
+                {
+                    "# comment",
+                    "0049; C; 0069; # LATIN CAPITAL LETTER I",
+                    "0049; T; 0131; # TURKIC",
+                    "00DF; F; 0073 0073; # SHARP S FULL",
+                    "017F; C; 0073; # LONG S",
+                    "1E9E; S; 00DF; # CAPITAL SHARP S SIMPLE",
+                    "212A; C; 006B; # KELVIN SIGN",
+                },
+                "\n"
+            )
+        )
+        T.eq(fold_sample[0x0049], 0x0069)
+        T.eq(fold_sample[0x00DF], nil)
+        T.eq(fold_sample[0x017F], 0x0073)
+        T.eq(fold_sample[0x1E9E], 0x00DF)
+        T.eq(fold_sample[0x212A], 0x006B)
+
         -- Byte-identity against the committed table
         local ucd_path = fs.join(ROOT, "vendor", "ucd", "16.0.0", "UnicodeData.txt")
+        local cf_path = fs.join(ROOT, "vendor", "ucd", "16.0.0", "CaseFolding.txt")
         local committed_path = fs.join(ROOT, "src", "gen", "unicode_case.zig")
         local upper, lower = gen_ucd.parse_simple_mappings(ucd_path)
-        local generated = gen_ucd.render("16.0.0", upper, lower)
+        local fold_all = gen_ucd.parse_case_folding(cf_path)
+        local generated = gen_ucd.render("16.0.0", upper, lower, fold_all)
         local committed = fs.read_text(committed_path)
         T.eq(
             generated,
@@ -118,5 +141,3 @@ T.test("bench/embed/tracecall parses perf output and validates args", function()
     T.ok(tracecall.validate_args(2050, { "min" }) ~= nil)
     T.ok(tracecall.validate_args(2000, { "bogus" }) ~= nil)
 end)
-
-T.run("tools/test_phase3_tools.mah")

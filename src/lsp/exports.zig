@@ -232,9 +232,8 @@ pub fn accessAt(a: Allocator, an: *const Analysis, offset: u32) Allocator.Error!
 }
 
 /// The module the local named at `head` holds, if it is one.
-fn moduleOf(an: *const Analysis, head: Span) ?[]const u8 {
-    const src = an.source;
-    const id = library.localAt(an, src[head.start..head.end], head.start) orelse return null;
+pub fn moduleOfName(an: *const Analysis, name: []const u8, pos: u32) ?[]const u8 {
+    const id = library.localAt(an, name, pos) orelse return null;
     const b = an.res.binding(id);
     if (b.kind != .local) return null;
     // Assigned again, it may hold anything.
@@ -242,6 +241,10 @@ fn moduleOf(an: *const Analysis, head: Span) ?[]const u8 {
         if (o.binding == id and (o.access == .write or o.access == .read_write)) return null;
     }
     return initialiser(an, b.decl_span.end);
+}
+
+fn moduleOf(an: *const Analysis, head: Span) ?[]const u8 {
+    return moduleOfName(an, an.source[head.start..head.end], head.start);
 }
 
 fn skipSpace(src: []const u8, from: usize) usize {

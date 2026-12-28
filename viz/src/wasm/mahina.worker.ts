@@ -9,7 +9,7 @@
 // cleanly: `readBuf` (`mahina.ts`) copies every blob out of linear memory, and the
 // result structs are plain data (strings, numbers, typed arrays, plain objects).
 
-import { loadMahina, MahinaTrapError, type MahinaModule, type MahinaRunResult, type MahinaReplayResult, type SourceFile } from "./mahina";
+import { loadMahina, MahinaTrapError, type MahinaModule, type MahinaRunResult, type MahinaReplayResult, type ReplayOptions, type SourceFile } from "./mahina";
 
 /** Request from the client. `init` must arrive (once) before any call; it carries
  *  the wasm URL to instantiate from. Each call carries a unique `id` the client
@@ -17,7 +17,8 @@ import { loadMahina, MahinaTrapError, type MahinaModule, type MahinaRunResult, t
 type Req =
   | { id: number; method: "init"; url: string }
   | { id: number; method: "run"; src: string; argv: string[]; files: SourceFile[] }
-  | { id: number; method: "replay"; src: string; effects: Uint8Array; stopAfter: number; argv: string[] }
+  | { id: number; method: "replay"; src: string; effects: Uint8Array; stopAfter: number; argv: string[]; opts?: ReplayOptions }
+  | { id: number; method: "indexReplay"; src: string; effects: Uint8Array; argv: string[]; opts?: ReplayOptions }
   | { id: number; method: "format"; src: string };
 
 type Res =
@@ -76,8 +77,13 @@ self.onmessage = async (ev: MessageEvent<Req>) => {
         return;
       }
       case "replay": {
-        const result = mod.replay(req.src, req.effects, req.stopAfter, req.argv);
+        const result = mod.replay(req.src, req.effects, req.stopAfter, req.argv, req.opts);
         post({ id: req.id, ok: true, result }, replayTransferables(result));
+        return;
+      }
+      case "indexReplay": {
+        const result = mod.indexReplay(req.src, req.effects, req.argv, req.opts);
+        post({ id: req.id, ok: true, result }, runTransferables(result));
         return;
       }
     }

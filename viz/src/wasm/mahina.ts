@@ -19,6 +19,35 @@ interface MahinaExports {
   mahina_format(srcPtr: number, srcLen: number): number;
   mahina_free_format_result(resPtr: number): void;
   mahina_replay(srcPtr: number, srcLen: number, effPtr: number, effLen: number, argsPtr: number, argsLen: number, stopAfter: number): number;
+  mahina_replay_ex(
+    srcPtr: number,
+    srcLen: number,
+    effPtr: number,
+    effLen: number,
+    argsPtr: number,
+    argsLen: number,
+    stopAfter: number,
+    sysMask: number,
+    luaIoErrors: number,
+    tcPtr: number,
+    tcLen: number,
+    pmPtr: number,
+    pmLen: number,
+  ): number;
+  mahina_index_replay(
+    srcPtr: number,
+    srcLen: number,
+    effPtr: number,
+    effLen: number,
+    argsPtr: number,
+    argsLen: number,
+    sysMask: number,
+    luaIoErrors: number,
+    tcPtr: number,
+    tcLen: number,
+    pmPtr: number,
+    pmLen: number,
+  ): number;
   mahina_free_replay_result(resPtr: number): void;
   mahina_dispatch_smoke(iterations: number): number;
   mahina_lsp_open(): number;
@@ -128,6 +157,14 @@ export interface RunChunk {
   name: string;
   /** The text it was compiled from. Empty for entry 0 (the caller has it). */
   source: string;
+}
+
+/** Optional recorded VM configuration passed to `mahina_replay_ex` / `mahina_index_replay` (doc 96 §3.7). */
+export interface ReplayOptions {
+  systemGroupsMask: number;
+  luaIoErrors: boolean;
+  testConfigJson: string;
+  pkgMapJson: string;
 }
 
 /** A file the program can `require`/`loadfile`/`dofile`, by its path relative
@@ -292,7 +329,9 @@ export interface MahinaModule {
    *  and return the VM state there. Re-running to the same `stopAfter` yields
    *  identical state every time (the deterministic-replay payoff). `argv` must be
    *  the recorded run's: it fills `arg` and names the chunk in error messages. */
-  replay(src: string, effects: Uint8Array, stopAfter: number, argv?: string[]): MahinaReplayResult;
+  replay(src: string, effects: Uint8Array, stopAfter: number, argv?: string[], opts?: ReplayOptions): MahinaReplayResult;
+  /** Index an already recorded CLI/test effect log into safepoints + disasm + chunks. */
+  indexReplay(src: string, effects: Uint8Array, argv?: string[], opts?: ReplayOptions): MahinaRunResult;
   /** The guaranteed-tail-call capability gate: run `iterations` `.always_tail`
    *  hops and return the accumulator (== `iterations` iff frames were reused). */
   dispatchSmoke(iterations: number): number;
@@ -650,25 +689,122 @@ function wrap(exports: MahinaExports): MahinaModule {
     };
   };
 
-  const replay = (src: string, effects: Uint8Array, stopAfter: number, argv: string[] = []): MahinaReplayResult => {
+  const allocBytes = (bytes: Uint8Array): number => {
+    if (bytes.length === 0) return 0;
+    const ptr = exports.mahina_alloc(bytes.length);
+    new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+    return ptr;
+  };
+
+  const indexReplay = (src: string, effects: Uint8Array, argv: string[] = [], opts?: ReplayOptions): MahinaRunResult => {
+    const t0 = performance.now();
     const srcBytes = encoder.encode(src);
-    const srcPtr = srcBytes.length === 0 ? 0 : exports.mahina_alloc(srcBytes.length);
-    if (srcBytes.length !== 0) {
-      new Uint8Array(exports.memory.buffer, srcPtr, srcBytes.length).set(srcBytes);
-    }
-    // Allocate the effect blob AFTER the source (a grow here detaches the source
-    // view, but we've already written it; pointers stay valid as offsets).
-    const effPtr = effects.length === 0 ? 0 : exports.mahina_alloc(effects.length);
-    if (effects.length !== 0) {
-      new Uint8Array(exports.memory.buffer, effPtr, effects.length).set(effects);
-    }
+    const srcPtr = allocBytes(srcBytes);
+    const effPtr = allocBytes(effects);
     const argsBlob = encodeArgv(argv);
-    const argsPtr = argsBlob.length === 0 ? 0 : exports.mahina_alloc(argsBlob.length);
-    if (argsBlob.length !== 0) {
-      new Uint8Array(exports.memory.buffer, argsPtr, argsBlob.length).set(argsBlob);
+    const argsPtr = allocBytes(argsBlob);
+    const tcBytes = opts ? encoder.encode(opts.testConfigJson) : new Uint8Array(0);
+    const tcPtr = allocBytes(tcBytes);
+    const pmBytes = opts ? encoder.encode(opts.pkgMapJson) : new Uint8Array(0);
+    const pmPtr = allocBytes(pmBytes);
+    // Default playground mask: clock (bit 4) | random (bit 5) = 0x30
+    const sysMask = opts ? opts.systemGroupsMask : 0x30;
+    const luaIo = opts && opts.luaIoErrors ? 1 : 0;
+
+    const resPtr = exports.mahina_index_replay(
+      srcPtr, srcBytes.length,
+      effPtr, effects.length,
+      argsPtr, argsBlob.length,
+      sysMask, luaIo,
+      tcPtr, tcBytes.length,
+      pmPtr, pmBytes.length,
+    );
+    const totalMs = performance.now() - t0;
+    if (srcPtr !== 0) exports.mahina_free(srcPtr, srcBytes.length);
+    if (effPtr !== 0) exports.mahina_free(effPtr, effects.length);
+    if (argsPtr !== 0) exports.mahina_free(argsPtr, argsBlob.length);
+    if (tcPtr !== 0) exports.mahina_free(tcPtr, tcBytes.length);
+    if (pmPtr !== 0) exports.mahina_free(pmPtr, pmBytes.length);
+    if (resPtr === 0) {
+      throw new Error("mahina_index_replay returned null (wasm allocation failure)");
     }
 
-    const resPtr = exports.mahina_replay(srcPtr, srcBytes.length, effPtr, effects.length, argsPtr, argsBlob.length, stopAfter);
+    const dv = new DataView(exports.memory.buffer, resPtr, RESULT_BYTES);
+    const status = dv.getUint32(0, true);
+    const stdout = readBuf(exports.memory, dv, 4);
+    const keyframe = readBuf(exports.memory, dv, 12);
+    const effOut = readBuf(exports.memory, dv, 20);
+    const trace = readBuf(exports.memory, dv, 28);
+    const diag = readBuf(exports.memory, dv, 36);
+    const errorLine = dv.getUint32(44, true);
+    const errorStart = dv.getUint32(48, true);
+    const errorEnd = dv.getUint32(52, true);
+    const backtrace = decodeBacktrace(readBuf(exports.memory, dv, 56));
+    const execMs = Number(dv.getBigUint64(64, true)) / 1e6;
+    const safepointCount = dv.getUint32(72, true);
+    const safepointCapped = dv.getUint32(76, true) !== 0;
+    const safepoints = decodeSafepoints(readBuf(exports.memory, dv, 80));
+    const disasm = decodeDisasm(readBuf(exports.memory, dv, 88));
+    const executionLog = readBuf(exports.memory, dv, 96);
+    const coverage = readBuf(exports.memory, dv, 104);
+    const chunks = decodeChunks(readBuf(exports.memory, dv, 112));
+    const errorProtoId = dv.getUint32(120, true);
+    exports.mahina_free_result(resPtr);
+
+    return {
+      status,
+      stdout: decoder.decode(stdout),
+      diagnostics: decoder.decode(diag),
+      keyframe,
+      effects: effOut,
+      trace,
+      errorLine,
+      errorProtoId,
+      errorStart,
+      errorEnd,
+      backtrace,
+      execMs,
+      totalMs,
+      safepointCount,
+      safepointCapped,
+      safepointLines: safepoints.lines,
+      safepointProtos: safepoints.protos,
+      safepointStoppable: safepoints.stoppable,
+      chunks,
+      disasm,
+      executionLog,
+      coverage,
+    };
+  };
+
+  const replay = (src: string, effects: Uint8Array, stopAfter: number, argv: string[] = [], opts?: ReplayOptions): MahinaReplayResult => {
+    const srcBytes = encoder.encode(src);
+    const srcPtr = allocBytes(srcBytes);
+    const effPtr = allocBytes(effects);
+    const argsBlob = encodeArgv(argv);
+    const argsPtr = allocBytes(argsBlob);
+
+    let resPtr: number;
+    if (opts) {
+      const tcBytes = encoder.encode(opts.testConfigJson);
+      const tcPtr = allocBytes(tcBytes);
+      const pmBytes = encoder.encode(opts.pkgMapJson);
+      const pmPtr = allocBytes(pmBytes);
+      resPtr = exports.mahina_replay_ex(
+        srcPtr, srcBytes.length,
+        effPtr, effects.length,
+        argsPtr, argsBlob.length,
+        stopAfter,
+        opts.systemGroupsMask,
+        opts.luaIoErrors ? 1 : 0,
+        tcPtr, tcBytes.length,
+        pmPtr, pmBytes.length,
+      );
+      if (tcPtr !== 0) exports.mahina_free(tcPtr, tcBytes.length);
+      if (pmPtr !== 0) exports.mahina_free(pmPtr, pmBytes.length);
+    } else {
+      resPtr = exports.mahina_replay(srcPtr, srcBytes.length, effPtr, effects.length, argsPtr, argsBlob.length, stopAfter);
+    }
     if (srcPtr !== 0) exports.mahina_free(srcPtr, srcBytes.length);
     if (effPtr !== 0) exports.mahina_free(effPtr, effects.length);
     if (argsPtr !== 0) exports.mahina_free(argsPtr, argsBlob.length);
@@ -828,6 +964,7 @@ function wrap(exports: MahinaExports): MahinaModule {
     check: guarded("check", check),
     format: guarded("format", format),
     replay: guarded("replay", replay),
+    indexReplay: guarded("index replay", indexReplay),
     dispatchSmoke: guarded("dispatch smoke", (iterations: number) => exports.mahina_dispatch_smoke(iterations)),
   };
 }

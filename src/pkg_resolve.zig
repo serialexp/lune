@@ -35,9 +35,11 @@ pub const builtin_modules = [_][]const u8{
     "io",
     "fs",
     "json",
+    "regex",
     "debug",
     "proc",
     "aio",
+    "testing",
 };
 
 /// Whether `name` is one of the runtime's built-in modules.
@@ -46,6 +48,13 @@ pub fn isBuiltinModule(name: []const u8) bool {
         if (std.mem.eql(u8, b, name)) return true;
     }
     return false;
+}
+
+/// Built-in modules that are pure-mahina and compiled lazily on first `require`
+/// rather than pre-populated in `_G` (zero bootstrap cost for programs that do
+/// not require them, doc 96 §3.3).
+pub fn isLazyBuiltinModule(name: []const u8) bool {
+    return std.mem.eql(u8, name, "testing");
 }
 
 /// Encode a canonical registry origin (`https://gothab.io`, `http://[::1]:8080`,

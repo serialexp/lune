@@ -725,3 +725,53 @@ test("aio in the browser build: sleeps finish on a virtual clock in deadline ord
   expect(whole.finished).toBe(true);
   expect(whole.stdout).toBe(run.stdout);
 });
+
+test("indexReplay + replay honor testConfigJson and replay recorded effects", () => {
+  const src = [
+    'local t = require("testing")',
+    't.test("alpha", function()',
+    '  local c = os.clock()',
+    '  print("alpha", c)',
+    '  t.eq(1, 1)',
+    'end)',
+    't.test("beta", function()',
+    '  print("beta")',
+    '  t.eq(1, 2)',
+    'end)',
+  ].join("\n") + "\n";
+  // Record with default wasm run (all tests run).
+  const recorded = mod.runSource(src, ["sample_test.mah"]);
+  expect(recorded.status).toBe(0);
+  expect(recorded.stdout).toContain("alpha\t");
+  expect(recorded.stdout).toContain("beta\n");
+
+  // Index the recorded effects with the same testConfigJson and replay to completion.
+  const opts = {
+    systemGroupsMask: 1 << 4,
+    luaIoErrors: false,
+    testConfigJson: JSON.stringify({ file: "sample_test.mah", filters: [], fail_fast: false, list_only: false }),
+    pkgMapJson: "",
+  };
+  const indexed = mod.indexReplay(src, recorded.effects, ["sample_test.mah"], opts);
+  expect(indexed.status).toBe(0);
+  expect(indexed.safepointCount).toBeGreaterThan(0);
+  expect(indexed.stdout).toBe(recorded.stdout);
+
+  const whole = mod.replay(src, recorded.effects, indexed.safepointCount + 1, ["sample_test.mah"], opts);
+  expect(whole.status).toBe(0);
+  expect(whole.finished).toBe(true);
+  expect(whole.stdout).toBe(recorded.stdout);
+
+  // Verify testConfigJson filter skips unmatched case (pure, no random() effect).
+  const filteredSrc = [
+    'local t = require("testing")',
+    't.test("keep", function() print("KEEP") end)',
+    't.test("drop", function() print("DROP") end)',
+  ].join("\n") + "\n";
+  const filtOpts = {
+    testConfigJson: JSON.stringify({ file: "f.mah", filters: ["keep"], fail_fast: false, list_only: false }),
+  };
+  const filtIdx = mod.indexReplay(filteredSrc, new Uint8Array(0), ["f.mah"], filtOpts);
+  expect(filtIdx.status).toBe(0);
+  expect(filtIdx.stdout).toBe("KEEP\n");
+});

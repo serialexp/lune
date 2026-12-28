@@ -4491,6 +4491,80 @@ export class HeapSha256Decoder extends SeekableBitStreamDecoder {
 }
 
 /**
+ * A compiled regular expression (doc 96 §1.6; provisional wire tag 14). Stores only the interned pattern string id and packed flags byte (bit 0=i, bit 1=m, bit 2=s); restore recompiles the NFA deterministically and restores the identical GC pacing charge.
+ */
+export interface HeapRegexInput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  pattern_id: number;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  flags: number;
+}
+
+/**
+ * A compiled regular expression (doc 96 §1.6; provisional wire tag 14). Stores only the interned pattern string id and packed flags byte (bit 0=i, bit 1=m, bit 2=s); restore recompiles the NFA deterministically and restores the identical GC pacing charge.
+ */
+export interface HeapRegexOutput {
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
+  pattern_id: number;
+  /**
+   * 8-bit Unsigned Integer
+   * Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.
+   */
+  flags: number;
+}
+
+export type HeapRegex = HeapRegexOutput;
+
+export class HeapRegexEncoder extends BitStreamEncoder {
+  private compressionDict: Map<string, number> = new Map();
+
+  constructor() {
+    super("lsb_first");
+  }
+
+  encode(value: HeapRegexInput): Uint8Array {
+    // Reset compression dictionary for each encode
+    this.compressionDict.clear();
+
+    this.writeUint32(value.pattern_id, "little_endian");
+    this.writeUint8(value.flags);
+    return this.finish();
+  }
+
+  /**
+   * Calculate the encoded size of a HeapRegex value.
+   * Used for from_after_field computed lengths and buffer pre-allocation.
+   */
+  calculateSize(value: HeapRegex): number {
+    return 5; // pattern_id + flags
+  }
+}
+
+export class HeapRegexDecoder extends SeekableBitStreamDecoder {
+  constructor(input: Uint8Array | number[] | string, private context?: any) {
+    const reader = createReader(input);
+    super(reader, "lsb_first");
+  }
+
+  decode(): HeapRegexOutput {
+    const value: any = {};
+
+    value.pattern_id = this.readUint32("little_endian");
+    value.flags = this.readUint8();
+    return value;
+  }
+}
+
+/**
  * A stack that isn't running (doc 73): its live register window (a slot dead at capture is a DeadSlot tombstone, by the same keep set the collector walks it with), its call frames, bottom first, and its open upvalues. Laid out exactly as Keyframe's stack/frames/open_upvalues, which describe the running stack.
  */
 export interface ThreadContextInput {
@@ -5137,7 +5211,7 @@ export interface HeapObjectInput {
    * @remarks
    *
    * Discriminator: field 'obj_type'
-   * Variants: 12
+   * Variants: 13
    * - HeapString (when value === 0)
    * - HeapTable (when value === 1)
    * - HeapClosure (when value === 2)
@@ -5150,8 +5224,9 @@ export interface HeapObjectInput {
    * - HeapRng (when value === 11)
    * - HeapByteBuffer (when value === 12)
    * - HeapSha256 (when value === 13)
+   * - HeapRegex (when value === 14)
    */
-  body: { type: 'HeapString'; value: HeapStringInput } | { type: 'HeapTable'; value: HeapTableInput } | { type: 'HeapClosure'; value: HeapClosureInput } | { type: 'HeapNative'; value: HeapNativeInput } | { type: 'HeapUpvalue'; value: HeapUpvalueInput } | { type: 'HeapFile'; value: HeapFileInput } | { type: 'HeapThread'; value: HeapThreadInput } | { type: 'HeapBytes'; value: HeapBytesInput } | { type: 'HeapHostNative'; value: HeapHostNativeInput } | { type: 'HeapRng'; value: HeapRngInput } | { type: 'HeapByteBuffer'; value: HeapByteBufferInput } | { type: 'HeapSha256'; value: HeapSha256Input };
+  body: { type: 'HeapString'; value: HeapStringInput } | { type: 'HeapTable'; value: HeapTableInput } | { type: 'HeapClosure'; value: HeapClosureInput } | { type: 'HeapNative'; value: HeapNativeInput } | { type: 'HeapUpvalue'; value: HeapUpvalueInput } | { type: 'HeapFile'; value: HeapFileInput } | { type: 'HeapThread'; value: HeapThreadInput } | { type: 'HeapBytes'; value: HeapBytesInput } | { type: 'HeapHostNative'; value: HeapHostNativeInput } | { type: 'HeapRng'; value: HeapRngInput } | { type: 'HeapByteBuffer'; value: HeapByteBufferInput } | { type: 'HeapSha256'; value: HeapSha256Input } | { type: 'HeapRegex'; value: HeapRegexInput };
 }
 
 /**
@@ -5175,7 +5250,7 @@ export interface HeapObjectOutput {
    * @remarks
    *
    * Discriminator: field 'obj_type'
-   * Variants: 12
+   * Variants: 13
    * - HeapString (when value === 0)
    * - HeapTable (when value === 1)
    * - HeapClosure (when value === 2)
@@ -5188,8 +5263,9 @@ export interface HeapObjectOutput {
    * - HeapRng (when value === 11)
    * - HeapByteBuffer (when value === 12)
    * - HeapSha256 (when value === 13)
+   * - HeapRegex (when value === 14)
    */
-  body: { type: 'HeapString'; value: HeapStringOutput } | { type: 'HeapTable'; value: HeapTableOutput } | { type: 'HeapClosure'; value: HeapClosureOutput } | { type: 'HeapNative'; value: HeapNativeOutput } | { type: 'HeapUpvalue'; value: HeapUpvalueOutput } | { type: 'HeapFile'; value: HeapFileOutput } | { type: 'HeapThread'; value: HeapThreadOutput } | { type: 'HeapBytes'; value: HeapBytesOutput } | { type: 'HeapHostNative'; value: HeapHostNativeOutput } | { type: 'HeapRng'; value: HeapRngOutput } | { type: 'HeapByteBuffer'; value: HeapByteBufferOutput } | { type: 'HeapSha256'; value: HeapSha256Output };
+  body: { type: 'HeapString'; value: HeapStringOutput } | { type: 'HeapTable'; value: HeapTableOutput } | { type: 'HeapClosure'; value: HeapClosureOutput } | { type: 'HeapNative'; value: HeapNativeOutput } | { type: 'HeapUpvalue'; value: HeapUpvalueOutput } | { type: 'HeapFile'; value: HeapFileOutput } | { type: 'HeapThread'; value: HeapThreadOutput } | { type: 'HeapBytes'; value: HeapBytesOutput } | { type: 'HeapHostNative'; value: HeapHostNativeOutput } | { type: 'HeapRng'; value: HeapRngOutput } | { type: 'HeapByteBuffer'; value: HeapByteBufferOutput } | { type: 'HeapSha256'; value: HeapSha256Output } | { type: 'HeapRegex'; value: HeapRegexOutput };
 }
 
 export type HeapObject = HeapObjectOutput;
@@ -5210,6 +5286,7 @@ export const enum HeapObjectBodyVariant {
   HeapRng = 'HeapRng',
   HeapByteBuffer = 'HeapByteBuffer',
   HeapSha256 = 'HeapSha256',
+  HeapRegex = 'HeapRegex',
 }
 
 export class HeapObjectEncoder extends BitStreamEncoder {
@@ -5308,6 +5385,13 @@ export class HeapObjectEncoder extends BitStreamEncoder {
       for (const byte of encoded_value) {
         this.writeUint8(byte);
       }
+    }
+    else if (value.body.type === 'HeapRegex') {
+      const encoder_value = new HeapRegexEncoder();
+      const encoded_value = encoder_value.encode(value.body.value);
+      for (const byte of encoded_value) {
+        this.writeUint8(byte);
+      }
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown variant type: ${(value.body as any).type}`);
     }
@@ -5367,6 +5451,10 @@ export class HeapObjectEncoder extends BitStreamEncoder {
     }
     else if (value.body.type === 'HeapSha256') {
       const _enc = new HeapSha256Encoder();
+      size += _enc.calculateSize(value.body.value);
+    }
+    else if (value.body.type === 'HeapRegex') {
+      const _enc = new HeapRegexEncoder();
       size += _enc.calculateSize(value.body.value);
     }
     else {
@@ -5458,6 +5546,12 @@ export class HeapObjectDecoder extends SeekableBitStreamDecoder {
       const payload = decoder.decode();
       this.byteOffset += decoder.byteOffset;
       value.body = { type: 'HeapSha256', value: payload };
+    }
+    else if (value.obj_type === 14) {
+      const decoder = new HeapRegexDecoder(this.bytes.slice(this.byteOffset), value);
+      const payload = decoder.decode();
+      this.byteOffset += decoder.byteOffset;
+      value.body = { type: 'HeapRegex', value: payload };
     } else {
       throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${value.obj_type}`);
     }
@@ -6350,6 +6444,11 @@ export interface KeyframeInput {
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
    */
+  regex_metatable_id: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
   io_input_id: number;
   /**
    * 32-bit Unsigned Integer
@@ -6538,6 +6637,11 @@ export interface KeyframeOutput {
    * 32-bit Unsigned Integer
    * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
    */
+  regex_metatable_id: number;
+  /**
+   * 32-bit Unsigned Integer
+   * Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.
+   */
   io_input_id: number;
   /**
    * 32-bit Unsigned Integer
@@ -6707,6 +6811,7 @@ export class KeyframeEncoder extends BitStreamEncoder {
     this.writeUint32(value.rng_metatable_id, "little_endian");
     this.writeUint32(value.bytes_metatable_id, "little_endian");
     this.writeUint32(value.sha256_metatable_id, "little_endian");
+    this.writeUint32(value.regex_metatable_id, "little_endian");
     this.writeUint32(value.io_input_id, "little_endian");
     this.writeUint32(value.io_output_id, "little_endian");
     this.writeUint32(value.next_file_id, "little_endian");
@@ -6822,7 +6927,7 @@ export class KeyframeEncoder extends BitStreamEncoder {
    */
   calculateSize(value: Keyframe): number {
     let size = 0;
-    size += 48; // globals_id + string_metatable_id + file_metatable_id + rng_metatable_id + bytes_metatable_id + sha256_metatable_id + io_input_id + io_output_id + next_file_id + next_obj_id + gc_target
+    size += 52; // globals_id + string_metatable_id + file_metatable_id + rng_metatable_id + bytes_metatable_id + sha256_metatable_id + regex_metatable_id + io_input_id + io_output_id + next_file_id + next_obj_id + gc_target
     // objects: array (kind: length_prefixed)
     for (const item of value.objects) {
       const objects_itemEncoder = new HeapObjectEncoder();
@@ -6905,6 +7010,7 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
     value.rng_metatable_id = this.readUint32("little_endian");
     value.bytes_metatable_id = this.readUint32("little_endian");
     value.sha256_metatable_id = this.readUint32("little_endian");
+    value.regex_metatable_id = this.readUint32("little_endian");
     value.io_input_id = this.readUint32("little_endian");
     value.io_output_id = this.readUint32("little_endian");
     value.next_file_id = this.readUint32("little_endian");
@@ -6988,6 +7094,12 @@ export class KeyframeDecoder extends SeekableBitStreamDecoder {
         const payload = decoder.decode();
         this.byteOffset += decoder.byteOffset;
         objects__iter.body = { type: 'HeapSha256', value: payload };
+      }
+      else if (objects__iter.obj_type === 14) {
+        const decoder = new HeapRegexDecoder(this.bytes.slice(this.byteOffset), objects__iter);
+        const payload = decoder.decode();
+        this.byteOffset += decoder.byteOffset;
+        objects__iter.body = { type: 'HeapRegex', value: payload };
       } else {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${objects__iter.obj_type}`);
       }
@@ -8179,6 +8291,7 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
     value.keyframe.rng_metatable_id = this.readUint32("little_endian");
     value.keyframe.bytes_metatable_id = this.readUint32("little_endian");
     value.keyframe.sha256_metatable_id = this.readUint32("little_endian");
+    value.keyframe.regex_metatable_id = this.readUint32("little_endian");
     value.keyframe.io_input_id = this.readUint32("little_endian");
     value.keyframe.io_output_id = this.readUint32("little_endian");
     value.keyframe.next_file_id = this.readUint32("little_endian");
@@ -8262,6 +8375,12 @@ export class SnapshotFileDecoder extends SeekableBitStreamDecoder {
         const payload = decoder.decode();
         this.byteOffset += decoder.byteOffset;
         keyframe_objects__iter.body = { type: 'HeapSha256', value: payload };
+      }
+      else if (keyframe_objects__iter.obj_type === 14) {
+        const decoder = new HeapRegexDecoder(this.bytes.slice(this.byteOffset), keyframe_objects__iter);
+        const payload = decoder.decode();
+        this.byteOffset += decoder.byteOffset;
+        keyframe_objects__iter.body = { type: 'HeapRegex', value: payload };
       } else {
         throw new BinSchemaError(ErrorCode.INVALID_VARIANT, `Unknown discriminator value: ${keyframe_objects__iter.obj_type}`);
       }

@@ -13,7 +13,7 @@ end
 local corpus = require("tools.lib.corpus")
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
-local T = require("tools.lib.test")
+local T = require("testing")
 local fuzz_jit = require("tools.fuzz_jit")
 
 local MAHINA = os.getenv("MAHINA") or fuzz_jit.DEFAULT_MAHINA
@@ -715,10 +715,10 @@ echo 1
 end)
 
 T.test(
-    "keyframe normalization checks current version (v35) strictly and catches payload diffs",
+    "keyframe normalization checks current version (v36) strictly and catches payload diffs",
     function()
         local cur = fuzz_jit.SNAPSHOT_VERSION
-        T.eq(cur, 35)
+        T.eq(cur, 36)
 
         -- Pure unit check on synthetic v32 keyframes with K=0 and K=3 DisplayNumbers.
         local pay_a = bytes.new(24, 0x41)
@@ -782,8 +782,8 @@ T.test(
         T.eq(fuzz_jit.normalize_keyframe(v32_pkg_s1), fuzz_jit.normalize_keyframe(v32_pkg_s2))
         T.ok(fuzz_jit.normalize_keyframe(v32_pkg_s1) ~= fuzz_jit.normalize_keyframe(v32_pkg_diff))
 
-        -- Any other snapshot format version (v28..v34, v36) must raise an error naming both versions.
-        for _, bad_ver in ipairs({ 28, 29, 30, 31, 32, 33, 34, 36 }) do
+        -- Any other snapshot format version (v28..v35, v37) must raise an error naming both versions.
+        for _, bad_ver in ipairs({ 28, 29, 30, 31, 32, 33, 34, 35, 37 }) do
             local bad_blob = make_keyframe_blob(bad_ver, pay_a, 11, 1, {})
             local ok, err = pcall(fuzz_jit.normalize_keyframe, bad_blob)
             T.eq(ok, false, "expected error for snapshot version " .. tostring(bad_ver))
@@ -798,8 +798,8 @@ T.test(
             )
         end
 
-        -- Stand-in binary check (POSIX sh + printf): v35 blob, payload diff vs seq-only diff.
-        -- v35 header: version=35 (0x23 = \043 LE), 20-byte payload, 8-byte safepoint_seq,
+        -- Stand-in binary check (POSIX sh + printf): v36 blob, payload diff vs seq-only diff.
+        -- v36 header: version=36 (0x24 = \044 LE), 20-byte payload, 8-byte safepoint_seq,
         -- 46 zero bytes (33 vm_state tail + 13 host zeros), next_display_number=1,
         -- display_numbers.len=0, empty pkg_map (5 zeros) + empty pkg_resolved (4 zeros).
         with_tmp(function(tmp)
@@ -818,9 +818,9 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_trace" -eq 1 ] && [ "$is_jit" -eq 0 ]; then
-        printf '\043\000\000\000BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\044\000\000\000BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
     else
-        printf '\043\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\044\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
     printf '\001\000\000\000\000\000\000\000' >> "$kf"
@@ -852,9 +852,9 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_jit" -eq 1 ]; then
-        printf '\043\000\000\000AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
+        printf '\044\000\000\000AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
     else
-        printf '\043\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\044\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
     printf '\001\000\000\000\000\000\000\000' >> "$kf"
@@ -998,5 +998,3 @@ T.test("describe formats normal, error, keyframe-diff, signal, and hang results"
     })
     T.eq(d_hang, "HANG (hung: exceeded 6.0s (t0 finished in 0.08s))")
 end)
-
-os.exit(T.run("test_fuzz_jit"))

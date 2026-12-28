@@ -47,6 +47,9 @@ pub const Options = struct {
     /// A program to serve at `/project` (with its directory's other source
     /// files) and open on start.
     program_path: ?[]const u8 = null,
+    /// A recording directory (or `.mahinaeff` file) to verify and serve at
+    /// `/replay` (`mahina viz --replay <dir>`, doc 96 §3.7).
+    replay_path: ?[]const u8 = null,
 };
 
 /// Per-run limits for `/run`, which spawns this binary twice per request.
@@ -77,6 +80,8 @@ pub const Server = struct {
     trace_url: ?[]const u8,
     /// The program `/project` serves, when one was given.
     program_path: ?[]const u8 = null,
+    /// The recording directory (or `.mahinaeff` file) `/replay` serves.
+    replay_path: ?[]const u8 = null,
     /// This binary, which `/run` spawns.
     exe_path: []const u8,
     /// Where `/run` makes its per-request directory.
@@ -161,6 +166,7 @@ pub const Server = struct {
         }
         if (s.trace_url) |url| if (std.mem.eql(u8, path, url)) return s.serveTrace(request);
         if (s.program_path != null and std.mem.eql(u8, path, "/project")) return s.serveProject(request);
+        if (s.replay_path != null and std.mem.eql(u8, path, "/replay")) return s.serveReplay(request);
 
         const asset_path = if (std.mem.eql(u8, path, "/")) "/index.html" else path;
         const file = findFile(s.files, asset_path) orelse {
@@ -181,6 +187,20 @@ pub const Server = struct {
         defer s.gpa.free(bytes);
         try request.respond(bytes, .{ .extra_headers = &.{
             .{ .name = "content-type", .value = "application/octet-stream" },
+            .{ .name = "cache-control", .value = "no-cache" },
+        } });
+    }
+
+    fn serveReplay(s: *Server, request: *http.Server.Request) !void {
+        var err_msg: ?[]u8 = null;
+        defer if (err_msg) |m| s.gpa.free(m);
+        const reply = buildReplayJson(s.gpa, s.io, s.replay_path.?, &err_msg) catch |err| {
+            const msg = err_msg orelse @errorName(err);
+            return respondJsonError(s.gpa, request, .conflict, msg);
+        };
+        defer s.gpa.free(reply);
+        try request.respond(reply, .{ .extra_headers = &.{
+            .{ .name = "content-type", .value = "application/json" },
             .{ .name = "cache-control", .value = "no-cache" },
         } });
     }
@@ -469,16 +489,114 @@ pub const Server = struct {
 
 /// Serve `opts` until interrupted. Prints the URL and, unless told not to,
 /// opens it in the default browser.
+/// Validate and build the `/replay` JSON payload for `mahina viz --replay`.
+/// Verifies SHA-256 of every source in `run.json.sources` on disk before
+/// returning; sets `err_out` with an owned diagnostic on refusal.
+pub fn buildReplayJson(gpa: Allocator, io: Io, replay_path: []const u8, err_out: *?[]u8) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const resolved = mahina.test_record.resolveRecording(a, io, replay_path) catch |err| {
+        err_out.* = try std.fmt.allocPrint(gpa, "cannot open recording '{s}': {s}", .{ replay_path, @errorName(err) });
+        return err;
+    };
+    const man_path = resolved.manifest_path orelse {
+        err_out.* = try std.fmt.allocPrint(gpa, "recording '{s}' has no run.json manifest", .{replay_path});
+        return error.MissingManifest;
+    };
+    const man_bytes = Io.Dir.cwd().readFileAlloc(io, man_path, a, .limited(8 * 1024 * 1024)) catch |err| {
+        err_out.* = try std.fmt.allocPrint(gpa, "cannot read '{s}': {s}", .{ man_path, @errorName(err) });
+        return err;
+    };
+    const owned = mahina.test_record.parseRunManifest(a, man_bytes) catch |err| {
+        err_out.* = try std.fmt.allocPrint(gpa, "invalid run.json '{s}': {s}", .{ man_path, @errorName(err) });
+        return err;
+    };
+    const verify = try mahina.test_record.verifySourcesOnDisk(gpa, io, owned.manifest);
+    switch (verify) {
+        .ok => {},
+        .mismatch => |msg| {
+            err_out.* = msg;
+            return error.SourceModified;
+        },
+    }
+
+    const eff_bytes = Io.Dir.cwd().readFileAlloc(io, resolved.effects_path, a, .limited(artifact_limit)) catch |err| {
+        err_out.* = try std.fmt.allocPrint(gpa, "cannot read '{s}': {s}", .{ resolved.effects_path, @errorName(err) });
+        return err;
+    };
+    const b64_len = std.base64.standard.Encoder.calcSize(eff_bytes.len);
+    const eff_b64 = try a.alloc(u8, b64_len);
+    _ = std.base64.standard.Encoder.encode(eff_b64, eff_bytes);
+
+    const m = owned.manifest;
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    try w.writeAll("{\"entry\":");
+    try writeJsonString(w, m.file);
+    try w.writeAll(",\"files\":[");
+    for (m.sources, 0..) |src, i| {
+        if (i > 0) try w.writeByte(',');
+        const full = try mahina.test_record.resolveSourcePath(a, m.cwd, src.path);
+        const text = try Io.Dir.cwd().readFileAlloc(io, full, a, .limited(project_bytes_limit));
+        try w.writeAll("{\"path\":");
+        try writeJsonString(w, src.path);
+        try w.writeAll(",\"text\":");
+        try writeJsonString(w, text);
+        try w.writeByte('}');
+    }
+    try w.writeAll("],\"effects_b64\":");
+    try writeJsonString(w, eff_b64);
+    try w.writeAll(",\"argv\":[");
+    for (m.argv, 0..) |arg, i| {
+        if (i > 0) try w.writeByte(',');
+        try writeJsonString(w, arg);
+    }
+    try w.writeAll("],\"system_groups_mask\":");
+    try w.print("{d}", .{mahina.test_record.systemGroupsToMask(m.system_groups)});
+    try w.writeAll(",\"lua_io_errors\":");
+    try w.writeAll(if (m.engine_flags.lua_io_errors) "true" else "false");
+    var tc_buf: std.ArrayList(u8) = .empty;
+    try mahina.test_record.writeTestConfigJson(a, &tc_buf, m.test_config);
+    try w.writeAll(",\"test_config_json\":");
+    try writeJsonString(w, tc_buf.items);
+    var pm_buf: std.ArrayList(u8) = .empty;
+    try mahina.test_record.writePackageMapJson(a, &pm_buf, m.package_map);
+    try w.writeAll(",\"package_map_json\":");
+    try writeJsonString(w, pm_buf.items);
+    const initial_sp: u64 = if (m.failed_cases.len > 0) m.failed_cases[0].fail_safepoint else 0;
+    try w.print(",\"initial_safepoint\":{d},\"timed_out\":{s}}}", .{
+        initial_sp,
+        if (m.timed_out) "true" else "false",
+    });
+    return out.toOwnedSlice();
+}
+
 pub fn serve(gpa: Allocator, io: Io, files: []const File, environ: *const std.process.Environ.Map, opts: Options) !void {
+    if (opts.replay_path) |rp| {
+        var err_msg: ?[]u8 = null;
+        defer if (err_msg) |m| gpa.free(m);
+        const check_json = buildReplayJson(gpa, io, rp, &err_msg) catch |err| {
+            if (err_msg) |m| mahina.io.eprint("mahina viz: {s}\n", .{m});
+            return err;
+        };
+        gpa.free(check_json);
+    }
     const exe_path = try std.process.executablePathAlloc(io, gpa);
     defer gpa.free(exe_path);
     var s = try Server.init(gpa, io, files, opts.trace_path, exe_path, tmpRoot(environ), opts.port);
     defer s.deinit();
     s.program_path = opts.program_path;
+    s.replay_path = opts.replay_path;
 
     var url_buf: [512]u8 = undefined;
     const url = if (s.trace_url) |t|
         try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/?src={s}", .{ s.port, t[1..] })
+    else if (s.replay_path != null)
+        try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/?replay=replay", .{s.port})
     else if (s.program_path != null)
         try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/?project=project", .{s.port})
     else
@@ -880,4 +998,73 @@ test "viz_server: /project lists the program and the source files of its tree" {
     try testing.expectEqualStrings("lib/util.mah", p.files[1].path);
     try testing.expectEqualStrings("old.lua", p.files[2].path);
     try testing.expectEqual(@as(?[]const u8, null), p.truncated);
+}
+
+test "viz_server: buildReplayJson verifies sources and refuses modified files" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(tmp_abs);
+
+    const src_text = "local t = require('testing')\nt.test('x', function() t.eq(1, 2) end)\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample_test.mah", .data = src_text });
+    try tmp.dir.createDirPath(io, "rec");
+
+    // Write a valid empty EffectLog binary.
+    var log: mahina.effectlog.EffectLog = .{};
+    defer log.deinit(testing.allocator);
+    const eff_bytes = try mahina.effectser.encodeFile(testing.allocator, &log);
+    defer testing.allocator.free(eff_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rec/effects.mahinaeff", .data = eff_bytes });
+
+    const hash = mahina.test_record.sha256Hex(src_text);
+    const sources = [_]mahina.test_record.SourceHash{
+        .{ .path = "sample_test.mah", .sha256 = &hash },
+    };
+    const failed = [_]mahina.test_record.FailedCase{
+        .{ .name = "x", .start_safepoint = 1, .fail_safepoint = 7 },
+    };
+    const argv = [_][]const u8{"sample_test.mah"};
+    const manifest: mahina.test_record.RunManifest = .{
+        .file = "sample_test.mah",
+        .cwd = tmp_abs,
+        .argv = &argv,
+        .system_groups = .{ .clock = true },
+        .sources = &sources,
+        .failed_cases = &failed,
+        .timed_out = false,
+    };
+    const man_json = try mahina.test_record.writeRunManifestJson(testing.allocator, manifest);
+    defer testing.allocator.free(man_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rec/run.json", .data = man_json });
+
+    const rec_abs = try std.fs.path.join(testing.allocator, &.{ tmp_abs, "rec" });
+    defer testing.allocator.free(rec_abs);
+
+    // 1. Unmodified source succeeds and yields valid JSON payload with initial_safepoint == 7.
+    {
+        var err_msg: ?[]u8 = null;
+        defer if (err_msg) |m| testing.allocator.free(m);
+        const payload = try buildReplayJson(testing.allocator, io, rec_abs, &err_msg);
+        defer testing.allocator.free(payload);
+        try testing.expect(err_msg == null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqual(@as(i64, 7), obj.get("initial_safepoint").?.integer);
+        try testing.expectEqual(false, obj.get("timed_out").?.bool);
+        try testing.expectEqualStrings("sample_test.mah", obj.get("entry").?.string);
+    }
+
+    // 2. Modifying the source file on disk must be refused, naming the file.
+    try tmp.dir.writeFile(io, .{ .sub_path = "sample_test.mah", .data = "print('edited')\n" });
+    {
+        var err_msg: ?[]u8 = null;
+        defer if (err_msg) |m| testing.allocator.free(m);
+        try testing.expectError(error.SourceModified, buildReplayJson(testing.allocator, io, rec_abs, &err_msg));
+        try testing.expect(err_msg != null);
+        try testing.expect(std.mem.indexOf(u8, err_msg.?, "sample_test.mah") != null);
+    }
 }

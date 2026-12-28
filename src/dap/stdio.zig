@@ -37,6 +37,7 @@ pub const Transport = host_stdio.Transport;
 /// groups, clock, arguments, stdin).
 pub const Hooks = struct {
     ctx: *anyopaque,
+    resolve_launch: ?*const fn (ctx: *anyopaque, arena: Allocator, cfg: *adapter_mod.LaunchConfig) ?[]const u8 = null,
     configure: *const fn (ctx: *anyopaque, vm: *interp.Vm, cfg: adapter_mod.LaunchConfig) ?[]const u8,
     /// `adapter.Host.renew`: null when the process cannot rebuild the VM.
     renew: ?*const fn (ctx: *anyopaque, vm: *interp.Vm) ?[]const u8 = null,
@@ -254,6 +255,7 @@ const Host = struct {
             .watch = watch,
             .now_ns = nowNs,
             .read_file = readFile,
+            .resolve_launch = if (self.hooks.resolve_launch != null) resolveLaunch else null,
             .configure = configure,
             .renew = if (self.hooks.renew != null) renew else null,
             .cwd = cwd,
@@ -300,6 +302,11 @@ const Host = struct {
     fn readFile(ctx: *anyopaque, gpa: Allocator, path: []const u8) ?[:0]u8 {
         const self: *Host = @ptrCast(@alignCast(ctx));
         return io_mod.readFileZ(gpa, self.sh.io, path) catch null;
+    }
+
+    fn resolveLaunch(ctx: *anyopaque, arena: Allocator, cfg: *adapter_mod.LaunchConfig) ?[]const u8 {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        return self.hooks.resolve_launch.?(self.hooks.ctx, arena, cfg);
     }
 
     fn configure(ctx: *anyopaque, vm: *interp.Vm, cfg: adapter_mod.LaunchConfig) ?[]const u8 {

@@ -311,7 +311,9 @@ test "doc 86 P4: dropping the oldest keyframes cuts the log, and the rest still 
     var script: Script = .{ .gpa = gpa, .decide = &testutil.alwaysContinue };
     defer script.deinit();
     var opts = recording(clock_source, 300);
-    opts.budget = 3 * one;
+    // Room for two keyframes plus ~256 log entries (8 KiB) independent of
+    // bootstrap snapshot size, so trimming happens mid-run and >=2 keyframes survive.
+    opts.budget = 2 * one + 8192;
     var s: Session = undefined;
     s.attach(gpa, &vm, script.driver(), .{ .history = opts });
     defer s.detach();

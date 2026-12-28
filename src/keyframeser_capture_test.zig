@@ -66,6 +66,7 @@ test "hand-built snapshot edge corpus round-trips byte-exact" {
             .rng_metatable_id = 0,
             .bytes_metatable_id = 0,
             .sha256_metatable_id = 0,
+            .regex_metatable_id = 0,
             .io_input_id = 0,
             .io_output_id = 0,
             .next_file_id = 3,
@@ -228,6 +229,7 @@ test "VM-driven snapshot captures a complete, non-dangling heap graph" {
             var refs: std.ArrayList(u32) = .empty;
             for (kf.objects) |o| switch (o.body) {
                 .HeapString, .HeapNative, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256 => {},
+                .HeapRegex => |r| try refs.append(a, r.pattern_id),
                 .HeapTable => |t| {
                     for (t.array) |v| if (refId(v)) |id| try refs.append(a, id);
                     for (t.entries) |e| {
@@ -268,7 +270,7 @@ test "VM-driven snapshot captures a complete, non-dangling heap graph" {
                 .HeapNative => n_native += 1,
                 .HeapString => n_string += 1,
                 .HeapFile => {}, // io.stdout / io.stderr
-                .HeapThread, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256 => {},
+                .HeapThread, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256, .HeapRegex => {},
             };
             try testing.expect(n_table >= 2); // globals + g
             try testing.expect(n_closure >= 1); // g.add

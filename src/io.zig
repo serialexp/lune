@@ -18,6 +18,7 @@ const GcHeader = @import("object.zig").GcHeader;
 const value = @import("value.zig");
 const string = @import("string.zig");
 const File = @import("file.zig").File;
+const Regex = @import("regex_obj.zig").Regex;
 const Value = value.Value;
 
 /// Generic byte-sink writer type. Re-exported so callers never name `std.Io`
@@ -355,6 +356,7 @@ fn writeValueWithNumber(w: *Writer, v: Value, number: ?u64) Writer.Error!void {
                 try w.print("rng (0x{x})", .{n})
             else
                 try w.print("rng (<object {d}>)", .{v.asHeap().id}),
+            .regex => try Regex.fromHeader(v.asHeap()).writeDisplay(w),
             else => if (number) |n|
                 try w.print("{s}: 0x{x}", .{ @tagName(v.heapType()), n })
             else

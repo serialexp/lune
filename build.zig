@@ -258,6 +258,18 @@ pub fn build(b: *std.Build) void {
     junitReport(run_cli_tests, test_junit);
     test_step.dependOn(&run_cli_tests.step);
 
+    // `mahina test` runner CLI and standalone `mahina foo_test.mah` tests (doc 96 §3).
+    const test_cli_mod = b.createModule(.{
+        .root_source_file = b.path("tests/test_runner_cli_test.zig"),
+        .target = target,
+    });
+    runner.addImports(test_cli_mod);
+    const test_cli_tests = b.addTest(.{ .root_module = test_cli_mod, .filters = test_filters, .test_runner = runner.config() });
+    const run_test_cli_tests = b.addRunArtifact(test_cli_tests);
+    run_test_cli_tests.setCwd(exe.getEmittedBin().dirname());
+    junitReport(run_test_cli_tests, test_junit);
+    test_step.dependOn(&run_test_cli_tests.step);
+
     // `mahina dap` driven over its stdio by the scripts in tests/dap
     // (tests/dap_test.zig, doc 86 §8.3), run the same way.
     const dap_opts = b.addOptions();

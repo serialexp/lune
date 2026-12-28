@@ -44,6 +44,8 @@ const ByteBuf = @import("bytebuf.zig").ByteBuf;
 const bytes_obj = @import("bytes_obj.zig");
 const Bytes = bytes_obj.Bytes;
 const Sha256Obj = bytes_obj.Sha256Obj;
+const Regex = @import("regex_obj.zig").Regex;
+const regex = @import("regex.zig");
 const coroutine = @import("coroutine.zig");
 const native_act = @import("native_act.zig");
 const stdaio = @import("stdlib/aio.zig");
@@ -222,7 +224,9 @@ pub const schema = @import("gen/trace_schema.zig");
 /// v35 (doc 95 §7): `Vm.aio_ops` carries background process jobs and stream
 /// read discriminants (`proc_job = 6`, `proc_read_out = 7`, `proc_read_err = 8`)
 /// alongside `sleep`/`read`/`write`/`append`.
-pub const snapshot_format_version: u32 = 35;
+/// v36 (doc 96 §1.6): `HeapRegex` (obj_type 14) and
+/// `Keyframe.regex_metatable_id`.
+pub const snapshot_format_version: u32 = 36;
 
 /// Empty `PkgMap` wire value, for hand-built test keyframes.
 pub const no_pkg_map: schema.PkgMap = effectser.no_pkg_map;
@@ -231,6 +235,8 @@ pub const no_pkg_map: schema.PkgMap = effectser.no_pkg_map;
 /// with VM natives). All other `ObjectType` variants (`rng = 11`, `bytes = 12`,
 /// `sha256 = 13`) match `@intFromEnum(h.type)` 1-to-1.
 const obj_type_host_native: u8 = 10;
+/// `HeapObject.obj_type` of a `HeapRegex` (provisional wire tag 11; distinct
+/// from `obj_type_host_native = 10`).
 
 /// Map a live `Value` to its wire form. A `heap_ref` becomes a `HeapRef` holding
 /// the referenced object's stable id — **never** a pointer. Scalars carry inline.
@@ -445,6 +451,13 @@ pub fn toSchemaHeapObject(a: std.mem.Allocator, vm: *Vm, h: *GcHeader, live: ?sy
                 .s = s_words,
                 .buf = sh.state.buf[0..sh.state.buf_len],
                 .total_len = sh.state.total_len,
+            } };
+        },
+        .regex => blk: {
+            const r = Regex.fromHeader(h);
+            break :blk .{ .HeapRegex = .{
+                .pattern_id = r.pattern.header.id,
+                .flags = r.flags.toByte(),
             } };
         },
         else => return error.UnsupportedObject, // typed_array / host: no F2a variant
@@ -690,6 +703,7 @@ pub fn encodeSnapshot(gpa: std.mem.Allocator, vm: *Vm) ![]u8 {
             .rng_metatable_id = if (vm.rng_metatable) |t| t.header.id + 1 else 0,
             .bytes_metatable_id = if (vm.bytes_metatable) |t| t.header.id + 1 else 0,
             .sha256_metatable_id = if (vm.sha256_metatable) |t| t.header.id + 1 else 0,
+            .regex_metatable_id = if (vm.regex_metatable) |t| t.header.id + 1 else 0,
             .io_input_id = if (vm.io_input) |f| f.header.id + 1 else 0,
             .io_output_id = if (vm.io_output) |f| f.header.id + 1 else 0,
             .next_file_id = vm.next_file_id,
@@ -806,6 +820,7 @@ pub const RestoreError = error{
     InvalidRehashThreshold, // a table's rehash trigger is below 4 or past usize
     InvalidFile, // a file handle's kind or mode byte is not one the encoder writes, or it has more than one fingerprint
     InvalidRngState, // v33: a HeapRng carries the illegal all-zero Xoshiro256++ fixed point
+    InvalidRegex, // a regex's pattern_id is missing/not a string, flags byte is invalid, or pattern fails to compile
     FileRootNotAFile, // io_input_id / io_output_id resolves to a non-file object
     InvalidTaskLib, // task_lib_id resolves to something other than a table whose first entry is a closure of a loaded chunk
     InvalidAioOps, // aio_ops_id resolves to a non-table, or one holding something other than an operation record under an id below aio_next_id (or aio_next_id is 0)
@@ -1477,7 +1492,7 @@ fn restoreImpl(
     // are deferred to pass 1b because they bind a proto that may live in a loaded
     // chunk not yet recompiled. ---
     for (kf.objects) |o| {
-        if (o.body == .HeapClosure) continue; // deferred to 1b
+        if (o.body == .HeapClosure or o.body == .HeapRegex) continue; // deferred to 1b
         if (idmap.contains(o.id)) return error.DuplicateId;
         const header: *GcHeader = switch (o.body) {
             .HeapString => |hs| blk: {
@@ -1506,7 +1521,7 @@ fn restoreImpl(
                 vm.heap.linkRestored(&t.header, o.id);
                 break :blk &t.header;
             },
-            .HeapClosure => unreachable, // skipped above
+            .HeapClosure, .HeapRegex => unreachable, // skipped above
             .HeapUpvalue => blk: {
                 // Born closed-holding-nil (never dangling); pass 2 sets a closed
                 // cell's value, and the root rebind switches open cells to `.open`.
@@ -1656,19 +1671,35 @@ fn restoreImpl(
     // than diverge silently.
     if (vm.heap.next_obj_id != kf.next_obj_id) return error.RecompileAllocated;
 
-    // --- Pass 1b: create closure shells now that all protos (static + loaded)
-    // exist. linkRestored stamps the original id (the counter was already advanced
-    // past it). ---
+    // --- Pass 1b: create closure and regex shells now that all strings and
+    // protos (static + loaded) exist. linkRestored stamps the original id. ---
     for (kf.objects) |o| {
-        const hc = switch (o.body) {
-            .HeapClosure => |hc| hc,
+        switch (o.body) {
+            .HeapClosure => |hc| {
+                if (idmap.contains(o.id)) return error.DuplicateId;
+                const proto = (try resolveProto(root, vm, hc.proto_id)) orelse return error.UnknownProto;
+                const cl = try function.Closure.create(gpa, proto, hc.upvalue_ids.len);
+                vm.heap.linkRestored(&cl.header, o.id);
+                idmap.putAssumeCapacityNoClobber(o.id, &cl.header);
+            },
+            .HeapRegex => |hr| {
+                if (idmap.contains(o.id)) return error.DuplicateId;
+                const ph = idmap.get(hr.pattern_id) orelse return error.UnresolvedHeapRef;
+                if (ph.type != .string) return error.InvalidRegex;
+                const pat = string.String.fromHeader(ph);
+                const flags = regex.Flags.fromByte(hr.flags) catch return error.InvalidRegex;
+                const prog = regex.compile(gpa, pat.bytes(), flags, null) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidRegex,
+                };
+                defer prog.release();
+                const r = try Regex.create(gpa, pat, flags, prog);
+                vm.heap.linkRestored(&r.header, o.id);
+                vm.heap.chargeRegex(r);
+                idmap.putAssumeCapacityNoClobber(o.id, &r.header);
+            },
             else => continue,
-        };
-        if (idmap.contains(o.id)) return error.DuplicateId;
-        const proto = (try resolveProto(root, vm, hc.proto_id)) orelse return error.UnknownProto;
-        const cl = try function.Closure.create(gpa, proto, hc.upvalue_ids.len);
-        vm.heap.linkRestored(&cl.header, o.id);
-        idmap.putAssumeCapacityNoClobber(o.id, &cl.header);
+        }
     }
     try restoreDisplayNumbers(vm.heap, kf, &idmap);
 
@@ -1676,7 +1707,7 @@ fn restoreImpl(
     for (kf.objects) |o| {
         const h = idmap.get(o.id).?;
         switch (o.body) {
-            .HeapString, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256 => {},
+            .HeapString, .HeapFile, .HeapBytes, .HeapHostNative, .HeapRng, .HeapByteBuffer, .HeapSha256, .HeapRegex => {},
             .HeapNative => |hn| {
                 const n = function.Native.fromHeader(h);
                 for (hn.bound, n.bound) |sv, *v| v.* = try fromSchemaValue(sv, &idmap);
@@ -1914,6 +1945,14 @@ fn restoreImpl(
         const methods = vm.sha256_metatable.?.get(vm.mm.index);
         if (!(methods.isHeap() and methods.heapType() == .table)) return error.MetatableNotATable;
         vm.sha256_methods = table.Table.fromHeader(methods.asHeap());
+    }
+    if (kf.regex_metatable_id != 0) {
+        const mh = idmap.get(kf.regex_metatable_id - 1) orelse return error.UnresolvedHeapRef;
+        if (mh.type != .table) return error.MetatableNotATable;
+        vm.regex_metatable = table.Table.fromHeader(mh);
+        const methods = vm.regex_metatable.?.get(vm.mm.index);
+        if (!(methods.isHeap() and methods.heapType() == .table)) return error.MetatableNotATable;
+        vm.regex_methods = table.Table.fromHeader(methods.asHeap());
     }
     // A real run's VM (metatable support built) has every library native;
     // a snapshot without one could not run its `pairs`.

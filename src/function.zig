@@ -815,6 +815,8 @@ pub const LibNative = enum(u8) {
     codes_iter,
     io_lines_iter,
     io_file_close,
+    regex_matches_iter,
+    regex_tostring,
 };
 
 /// One built-in native, as a *registry descriptor* (distinct from the heap

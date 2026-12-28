@@ -15,6 +15,7 @@ import {
   loadSourceBytes,
   loadDroppedFile,
   decodeSourceText,
+  decodeBase64Bytes,
   coverageLineTitle,
   visibleGlobals,
   setScriptArgs,
@@ -292,4 +293,9 @@ test("chainSegments splits a call chain where it crosses a resume", () => {
     [5, ["deep"]],
     [0, ["main"]],
   ]);
+});
+
+test("decodeBase64Bytes decodes arbitrary binary bytes", () => {
+  expect(Array.from(decodeBase64Bytes(""))).toEqual([]);
+  expect(Array.from(decodeBase64Bytes("AAECAwQF/w=="))).toEqual([0, 1, 2, 3, 4, 5, 255]);
 });

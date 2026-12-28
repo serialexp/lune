@@ -79,6 +79,16 @@ pub const LaunchConfig = struct {
     /// Compare a scratch VM's state with the live VM's at the frontier
     /// (§6.4).
     verifyFrontier: bool = false,
+    /// Optional path to a recorded `.mahinaeff` file (doc 96 §3.7). If a
+    /// sibling `run.json` exists, its source hashes are verified and its
+    /// execution environment is restored automatically.
+    effectsFile: ?[]const u8 = null,
+    /// Optional path to a `mahina test --record` recording directory
+    /// containing `effects.mahinaeff` and `run.json`.
+    recordingDir: ?[]const u8 = null,
+    /// Optional one-shot safepoint to pause at during replay (defaults to
+    /// `run.json.failed_cases[0].fail_safepoint` when replaying a test failure).
+    stopAtSafepoint: ?u64 = null,
 };
 
 /// `text` as a byte count: digits, then an optional unit (`B`, `K`/`KB`,
@@ -133,6 +143,10 @@ pub const Host = struct {
     /// The program's text, NUL-terminated and allocated with `gpa`, or null
     /// when it cannot be read. Launch mode only.
     read_file: ?*const fn (ctx: *anyopaque, gpa: Allocator, path: []const u8) ?[:0]u8 = null,
+    /// Optional pre-configure hook to resolve `recordingDir`/`effectsFile`
+    /// (verifying source hashes and filling `program`/`cwd`/`stopAtSafepoint`
+    /// from sibling `run.json`). Null when ready, else why it was refused.
+    resolve_launch: ?*const fn (ctx: *anyopaque, arena: Allocator, cfg: *LaunchConfig) ?[]const u8 = null,
     /// Apply the launch configuration to the VM: system groups, arguments,
     /// stdin, working directory. Null when done, else why it was refused.
     /// `program` is the resolved path. Launch mode only.
@@ -969,6 +983,9 @@ pub const Adapter = struct {
     fn prepare(self: *Adapter, cfg_in: LaunchConfig) Allocator.Error!?[]const u8 {
         const a = self.arena.allocator();
         var cfg = cfg_in;
+        if (self.host.resolve_launch) |resolve| {
+            if (resolve(self.host.ctx, a, &cfg)) |why| return why;
+        }
         const given = cfg.program orelse return "launch needs a `program`";
         const path = if (cfg.cwd != null and !std.fs.path.isAbsolute(given))
             try std.fs.path.join(a, &.{ cfg.cwd.?, given })
@@ -1006,6 +1023,8 @@ pub const Adapter = struct {
         if (cfg.stopOnEntry) {
             self.session.entry_pending = true;
             self.session.requestPause();
+        } else if (cfg.stopAtSafepoint) |sp| {
+            self.session.setStopAtSafepoint(sp);
         }
         self.launched = true;
         return null;

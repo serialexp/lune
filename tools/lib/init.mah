@@ -6,5 +6,4 @@ return {
     digest = require("tools.lib.digest"),
     fs = require("tools.lib.fs"),
     pool = require("tools.lib.pool"),
-    test = require("tools.lib.test"),
 }

@@ -306,6 +306,14 @@
       ]
     },
 
+    "HeapRegex": {
+      "description": "A compiled regular expression (doc 96 §1.6; provisional wire tag 14). Stores only the interned pattern string id and packed flags byte (bit 0=i, bit 1=m, bit 2=s); restore recompiles the NFA deterministically and restores the identical GC pacing charge.",
+      "sequence": [
+        { "name": "pattern_id", "type": "uint32" },
+        { "name": "flags",      "type": "uint8" }
+      ]
+    },
+
     "ThreadContext": {
       "description": "A stack that isn't running (doc 73): its live register window (a slot dead at capture is a DeadSlot tombstone, by the same keep set the collector walks it with), its call frames, bottom first, and its open upvalues. Laid out exactly as Keyframe's stack/frames/open_upvalues, which describe the running stack.",
       "sequence": [
@@ -354,7 +362,8 @@
             { "type": "HeapHostNative", "when": "value === 10" },
             { "type": "HeapRng",        "when": "value === 11" },
             { "type": "HeapByteBuffer", "when": "value === 12" },
-            { "type": "HeapSha256",     "when": "value === 13" }
+            { "type": "HeapSha256",     "when": "value === 13" },
+            { "type": "HeapRegex",      "when": "value === 14" }
           ]
         }
       ]
@@ -436,6 +445,7 @@
         { "name": "rng_metatable_id",    "type": "uint32" },
         { "name": "bytes_metatable_id",  "type": "uint32" },
         { "name": "sha256_metatable_id", "type": "uint32" },
+        { "name": "regex_metatable_id",  "type": "uint32" },
         { "name": "io_input_id",   "type": "uint32" },
         { "name": "io_output_id",  "type": "uint32" },
         { "name": "next_file_id",  "type": "uint32" },

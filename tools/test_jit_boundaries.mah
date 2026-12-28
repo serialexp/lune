@@ -9,7 +9,7 @@ end
 
 local fs = require("tools.lib.fs")
 local pool = require("tools.lib.pool")
-local T = require("tools.lib.test")
+local T = require("testing")
 local checker = require("tools.check-jit-boundaries")
 
 local ROOT = fs.repo_root(arg and arg[0], 1)
@@ -349,5 +349,3 @@ T.test("CLI returns non-zero and prints path", function()
         T.ok(err_text:find("tropt.zig -> trace.zig", 1, true) ~= nil, "missing path: " .. err_text)
     end)
 end)
-
-os.exit(T.run("tools/test_jit_boundaries.mah"))

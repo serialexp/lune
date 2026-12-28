@@ -42,13 +42,10 @@ fmt: build
 
 # Unit tests for the mahina-written CLI tools (plain tier-0).
 test-tools: build
-    ./zig-out/bin/mahina tools/test_hashgate.mah
-    ./zig-out/bin/mahina tools/test_bench_tools.mah
-    ./zig-out/bin/mahina tools/test_phase3_tools.mah
+    ./zig-out/bin/mahina test tools/test_args.mah tools/test_hashgate.mah tools/test_bench_tools.mah tools/test_phase3_tools.mah tools/test_jit_boundaries.mah
 
-# Enforce the implemented JIT dependency boundaries, including scanner tests.
+# Enforce the implemented JIT dependency boundaries.
 check-jit-boundaries: build
-    ./zig-out/bin/mahina tools/test_jit_boundaries.mah
     ./zig-out/bin/mahina tools/check-jit-boundaries.mah
 
 # Run the CLI (debug):  just run -- script.lua [args...]
@@ -96,7 +93,7 @@ hashgate *args: release
 fuzz *args: release
     zig build --prefix zig-out-debug
     zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
-    ./zig-out/bin/mahina tools/test_fuzz_jit.mah
+    ./zig-out/bin/mahina test --timeout 300 tools/test_fuzz_jit.mah
     ./zig-out/bin/mahina tools/fuzz_jit.mah --also-mahina zig-out-debug/bin/mahina --also-mahina zig-out-safe/bin/mahina {{args}}
 
 # Args pass through: just glue-census --filter loop_ring / --tsv out.tsv
@@ -173,7 +170,7 @@ embed-bench *args: build
 embed-bench-rust:
     cd embed/rust && cargo run --release --example boundary_bench
 
-# Regenerate src/gen/unicode_case.zig from the vendored UCD (design doc 06, S-C).
+# Regenerate src/gen/unicode_case.zig from the vendored UCD (design doc 06, S-C; doc 96 §1.5).
 # Pure + offline; only needed when re-vendoring a new pinned Unicode version.
 gen-unicode: build
-    ./zig-out/bin/mahina tools/gen_unicode_case.mah --version 16.0.0 --ucd vendor/ucd/16.0.0/UnicodeData.txt --out src/gen/unicode_case.zig
+    ./zig-out/bin/mahina tools/gen_unicode_case.mah --version 16.0.0 --ucd vendor/ucd/16.0.0/UnicodeData.txt --case-folding vendor/ucd/16.0.0/CaseFolding.txt --out src/gen/unicode_case.zig

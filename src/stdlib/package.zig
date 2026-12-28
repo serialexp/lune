@@ -36,6 +36,7 @@ const function = @import("../function.zig");
 const interp = @import("../interp.zig");
 const table_mod = @import("../table.zig");
 const load = @import("load.zig");
+const stdtesting = @import("testing.zig");
 const native_act = @import("../native_act.zig");
 const pkg_map = @import("../pkg_map.zig");
 const pkg_resolve = @import("../pkg_resolve.zig");
@@ -714,6 +715,14 @@ fn requireCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
                 const data_val = try vm.heap.internValue(":preload:");
                 const loader_rooted = vm.unparkTemp(loader_slot);
                 return runResolvedLoader(vm, owner, name_val, name, name_val, loader_rooted, data_val, out);
+            }
+            if (std.mem.eql(u8, name, "testing")) {
+                const mod = try stdtesting.loadTestingModule(vm);
+                const loaded_after = try requirePackageSubTable(vm, "loaded", "package.loaded");
+                const stored = if (mod.isNil()) Value.boolean(true) else mod;
+                try loaded_after.set(vm.gpa, name_val, stored);
+                out[0] = stored;
+                return 1;
             }
             // Built-ins always go first (doc 92 §5.2): a local file or
             // dependency of the same name can never shadow a built-in, whether

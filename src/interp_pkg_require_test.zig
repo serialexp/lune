@@ -1306,8 +1306,13 @@ test "pkg_require: builtin_modules matches every module table in _G on a full CL
     const loaded_v = pkg_tbl.get(try vm.heap.internValue("loaded"));
     const loaded_tbl = @import("table.zig").Table.fromHeader(loaded_v.asHeap());
 
-    try testing.expectEqual(pkg_resolve.builtin_modules.len, found_in_globals.count());
+    var eager_count: usize = 0;
     for (pkg_resolve.builtin_modules) |modname| {
+        if (pkg_resolve.isLazyBuiltinModule(modname)) {
+            try testing.expect(!found_in_globals.contains(modname));
+            continue;
+        }
+        eager_count += 1;
         try testing.expect(found_in_globals.contains(modname));
         const key = try vm.heap.internValue(modname);
         const g_val = vm.globals.get(key);
@@ -1315,6 +1320,7 @@ test "pkg_require: builtin_modules matches every module table in _G on a full CL
         try testing.expect(g_val.isHeap() and g_val.heapType() == .table);
         try testing.expectEqual(g_val.payload.bits, l_val.payload.bits);
     }
+    try testing.expectEqual(eager_count, found_in_globals.count());
 
     // 3. `require(name)` returns `_G[name]` even when local `<name>.mah` files exist.
     const trap_files = [_]@typeInfo(@FieldType(FakeFs, "entries")).pointer.child{

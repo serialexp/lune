@@ -1,0 +1,408 @@
+-- Unit tests for std/args v1.0 (tools/lib/args.mah, doc 96 §2).
+
+local t = require("testing")
+local args = require("tools.lib.args")
+
+t.test("discriminated result avoids _help sentinel collision", function()
+    local spec = {
+        prog = "demo",
+        options = {
+            { flag = "--_help", name = "_help", kind = "flag" },
+        },
+    }
+    local r1 = args.parse_argv(spec, { "--_help" })
+    t.eq(r1.ok, true)
+    t.eq(r1.values._help, true)
+
+    local r2 = args.parse_argv(spec, { "--help" })
+    t.eq(r2.ok, false)
+    t.eq(r2.kind, "help")
+    t.ok(r2.message:find("usage: demo", 1, true) ~= nil)
+end)
+
+t.test("flag, negatable, count, value, append, nargs, short-only, bundling", function()
+    local spec = {
+        prog = "tool",
+        version = "1.2.3",
+        options = {
+            {
+                flag = "--color",
+                name = "color",
+                kind = "flag",
+                default = true,
+                negatable = true,
+            },
+            { short = "-v", flag = "--verbose", name = "verbose", kind = "count" },
+            { short = "-a", name = "a", kind = "flag" },
+            { short = "-b", name = "b", kind = "flag" },
+            { short = "-o", flag = "--out", name = "out" },
+            { short = "-f", flag = "--filter", name = "filters", kind = "append" },
+            {
+                short = "-p",
+                flag = "--pair",
+                name = "pair",
+                nargs = 2,
+                type = "int",
+            },
+        },
+        positionals = {
+            { name = "files", rest = true, optional = true },
+        },
+    }
+
+    -- Defaults
+    local d = args.parse_argv(spec, {})
+    t.eq(d.ok, true)
+    t.eq(d.values.color, true)
+    t.eq(d.values.verbose, 0)
+    t.eq(d.values.a, false)
+    t.eq(d.values.filters, {})
+    t.eq(d.values.files, {})
+
+    -- Negatable + bundled short flags + -o=val + short nargs + `--`
+    local r = args.parse_argv(spec, {
+        "--no-color", "-abvv", "-o=out.txt", "-f", "one", "-f=two", "-p", "10", "20", "--", "-5",
+        "--not-a-flag",
+    })
+    t.eq(r.ok, true)
+    t.eq(r.values.color, false)
+    t.eq(r.values.a, true)
+    t.eq(r.values.b, true)
+    t.eq(r.values.verbose, 2)
+    t.eq(r.values.out, "out.txt")
+    t.eq(r.values.filters, { "one", "two" })
+    t.eq(r.values.pair, { 10, 20 })
+    t.eq(r.values.files, { "-5", "--not-a-flag" })
+
+    -- Version flags
+    local v1 = args.parse_argv(spec, { "-V" })
+    t.eq(v1.ok, false)
+    t.eq(v1.kind, "version")
+    t.eq(v1.message, "tool 1.2.3\n")
+
+    local v2 = args.parse_argv(spec, { "--version" })
+    t.eq(v2.ok, false)
+    t.eq(v2.kind, "version")
+    t.eq(v2.message, "tool 1.2.3\n")
+
+    -- Bundled value option at tail of bundle works (`-ao file.txt`)
+    local b1 = args.parse_argv(spec, { "-ao", "file.txt" })
+    t.eq(b1.ok, true)
+    t.eq(b1.values.a, true)
+    t.eq(b1.values.out, "file.txt")
+
+    -- Bundled value option mid-bundle errors cleanly
+    local b2 = args.parse_argv(spec, { "-oa" })
+    t.eq(b2.ok, false)
+    t.eq(b2.kind, "error")
+    t.ok(b2.message:find("cannot bundle", 1, true) ~= nil)
+end)
+
+t.test("required options, choices, and custom type converter", function()
+    local function parse_port(raw)
+        local n = tonumber(raw)
+        if not n or math.type(n) ~= "integer" or n < 1 or n > 65535 then
+            return nil, "port must be 1..65535"
+        end
+        return n, nil
+    end
+
+    local spec = {
+        prog = "srv",
+        options = {
+            {
+                flag = "--mode",
+                name = "mode",
+                required = true,
+                choices = { "t0", "trace", "jit" },
+            },
+            { flag = "--port", name = "port", type = parse_port, default = 8080 },
+        },
+        positionals = {
+            {
+                name = "env",
+                choices = { "dev", "prod" },
+                optional = true,
+                default = "dev",
+            },
+        },
+    }
+
+    local miss = args.parse_argv(spec, {})
+    t.eq(miss.ok, false)
+    t.eq(miss.kind, "error")
+    t.ok(miss.message:find("missing required option: --mode", 1, true) ~= nil)
+
+    local bad_choice = args.parse_argv(spec, { "--mode", "bogus" })
+    t.eq(bad_choice.ok, false)
+    t.ok(bad_choice.message:find("invalid choice", 1, true) ~= nil)
+
+    local bad_port = args.parse_argv(spec, { "--mode", "jit", "--port", "99999" })
+    t.eq(bad_port.ok, false)
+    t.ok(bad_port.message:find("port must be 1..65535", 1, true) ~= nil)
+
+    local bad_pos = args.parse_argv(spec, { "--mode", "jit", "staging" })
+    t.eq(bad_pos.ok, false)
+    t.ok(bad_pos.message:find("invalid choice", 1, true) ~= nil)
+
+    local ok = args.parse_argv(spec, { "--mode", "trace", "--port", "443", "prod" })
+    t.eq(ok.ok, true)
+    t.eq(ok.values.mode, "trace")
+    t.eq(ok.values.port, 443)
+    t.eq(ok.values.env, "prod")
+end)
+
+t.test("subcommands, nested subcommands, and per-command help", function()
+    local spec = {
+        prog = "mytool",
+        description = "Top-level tool.",
+        options = {
+            { short = "-v", flag = "--verbose", name = "verbose", kind = "count" },
+        },
+        commands = {
+            build = {
+                description = "Build artifacts.",
+                options = {
+                    { flag = "--release", name = "release", kind = "flag" },
+                },
+            },
+            remote = {
+                description = "Manage remotes.",
+                commands = {
+                    add = {
+                        description = "Add a remote.",
+                        positionals = {
+                            { name = "name" },
+                            { name = "url" },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+    local r = args.parse_argv(spec, {
+        "-vv",
+        "remote",
+        "add",
+        "origin",
+        "https://example.test",
+    })
+    t.eq(r.ok, true)
+    t.eq(r.values.verbose, 2)
+    t.eq(r.command, "remote")
+    t.eq(r.sub_command, "add")
+    t.eq(r.sub_result.sub.name, "origin")
+    t.eq(r.sub_result.sub.url, "https://example.test")
+
+    -- Per-subcommand help
+    local h1 = args.parse_argv(spec, { "build", "--help" })
+    t.eq(h1.ok, false)
+    t.eq(h1.kind, "help")
+    t.ok(h1.message:find("usage: mytool build", 1, true) ~= nil)
+    t.ok(h1.message:find("--release", 1, true) ~= nil)
+
+    local h2 = args.parse_argv(spec, { "remote", "add", "-h" })
+    t.eq(h2.ok, false)
+    t.eq(h2.kind, "help")
+    t.ok(h2.message:find("usage: mytool remote add", 1, true) ~= nil)
+
+    -- Missing or unknown subcommand
+    local m = args.parse_argv(spec, {})
+    t.eq(m.ok, false)
+    t.eq(m.kind, "error")
+    t.ok(m.message:find("missing required command", 1, true) ~= nil)
+
+    local u = args.parse_argv(spec, { "nope" })
+    t.eq(u.ok, false)
+    t.eq(u.kind, "error")
+    t.ok(u.message:find("unknown command", 1, true) ~= nil)
+end)
+
+t.test("spec validation rejects invalid definitions immediately", function()
+    t.err(
+        function()
+            args.parse_argv(
+                {
+                    options = {
+                        { flag = "--x" },
+                    },
+                },
+                {}
+            )
+        end,
+        "missing non-empty string name"
+    )
+
+    t.err(
+        function()
+            args.parse_argv(
+                {
+                    options = {
+                        { flag = "--dup", name = "a" },
+                        { flag = "--dup", name = "b" },
+                    },
+                },
+                {}
+            )
+        end,
+        "duplicate flag"
+    )
+
+    t.err(
+        function()
+            args.parse_argv(
+                {
+                    options = {
+                        { flag = "--x", name = "x", kind = "bogus" },
+                    },
+                },
+                {}
+            )
+        end,
+        "unknown kind"
+    )
+
+    t.err(
+        function()
+            args.parse_argv(
+                {
+                    positionals = {
+                        { name = "a", rest = true },
+                        { name = "b" },
+                    },
+                },
+                {}
+            )
+        end,
+        "final positional"
+    )
+
+    t.err(
+        function()
+            args.parse_argv(
+                {
+                    options = {
+                        { flag = "bad", name = "x" },
+                    },
+                },
+                {}
+            )
+        end,
+        "invalid long flag"
+    )
+
+    t.err(
+        function()
+            args.parse_argv(
+                {
+                    options = {
+                        { flag = "--x", name = "x", negatable = true },
+                    },
+                },
+                {}
+            )
+        end,
+        "negatable is only valid"
+    )
+end)
+
+t.test(
+    "format_help dynamic column layout, long label wrapping, defaults, choices, sorted commands",
+    function()
+        local spec = {
+            prog = "demo",
+            version = "0.1.0",
+            description = "Demo description.",
+            options = {
+                {
+                    flag = "--mode",
+                    name = "mode",
+                    choices = { "fast", "safe" },
+                    default = "fast",
+                    help = "execution mode",
+                },
+                {
+                    flag = "--a-very-long-option-name-past-28",
+                    name = "longopt",
+                    metavar = "LONG_VALUE",
+                    help = "wrapped help text",
+                },
+            },
+            commands = {
+                zebra = { description = "Last alphabetically." },
+                alpha = { description = "First alphabetically." },
+            },
+        }
+        local help = args.format_help(spec)
+        t.ok(help:find("-V, --version", 1, true) ~= nil)
+        t.ok(help:find("choices: fast, safe", 1, true) ~= nil)
+        t.ok(help:find("default: fast", 1, true) ~= nil)
+        -- Wrapped long option puts help text on its own indented line
+        t.ok(help:find("--a-very-long-option-name-past-28 LONG_VALUE\n", 1, true) ~= nil)
+        t.ok(help:find("wrapped help text", 1, true) ~= nil)
+        -- Sorted commands: alpha appears before zebra
+        local ia = help:find("alpha", 1, true)
+        local iz = help:find("zebra", 1, true)
+        t.ok(ia ~= nil and iz ~= nil and ia < iz)
+    end
+)
+
+t.test("optional rest positional uses default with clone isolation", function()
+    local spec = {
+        positionals = {
+            {
+                name = "files",
+                rest = true,
+                optional = true,
+                default = { "fallback" },
+            },
+        },
+    }
+    local r1 = args.parse_argv(spec, {})
+    t.ok(r1.ok)
+    t.eq(r1.values.files, { "fallback" })
+    r1.values.files[1] = "mutated"
+
+    local r2 = args.parse_argv(spec, {})
+    t.ok(r2.ok)
+    t.eq(r2.values.files, { "fallback" })
+
+    local r3 = args.parse_argv(spec, { "a", "b" })
+    t.ok(r3.ok)
+    t.eq(r3.values.files, { "a", "b" })
+end)
+
+t.test("spec rejects both positionals and commands at the same level", function()
+    t.err(
+        function()
+            args.parse_argv(
+                {
+                    positionals = {
+                        { name = "file" },
+                    },
+                    commands = {
+                        run = {},
+                    },
+                },
+                { "run" }
+            )
+        end,
+        "cannot define both positionals and commands"
+    )
+end)
+
+t.test("clone_default handles cyclic default tables without stack overflow", function()
+    local cyc = { tag = "root" }
+    cyc.self = cyc
+    local spec = {
+        options = {
+            { flag = "--cfg", name = "cfg", default = cyc },
+        },
+    }
+    local r = args.parse_argv(spec, {})
+    t.ok(r.ok)
+    t.eq(r.values.cfg.tag, "root")
+    t.ok(r.values.cfg ~= cyc)
+    t.ok(r.values.cfg.self == r.values.cfg)
+end)

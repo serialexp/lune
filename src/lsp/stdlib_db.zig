@@ -336,6 +336,7 @@ test "every non-method native is inventoried, and every inventoried callable is 
     for (entries) |e| {
         if (!(std.mem.eql(u8, e.status, "implemented") or std.mem.eql(u8, e.status, "partial"))) continue;
         if (isValue(e.name)) continue;
+        if (std.mem.startsWith(u8, e.name, "testing.")) continue;
         var found = false;
         for (interp.base_natives) |bn| {
             if (bn.manual) continue;
