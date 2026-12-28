@@ -1,0 +1,9 @@
+local frames = tonumber(arg[1]) or 1000000
+local skip = {}
+for i = 1, frames do
+    skip[i] = false
+end
+for i = 3, frames, 3 do
+    skip[i] = true
+end
+print(skip[1], skip[3], skip[frames])

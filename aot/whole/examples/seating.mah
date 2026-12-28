@@ -1,0 +1,6 @@
+local seats = tonumber(arg[1]) or 2000000
+local free = {}
+for i = 1, seats do
+    free[i] = true
+end
+print(#free, free[1], free[seats])

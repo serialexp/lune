@@ -1,0 +1,11 @@
+local n = tonumber(arg[1]) or 1000000
+local dirty = {}
+for i = 1, n do
+    dirty[i] = true
+end
+for stride = 2, 16 do
+    for k = stride, n, stride do
+        dirty[k] = false
+    end
+end
+print(dirty[1], dirty[17], dirty[32])

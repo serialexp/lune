@@ -51,3 +51,11 @@ extraction. For 50M terms `perf stat` recorded 53,125,810 instructions,
 instructions and 38.21 ms for the scalar region. The vector loop starts at
 0x9c0 in `whole-profile/pi-grid`. The scalar scale remains in the enclosing
 CFG instead of being folded into the certificate.
+
+A single-effect boolean store region uses an AVX2 broadcast fill or a
+strided byte overwrite after one range check. A final overlapping vector
+stays inside the interval. Before/after single-run CPU 3 task-clock ms:
+seating 2.62→0.39, frames 1.71→0.25, dirty 4.31→0.71 and sieve 18.30→11.35.
+The unrelated examples are measurement rows and tier-zero parity tests at
+0, 1, 31, 32, 33 and fractional lengths. Sieve still computes every strike;
+no rank directory or program-specific substitution is involved.

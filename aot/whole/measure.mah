@@ -16,6 +16,11 @@ local paths = {}
 for path in pairs(sources) do
     paths[#paths + 1] = path
 end
+for _, name in ipairs(require("aot.whole.examples")) do
+    local path = "aot/whole/examples/" .. name .. ".mah"
+    sources[path] = F.digest(F.read(path))
+    paths[#paths + 1] = path
+end
 table.sort(paths)
 
 local function run(cmd)
