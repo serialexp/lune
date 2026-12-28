@@ -53,6 +53,29 @@ fn byteValue(g: *ir.Graph, i: usize, value: ir.Operand, loops: []const ?Id) bool
     return g.blocks.items[header].term.counted.integral;
 }
 pub fn plan(g: *ir.Graph) !void {
+    const previous = g.options.changed;
+    if (!g.general) {
+        planPacked(g) catch |err| switch (err) {
+            error.UnprovedTableExtent, error.UnprovedBorder, error.UnsupportedFieldLayout => g.general = true,
+            else => return err,
+        };
+    }
+    if (!g.general) return;
+    g.options.changed = previous;
+    // A dynamic alias may point at any allocation site. Keep the full graph
+    // coherent and discard speculative reservations before native selection.
+    for (g.ops.items) |*op| switch (op.*) {
+        .array => |*arr| {
+            arr.managed = true;
+            arr.flags = false;
+            arr.bytes = false;
+            arr.dynamic = false;
+        },
+        .reserve => op.* = .nop,
+        else => {},
+    };
+}
+fn planPacked(g: *ir.Graph) !void {
     const loops = try g.arena.alloc(?Id, g.count);
     @memset(loops, null);
     const facts = try g.arena.alloc(Source, g.count);
@@ -117,7 +140,7 @@ pub fn plan(g: *ir.Graph) !void {
     }
     for (g.ops.items) |*op| if (op.* == .array) {
         const arr = &op.array;
-        if (arr.fields != 0 and (arr.dynamic or arr.size + arr.fields > 251)) return error.UnsupportedFieldLayout;
+        if ((arr.fields != 0 and arr.dynamic) or arr.size + arr.fields > 251) return error.UnsupportedFieldLayout;
         if (!arr.dynamic and arr.size <= 251 and (arr.size != 0 or arr.fields != 0 or g.options.stress_gc)) {
             arr.managed = true;
             arr.flags = false;

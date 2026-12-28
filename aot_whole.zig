@@ -9,6 +9,11 @@ pub fn main(init: std.process.Init) !void {
     var options = passes.Options{};
     var report = false;
     const script = while (args.next()) |arg| {
+        if (std.mem.startsWith(u8, arg, "--load-eighths=")) {
+            options.load_eighths = try std.fmt.parseUnsigned(u8, arg[15..], 10);
+            if (options.load_eighths < 3 or options.load_eighths > 7) return error.InvalidLoad;
+            continue;
+        }
         if (std.mem.startsWith(u8, arg, "--slab-kib=")) {
             const kib = try std.fmt.parseUnsigned(u32, arg[11..], 10);
             if (kib < 8 or kib > 1024 or kib & (kib - 1) != 0) return error.InvalidSlabSize;

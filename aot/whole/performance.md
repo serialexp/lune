@@ -200,3 +200,21 @@ Failure check on an emitted stress binary: `strace -e inject=mmap:error=ENOMEM:w
 retried the first mapping once and returned the tier-zero answer; removing
 `:when=1` produced two failed mappings then exit 1 with the constructor's
 source line. On the live-anchor stress case 200 iterations took one mapping.
+## General table load factors (2026-12-28)
+
+Same host/core and rotation as slab sizing, 250k iterations, one warmup,
+nine process samples. Each `--load-eighths` setting compiled from the same
+source and checked against tier zero. `load.mah` and `load.txt` in the same
+private archive. Median task-clock ms:
+
+Maximum load | quadratic-residue histogram | strided sparse join | rolling window
+---:|---:|---:|---:
+3/8 | 10.630 | 35.574 | 6.036
+4/8 | 7.436 | 21.293 | 5.602
+5/8 | 7.614 | 22.757 | 5.560
+6/8 | 7.803 | 25.568 | 5.675
+7/8 | 8.396 | 24.139 | 6.199
+
+Choose half load. It stays near the lowest median on all three without
+3/8's extra doubling. Window 4/8 versus 5/8 is inconclusive, as is the
+exact sparse ranking. These controls are not a general speed claim.

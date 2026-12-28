@@ -28,7 +28,10 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   fills reserve their storage once, with Linux anonymous mappings rather
   than a generic table implementation. Missing reads produce nil. Guarded
   equality facts and bounded loop evaluation can prove indexing into fixed
-  arrays. Unproved growth and observable sparse borders are unsupported.
+  arrays. Otherwise the whole graph uses stable headers and growable
+  tagged key/value buckets. Logical array extent, occupancy thresholds,
+  migration and border search are independent of the physical mask.
+  `--load-eighths=N` experiments with occupancy limits from 3/8 to 7/8.
 - **Optimization.** Specialization is by operation and storage facts. There
   is no quotient-grid or modular recurrence replacement. Historical witness
   scores are not compiler results.

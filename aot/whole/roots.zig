@@ -70,7 +70,7 @@ const Stripe = struct {
                 s.def(v.dst);
                 s.use(v.table);
             },
-            .buffer, .text, .argument, .error_start, .error_end => {},
+            .nop, .buffer, .text, .argument, .error_start, .error_end => {},
         }
     }
     fn end(s: *Stripe, term: ir.Term, rows: []const u64) void {

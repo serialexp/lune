@@ -23,16 +23,17 @@ pub const Heap = struct {
     base: i32,
     slab: i32,
     stress: bool,
+    general: bool,
     sites: []Site,
     cursor: usize = 0,
     collect: Label,
     trace: Label,
     used: [classes]bool = @splat(false),
     pub const space = 64 + classes * 16;
-    const budget = 0;
+    pub const budget = 0;
     const grey = 8;
     const serial = 16;
-    const retry = 24;
+    pub const retry = 24;
     const root = 32;
     const live = 40;
     fn class(h: Heap, i: usize) Class {
@@ -43,7 +44,7 @@ pub const Heap = struct {
         var points: std.ArrayList(usize) = .empty;
         for (g.blocks.items) |b| for (b.first..b.end) |i| {
             const op = g.ops.items[i];
-            if (op == .array and op.array.managed) try points.append(g.arena, i);
+            if ((op == .array and op.array.managed) or (g.general and (op == .store or op == .set_field))) try points.append(g.arena, i);
         };
         if (points.items.len == 0) return null;
         const maps = try @import("roots.zig").maps(g, points.items);
@@ -52,9 +53,18 @@ pub const Heap = struct {
         for (sites, 0..) |*s, i| s.* = .{ .row = maps[i * width ..][0..width], .label = try a.label() };
         for (0..space / 8) |i| try a.movMemImm32(.rbp, base + @as(i32, @intCast(i * 8)), 0);
         try a.movMemImm32(.rbp, base + budget, 65536);
-        return .{ .base = base, .sites = sites, .slab = g.options.slab_bytes, .stress = g.options.stress_gc, .collect = try a.label(), .trace = try a.label() };
+        return .{ .base = base, .sites = sites, .slab = g.options.slab_bytes, .stress = g.options.stress_gc, .general = g.general, .collect = try a.label(), .trace = try a.label() };
+    }
+    pub fn storeMap(h: *Heap, v: V) !void {
+        const site = h.sites[h.cursor];
+        h.cursor += 1;
+        try h.spill(v, site);
     }
     fn publish(h: *Heap, v: V, site: Site) !void {
+        try h.spill(v, site);
+        try call(v.a, h.collect);
+    }
+    fn spill(h: *Heap, v: V, site: Site) !void {
         // Only allocated register homes need spilling; the collector never
         // writes through a root, and preserves all callee-saved homes.
         const a = v.a;
@@ -69,7 +79,6 @@ pub const Heap = struct {
         try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x05 });
         try a.recordFixup(site.label);
         try a.movMemReg(.rbp, h.base + root, .rax);
-        try call(a, h.collect);
     }
     pub fn create(h: *Heap, v: V, dst: ir.Id, capacity: u32, fields: u32, fail: Label) !void {
         const a = v.a;
@@ -200,9 +209,26 @@ pub const Heap = struct {
         try a.cmpQwordMemImm32(.rdx, mark, 0);
         try a.jcc(.e, recycled);
         try a.movMemImm32(.rdx, mark, 0);
+        if (h.general) try a.addRegMem(.r10, .rdx, @import("table_probe.zig").mapped);
         try a.addRegImm32(.r10, c.stride);
         try a.jmp(advance);
         a.bind(recycled);
+        if (h.general) {
+            const mapped = @import("table_probe.zig").mapped;
+            const local = try a.label();
+            try a.cmpQwordMemImm32(.rdx, mapped, 0);
+            try a.jcc(.e, local);
+            try a.push(.rdi);
+            try a.push(.rsi);
+            try a.movRegMem(.rdi, .rdx, 16);
+            try a.movRegMem(.rsi, .rdx, mapped);
+            try a.movMemImm32(.rdx, mapped, 0);
+            try a.movRegImm32(.rax, 11);
+            try a.code.appendSlice(a.gpa, &.{ 0x0f, 0x05 });
+            try a.pop(.rsi);
+            try a.pop(.rdi);
+            a.bind(local);
+        }
         try a.movRegMem(.rax, .rbp, c.free);
         try a.movMemReg(.rdx, link, .rax);
         try a.movMemReg(.rbp, c.free, .rdx);

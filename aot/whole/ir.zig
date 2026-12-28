@@ -47,6 +47,7 @@ pub const Inst = union(enum) {
     array: struct { dst: Id, size: u32, header: Id, fields: u32 = 0, managed: bool = false, dynamic: bool = false, flags: bool = true, bytes: bool = true },
     get_field: struct { dst: Id, table: Id, owner: Id, field: Id },
     set_field: struct { src: Id, table: Id, owner: Id, field: Id },
+    nop,
     reserve: struct { table: Id, limit: Id, successor: bool = false, owner: Id },
     load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool },
     store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false, boolean: bool = false },
@@ -70,6 +71,7 @@ pub const Graph = struct {
     ops: std.ArrayList(Inst) = .empty,
     count: Id = 0,
     proof_line: u32 = 1,
+    general: bool = false,
     fields: []Field = &.{},
     pub const Field = struct { owner: Id, name: []const u8, slot: Id };
     pub fn reserve(self: *Graph, n: usize) !Id {

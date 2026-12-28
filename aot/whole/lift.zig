@@ -78,6 +78,12 @@ pub const Builder = struct {
     cells: usize = 0,
     fields: std.ArrayList(ir.Graph.Field) = .empty,
     shapes: std.AutoHashMapUnmanaged(Id, std.StringHashMapUnmanaged(Id)) = .empty,
+    fn slot(t: Type) !void {
+        switch (t.kind) {
+            .nil, .int, .float, .boolean, .numeric, .optional, .mixed, .string => {},
+            else => return unsupported,
+        }
+    }
     fn field(self: *Builder, owner: Id, name: []const u8) !Id {
         const g = &self.graph;
         const shape = try self.shapes.getOrPut(g.arena, owner);
@@ -338,9 +344,11 @@ pub const Builder = struct {
                         if (key < 1 or key > 65535) return unsupported;
                         regs[a] = .{ .kind = .argument, .info = @intCast(key) };
                     } else {
-                        if (regs[b].kind != .table or (!regs[c].numeric() and regs[c].kind != .nil)) return unsupported;
+                        if (regs[b].kind != .table) return unsupported;
+                        try slot(regs[c]);
+                        if (!regs[c].numeric() and regs[c].kind != .nil) g.general = true;
                         try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c), .owner = regs[b].info, .integer_key = regs[c].kind == .int } });
-                        regs[a] = .{ .kind = .numeric };
+                        regs[a] = .{ .kind = if (g.general) .mixed else .numeric };
                     }
                 },
                 .new_table => {
@@ -349,21 +357,24 @@ pub const Builder = struct {
                 },
                 .set_field => {
                     if (regs[a].kind != .table) return unsupported;
-                    switch (regs[c].kind) {
-                        .nil, .int, .float, .boolean, .numeric, .optional, .mixed, .string => {},
-                        else => return unsupported,
-                    }
+                    try slot(regs[c]);
                     const owner = regs[a].info;
                     const field_id = try self.field(owner, try text(p.constants[b]));
                     try g.add(.{ .set_field = .{ .table = dst, .owner = owner, .field = field_id, .src = base + c } });
                 },
                 .set_index => {
-                    if (regs[a].kind != .table or (!regs[b].numeric() and regs[b].kind != .nil) or (!regs[c].numeric() and regs[c].kind != .boolean)) return unsupported;
+                    if (regs[a].kind != .table) return unsupported;
+                    try slot(regs[b]);
+                    try slot(regs[c]);
+                    if (!regs[b].numeric() or (!regs[c].numeric() and regs[c].kind != .boolean)) g.general = true;
                     try g.add(.{ .store = .{ .table = dst, .owner = regs[a].info, .key = regs[b].literal, .boolean = regs[c].kind == .boolean, .integer_key = regs[b].kind == .int, .index = reg(base + b), .value = reg(base + c) } });
                 },
                 .set_list => {
                     if (b == bc.all_results or regs[c].kind != .table) return unsupported;
-                    for (regs[a..][0..b]) |t| if (!t.numeric() and t.kind != .boolean) return unsupported;
+                    for (regs[a..][0..b]) |t| {
+                        try slot(t);
+                        if (!t.numeric() and t.kind != .boolean) g.general = true;
+                    }
                     for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .owner = regs[c].info, .list = true, .boolean = regs[a + i].kind == .boolean, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
                 },
                 .len => {

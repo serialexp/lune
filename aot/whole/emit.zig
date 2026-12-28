@@ -10,6 +10,7 @@ const Literal = struct { label: Label, bytes: []const u8 };
 const Heap = @import("heap.zig").Heap;
 const Code = struct {
     heap: ?Heap = null,
+    tables: ?@import("tables.zig").Code = null,
     a: *Asm,
     v: V,
     labels: []Label,
@@ -36,7 +37,7 @@ const Code = struct {
     has_decimal: bool = false,
     pool: std.ArrayList(Literal) = .empty,
     interned: std.StringHashMapUnmanaged(Label) = .empty,
-    fn fault(self: *Code, comptime fmt: []const u8, args: anytype) !Label {
+    pub fn fault(self: *Code, comptime fmt: []const u8, args: anytype) !Label {
         const label = try self.a.label();
         const bytes = try std.fmt.allocPrint(self.arena, "mahina: runtime error: " ++ fmt ++ "\n", args);
         try self.faults.append(self.arena, .{ .label = label, .bytes = bytes });
@@ -138,7 +139,7 @@ const Code = struct {
                 try a.jcc(.ne, number);
                 try a.movRegMem(.rdx, .rdi, 0);
                 try a.movRegReg(.rsi, .rdi);
-                try a.addRegImm32(.rsi, 8);
+                try a.addRegImm32(.rsi, 16);
                 try self.write();
                 try a.jmp(done);
                 a.bind(number);
@@ -230,7 +231,22 @@ const Code = struct {
     fn byteArray(self: *Code, owner: ir.Id) bool {
         return self.graph.ops.items[self.graph.blocks.items[owner].first].array.bytes;
     }
+    pub fn intern(self: *Code, bytes: []const u8) !Label {
+        const entry = try self.interned.getOrPut(self.arena, bytes);
+        if (!entry.found_existing) {
+            const data = try self.arena.alloc(u8, 16 + bytes.len);
+            const len: u64 = bytes.len;
+            const hash = @import("../../src/string.zig").denseHash(bytes);
+            @memcpy(data[0..8], std.mem.asBytes(&len));
+            @memcpy(data[8..16], std.mem.asBytes(&hash));
+            @memcpy(data[16..], bytes);
+            entry.value_ptr.* = try self.a.label();
+            try self.pool.append(self.a.gpa, .{ .label = entry.value_ptr.*, .bytes = data });
+        }
+        return entry.value_ptr.*;
+    }
     fn op(self: *Code, ins: ir.Inst) !void {
+        if (self.tables) |tables| if (try tables.emit(self, ins)) return;
         const a = self.a;
         const v = self.v;
         if (self.typed and ((ins == .check_number and ins.check_number.proven) or try @import("typed.zig").emit(v, ins))) {
@@ -238,21 +254,13 @@ const Code = struct {
             return;
         }
         switch (ins) {
+            .nop => {},
             .check_global => |cell| {
                 try a.cmpQwordMemImm32(.rbp, V.offset(cell.id) + 8, 0);
                 try a.jcc(.ne, try self.fault("global '{s}' already defined at {s}:{d}", .{ cell.name, self.path, self.line }));
             },
             .literal_string => |s| {
-                const entry = try self.interned.getOrPut(self.arena, s.bytes);
-                if (!entry.found_existing) {
-                    const data = try self.arena.alloc(u8, 8 + s.bytes.len);
-                    const len: u64 = s.bytes.len;
-                    @memcpy(data[0..8], std.mem.asBytes(&len));
-                    @memcpy(data[8..], s.bytes);
-                    entry.value_ptr.* = try a.label();
-                    try self.pool.append(a.gpa, .{ .label = entry.value_ptr.*, .bytes = data });
-                }
-                const label = entry.value_ptr.*;
+                const label = try self.intern(s.bytes);
                 try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x05 });
                 try a.recordFixup(label);
                 try v.write(s.dst, .rax);
@@ -604,6 +612,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     try a.subRegImm32(.rsp, size + 320 + heap_space);
     var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical, .xmm = homes.xmm }, .fp = homes.live[0..homes.count], .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
+    if (g.general) c.tables = try @import("tables.zig").Code.init(&a);
     if (heap_space != 0) c.heap = try Heap.init(&a, g, -size - heap_space);
     for (c.labels) |*l| l.* = try a.label();
     c.infallible = g.blocks.items.len == 2 and g.ops.items.len == 1 and g.ops.items[0] == .text and g.ops.items[0].text.len <= 4096;
@@ -646,6 +655,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     a.bind(c.fail);
     try exit(&a, 1);
     try c.stream.emit(&a);
+    if (c.tables) |t| try t.finish(&a, c.heap.?);
     if (c.heap) |h| try h.emit(&a);
     for (c.pool.items) |t| {
         a.bind(t.label);
