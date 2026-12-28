@@ -1,0 +1,430 @@
+1daf2da1706abb287df45b09f1dac09856306920b90c19b4ebecef5de563cefc
+entry.c
+#include "print.h"
+
+typedef unsigned char u8;
+typedef uint64_t u64;
+typedef unsigned __int128 u128;
+typedef u8 v16 __attribute__((vector_size(16)));
+typedef u8 v32 __attribute__((vector_size(32)));
+
+#define INL static inline __attribute__((always_inline))
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define BLOCK 4096u
+#define ASCII0 0x3030303030303030ull
+
+/* Immutable table of ceil(10^e * 2^(127-floor(log2(10^e)))), as {lo, hi}.
+   Order: e = 0..324, then e = -1..-292. The assembler evaluates it with
+   256-bit arithmetic (eight 32-bit limbs). 10^0..10^55 are exact; all other
+   entries are truncated and incremented. */
+#define S(n) ".Lmh_" #n
+#define MUL(i) \
+    ".set .Lmh_t,(.Lmh_v" #i "*5)+.Lmh_c\n" \
+    ".set .Lmh_w" #i ",.Lmh_t&0xffffffff\n" \
+    ".set .Lmh_c,.Lmh_t>>32\n"
+#define SHR(i, j) \
+    ".set .Lmh_v" #i ",((.Lmh_w" #i ">>.Lmh_s)|(.Lmh_w" #j \
+    "<<(32-.Lmh_s)))&0xffffffff\n"
+#define DIV(i) \
+    ".set .Lmh_t,(.Lmh_c<<32)|.Lmh_v" #i "\n" \
+    ".set .Lmh_u" #i ",.Lmh_t/5\n" \
+    ".set .Lmh_c,.Lmh_t-(.Lmh_u" #i "*5)\n"
+#define SHL(i, j) \
+    ".set .Lmh_v" #i ",((.Lmh_u" #i "<<.Lmh_s)|(.Lmh_u" #j \
+    ">>(32-.Lmh_s)))&0xffffffff\n"
+#define ONE \
+    ".set .Lmh_v0,0\n.set .Lmh_v1,0\n.set .Lmh_v2,0\n.set .Lmh_v3,0\n" \
+    ".set .Lmh_v4,0\n.set .Lmh_v5,0\n.set .Lmh_v6,0\n" \
+    ".set .Lmh_v7,0x80000000\n"
+#define EMIT(add) \
+    ".quad ((.Lmh_v5<<32)|.Lmh_v4)+" #add ",(.Lmh_v7<<32)|.Lmh_v6\n"
+#define TIMES10 \
+    ".set .Lmh_c,0\n" \
+    MUL(0) MUL(1) MUL(2) MUL(3) MUL(4) MUL(5) MUL(6) MUL(7) \
+    ".set .Lmh_w8,.Lmh_c\n" \
+    ".set .Lmh_s,2+(.Lmh_c>>2)\n" \
+    SHR(0, 1) SHR(1, 2) SHR(2, 3) SHR(3, 4) \
+    SHR(4, 5) SHR(5, 6) SHR(6, 7) SHR(7, 8)
+#define OVER10 \
+    ".set .Lmh_c,0\n" \
+    DIV(7) DIV(6) DIV(5) DIV(4) DIV(3) DIV(2) DIV(1) DIV(0) \
+    ".set .Lmh_um,0\n" \
+    ".set .Lmh_s,3-(.Lmh_u7>>29)\n" \
+    SHL(7, 6) SHL(6, 5) SHL(5, 4) SHL(4, 3) \
+    SHL(3, 2) SHL(2, 1) SHL(1, 0) SHL(0, m)
+
+__asm__(
+    ".pushsection .rodata\n"
+    ".balign 64\n"
+    ".Lmh_p10:\n"
+    ONE
+    ".rept 56\n" EMIT(0) TIMES10 ".endr\n"
+    ".rept 269\n" EMIT(1) TIMES10 ".endr\n"
+    ONE
+    ".rept 292\n" OVER10 EMIT(1) ".endr\n"
+    ".popsection\n");
+
+static const u64 dec[18] = {
+    (u64)1e0,  (u64)1e1,  (u64)1e2,  (u64)1e3,  (u64)1e4,  (u64)1e5,
+    (u64)1e6,  (u64)1e7,  (u64)1e8,  (u64)1e9,  (u64)1e10, (u64)1e11,
+    (u64)1e12, (u64)1e13, (u64)1e14, (u64)1e15, (u64)1e16, (u64)1e17
+};
+
+INL void st64(u8 *p, u64 x) { __builtin_memcpy(p, &x, 8); }
+
+/* Exact-span copy; never reads outside s[0..n). Regions do not overlap. */
+INL void copy(u8 *d, const u8 *s, u64 n)
+{
+    if (n >= 32) {
+        v32 t;
+        for (u64 i = 0; i + 32 < n; i += 32) {
+            __builtin_memcpy(&t, s + i, 32);
+            __builtin_memcpy(d + i, &t, 32);
+        }
+        __builtin_memcpy(&t, s + n - 32, 32);
+        __builtin_memcpy(d + n - 32, &t, 32);
+    } else if (n >= 16) {
+        v16 a, b;
+        __builtin_memcpy(&a, s, 16);
+        __builtin_memcpy(&b, s + n - 16, 16);
+        __builtin_memcpy(d, &a, 16);
+        __builtin_memcpy(d + n - 16, &b, 16);
+    } else if (n >= 8) {
+        u64 a, b;
+        __builtin_memcpy(&a, s, 8);
+        __builtin_memcpy(&b, s + n - 8, 8);
+        st64(d, a);
+        st64(d + n - 8, b);
+    } else if (n >= 4) {
+        uint32_t a, b;
+        __builtin_memcpy(&a, s, 4);
+        __builtin_memcpy(&b, s + n - 4, 4);
+        __builtin_memcpy(d, &a, 4);
+        __builtin_memcpy(d + n - 4, &b, 4);
+    } else if (n) {
+        u8 a = s[0], b = s[n >> 1], c = s[n - 1];
+        d[0] = a;
+        d[n >> 1] = b;
+        d[n - 1] = c;
+    }
+}
+
+/* v < 10^8 to eight digit values, most significant in the low byte. */
+INL u64 digits8(u64 v)
+{
+    u64 q = (v * 109951163u) >> 40;
+    u64 x = q + ((v - q * 10000) << 32);
+    q = ((x * 5243) >> 19) & 0x0000007f0000007full;
+    x = q + ((x - q * 100) << 16);
+    q = ((x * 103) >> 10) & 0x000f000f000f000full;
+    return q + ((x - q * 10) << 8);
+}
+
+/* v < 10^8 without leading zeros; writes 8 bytes, advances 1..8. */
+INL u8 *lead8(u8 *p, u64 v)
+{
+    u64 x = digits8(v);
+    unsigned z = (unsigned)__builtin_ctzll(x | (1ull << 56)) >> 3;
+    st64(p, (x + ASCII0) >> (8 * z));
+    return p + (8 - z);
+}
+
+INL u8 *put_u64(u8 *p, u64 u)
+{
+    if (u < 100000000u)
+        return lead8(p, u);
+    u64 hi = u / 100000000u, lo = u - hi * 100000000u;
+    if (hi >= 100000000u) {
+        u64 top = hi / 100000000u;
+        p = lead8(p, top);
+        st64(p, digits8(hi - top * 100000000u) + ASCII0);
+        p += 8;
+    } else {
+        p = lead8(p, hi);
+    }
+    st64(p, digits8(lo) + ASCII0);
+    return p + 8;
+}
+
+INL u64 round_odd(u64 glo, u64 ghi, u64 cp)
+{
+    u64 x1 = (u64)(((u128)glo * cp) >> 64);
+    u128 y = (u128)ghi * cp + x1;
+    return (u64)(y >> 64) | ((u64)y > 1);
+}
+
+static __attribute__((noinline)) u8 *put_f64(u8 *p, u64 bits)
+{
+    const u64 frac = bits & 0xfffffffffffffull;
+    const unsigned be = (unsigned)(bits >> 52) & 2047;
+    u64 c, d;
+    int q, k;
+
+    *p = '-';
+    p += bits >> 63;
+    if (UNLIKELY(be == 2047)) {
+        if (frac)
+            __builtin_memcpy(p, "nan", 4);
+        else
+            __builtin_memcpy(p, "inf", 4);
+        return p + 3;
+    }
+    if (LIKELY(be != 0)) {
+        c = frac | (1ull << 52);
+        q = (int)be - 1075;
+        if ((unsigned)-q < 53 && (c & ((1ull << -q) - 1)) == 0)
+            return put_u64(p, c >> -q);
+    } else {
+        if (!frac) {
+            *p = '0';
+            return p + 1;
+        }
+        c = frac;
+        q = -1074;
+    }
+
+    /* Schubfach: shortest, then nearest, then even. */
+    {
+        const u64 odd = c & 1;
+        const unsigned closer = frac == 0 && be > 1;
+        k = (q * 1262611 - (closer ? 524031 : 0)) >> 22;
+        const int e = -k;
+        const int h = q + ((e * 1741647) >> 19) + 1;
+        const u64 *t;
+        __asm__("leaq .Lmh_p10(%%rip),%0" : "=r"(t));
+        t += 2 * (uint64_t)(unsigned)(e >= 0 ? e : 324 - e);
+        const u64 glo = t[0], ghi = t[1];
+        const u64 lower = round_odd(glo, ghi, (4 * c - 2 + closer) << h) + odd;
+        const u64 vb = round_odd(glo, ghi, (4 * c) << h);
+        const u64 upper = round_odd(glo, ghi, (4 * c + 2) << h) - odd;
+        const u64 s = vb >> 2;
+        const u64 sp = s / 10;
+        const int up = lower <= 40 * sp;
+        const int wp = 40 * sp + 40 <= upper;
+        if (s >= 10 && up != wp) {
+            d = sp + (u64)wp;
+            k++;
+        } else {
+            const int ui = lower <= 4 * s;
+            const int wi = 4 * s + 4 <= upper;
+            const u64 mid = 4 * s + 2;
+            const int near = vb > mid || (vb == mid && (s & 1));
+            d = s + (u64)(ui != wi ? wi : near);
+        }
+    }
+
+    /* Left-align to 17 digits, then locate the last nonzero digit. */
+    unsigned n = ((64u - (unsigned)__builtin_clzll(d)) * 1233u) >> 12;
+    n += d >= dec[n];
+    const int E = k + (int)n - 1;
+    d *= dec[17 - n];
+    const u64 first = d / 10000000000000000ull;
+    d -= first * 10000000000000000ull;
+    const u64 h8 = d / 100000000u;
+    u64 hi = digits8(h8), lo = digits8(d - h8 * 100000000u);
+    int nd;
+    if (lo)
+        nd = 17 - (__builtin_clzll(lo) >> 3);
+    else if (hi)
+        nd = 9 - (__builtin_clzll(hi) >> 3);
+    else
+        nd = 1;
+    hi += ASCII0;
+    lo += ASCII0;
+    const u8 lead = (u8)('0' + first);
+
+    if (E >= 0 && E < 21) {
+        p[0] = lead;
+        st64(p + 1, hi);
+        st64(p + 9, lo);
+        if (E >= nd - 1) {
+            st64(p + 17, ASCII0);
+            return p + E + 1;
+        }
+        const u128 tail = (((u128)lo << 64) | hi) >> (8 * E);
+        st64(p + E + 2, (u64)tail);
+        st64(p + E + 10, (u64)(tail >> 64));
+        p[E + 1] = '.';
+        return p + nd + 1;
+    }
+    if (E < 0 && E >= -7) {
+        __builtin_memcpy(p, "0.000000", 8);
+        p += 1 - E;
+        p[0] = lead;
+        st64(p + 1, hi);
+        st64(p + 9, lo);
+        return p + nd;
+    }
+    p[0] = lead;
+    p[1] = '.';
+    st64(p + 2, hi);
+    st64(p + 10, lo);
+    p += nd == 1 ? 1 : nd + 1;
+    p[0] = 'e';
+    p[1] = E < 0 ? '-' : '+';
+    p += 2;
+    unsigned a = (unsigned)(E < 0 ? -E : E);
+    if (a >= 100) {
+        const unsigned x = a / 100;
+        *p++ = (u8)('0' + x);
+        a -= x * 100;
+        *p++ = (u8)('0' + a / 10);
+    } else if (a >= 10) {
+        *p++ = (u8)('0' + a / 10);
+    }
+    *p++ = (u8)('0' + a % 10);
+    return p;
+}
+
+/* Returns nonzero on an unrecoverable sink result. */
+static __attribute__((noinline)) int put_all(Sink f, int fd, const u8 *s, u64 n)
+{
+    while (n) {
+        const int64_t r = f(fd, s, n);
+        if (LIKELY((u64)r - 1 < n)) {
+            s += r;
+            n -= (u64)r;
+        } else if (r != -4) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+__attribute__((noinline, noclone))
+int run_print(const Event *events, uint64_t count, uint64_t line_buffered,
+              Sink write_some)
+{
+    u8 buf[BLOCK + 128] __attribute__((aligned(64)));
+    u8 *const lim = buf + BLOCK;
+    u8 *p = buf;            /* p < lim at the start of every event */
+    u64 have = 0;           /* 1 once the line has an argument */
+
+    for (u64 i = 0; i < count; i++) {
+        const Event *ev = events + i;
+        switch (ev->kind) {
+        case 0: {
+            const u64 b = ev->bits, neg = b >> 63;
+            *p = '\t';
+            p += have;
+            have = 1;
+            *p = '-';
+            p += neg;
+            p = put_u64(p, neg ? 0 - b : b);
+            break;
+        }
+        case 1:
+            *p = '\t';
+            p += have;
+            have = 1;
+            p = put_f64(p, ev->bits);
+            break;
+        case 2: {
+            u64 n = ev->bits;
+            *p = '\t';
+            p += have;
+            have = 1;
+            if (n) {
+                const u8 *s = ev->data;
+                const u64 room = (u64)(lim - p);
+                if (LIKELY(n < room)) {
+                    copy(p, s, n);
+                    p += n;
+                } else {
+                    if (p != buf) {
+                        copy(p, s, room);
+                        if (put_all(write_some, 1, buf, BLOCK))
+                            return 2;
+                        s += room;
+                        n -= room;
+                    }
+                    const u64 direct = n & ~(u64)(BLOCK - 1);
+                    if (direct) {
+                        if (put_all(write_some, 1, s, direct))
+                            return 2;
+                        s += direct;
+                        n -= direct;
+                    }
+                    copy(buf, s, n);
+                    p = buf + n;
+                }
+            }
+            break;
+        }
+        case 3:
+            *p = '\t';
+            p += have;
+            have = 1;
+            __builtin_memcpy(p, "nil", 4);
+            p += 3;
+            break;
+        case 4:
+            *p = '\t';
+            p += have;
+            have = 1;
+            __builtin_memcpy(p, "false\0\0", 8);
+            p += 5;
+            break;
+        case 5:
+            *p = '\t';
+            p += have;
+            have = 1;
+            __builtin_memcpy(p, "true", 4);
+            p += 4;
+            break;
+        case 6:
+            *p++ = '\n';
+            have = 0;
+            if (line_buffered) {
+                if (put_all(write_some, 1, buf, (u64)(p - buf)))
+                    return 2;
+                p = buf;
+            }
+            break;
+        case 7:
+            if (put_all(write_some, 1, buf, (u64)(p - buf)))
+                return 2;
+            if (put_all(write_some, 2, ev->data, ev->bits))
+                return 2;
+            return 1;
+        default:
+            break;
+        }
+        if (UNLIKELY(p >= lim)) {
+            const u64 rest = (u64)(p - lim);
+            if (put_all(write_some, 1, buf, BLOCK))
+                return 2;
+            copy(buf, lim, rest);
+            p = buf + rest;
+        }
+    }
+    return put_all(write_some, 1, buf, (u64)(p - buf)) ? 2 : 0;
+}
+
+INL int64_t sys3(int64_t nr, int64_t a, int64_t b, int64_t c)
+{
+    int64_t r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "0"(nr), "D"(a), "S"(b), "d"(c)
+                     : "rcx", "r11", "memory", "cc");
+    return r;
+}
+
+static int64_t sys_write(int fd, const u8 *src, uint64_t len)
+{
+    return sys3(1, fd, (int64_t)(uintptr_t)src, (int64_t)len);
+}
+
+/* The kernel enters with rsp 16-byte aligned, not in the post-call state,
+   so the prologue must realign the stack. */
+__attribute__((noreturn, force_align_arg_pointer))
+void cli_start(void)
+{
+    u64 tio[16];
+    const int64_t tty = sys3(16, 1, 0x5401, (int64_t)(uintptr_t)tio);
+    const int st = run_print(program.events, program.count, tty == 0, sys_write);
+    for (;;)
+        sys3(231, st, 0, 0);
+}

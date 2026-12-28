@@ -1,0 +1,602 @@
+ddba4892947031ffa3d9d915a5f1286bb4bc71439a9f5a68ae201d20f7887af6
+entry.c
+#include "print.h"
+
+typedef uint16_t u16_u __attribute__((aligned(1), may_alias));
+typedef uint32_t u32_u __attribute__((aligned(1), may_alias));
+typedef uint64_t u64_u __attribute__((aligned(1), may_alias));
+
+/* --------------------------------------------------------------------------
+ * Compile-time exact 192-bit coarse powers of 5 (5^(27*q), q in [-11, 12])
+ * and exact 64-bit normalized fine powers of 5 (5^r, r in [0, 26]).
+ * Every enumerator stays in [0, 0x7fffffff] (ISO C17 int).
+ * -------------------------------------------------------------------------- */
+
+#define P5_1  5ULL
+#define P5_3  (P5_1 * P5_1 * P5_1)
+#define P5_9  (P5_3 * P5_3 * P5_3)
+#define P5_27 (P5_9 * P5_9 * P5_9)
+
+#define U64(name) \
+    ((uint64_t)(name##_0) | ((uint64_t)(name##_1) << 31) | ((uint64_t)(name##_2) << 62))
+
+#define DEF_U64(name, expr) \
+    enum { \
+        name##_0 = (int)((uint64_t)(expr) & 0x7FFFFFFFULL), \
+        name##_1 = (int)(((uint64_t)(expr) >> 31) & 0x7FFFFFFFULL), \
+        name##_2 = (int)((uint64_t)(expr) >> 62) \
+    }
+
+#define DEF_FINE(prev, cur) \
+    DEF_U64(cur, \
+        (((__uint128_t)U64(prev) * 5ULL) >= ((__uint128_t)1 << 66)) \
+            ? (uint64_t)(((__uint128_t)U64(prev) * 5ULL) >> 3) \
+            : (uint64_t)(((__uint128_t)U64(prev) * 5ULL) >> 2))
+
+DEF_U64(F5_0, 1ULL << 63);
+DEF_FINE(F5_0,  F5_1);  DEF_FINE(F5_1,  F5_2);  DEF_FINE(F5_2,  F5_3);
+DEF_FINE(F5_3,  F5_4);  DEF_FINE(F5_4,  F5_5);  DEF_FINE(F5_5,  F5_6);
+DEF_FINE(F5_6,  F5_7);  DEF_FINE(F5_7,  F5_8);  DEF_FINE(F5_8,  F5_9);
+DEF_FINE(F5_9,  F5_10); DEF_FINE(F5_10, F5_11); DEF_FINE(F5_11, F5_12);
+DEF_FINE(F5_12, F5_13); DEF_FINE(F5_13, F5_14); DEF_FINE(F5_14, F5_15);
+DEF_FINE(F5_15, F5_16); DEF_FINE(F5_16, F5_17); DEF_FINE(F5_17, F5_18);
+DEF_FINE(F5_18, F5_19); DEF_FINE(F5_19, F5_20); DEF_FINE(F5_20, F5_21);
+DEF_FINE(F5_21, F5_22); DEF_FINE(F5_22, F5_23); DEF_FINE(F5_23, F5_24);
+DEF_FINE(F5_24, F5_25); DEF_FINE(F5_25, F5_26);
+
+static const uint64_t FINE[27] = {
+    U64(F5_0),  U64(F5_1),  U64(F5_2),  U64(F5_3),  U64(F5_4),  U64(F5_5),
+    U64(F5_6),  U64(F5_7),  U64(F5_8),  U64(F5_9),  U64(F5_10), U64(F5_11),
+    U64(F5_12), U64(F5_13), U64(F5_14), U64(F5_15), U64(F5_16), U64(F5_17),
+    U64(F5_18), U64(F5_19), U64(F5_20), U64(F5_21), U64(F5_22), U64(F5_23),
+    U64(F5_24), U64(F5_25), U64(F5_26)
+};
+
+#define DEF_POS_STEP(prev, cur) \
+    DEF_U64(cur##_P0L, (uint64_t)((__uint128_t)U64(prev##_W0) * P5_27)); \
+    DEF_U64(cur##_P0H, (uint64_t)(((__uint128_t)U64(prev##_W0) * P5_27) >> 64)); \
+    DEF_U64(cur##_P1L, (uint64_t)((__uint128_t)U64(prev##_W1) * P5_27 + U64(cur##_P0H))); \
+    DEF_U64(cur##_P1H, (uint64_t)(((__uint128_t)U64(prev##_W1) * P5_27 + U64(cur##_P0H)) >> 64)); \
+    DEF_U64(cur##_P2L, (uint64_t)((__uint128_t)U64(prev##_W2) * P5_27 + U64(cur##_P1H))); \
+    DEF_U64(cur##_P2H, (uint64_t)(((__uint128_t)U64(prev##_W2) * P5_27 + U64(cur##_P1H)) >> 64)); \
+    enum { cur##_SH = (U64(cur##_P2H) >= (1ULL << 62)) ? 63 : 62 }; \
+    DEF_U64(cur##_R2, (U64(cur##_P2H) << (64 - cur##_SH)) | (U64(cur##_P2L) >> cur##_SH)); \
+    DEF_U64(cur##_R1, (U64(cur##_P2L) << (64 - cur##_SH)) | (U64(cur##_P1L) >> cur##_SH)); \
+    DEF_U64(cur##_R0, (U64(cur##_P1L) << (64 - cur##_SH)) | (U64(cur##_P0L) >> cur##_SH)); \
+    enum { cur##_RU = ((U64(cur##_P0L) & ((1ULL << cur##_SH) - 1ULL)) != 0ULL) ? 1 : 0 }; \
+    DEF_U64(cur##_W0, U64(cur##_R0) + (uint64_t)cur##_RU); \
+    enum { cur##_C0 = (cur##_RU && (U64(cur##_R0) == ~0ULL)) ? 1 : 0 }; \
+    DEF_U64(cur##_W1, U64(cur##_R1) + (uint64_t)cur##_C0); \
+    enum { cur##_C1 = (cur##_C0 && (U64(cur##_R1) == ~0ULL)) ? 1 : 0 }; \
+    DEF_U64(cur##_W2, U64(cur##_R2) + (uint64_t)cur##_C1)
+
+#define DEF_NEG_STEP(prev, cur) \
+    enum { cur##_SH = (U64(prev##_W2) < (2ULL * P5_27)) ? 63 : 62 }; \
+    DEF_U64(cur##_Q2, (uint64_t)((((__uint128_t)U64(prev##_W2) << cur##_SH) | (U64(prev##_W1) >> (64 - cur##_SH))) / P5_27)); \
+    DEF_U64(cur##_R2, (uint64_t)((((__uint128_t)U64(prev##_W2) << cur##_SH) | (U64(prev##_W1) >> (64 - cur##_SH))) % P5_27)); \
+    DEF_U64(cur##_L1, (U64(prev##_W1) << cur##_SH) | (U64(prev##_W0) >> (64 - cur##_SH))); \
+    DEF_U64(cur##_Q1, (uint64_t)((((__uint128_t)U64(cur##_R2) << 64) | U64(cur##_L1)) / P5_27)); \
+    DEF_U64(cur##_R1, (uint64_t)((((__uint128_t)U64(cur##_R2) << 64) | U64(cur##_L1)) % P5_27)); \
+    DEF_U64(cur##_L0, U64(prev##_W0) << cur##_SH); \
+    DEF_U64(cur##_Q0, (uint64_t)((((__uint128_t)U64(cur##_R1) << 64) | U64(cur##_L0)) / P5_27)); \
+    enum { cur##_RU = (((((__uint128_t)U64(cur##_R1) << 64) | U64(cur##_L0)) % P5_27) != 0) ? 1 : 0 }; \
+    DEF_U64(cur##_W0, U64(cur##_Q0) + (uint64_t)cur##_RU); \
+    enum { cur##_C0 = (cur##_RU && (U64(cur##_Q0) == ~0ULL)) ? 1 : 0 }; \
+    DEF_U64(cur##_W1, U64(cur##_Q1) + (uint64_t)cur##_C0); \
+    enum { cur##_C1 = (cur##_C0 && (U64(cur##_Q1) == ~0ULL)) ? 1 : 0 }; \
+    DEF_U64(cur##_W2, U64(cur##_Q2) + (uint64_t)cur##_C1)
+
+DEF_U64(P0_W2, 1ULL << 63);
+DEF_U64(P0_W1, 0ULL);
+DEF_U64(P0_W0, 0ULL);
+
+DEF_POS_STEP(P0,  P1);  DEF_POS_STEP(P1,  P2);  DEF_POS_STEP(P2,  P3);
+DEF_POS_STEP(P3,  P4);  DEF_POS_STEP(P4,  P5);  DEF_POS_STEP(P5,  P6);
+DEF_POS_STEP(P6,  P7);  DEF_POS_STEP(P7,  P8);  DEF_POS_STEP(P8,  P9);
+DEF_POS_STEP(P9,  P10); DEF_POS_STEP(P10, P11); DEF_POS_STEP(P11, P12);
+
+DEF_NEG_STEP(P0,  N1);  DEF_NEG_STEP(N1,  N2);  DEF_NEG_STEP(N2,  N3);
+DEF_NEG_STEP(N3,  N4);  DEF_NEG_STEP(N4,  N5);  DEF_NEG_STEP(N5,  N6);
+DEF_NEG_STEP(N6,  N7);  DEF_NEG_STEP(N7,  N8);  DEF_NEG_STEP(N8,  N9);
+DEF_NEG_STEP(N9,  N10); DEF_NEG_STEP(N10, N11);
+
+typedef struct {
+    uint64_t w2, w1, w0;
+} Pow5_192;
+
+#define W_ENTRY(name) { U64(name##_W2), U64(name##_W1), U64(name##_W0) }
+
+static const Pow5_192 COARSE[24] = {
+    W_ENTRY(N11), W_ENTRY(N10), W_ENTRY(N9),  W_ENTRY(N8),
+    W_ENTRY(N7),  W_ENTRY(N6),  W_ENTRY(N5),  W_ENTRY(N4),
+    W_ENTRY(N3),  W_ENTRY(N2),  W_ENTRY(N1),  W_ENTRY(P0),
+    W_ENTRY(P1),  W_ENTRY(P2),  W_ENTRY(P3),  W_ENTRY(P4),
+    W_ENTRY(P5),  W_ENTRY(P6),  W_ENTRY(P7),  W_ENTRY(P8),
+    W_ENTRY(P9),  W_ENTRY(P10), W_ENTRY(P11), W_ENTRY(P12)
+};
+
+static const unsigned char DIGITS2[200] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
+/* --------------------------------------------------------------------------
+ * Safe non-overlapping byte copy without libc calls or out-of-bounds reads
+ * -------------------------------------------------------------------------- */
+
+static inline void copy_bytes(unsigned char *dst, const unsigned char *src, uint64_t len) {
+    if (len <= 16u) {
+        if (len >= 8u) {
+            *(u64_u *)dst = *(const u64_u *)src;
+            *(u64_u *)(dst + len - 8u) = *(const u64_u *)(src + len - 8u);
+        } else if (len >= 4u) {
+            *(u32_u *)dst = *(const u32_u *)src;
+            *(u32_u *)(dst + len - 4u) = *(const u32_u *)(src + len - 4u);
+        } else if (len >= 2u) {
+            *(u16_u *)dst = *(const u16_u *)src;
+            *(u16_u *)(dst + len - 2u) = *(const u16_u *)(src + len - 2u);
+        } else if (len == 1u) {
+            dst[0] = src[0];
+        }
+        return;
+    }
+    __asm__ volatile (
+        "rep movsb"
+        : "+D"(dst), "+S"(src), "+c"(len)
+        :
+        : "memory"
+    );
+}
+
+/* --------------------------------------------------------------------------
+ * Integer decimal formatting (shared by Kind 0 and Kind 1 significands)
+ * -------------------------------------------------------------------------- */
+
+static inline void put2(unsigned char *p, uint32_t v) {
+    *(u16_u *)p = *(const u16_u *)(DIGITS2 + 2u * v);
+}
+
+static inline unsigned char *write_u32_8(unsigned char *p, uint32_t v) {
+    uint32_t a = v / 10000u;
+    uint32_t b = v - a * 10000u;
+    uint32_t a1 = a / 100u, a2 = a - a1 * 100u;
+    uint32_t b1 = b / 100u, b2 = b - b1 * 100u;
+    put2(p, a1);
+    put2(p + 2, a2);
+    put2(p + 4, b1);
+    put2(p + 6, b2);
+    return p + 8;
+}
+
+static inline unsigned char *write_u32_var(unsigned char *p, uint32_t v) {
+    if (v < 10000u) {
+        if (v < 100u) {
+            if (v < 10u) {
+                *p = (unsigned char)('0' + v);
+                return p + 1;
+            }
+            put2(p, v);
+            return p + 2;
+        }
+        uint32_t hi = v / 100u;
+        uint32_t lo = v - hi * 100u;
+        if (hi < 10u) {
+            *p = (unsigned char)('0' + hi);
+            put2(p + 1, lo);
+            return p + 3;
+        }
+        put2(p, hi);
+        put2(p + 2, lo);
+        return p + 4;
+    }
+    uint32_t hi = v / 10000u;
+    uint32_t lo = v - hi * 10000u;
+    uint32_t lo1 = lo / 100u, lo2 = lo - lo1 * 100u;
+    if (hi < 100u) {
+        if (hi < 10u) {
+            *p++ = (unsigned char)('0' + hi);
+        } else {
+            put2(p, hi);
+            p += 2;
+        }
+    } else {
+        uint32_t h1 = hi / 100u, h2 = hi - h1 * 100u;
+        if (h1 < 10u) {
+            *p++ = (unsigned char)('0' + h1);
+        } else {
+            put2(p, h1);
+            p += 2;
+        }
+        put2(p, h2);
+        p += 2;
+    }
+    put2(p, lo1);
+    put2(p + 2, lo2);
+    return p + 4;
+}
+
+static __attribute__((noinline)) unsigned char *write_u64(unsigned char *p, uint64_t v) {
+    if (v < 100000000ULL) {
+        return write_u32_var(p, (uint32_t)v);
+    }
+    uint64_t q = v / 100000000ULL;
+    uint32_t r = (uint32_t)(v - q * 100000000ULL);
+    if (q < 100000000ULL) {
+        p = write_u32_var(p, (uint32_t)q);
+        return write_u32_8(p, r);
+    }
+    uint32_t q2 = (uint32_t)(q / 100000000ULL);
+    uint32_t r2 = (uint32_t)(q - (uint64_t)q2 * 100000000ULL);
+    p = write_u32_var(p, q2);
+    p = write_u32_8(p, r2);
+    return write_u32_8(p, r);
+}
+
+static inline unsigned char *fmt_i64(unsigned char *p, uint64_t raw) {
+    uint64_t v = raw;
+    if ((int64_t)raw < 0) {
+        *p++ = '-';
+        v = 0ULL - raw;
+    }
+    return write_u64(p, v);
+}
+
+/* --------------------------------------------------------------------------
+ * Exact IEEE-754 binary64 shortest decimal formatting (Schubfach, 128-bit g)
+ * -------------------------------------------------------------------------- */
+
+static inline int32_t floor_log10_pow2(int32_t q) {
+    int64_t v = (int64_t)q * 1292913986LL + (1024LL << 32);
+    return (int32_t)((uint64_t)v >> 32) - 1024;
+}
+
+static inline int32_t floor_log10_pow2_minus_log10_4_over_3(int32_t q) {
+    int64_t v = (int64_t)q * 1292913986LL - 536607788LL + (1024LL << 32);
+    return (int32_t)((uint64_t)v >> 32) - 1024;
+}
+
+static inline int32_t floor_log2_pow10(int32_t K) {
+    int64_t v = (int64_t)K * 1382670639LL + (1024LL << 32);
+    return 3 * K + (int32_t)((uint64_t)v >> 32) - 1024;
+}
+
+static __attribute__((noinline)) unsigned char *fmt_f64(unsigned char *out, uint64_t bits) {
+    if (bits >> 63) {
+        *out++ = '-';
+    }
+    uint64_t mag = bits & 0x7FFFFFFFFFFFFFFFULL;
+    if (mag == 0ULL) {
+        *out++ = '0';
+        return out;
+    }
+    uint32_t exp_bits = (uint32_t)(mag >> 52);
+    uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
+    if (__builtin_expect(exp_bits == 0x7FFu, 0)) {
+        if (frac == 0ULL) {
+            out[0] = 'i'; out[1] = 'n'; out[2] = 'f';
+        } else {
+            out[0] = 'n'; out[1] = 'a'; out[2] = 'n';
+        }
+        return out + 3;
+    }
+
+    uint64_t c;
+    int32_t q;
+    int is_regular;
+    if (__builtin_expect(exp_bits != 0u, 1)) {
+        c = (1ULL << 52) | frac;
+        q = (int32_t)exp_bits - 1075;
+        is_regular = (frac != 0ULL) | (exp_bits == 1u);
+    } else {
+        c = frac;
+        q = -1074;
+        is_regular = 1;
+    }
+
+    int32_t k = is_regular ? floor_log10_pow2(q)
+                           : floor_log10_pow2_minus_log10_4_over_3(q);
+    int32_t K = -k;
+    int32_t s = q + floor_log2_pow10(K);
+
+    /* Reconstruct 128-bit g in [2^127, 2^128) with G < g < G + 1 + 2^-57. */
+    uint32_t u = (uint32_t)(K + 297);
+    uint32_t q_idx = (u * 2428u) >> 16;
+    uint32_t r = u - q_idx * 27u;
+    const Pow5_192 *cw = &COARSE[q_idx];
+    uint64_t fr = FINE[r];
+
+    __uint128_t t0 = (__uint128_t)cw->w0 * fr;
+    __uint128_t t1 = (__uint128_t)cw->w1 * fr + (t0 >> 64);
+    __uint128_t t2 = (__uint128_t)cw->w2 * fr + (t1 >> 64);
+    __uint128_t g = ((uint64_t)(t2 >> 64) >= (1ULL << 63))
+                        ? (t2 + 1)
+                        : (((t2 << 1) | ((uint64_t)t1 >> 63)) + 1);
+    uint64_t g1 = (uint64_t)(g >> 64);
+    uint64_t g0 = (uint64_t)g;
+
+    /* Compute Schubfach rop values for cb, cbr, cbl using one 128x64 multiply. */
+    uint64_t cb_s = c << (s + 2);
+    __uint128_t x0 = (__uint128_t)cb_s * g0;
+    __uint128_t x1 = (__uint128_t)cb_s * g1 + (x0 >> 64);
+    uint64_t lo64 = (uint64_t)x0;
+
+    uint32_t sh_r = (uint32_t)(s + 1);
+    __uint128_t dr_lo128 = (__uint128_t)g0 << sh_r;
+    uint64_t dr_lo = (uint64_t)dr_lo128;
+    __uint128_t dr_hi = ((__uint128_t)g1 << sh_r) | (dr_lo128 >> 64);
+
+    uint64_t dl_lo = dr_lo;
+    __uint128_t dl_hi = dr_hi;
+    if (!is_regular) {
+        dl_lo = (dr_lo >> 1) | ((uint64_t)dr_hi << 63);
+        dl_hi = dr_hi >> 1;
+    }
+
+    uint64_t sum_lo = lo64 + dr_lo;
+    __uint128_t x1_r = x1 + dr_hi + (sum_lo < lo64);
+    __uint128_t x1_l = x1 - dl_hi - (lo64 < dl_lo);
+
+    const uint64_t mask63 = (1ULL << 63) - 1ULL;
+    uint64_t vb  = (uint64_t)(x1   >> 63) | (((uint64_t)x1   & mask63) != 0ULL);
+    uint64_t vbr = (uint64_t)(x1_r >> 63) | (((uint64_t)x1_r & mask63) != 0ULL);
+    uint64_t vbl = (uint64_t)(x1_l >> 63) | (((uint64_t)x1_l & mask63) != 0ULL);
+
+    uint64_t out_flag = c & 1ULL;
+    uint64_t lower = vbl + out_flag;
+    uint64_t upper = vbr - out_flag;
+
+    uint64_t s_floor = vb >> 2;
+    uint64_t t_div10 = s_floor / 10ULL;
+    uint64_t t0_val = t_div10 * 10ULL;
+    uint64_t t1_val = t0_val + 10ULL;
+
+    uint64_t sig;
+    int32_t exp10;
+    int u_in = (lower <= (t0_val << 2));
+    int w_in = ((t1_val << 2) <= upper);
+    if (u_in | w_in) {
+        sig = u_in ? t_div10 : (t_div10 + 1ULL);
+        exp10 = k + 1;
+        for (;;) {
+            uint64_t q10 = sig / 10ULL;
+            if (sig != q10 * 10ULL) break;
+            sig = q10;
+            exp10++;
+        }
+    } else {
+        int s_in = (lower <= (s_floor << 2));
+        int sp1_in = (((s_floor + 1ULL) << 2) <= upper);
+        if (s_in & sp1_in) {
+            sig = s_floor + (((vb & 3ULL) + (s_floor & 1ULL)) > 2ULL);
+        } else {
+            sig = s_in ? s_floor : (s_floor + 1ULL);
+        }
+        exp10 = k;
+    }
+
+    unsigned char digits[24];
+    uint32_t ndigits = (uint32_t)(write_u64(digits, sig) - digits);
+    int32_t dec_exp = exp10 + (int32_t)ndigits - 1;
+
+    /* 1e-7 <= |x| < 1e21 (binary64 thresholds) <=> -7 <= dec_exp <= 20. */
+    if (dec_exp >= -7 && dec_exp <= 20) {
+        if (dec_exp < 0) {
+            *out++ = '0';
+            *out++ = '.';
+            int32_t nz = -dec_exp - 1;
+            for (int32_t i = 0; i < nz; ++i) *out++ = '0';
+            copy_bytes(out, digits, ndigits);
+            return out + ndigits;
+        }
+        if (exp10 >= 0) {
+            copy_bytes(out, digits, ndigits);
+            out += ndigits;
+            for (int32_t i = 0; i < exp10; ++i) *out++ = '0';
+            return out;
+        }
+        uint32_t int_len = (uint32_t)(dec_exp + 1);
+        copy_bytes(out, digits, int_len);
+        out += int_len;
+        *out++ = '.';
+        uint32_t frac_len = ndigits - int_len;
+        copy_bytes(out, digits + int_len, frac_len);
+        return out + frac_len;
+    }
+
+    *out++ = digits[0];
+    if (ndigits > 1u) {
+        *out++ = '.';
+        copy_bytes(out, digits + 1, ndigits - 1u);
+        out += ndigits - 1u;
+    }
+    *out++ = 'e';
+    uint32_t ae;
+    if (dec_exp < 0) {
+        *out++ = '-';
+        ae = (uint32_t)(-dec_exp);
+    } else {
+        *out++ = '+';
+        ae = (uint32_t)dec_exp;
+    }
+    if (ae >= 100u) {
+        uint32_t h = ae / 100u;
+        *out++ = (unsigned char)('0' + h);
+        put2(out, ae - h * 100u);
+        return out + 2;
+    }
+    if (ae >= 10u) {
+        put2(out, ae);
+        return out + 2;
+    }
+    *out++ = (unsigned char)('0' + ae);
+    return out;
+}
+
+/* --------------------------------------------------------------------------
+ * Sink retry wrapper and event stream engine
+ * -------------------------------------------------------------------------- */
+
+static __attribute__((noinline)) int write_all(
+    Sink write_some, int fd, const unsigned char *src, uint64_t len)
+{
+    while (len > 0u) {
+        int64_t n = write_some(fd, src, len);
+        if (__builtin_expect(n > 0, 1)) {
+            if (__builtin_expect((uint64_t)n > len, 0)) return -1;
+            src += (uint64_t)n;
+            len -= (uint64_t)n;
+        } else if (n == -4) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int run_print(const Event *events, uint64_t count, uint64_t line_buffered, Sink write_some) {
+    unsigned char buf[4096 + 64];
+    uint64_t pos = 0;
+    uint64_t need_tab = 0;
+
+    for (uint64_t i = 0; i < count; ++i) {
+        const Event *ev = &events[i];
+        uint64_t kind = ev->kind;
+
+        if (kind == 6u) {
+            buf[pos++] = '\n';
+            need_tab = 0;
+            if (line_buffered) {
+                if (write_all(write_some, 1, buf, pos) != 0) return 2;
+                pos = 0;
+            } else if (__builtin_expect(pos >= 4096u, 0)) {
+                if (write_all(write_some, 1, buf, 4096u) != 0) return 2;
+                pos = 0;
+            }
+            continue;
+        }
+
+        if (__builtin_expect(kind == 7u, 0)) {
+            if (pos > 0u) {
+                if (write_all(write_some, 1, buf, pos) != 0) return 2;
+            }
+            if (ev->bits > 0u) {
+                if (write_all(write_some, 2, ev->data, ev->bits) != 0) return 2;
+            }
+            return 1;
+        }
+
+        if (need_tab) {
+            buf[pos++] = '\t';
+        }
+        need_tab = 1;
+
+        if (kind == 2u) {
+            uint64_t len = ev->bits;
+            const unsigned char *src = ev->data;
+            if (pos + len < 4096u) {
+                if (len > 0u) {
+                    copy_bytes(buf + pos, src, len);
+                    pos += len;
+                }
+            } else {
+                if (pos > 0u) {
+                    uint64_t fill = 4096u - pos;
+                    if (fill > 0u) {
+                        copy_bytes(buf + pos, src, fill);
+                        src += fill;
+                        len -= fill;
+                    }
+                    if (write_all(write_some, 1, buf, 4096u) != 0) return 2;
+                    pos = 0;
+                }
+                if (len >= 4096u) {
+                    if (write_all(write_some, 1, src, len) != 0) return 2;
+                } else if (len > 0u) {
+                    copy_bytes(buf, src, len);
+                    pos = len;
+                }
+            }
+            continue;
+        }
+
+        if (kind == 0u) {
+            pos = (uint64_t)(fmt_i64(buf + pos, ev->bits) - buf);
+        } else if (kind == 1u) {
+            pos = (uint64_t)(fmt_f64(buf + pos, ev->bits) - buf);
+        } else if (kind == 3u) {
+            buf[pos] = 'n'; buf[pos + 1] = 'i'; buf[pos + 2] = 'l';
+            pos += 3u;
+        } else if (kind == 4u) {
+            buf[pos] = 'f'; buf[pos + 1] = 'a'; buf[pos + 2] = 'l';
+            buf[pos + 3] = 's'; buf[pos + 4] = 'e';
+            pos += 5u;
+        } else if (kind == 5u) {
+            buf[pos] = 't'; buf[pos + 1] = 'r'; buf[pos + 2] = 'u';
+            buf[pos + 3] = 'e';
+            pos += 4u;
+        }
+
+        if (__builtin_expect(pos >= 4096u, 0)) {
+            if (write_all(write_some, 1, buf, 4096u) != 0) return 2;
+            uint64_t rem = pos - 4096u;
+            if (rem > 0u) copy_bytes(buf, buf + 4096u, rem);
+            pos = rem;
+        }
+    }
+
+    if (pos > 0u) {
+        if (write_all(write_some, 1, buf, pos) != 0) return 2;
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Static Linux x86-64 no-CRT entry point (only ioctl, write, exit_group)
+ * -------------------------------------------------------------------------- */
+
+static int64_t sys_write_some(int fd, const unsigned char *src, uint64_t len) {
+    int64_t ret;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"((int64_t)1), "D"((int64_t)fd), "S"(src), "d"(len)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
+static __attribute__((noreturn, noinline, used)) void cli_main(void) {
+    unsigned char tty_buf[64];
+    int64_t ioctl_ret;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ioctl_ret)
+        : "a"((int64_t)16), "D"((int64_t)1), "S"((uint64_t)0x5401), "d"(tty_buf)
+        : "rcx", "r11", "memory"
+    );
+    uint64_t line_buffered = (ioctl_ret == 0) ? 1u : 0u;
+    int status = run_print(program.events, program.count, line_buffered, sys_write_some);
+    __asm__ volatile (
+        "syscall"
+        :
+        : "a"((int64_t)231), "D"((int64_t)status)
+        : "rcx", "r11", "memory"
+    );
+    __builtin_unreachable();
+}
+
+__attribute__((naked, noreturn)) void cli_start(void) {
+    __asm__ (
+        "xorl %ebp, %ebp\n\t"
+        "andq $-16, %rsp\n\t"
+        "call cli_main\n\t"
+    );
+}

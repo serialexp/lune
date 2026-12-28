@@ -1,0 +1,550 @@
+509012125b5da1cd852e5558e901ee9c3c0fbb2092afea8ce2f0466f37021121
+entry.c
+#include "print.h"
+
+typedef uint64_t U;
+typedef unsigned char B;
+typedef __uint128_t W;
+
+#define NI __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+
+static const B pairs[] =
+    "00010203040506070809"
+    "10111213141516171819"
+    "20212223242526272829"
+    "30313233343536373839"
+    "40414243444546474849"
+    "50515253545556575859"
+    "60616263646566676869"
+    "70717273747576777879"
+    "80818283848586878889"
+    "90919293949596979899";
+
+static const U tens[] = {
+    1ULL, 10ULL, 100ULL, 1000ULL,
+    10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+    100000000ULL, 1000000000ULL, 10000000000ULL,
+    100000000000ULL, 1000000000000ULL,
+    10000000000000ULL, 100000000000000ULL,
+    1000000000000000ULL, 10000000000000000ULL,
+    100000000000000000ULL, 1000000000000000000ULL,
+    10000000000000000000ULL
+};
+
+AI void copy_bytes(B *d, const B *s, U n)
+{
+    __asm__ volatile("rep movsb"
+                     : "+D"(d), "+S"(s), "+c"(n)
+                     :
+                     : "memory");
+}
+
+AI int decimal_length(U x)
+{
+    unsigned b = 64u - (unsigned)__builtin_clzll(x | 1);
+    unsigned t = (b * 1233u) >> 12;
+    return (int)(t + (x >= tens[t]) + (x == 0));
+}
+
+AI void put_pair(B *p, unsigned x)
+{
+    __builtin_memcpy(p, pairs + 2 * x, 2);
+}
+
+static NI B *decimal(B *p, U x, int n)
+{
+    B *end = p + n;
+    B *q = end;
+
+    while (x >= 100000000ULL) {
+        U a = x / 100000000ULL;
+        unsigned r = (unsigned)(x - a * 100000000ULL);
+        unsigned h = r / 10000;
+        unsigned l = r - h * 10000;
+        q -= 8;
+        put_pair(q, h / 100);
+        put_pair(q + 2, h % 100);
+        put_pair(q + 4, l / 100);
+        put_pair(q + 6, l % 100);
+        x = a;
+    }
+
+    unsigned v = (unsigned)x;
+    while (v >= 100) {
+        unsigned a = v / 100;
+        q -= 2;
+        put_pair(q, v - a * 100);
+        v = a;
+    }
+    if (v >= 10)
+        put_pair(q - 2, v);
+    else
+        q[-1] = (B)('0' + v);
+    return end;
+}
+
+AI B *unsigned_decimal(B *p, U x)
+{
+    return decimal(p, x, decimal_length(x));
+}
+
+/*
+ * Each cached entry is a lower approximation to
+ * 5^i * 2^(124-floor(log2(5^i))).
+ * Entries are constructed lazily in both directions from i = 0.
+ */
+typedef struct {
+    W power[617];
+    int low, high;
+} Powers;
+
+AI int log2five(int i)
+{
+    return (int)(((int64_t)i *
+                  (int64_t)(2.32192809488736234787 * 0x1p40)) >> 40);
+}
+
+AI W divide_five(W x)
+{
+    U h = (U)(x >> 64);
+    U l = (U)x;
+    U a = h / 5;
+    U b = l / 5;
+    U r = h - 5 * a;
+    U s = l - 5 * b;
+    return ((W)a << 64) + b +
+           (W)r * 0x3333333333333333ULL + (r + s) / 5;
+}
+
+static NI W extend_powers(Powers *c, int i)
+{
+    W *t = c->power + 292;
+
+    if (i > c->high) {
+        int j = c->high;
+        int b = log2five(j);
+        W x = t[j];
+        do {
+            int nb = log2five(++j);
+            x = (x * 5) >> (nb - b);
+            t[j] = x;
+            b = nb;
+        } while (j < i);
+        c->high = j;
+        return x;
+    }
+
+    int j = c->low;
+    int b = log2five(j);
+    W x = t[j];
+    do {
+        int nb = log2five(--j);
+        x = divide_five(x << (b - nb));
+        t[j] = x;
+        b = nb;
+    } while (j > i);
+    c->low = j;
+    return x;
+}
+
+/* Exact comparison for a possible rounding-boundary coincidence. */
+typedef struct {
+    U limb[20];
+    int n;
+} Big;
+
+static NI void big_value(Big *z, U a, int twos, int fives)
+{
+    int j = twos >> 6;
+    unsigned s = (unsigned)twos & 63;
+    for (int i = 0; i < j; ++i)
+        z->limb[i] = 0;
+    z->limb[j++] = a << s;
+    if (s && (a >> (64 - s)))
+        z->limb[j++] = a >> (64 - s);
+
+    while (fives) {
+        U factor;
+        if (fives >= 27) {
+            factor = 7450580596923828125ULL;
+            fives -= 27;
+        } else {
+            factor = 1;
+            do {
+                factor *= 5;
+            } while (--fives);
+        }
+        U carry = 0;
+        for (int i = 0; i < j; ++i) {
+            W v = (W)z->limb[i] * factor + carry;
+            z->limb[i] = (U)v;
+            carry = (U)(v >> 64);
+        }
+        if (carry)
+            z->limb[j++] = carry;
+    }
+    z->n = j;
+}
+
+static NI int exact_side(U a, int e, int k, U y)
+{
+    int t = e - 1 - k;
+
+    if (k <= 0 && t + __builtin_ctzll(a) >= 0)
+        return 0;
+
+    Big l, r;
+    big_value(&l, a, t > 0 ? t : 0, k < 0 ? -k : 0);
+    big_value(&r, y, t < 0 ? -t : 0, k > 0 ? k : 0);
+
+    if (l.n != r.n)
+        return l.n > r.n ? 1 : -1;
+    for (int j = l.n; j-- > 0;) {
+        if (l.limb[j] != r.limb[j])
+            return l.limb[j] > r.limb[j] ? 1 : -1;
+    }
+    return 0;
+}
+
+/*
+ * Convert a Q60 approximation of a*2^(e-2)/10^k into a
+ * quarter-unit representation preserving integer and half-integer
+ * comparisons. Odd codes represent open half-unit intervals.
+ */
+AI U quarter(W v, U a, int e, int k)
+{
+    v += 16;
+    U y = (U)(v >> 59);
+    U tail = (U)v & ((1ULL << 59) - 1);
+    if (__builtin_expect(tail <= 32, 0))
+        return 2 * y + (U)exact_side(a, e, k, y);
+    return 2 * y + 1;
+}
+
+AI U select_decimal(U lo, U mid, U hi)
+{
+    U d = mid >> 2;
+    U q = d / 10;
+    U a = q * 10;
+    U b = a + 10;
+    int left = 4 * a >= lo;
+    int right = 4 * b <= hi;
+
+    if (left | right) {
+        U cut = 4 * a + 20;
+        if (!left || (right && (mid > cut ||
+                                (mid == cut && (q & 1)))))
+            return b;
+        return a;
+    }
+
+    U cut = 4 * d + 2;
+    if (4 * d < lo ||
+        (4 * (d + 1) <= hi &&
+         (mid > cut || (mid == cut && (d & 1)))))
+        ++d;
+    return d;
+}
+
+static NI B *format_decimal(B *p, U d, int k, int scientific)
+{
+    while (d % 100 == 0) {
+        d /= 100;
+        k += 2;
+    }
+    if (d % 10 == 0) {
+        d /= 10;
+        ++k;
+    }
+
+    int n = decimal_length(d);
+    int point = n + k;
+
+    if (scientific) {
+        if (n == 1) {
+            *p++ = (B)('0' + d);
+        } else {
+            B *end = decimal(p + 1, d, n);
+            p[0] = p[1];
+            p[1] = '.';
+            p = end;
+        }
+        *p++ = 'e';
+        int exponent = point - 1;
+        if (exponent < 0) {
+            *p++ = '-';
+            exponent = -exponent;
+        } else {
+            *p++ = '+';
+        }
+        if (exponent >= 100) {
+            *p++ = (B)('0' + exponent / 100);
+            exponent %= 100;
+            put_pair(p, (unsigned)exponent);
+            return p + 2;
+        }
+        if (exponent >= 10) {
+            put_pair(p, (unsigned)exponent);
+            return p + 2;
+        }
+        *p++ = (B)('0' + exponent);
+        return p;
+    }
+
+    if (point <= 0) {
+        *p++ = '0';
+        *p++ = '.';
+        while (point++ < 0)
+            *p++ = '0';
+        return decimal(p, d, n);
+    }
+
+    if (point >= n) {
+        p = decimal(p, d, n);
+        for (int j = n; j < point; ++j)
+            *p++ = '0';
+        return p;
+    }
+
+    B *end = decimal(p + 1, d, n);
+    for (int j = 0; j < point; ++j)
+        p[j] = p[j + 1];
+    p[point] = '.';
+    return end;
+}
+
+static NI B *binary64(B *p, U bits, Powers *cache)
+{
+    U u = bits & 0x7fffffffffffffffULL;
+    if (bits >> 63)
+        *p++ = '-';
+
+    if (!u) {
+        *p++ = '0';
+        return p;
+    }
+
+    unsigned field = (unsigned)(u >> 52);
+    U m = u & 0xfffffffffffffULL;
+
+    if (field == 2047) {
+        if (m) {
+            p[0] = 'n';
+            p[1] = 'a';
+            p[2] = 'n';
+        } else {
+            p[0] = 'i';
+            p[1] = 'n';
+            p[2] = 'f';
+        }
+        return p + 3;
+    }
+
+    int irregular = field > 1 && m == 0;
+    int e = -1074;
+    if (field) {
+        m |= 1ULL << 52;
+        e = (int)field - 1075;
+    }
+
+    if (e <= 0 && e >= -52 &&
+        !(m & ((1ULL << -e) - 1)))
+        return unsigned_decimal(p, m >> -e);
+
+    int k = (int)(((int64_t)e *
+                   (int64_t)(0.30102999566398119521 * 0x1p40)
+                   - (int64_t)irregular *
+                   (int64_t)(0.12493873660829995313 * 0x1p40)) >> 40);
+    int i = -k;
+    W f;
+    if (__builtin_expect(i < cache->low || i > cache->high, 0))
+        f = extend_powers(cache, i);
+    else
+        f = cache->power[i + 292];
+
+    f <<= e + i + log2five(i);
+
+    W center = (W)m * (U)(f >> 64)
+             + (((W)m * (U)f) >> 64);
+    W lower = center - (f >> (65 + irregular));
+    W upper = center + (f >> 65);
+
+    U a = m << 2;
+    U lo = quarter(lower, a - 2 + irregular, e, k) + (m & 1);
+    U mid = quarter(center, a, e, k);
+    U hi = quarter(upper, a + 2, e, k) - (m & 1);
+    U d = select_decimal(lo, mid, hi);
+
+    int scientific = u < 0x3e7ad7f29abcaf48ULL ||
+                     u >= 0x444b1ae4d6e2ef50ULL;
+    return format_decimal(p, d, k, scientific);
+}
+
+static NI int send_all(Sink sink, int fd, const B *s, U n)
+{
+    while (n) {
+        int64_t r = sink(fd, s, n);
+        if (__builtin_expect(r > 0, 1)) {
+            s += (U)r;
+            n -= (U)r;
+        } else if (r != -4) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int run_print(const Event *events, U count, U line_buffered, Sink sink)
+{
+    B buf[4096 + 32];
+    U used = 0;
+    unsigned separated = 0;
+    Powers cache;
+    cache.low = cache.high = 0;
+    cache.power[292] = (W)1 << 124;
+
+    for (U j = 0; j < count; ++j) {
+        const Event *ev = events + j;
+        U kind = ev->kind;
+
+        if (kind == 7) {
+            if (!send_all(sink, 1, buf, used))
+                return 2;
+            if (ev->bits &&
+                !send_all(sink, 2, ev->data, ev->bits))
+                return 2;
+            return 1;
+        }
+
+        if (kind == 6) {
+            buf[used++] = '\n';
+            separated = 0;
+            if (line_buffered || used == 4096) {
+                if (!send_all(sink, 1, buf, used))
+                    return 2;
+                used = 0;
+            }
+            continue;
+        }
+
+        if (separated)
+            buf[used++] = '\t';
+        separated = 1;
+
+        B *p = buf + used;
+        switch (kind) {
+        case 0: {
+            U x = ev->bits;
+            if (x >> 63) {
+                *p++ = '-';
+                x = 0 - x;
+            }
+            p = unsigned_decimal(p, x);
+            break;
+        }
+        case 1:
+            p = binary64(p, ev->bits, &cache);
+            break;
+
+        case 2: {
+            U n = ev->bits;
+            if (n) {
+                const B *s = ev->data;
+                if (used && n >= 4096 - used) {
+                    U take = 4096 - used;
+                    if (take)
+                        copy_bytes(buf + used, s, take);
+                    if (!send_all(sink, 1, buf, 4096))
+                        return 2;
+                    used = 0;
+                    s += take;
+                    n -= take;
+                }
+                if (n >= 4096) {
+                    if (!send_all(sink, 1, s, n))
+                        return 2;
+                    continue;
+                }
+                if (n)
+                    copy_bytes(buf + used, s, n);
+                used += n;
+            }
+            if (used == 4096) {
+                if (!send_all(sink, 1, buf, used))
+                    return 2;
+                used = 0;
+            }
+            continue;
+        }
+
+        case 3:
+            p[0] = 'n';
+            p[1] = 'i';
+            p[2] = 'l';
+            p += 3;
+            break;
+
+        case 4:
+            __builtin_memcpy(p, "false", 5);
+            p += 5;
+            break;
+
+        default:
+            __builtin_memcpy(p, "true", 4);
+            p += 4;
+            break;
+        }
+
+        used = (U)(p - buf);
+        if (__builtin_expect(used >= 4096, 0)) {
+            if (!send_all(sink, 1, buf, 4096))
+                return 2;
+            used -= 4096;
+            if (used)
+                copy_bytes(buf, buf + 4096, used);
+        }
+    }
+
+    return send_all(sink, 1, buf, used) ? 0 : 2;
+}
+
+static int64_t linux_write(int fd, const B *s, U n)
+{
+    int64_t r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "0"(1L), "D"((long)fd), "S"(s), "d"(n)
+                     : "rcx", "r11", "cc", "memory");
+    return r;
+}
+
+static __attribute__((used, noinline, noreturn))
+void process_entry(void)
+{
+    B termios[64];
+    long r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "0"(16L), "D"(1L), "S"(0x5401L), "d"(termios)
+                     : "rcx", "r11", "cc", "memory");
+
+    int status = run_print(program.events, program.count,
+                           r == 0, linux_write);
+
+    __asm__ volatile("syscall"
+                     :
+                     : "a"(60L), "D"((long)status)
+                     : "rcx", "r11", "cc", "memory");
+    __builtin_unreachable();
+}
+
+__attribute__((naked, noreturn))
+void cli_start(void)
+{
+    __asm__ volatile(
+        "cld\n\t"
+        "andq $-16, %rsp\n\t"
+        "call process_entry\n\t"
+        "ud2");
+}
