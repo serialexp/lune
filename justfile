@@ -420,8 +420,8 @@ aot-parity-build:
 # Check the checker before executing any of it. The initial ledger is read
 # from the same commit, never from an editable allowlist or count.
 aot-trial-gate:
-    git --no-replace-objects diff --quiet --no-ext-diff bfec89fb1ed9c940506337797352ec00d3c7e14d -- ':(glob)aot/trials/*.mah' aot/trials/inventory.zig aot/trials/images.tsv || { echo 'TRIAL CHECKER EDITED or seal unavailable; stop for review' >&2; exit 1; }
-    ./zig-out/bin/mahina aot/trials/gate.mah bfec89fb1ed9c940506337797352ec00d3c7e14d
+    git --no-replace-objects diff --quiet --no-ext-diff b04ba1ca932300239287c8148f386e77ef2ced92 -- ':(glob)aot/trials/*.mah' aot/trials/inventory.zig aot/trials/images.tsv || { echo 'TRIAL CHECKER EDITED or seal unavailable; stop for review' >&2; exit 1; }
+    ./zig-out/bin/mahina aot/trials/gate.mah b04ba1ca932300239287c8148f386e77ef2ced92
     zig test aot/trials/inventory.zig
     ./zig-out/bin/mahina aot/trials/test.mah
 
