@@ -6,8 +6,15 @@ local scores = require("aot.blind.scores")
 local validName = require("aot.blind.sandbox").validName
 local M = {}
 
+function M.firstId(spec, provider)
+    if spec.id == "decimal-v1" and provider == "codex" then
+        return "codex-r1-replacement"
+    end
+    return provider .. "-r1"
+end
+
 local function firstRound(spec, provider, root, allowFailure)
-    local dir = root .. "/" .. provider .. "-r1"
+    local dir = root .. "/" .. M.firstId(spec, provider)
     local meta = R.read(dir .. "/run.json")
     assert(
         meta.workload == spec.id

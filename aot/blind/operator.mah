@@ -20,7 +20,7 @@ if action == "post-fix" then
     return
 end
 if action == "replace-codex" then
-    assert(#arg == 2 and spec.id == "sieve-v2")
+    assert(#arg == 2 and (spec.id == "sieve-v2" or spec.id == "decimal-v1"))
     local root = assert(os.getenv("HOME")) .. "/Projects/" .. spec.archive
     require("aot.blind.invitations").invite(spec, "codex", root, 1, nil, nil, true)
     return

@@ -47,7 +47,7 @@ function M.prompt(spec, root)
     for i, entry in ipairs(manifest.entries) do
         local p, r = entry.provider, entry.round
         assert(require("aot.blind.providers").valid(p) and (r == 1 or r == 2))
-        local id = p .. "-r" .. r
+        local id = r == 1 and revision.firstId(spec, p) or p .. "-r" .. r
         assert(not seen[id], "duplicate synthesis entry")
         seen[id] = true
         local dir = spec.lab and labDirectory(spec, root, entry, id) or root .. "/" .. id

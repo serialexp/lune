@@ -133,7 +133,9 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
         assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
     end
     if replacement then
-        assert(spec.id == "sieve-v2" and provider == "codex" and round == 1)
+        assert(
+            (spec.id == "sieve-v2" or spec.id == "decimal-v1") and provider == "codex" and round == 1
+        )
         local original = R.read(root .. "/codex-r1/run.json")
         assert(
             original.provider == provider
