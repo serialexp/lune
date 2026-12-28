@@ -3147,44 +3147,52 @@ pub const Vm = struct {
         };
     }
 
-    /// The display name for a native in an error message: the field part of its
-    /// registered name (`string.sub` → `sub`), matching how Lua names the called
-    /// function. A top-level native (`print`) has no module prefix and passes through.
-    /// The name of a native with no Lua call site to name it, found the way
-    /// Lua's `pushglobalfuncname` finds it: the `module.field` under which
-    /// `package.loaded` holds it (`io.open`), a bare `field` for `_G`
-    /// (`print`), and `?` when no loaded module holds it (a file method).
-    /// Lua takes whichever match its hash order meets first; this searches
-    /// the modules other than `_G` first, each in its table's slot order, so
-    /// the answer is deterministic and a global alias of a library function
-    /// still reads as the library name. Read-only and allocation-free; it
-    /// runs only while an error message is being built.
+    /// The name of a native without a Lua call site. The public registration
+    /// wins even if the guest moved or replaced that binding. A native with
+    /// no public registration uses the shortest alias in the globals or in
+    /// `package.loaded` modules, breaking ties by the rendered name's bytes.
+    /// The diagnostic lookup only borrows names and leaves the VM untouched.
     fn loadedNativeName(self: *const Vm, nat: *const function.Native) NativeName {
-        const loaded_v = self.fieldByName(self.fieldByName(Value.heap(&self.globals.header), "package"), "loaded");
-        if (!(loaded_v.isHeap() and loaded_v.heapType() == .table)) return .{ .field = "?" };
-        const loaded = table.Table.fromHeader(loaded_v.asHeap());
-        const g = Value.heap(&self.globals.header);
-        var it = loaded.hash.iterator();
-        while (it.next()) |e| {
-            const mod = e.value_ptr.*;
-            if (mod.isHeap() and mod.asHeap() == g.asHeap()) continue;
-            const module = strBytes(e.key) orelse continue;
-            if (fieldNameOf(mod, nat)) |field| return .{ .module = module, .field = field };
+        if (nat.host != null) {
+            if (std.mem.indexOfScalar(u8, nat.name, '.')) |dot| return .{ .module = nat.name[0..dot], .field = nat.name[dot + 1 ..] };
+            return .{ .field = nat.name };
         }
-        if (fieldNameOf(g, nat)) |field| return .{ .field = field };
-        return .{ .field = "?" };
+        // Manual rows and hidden modules (like @file) carry registry keys
+        // for internal natives. Only public globals and modules name them here.
+        for (base_natives) |bn| {
+            if (bn.manual or !std.mem.eql(u8, bn.name, nat.name)) continue;
+            const top = bn.module orelse bn.name;
+            if (top.len != 0 and top[0] == '@') break;
+            return .{ .module = bn.module orelse "", .field = if (bn.module != null) bn.field.? else bn.name };
+        }
+
+        const g = Value.heap(&self.globals.header);
+        var best = fieldNameOf(g, nat, "", null);
+        const loaded = self.fieldByName(self.fieldByName(g, "package"), "loaded");
+        if (loaded.isHeap() and loaded.heapType() == .table) {
+            var it = table.Table.fromHeader(loaded.asHeap()).hash.iterator();
+            while (it.next()) |e| {
+                const mod = e.value_ptr.*;
+                if (mod.isHeap() and mod.asHeap() == g.asHeap()) continue;
+                const module = strBytes(e.key) orelse continue;
+                best = fieldNameOf(mod, nat, module, best);
+            }
+        }
+        return best orelse .{ .field = "?" };
     }
 
-    /// The string key under which table `t` holds `nat` in its hash part,
-    /// or null (also when `t` is not a table).
-    fn fieldNameOf(t: Value, nat: *const function.Native) ?[]const u8 {
-        if (!(t.isHeap() and t.heapType() == .table)) return null;
+    /// Fold a module's aliases into the best candidate found so far.
+    fn fieldNameOf(t: Value, nat: *const function.Native, module: []const u8, previous: ?NativeName) ?NativeName {
+        if (!(t.isHeap() and t.heapType() == .table)) return previous;
+        var best = previous;
         var it = table.Table.fromHeader(t.asHeap()).hash.iterator();
         while (it.next()) |e| {
             const v = e.value_ptr.*;
-            if (v.isHeap() and v.asHeap() == &nat.header) return strBytes(e.key) orelse continue;
+            if (!(v.isHeap() and v.asHeap() == &nat.header)) continue;
+            const candidate: NativeName = .{ .module = module, .field = strBytes(e.key) orelse continue };
+            if (best == null or candidate.precedes(best.?)) best = candidate;
         }
-        return null;
+        return best;
     }
 
     /// Raw `t[name]` for a string key, or nil when `t` is not a table or
@@ -3195,6 +3203,7 @@ pub const Vm = struct {
         return table.Table.fromHeader(t.asHeap()).get(Value.heap(&key.header));
     }
 
+    /// The field part of a native's registered name for a located call site.
     fn nativeDisplayName(nat: *const function.Native) []const u8 {
         if (std.mem.lastIndexOfScalar(u8, nat.name, '.')) |dot| return nat.name[dot + 1 ..];
         return nat.name;
@@ -3259,6 +3268,27 @@ pub const Vm = struct {
 
         fn dot(self: NativeName) []const u8 {
             return if (self.module.len != 0) "." else "";
+        }
+
+        fn precedes(self: NativeName, other: NativeName) bool {
+            const len = self.module.len + self.dot().len + self.field.len;
+            const other_len = other.module.len + other.dot().len + other.field.len;
+            if (len != other_len) return len < other_len;
+
+            for (0..len) |i| {
+                const a = self.byteAt(i);
+                const b = other.byteAt(i);
+                if (a != b) return a < b;
+            }
+            // Dots in keys can produce identical text with different splits.
+            return self.module.len < other.module.len;
+        }
+
+        fn byteAt(self: NativeName, i: usize) u8 {
+            if (i < self.module.len) return self.module[i];
+            if (self.module.len == 0) return self.field[i];
+            if (i == self.module.len) return '.';
+            return self.field[i - self.module.len - 1];
         }
     };
     fn nativeSite(self: *Vm) ?NativeSite {

@@ -24,6 +24,12 @@ that for a time-travel debugger it *is* the architecture.
       Keyframe v29 preserves the table and counter. Debugger rendering reads
       the table and marks unnumbered objects with diagnostic handles.
 
+- [x] **Native names in errors and tracebacks.** For a native with no Lua
+      call site, the VM uses its public registration when available.
+      For an unregistered native it picks the shortest alias in the globals
+      or in a loaded module, then the first by byte order. The lookup is
+      read-only and allocation-free.
+
 - [x] **Host-effect boundary — structural seam** (Phase 3). Every external
       interaction is a host function (`Native`, `src/function.zig`): a
       type-erased `*const fn(ctx, args) -> Value` installed as a global. The first
@@ -195,6 +201,10 @@ that for a time-travel debugger it *is* the architecture.
       canonical order. This is the one signed-off observable change of the
       slot-0 flip (a program keying on `pairs` order across it sees key 0 move
       from the hash tail to the array front).
+      `json.encode` uses the same hash-key walk as `pairs`/`next` for
+      object fields. The current ordering can reflect when keys acquired
+      their heap IDs. JSON field order is part of the table-order decision
+      being evaluated with measurements.
 - [x] **Restore-boundary contract for the hash part's physical layout
       (doc 49).** With the owned map (`src/hash_part.zig`) the geometry —
       `(slot, mask)`, dead nodes, `used` vs `live`, probe displacement — is a

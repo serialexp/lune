@@ -291,11 +291,11 @@ test "aio: bad arguments raise at the call and start nothing" {
         \\print(pcall(aio.read, "f", "x"))
         \\print(pcall(aio.write, "f", true))
         \\print(pcall(aio.write, "f", { 1, 300 }))
-    , "false\tbad argument #1 to '?' (number expected, got string)\n" ++
-        "false\tbad argument #1 to '?' (negative or NaN duration)\n" ++
-        "false\tbad argument #1 to '?' (string expected, got number)\n" ++
-        "false\tbad argument #2 to '?' (invalid mode)\n" ++
-        "false\tbad argument #2 to '?' (string or byte array expected, got boolean)\n" ++
+    , "false\tbad argument #1 to 'aio.sleep' (number expected, got string)\n" ++
+        "false\tbad argument #1 to 'aio.sleep' (negative or NaN duration)\n" ++
+        "false\tbad argument #1 to 'aio.read' (string expected, got number)\n" ++
+        "false\tbad argument #2 to 'aio.read' (invalid mode)\n" ++
+        "false\tbad argument #2 to 'aio.write' (string or byte array expected, got boolean)\n" ++
         "false\tbyte array element is not a byte (an integer 0..255)\n");
     defer testing.allocator.free(kinds);
     try testing.expectEqual(@as(usize, 0), kinds.len);

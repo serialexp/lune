@@ -344,6 +344,24 @@ test "display numbers survive a keyframe with the last numbered object swept" {
     try testing.expectEqual(@as(u64, 1), decoded.keyframe.display_numbers[0].number);
 }
 
+test "native error names survive rebuilding the loaded module tables from a keyframe" {
+    const gpa = testing.allocator;
+    const source =
+        \\local step = ipairs({})
+        \\local loaded = package.loaded
+        \\loaded.b = { x = step }
+        \\loaded.a = { b = step, a = step }
+        \\loaded.b = nil
+        \\loaded.c = { y = step }
+        \\local function fail() print(pcall(step, false)) end
+        \\fail()
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    try testing.expectEqualStrings("false\tbad argument #1 to 'a.a' (table expected, got boolean)\n", ref.full_out);
+    gpa.free(try expectResume(gpa, source, .{ .min_depth = 2, .after_safepoints = 1 }, ref));
+}
+
 test "F2c: linking-shaped nested numeric-for resumes from a tier-0 keyframe" {
     // Feasibility finding for doc 15: `referenceRun` and `expectResume` create a
     // fresh `Vm.init` and never set `vm.trace.config.enabled`, whose default is
