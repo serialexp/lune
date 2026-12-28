@@ -7,7 +7,9 @@ nonnegative decimal inputs in `../aot-open-corpus/cases.tsv`. It refuses sizes
 beyond the stated diagnostic limits. No conclusion about arbitrary command lines,
 NaNs, allocation failures, or performance outside the measured cases.
 
-## Reproduction
+## Initial Zig/LLVM comparison (superseded by [assembly results](assembly.md))
+
+### Reproduction
 
 From the checkout root, start with a fresh directory D on the project disk,
 current host `just release` VM V and whole compiler C. Save V before debug builds.
@@ -19,6 +21,7 @@ by Valgrind 3.22). Use these commands with actual D, V and C paths:
 V aot/diagnosis/profile.mah D C route_cost_matrix 32 smooth_sensor 4096
 zig build-exe aot/diagnosis/route_cost_matrix.zig -O ReleaseFast -fllvm -femit-bin=D/route_cost_matrix/native
 zig build-exe aot/diagnosis/smooth_sensor.zig -O ReleaseFast -fllvm -femit-bin=D/smooth_sensor/native
+V aot/diagnosis/assemble.mah D route_cost_matrix smooth_sensor
 V aot/diagnosis/measure.mah D V route_cost_matrix smooth_sensor
 ```
 
@@ -29,7 +32,7 @@ separate namespace with its own procfs and limited resources. Timings never use
 that runner. Profile source and compile in the open `capability/host.lua`
 sandbox; only the compiler gets writable staging. Measure with the open suite's
 `memory/measure.c` inside that same published sandbox, CPU 3. Compare stdout,
-status and empty stderr with tier 0 for every case. Four rotating orders on the
+status and empty stderr with tier 0 for every case. Historical first-two.tsv used four rotating orders on the
 default, one parity check per other input. Times are process CPU (user+system),
 not elapsed or isolated loop timings; RSS is Linux wait4 ru_maxrss.
 
@@ -71,15 +74,15 @@ per-iteration dispatch. A faster general allocator cannot remove the repeated
 checks or lookups.
 ## Whole processes
 
-[Raw samples](first-two.tsv): fixture, input, rotation, engine, CPU µs, peak KiB.
+[Raw samples](first-two.tsv), historical `native` = Zig/LLVM: fixture, input, rotation, engine, CPU µs, peak KiB.
 All seven listed input cases agreed. Defaults, medians of four, CPU ms / peak KiB:
 
-| fixture | hand Zig | AOT | JIT | tier 0 |
+| fixture | Zig/LLVM | AOT | JIT | tier 0 |
 |---|---:|---:|---:|---:|
 | route 244 | 3.603 / 648 | 276.334 / 6094 | 39.547 / 6532 | 252.990 / 4300 |
 | sensor 1234200 | 13.214 / 396 | 132.312 / 192 | 73.845 / 6152 | 274.844 / 3724 |
 
-AOT costs 76.7× and 10.0× the handwritten programs. Route AOT and tier 0
+AOT costs 76.7× and 10.0× the Zig/LLVM programs. Route AOT and tier 0
 ranges overlap; no ordering claim between those two. Sensor already has lower
 RSS than Zig. The missing optimization is not merely cheaper allocations.
 

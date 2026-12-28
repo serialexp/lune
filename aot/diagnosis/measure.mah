@@ -18,21 +18,28 @@ h.command({
     measure,
     corpus .. "memory/measure.c",
 })
-local modes = { "tier0", "native", "jit", "aot" }
+local modes = { "tier0", "asm", "jit", "aot" }
 for i = 3, #arg do
     local name = arg[i]
     local dir = root .. "/" .. name
+    local engines = name == "normalize_labels" and { "tier0", "asm", "jit" } or modes
+    if name == "route_cost_matrix" or name == "smooth_sensor" then
+        engines = { "tier0", "asm", "scalar", "llvm", "plain", "aot", "jit" }
+    end
     local cases = assert(
         h.text(h.read(corpus .. "cases.tsv")):match(name .. "\t[^\t]+\t[^\t]+\t([^\n]+)")
     )
     assert(h.same(h.read(dir .. "/program.lua"), h.read(corpus .. "programs/" .. name .. ".lua")))
     for input in cases:gmatch("[^,]+") do
         local expected
-        for rep = 1, input == "default" and 4 or 1 do
-            for j = 1, 4 do
-                local mode = modes[(rep + j - 2) % 4 + 1]
+        for rep = 1, input == "default" and math.max(4, #engines) or 1 do
+            for j = 1, #engines do
+                local mode = engines[(rep + j - 2) % #engines + 1]
                 local interp = mode == "jit" or mode == "tier0"
-                local exe = interp and vm or dir .. (mode == "native" and "/native" or "/program")
+                local exe = interp and vm
+                    or dir
+                        .. "/"
+                        .. (mode == "aot" and "program" or mode == "llvm" and "native" or mode)
                 h.command({ "test", "-f", exe })
                 h.command({ "test", "!", "-L", exe })
                 local cmd = {

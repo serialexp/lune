@@ -1,0 +1,54 @@
+-- Differential tails, small diagonals, partial merges, phase wraps, and zero.
+local h = dofile("../aot-open-corpus/capability/host.lua")
+
+local function abs(p)
+    return h.command({ "realpath", "-e", p })
+end
+
+local root, vm = abs(arg[1]), abs(arg[2])
+for i = 3, #arg do
+    local name = arg[i]
+    local dir = root .. "/" .. name
+    local variants = { "asm" }
+    if name == "route_cost_matrix" or name == "smooth_sensor" then
+        variants = { "asm", "scalar", "plain" }
+    end
+    local function run(exe, n)
+        local cmd = { "/work/program" }
+        if exe == vm then
+            cmd = { "/work/program", "--system", "none", "/work/program.lua" }
+        end
+        cmd[#cmd + 1] = tostring(n)
+        local r = h.run(
+            nil,
+            {
+                "--ro-bind",
+                exe,
+                "/work/program",
+                "--ro-bind",
+                dir .. "/program.lua",
+                "/work/program.lua",
+            },
+            cmd
+        )
+        assert(r.ok and not h.fault(r) and #r.stderr == 0, name .. ":" .. n)
+        return r.stdout
+    end
+    local cases = {
+        0, 1, 2, 3, 6, 7, 8, 15, 16, 17, 22, 23, 28, 29, 31, 32, 33, 53, 65, 97, 123.75,
+    }
+    if name ~= "route_cost_matrix" then
+        cases[#cases + 1] = 3393
+        cases[#cases + 1] = 65537
+    end
+    for _, n in ipairs(cases) do
+        local expected = run(vm, n)
+        for _, variant in ipairs(variants) do
+            assert(
+                h.same(expected, run(dir .. "/" .. variant, n)),
+                name .. ":" .. variant .. ":" .. n
+            )
+        end
+    end
+    print(name, #cases * #variants)
+end

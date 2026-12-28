@@ -1,12 +1,12 @@
--- Audited register conventions for the two straight-line numeric fixtures.
+-- Audited register conventions for the five compiled numeric fixtures.
 -- This is not a general x86 classifier. Check the annotated disassembly first.
 local h = dofile("../aot-open-corpus/capability/host.lua")
 local tags, boxes, probes, objects, mmaps, indirect, slots = 0, 0, 0, 0, 0, 0, 0
-local keytests = 0
+local keytests, cells = 0, 0
 for line in h.text(h.read(arg[1])):gmatch("[^\n]+") do
     local part, addr, count, ins = line:match("^(%a+)%s+(%x+)%s+(%d+)%s+(.+)")
     local n = tonumber(count)
-    if part == "body" or part == "shared" then
+    if ins and part ~= "miss" then
         if ins:match("^call%s") and not ins:match("^call%s+0x") then
             indirect = indirect + n
         end
@@ -20,11 +20,15 @@ for line in h.text(h.read(arg[1])):gmatch("[^\n]+") do
             if ins:match("^mov    QWORD PTR %[rbp%-0x%x+%],0x6$") then
                 objects = objects + n
             end
+            if ins == "mov    r8,QWORD PTR [rcx+0x68]" then
+                cells = cells + n
+            end
             if ins == "mov    r8,QWORD PTR [rax+0x18]" then
                 boxes = boxes + n
             end
             if ins:match("^cmp    r[89],0x%d$")
                 or ins == "cmp    r8,r9"
+                or ins == "cmp    rax,0x6"
                 or ins:match("^cmp    QWORD PTR %[rbp%-0x%x+%],0x%d$")
                 or ins == "cmp    QWORD PTR [rax+0x8],0x0"
                 or ins == "cmp    rdx,0x1" then
@@ -42,12 +46,14 @@ for line in h.text(h.read(arg[1])):gmatch("[^\n]+") do
         end
     end
 end
-assert(tags > 0 and boxes > 0 and probes >= keytests and objects > 0)
+assert(tags > 0 and probes >= keytests and objects > 0)
 print(
     "body_tag_cmp",
     tags,
     "boxed_table_reads",
     boxes,
+    "cell_reads",
+    cells,
     "frame_tag_reads",
     slots,
     "hash",

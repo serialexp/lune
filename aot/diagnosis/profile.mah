@@ -18,15 +18,24 @@ for i = 3, #arg, 2 do
         { "--ro-bind", abs(arg[2]), "/tools/compiler" },
         { "/tools/compiler", "--code-map", "program.lua" }
     )
-    assert(c.ok and not c.truncated, h.text(c.stderr))
-    h.write(dir .. "/map", c.stdout)
+    if name == "normalize_labels" then
+        assert(
+            not c.ok and not h.fault(c) and h.text(c.stderr):match("Unsupported"),
+            h.text(c.stderr)
+        )
+        h.write(dir .. "/refusal", c.stderr)
+    else
+        assert(c.ok and not c.truncated, h.text(c.stderr))
+        h.write(dir .. "/map", c.stdout)
+        local image = dir .. "/program"
+        h.command({ "test", "-f", image })
+        h.command({ "test", "!", "-L", image })
+    end
     local image = dir .. "/program"
-    h.command({ "test", "-f", image })
-    h.command({ "test", "!", "-L", image })
     local output
-    for _, mode in ipairs({ "aot", "jit" }) do
+    for _, mode in ipairs(c.ok and { "aot", "jit" } or { "tier0", "jit" }) do
         local r = run(
-            mode == "jit" and abs(".zig-cache/whole-local/v3/bin/mahina") or image,
+            mode ~= "aot" and abs(".zig-cache/whole-local/v3/bin/mahina") or image,
             src,
             mode,
             { n }

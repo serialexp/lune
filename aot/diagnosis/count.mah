@@ -4,7 +4,7 @@ local function read(file)
     return h.text(h.read(arg[1] .. "/" .. file))
 end
 
-for _, mode in ipairs({ "aot", "jit" }) do
+for _, mode in ipairs(arg[2] == "refused" and { "tier0", "jit" } or { "aot", "jit" }) do
     local cg = read(mode .. ".cg")
     local cost, anon, total, skip, unknown = {}, 0, 0, false, false
     for line in cg:gmatch("[^\n]+") do
@@ -35,35 +35,42 @@ for _, mode in ipairs({ "aot", "jit" }) do
     if mode == "aot" then
         local base = 0x1080b0
         for lo, hi, part in read("map"):gmatch("range (%d+) (%d+) (%w+)") do
-            if part == "body" or part == "shared" or part == "startup" then
+            if part ~= "messages"
+                and part ~= "traces"
+                and part ~= "leaves"
+                and part ~= "data"
+                and part ~= "maps"
+                and part ~= "faults" then
                 local start = base + tonumber(hi)
                 for pc in pairs(cost) do
                     if pc >= base + tonumber(lo) and pc < start then
                         start = pc
                     end
                 end
-                local dis = proc.run({
-                    max_bytes = 1048576,
-                    "objdump",
-                    "-z",
-                    "-D",
-                    "-b",
-                    "binary",
-                    "-mi386:x86-64",
-                    "-Mintel",
-                    "--no-show-raw-insn",
-                    "--adjust-vma=0x108000",
-                    "--start-address=" .. start,
-                    "--stop-address=" .. (base + tonumber(hi)),
-                    arg[1] .. "/program",
-                })
-                assert(not dis.truncated)
-                local text = h.text(dis.stdout)
-                for addr, ins in text:gmatch("\n%s*(%x+):%s*([^\n]+)") do
-                    local pc = tonumber(addr, 16)
-                    if cost[pc] then
-                        print(part, addr, cost[pc], ins)
-                        cost[pc] = nil
+                if start < base + tonumber(hi) then
+                    local dis = proc.run({
+                        max_bytes = 1048576,
+                        "objdump",
+                        "-z",
+                        "-D",
+                        "-b",
+                        "binary",
+                        "-mi386:x86-64",
+                        "-Mintel",
+                        "--no-show-raw-insn",
+                        "--adjust-vma=0x108000",
+                        "--start-address=" .. start,
+                        "--stop-address=" .. (base + tonumber(hi)),
+                        arg[1] .. "/program",
+                    })
+                    assert(not dis.truncated)
+                    local text = h.text(dis.stdout)
+                    for addr, ins in text:gmatch("\n%s*(%x+):%s*([^\n]+)") do
+                        local pc = tonumber(addr, 16)
+                        if cost[pc] then
+                            print(part, addr, cost[pc], ins)
+                            cost[pc] = nil
+                        end
                     end
                 end
             end

@@ -20,3 +20,8 @@ Design input 3c77f21b: unknown values entering typed loops: classify start/step/
 Agreed, the direction is settled. This narrows step 2 of #30521: no more dense integer-array programs, so skip latency_radix_sort, reservoir and excitable_tissue. Do four more, one per class the design still has to answer: delivery_merge_sort (many short-lived tables, 147 MB), records (reporting_tree_rollup), closures/methods, and strings. The compiler refuses strings today, so that one is hand-written against JIT and tier 0 only.
 For each of the six, including the two you have, say in a line or two what the hand-written version keeps and drops: integer overflow behaviour, bounds and nil checks, input parsing, output, and whether Zig vectorized it. It may only drop a check that the program text proves away; otherwise the ceiling is unfair. For route and sensor, also split the gap roughly: how much comes from representation (hash, tags, boxed values), how much from register use and code quality, how much from vectorization or loop transformations. That split decides the order of the design.
 Then write the design straight away. Send the four results together with the split, not one by one.
+## Bart correction a7cc32c9 (supersedes earlier Zig allowance)
+
+All six whole programs must be handwritten x86-64 assembly, including startup, memory and output; report bytes and system calls. Keep first two Zig runs as Zig/LLVM comparison only. Remaining four assembly directly. Explain every sequence by general facts; compare representation/code quality/vectorization to assembly. Beat LLVM or explain exactly why not. No compiler edits.
+
+7ed7d3bb: future trial entries entry.c or entry.S only, own reference assembly. Finish six assembly references first.

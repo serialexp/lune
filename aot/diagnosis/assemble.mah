@@ -1,0 +1,48 @@
+local h = dofile("../aot-open-corpus/capability/host.lua")
+
+local function build(dir, name, variant)
+    local obj = dir .. "/" .. variant .. ".o"
+    local cmd = {
+        "as",
+        "--64",
+        "-I",
+        "aot/diagnosis/asm",
+        "-o",
+        obj,
+    }
+    if variant == "scalar" or variant == "plain" then
+        if name == "smooth_sensor" then
+            name = "sensor_" .. variant
+        else
+            cmd[#cmd + 1] = "--defsym"
+            cmd[#cmd + 1] = "SCALAR=1"
+        end
+    end
+    if variant == "plain" then
+        cmd[#cmd + 1] = "--defsym"
+        cmd[#cmd + 1] = "PLAIN=1"
+    end
+    cmd[#cmd + 1] = "aot/diagnosis/asm/" .. name .. ".s"
+    h.command(cmd)
+    h.command({
+        "ld",
+        "-s",
+        "-static",
+        "-z",
+        "noexecstack",
+        "-z",
+        "noseparate-code",
+        "-o",
+        dir .. "/" .. variant,
+        obj,
+    })
+end
+
+for i = 2, #arg do
+    local dir = arg[1] .. "/" .. arg[i]
+    build(dir, arg[i], "asm")
+    if arg[i] == "smooth_sensor" or arg[i] == "route_cost_matrix" then
+        build(dir, arg[i], "scalar")
+        build(dir, arg[i], "plain")
+    end
+end
