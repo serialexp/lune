@@ -87,6 +87,22 @@ tier zero. `just aot-whole-bench fresh.json 3` runs nine rotated ReleaseFast
 process samples after a warmup. CLI compile time includes publication;
 execution includes process startup and output. Neither is a kernel time.
 
+## Call opportunities before lowering
+
+`--call-census` compiles to production bytecode only, writes one row and
+publishes no executable. Count nested prototypes (not the entry chunk), and
+all static CALL instructions (including builtins). `general` counts fixed
+nonvariadic signatures with at most two parameters, including object and
+effectful code. `integer` is a narrower candidate: integer literals and
+arithmetic (+, -, *), comparisons, branches, copies and guarded self calls
+with a single result. These are structural opportunities, not type proofs.
+`fixed` excludes open-argument calls. `named` matches fixed sites to unique
+prototype names via bytecode origins; aliases and unnamed targets can be
+missed, and a matching name is never proof that a binding cannot change.
+`general_sites` and `integer_sites` partition candidates by those signatures
+(the integer subset is also counted in general). Count before lowering so
+unrelated unsupported operations don't censor the sample.
+
 ## Development pass check
 
 `just aot-check-directory <trusted-directory> [odd-reps] [cpu]` recursively

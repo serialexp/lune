@@ -34,6 +34,10 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
     });
     defer chunk.deinit();
     if (diags.hasErrors()) return error.InvalidSource;
+    if (options.census) |*c| {
+        try c.run(gpa, chunk.proto);
+        return gpa.alloc(u8, 0);
+    }
     var out = Output{ .gpa = gpa };
     defer out.deinit();
     const lowering = @import("lower.zig");
@@ -84,6 +88,7 @@ pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8, options: *Opti
         return err;
     };
     defer gpa.free(code);
+    if (options.census) |c| return c.report(io);
     options.image_bytes = code.len;
     const ext = std.mem.endsWith(u8, path, ".lua") or std.mem.endsWith(u8, path, ".mah");
     const dest = if (ext) path[0 .. path.len - 4] else try std.mem.concat(gpa, u8, &.{ path, ".out" });

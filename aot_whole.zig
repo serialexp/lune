@@ -24,6 +24,10 @@ pub fn main(init: std.process.Init) !void {
             options.stress_gc = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--call-census")) {
+            options.census = .{};
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--code-map")) {
             options.map.arena = init.arena.allocator();
             continue;

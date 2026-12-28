@@ -1,6 +1,18 @@
 -- Real native frames, pending adjacent result spans and suspended callers.
 return function(root, compiler, invoke)
     local F = require("aot.blind.files")
+    local census = root .. "/census.lua"
+    F.write(census, [[local function twice(x) return x*2 end
+local function field(t) t.x=twice(t.x) return t.x end
+local function open(...) return ... end
+local function wide(x,y,z) return x+y*z end
+print(field({x=4}),wide(1,2,3),open(1,2))]])
+    assert(invoke({
+            compiler,
+            "--call-census",
+            census,
+        }) == "functions 4 general 2 integer 1 calls 5 fixed 4 named 4 general_sites 2 integer_sites 1\n")
+    assert(not proc.run({ "test", "-e", root .. "/census", check = false }).ok)
     local function check(name, text, input)
         local exe = root .. "/abi-" .. name
         local source = exe .. ".lua"

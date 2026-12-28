@@ -344,3 +344,19 @@ Table 3,383,056 → 1,609,936 B (diagnostics 2,023,181 → 333,213; remainder
 including inline allocation, 655,902 / 1,016,740 B. A separate seven-pair
 publication check (`compare2/timings`, same path within each pair) puts chain
 at 28.394 → 24.513 ms and table at 20.252 → 19.332 ms, ranges overlap.
+
+### Open call opportunities
+
+`--call-census` before lowering, `call-abi/census.mah` and `census.tsv`,
+compiler inside the open corpus sandbox. No execution. See README for
+eligibility and name-matching limits. The strict integer arithmetic subset
+found **no** candidates. The first general register signature covers 95/108
+functions and 120/135 fixed call sites with a unique name match.
+
+Set | Protos | general | integer | CALL incl. host | fixed argc | named | general sites | integer sites
+---|---:|---:|---:|---:|---:|---:|---:|---:
+18 real | 87 | 78 | 0 | 429 | 408 | 105 | 96 | 0
+56 authored | 21 | 17 | 0 | 277 | 264 | 30 | 24 | 0
+
+This rules out a pure integer-only detour. A general entry must admit effects,
+allocation, heterogeneous parameters, pointers and unknown tagged values.

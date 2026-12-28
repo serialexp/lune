@@ -3,6 +3,7 @@ const std = @import("std");
 pub const Pass = enum { constants, allocation, induction, flags, narrow, fill, reduce, typed, pack };
 pub const Options = struct {
     disabled: ?Pass = null,
+    census: ?@import("census.zig").Counts = null,
     stress_gc: bool = false,
     map: @import("code_map.zig").Map = .{},
     bodies: usize = 0,
