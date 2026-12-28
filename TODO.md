@@ -2,6 +2,26 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## `mahina self-update` and a new-version notice (Bart, 2026-12-28)
+
+Asked for by Bart; needs a short design doc first. Do it after doc 92's Q1 (TLS)
+check and share Phase 4's download code (one `std.http` home, Rule Z-2).
+
+- Source: gothab.io, no login needed (checked 2026-12-28):
+  `/api/v1/repos/serialexp/lune/releases`, and
+  `/releases/download/<tag>/<file>`, which answers 307 to the storage host.
+- Self-update: take the platform's archive, check it against the release's
+  SHA256SUMS, unpack beside the running binary, run the new one's `--version`,
+  keep the old one as a backup, rename into place. A way back to the backup.
+  Windows can rename a running .exe but not overwrite it. Refuse for a
+  development build and where the folder isn't writable.
+- `mahina update` is doc 92's command for packages, hence `self-update`.
+- Notice: at most one check a day, a line on stderr, only on a terminal, never
+  in CI, never delays or fails a command, can be turned off. OPEN (Bart):
+  whether running a script may trigger the check.
+- `install.sh` still installs from GitHub, which has no v0.2.0; it should use
+  the same Gothab source (also open with Bart).
+
 ## Native JIT 3x slower than tier 0 on lists of lists (2026-12-28)
 
 `~/Projects/aot-open-corpus/memory/workloads/lists_of_lists.lua`, warm, CPU 0,
