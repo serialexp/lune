@@ -10,6 +10,10 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
   polyglot packager; keep that packaging option independent.
 - Migrate the Python JIT boundary scanner and its tests (`justfile:46–47`)
   to Mahina under Rule #1, preserving the dependency checks in `just test`.
+- Run a dedicated `SIGPIPE`→`HostError` streaming output trial before admitting
+  `print` inside repeating loop bodies (`aot/whole/test.mah:83`, currently
+  refused on the dense-loop path so closed pipes cannot diverge from VM
+  `HostError` behavior).
 
 ## Blind Antigravity isolation (2026-12-28)
 
