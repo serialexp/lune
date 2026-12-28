@@ -2,6 +2,22 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Standalone native text coverage (2026-12-28)
+
+The six `build.zig:addTextLeaves` images at 3c5cc94a are missing native
+coverage, not a runtime to extend. Replace in this order after traversal
+and math. Generate x64 with reachable read-only constants only. Use the old
+leaves offline to compare exhaustive boundaries and large randomized inputs
+against tier zero. Report bytes (including tables), cycles per conversion,
+print-heavy and string-building cases before and after; no slowdown.
+
+- [ ] `decimal` 64,888 B: integer output and `%d`, straight to destination.
+- [ ] `shortest` 50,880 B: default float text; share mixed numeric print.
+- [ ] `significant` 36,160 B: `%g` precision.
+- [ ] `number` 24,512 B: `tonumber`, numeric input.
+- [ ] `utf8` 1,440 B: startup validation in every image.
+- [ ] `arg_text` 1,300 B: startup pooling when tagged argv is live.
+
 ## Generic for captures (2026-12-28)
 
 `src/compiler.zig:2132,2147,868`: `endScope` drops the named variables but
