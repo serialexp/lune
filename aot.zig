@@ -6,6 +6,7 @@ pub const compiler = @import("aot/compiler.zig");
 
 test {
     _ = @import("aot/whole/source_file.zig");
+    _ = @import("aot/whole/cli_startup.zig");
     _ = @import("aot/whole/power.zig");
     _ = @import("aot/whole/roots.zig");
     _ = @import("aot/whole/order_flow.zig");

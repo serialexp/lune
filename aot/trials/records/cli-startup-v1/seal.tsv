@@ -1,0 +1,52 @@
+trial-v1	cli-startup-v1	cadaa388435146fac5333dbabe96a9d433146096
+packet	2026-12-28T11:21:23Z	TASK.md	eb7a2a6d44db4cd57bd70e0beda429c6c7b8508614c0c20a859c94ea6ae09e9f	claude,codex,agy
+own	2026-12-28T11:21:23Z	entry.S	ff2d87112c1e34d9d9d649e88b7d0b58172b6133746793013f96b625f4e2685c
+first	2026-12-28T11:33:05Z	first-claude.txt	c201897c5e48f1faf6b68ce2e44c79aaa6e6aa4fa12b68660995ec56350ea383	claude	default	claude-opus-5-6	accepted
+first	2026-12-28T11:33:05Z	first-codex.txt	105991e6f084e940a55750b565c3015e3ebd253bcffc24f3238f45c5aa361b8d	codex	default	unreported	accepted
+first	2026-12-28T11:33:05Z	first-agy.txt	4aadd58da2c42cbe21902219d1d7b8b37ca2cbf36c0280ba4323850550c07736	agy	gemini-4-neon-high	unreported	failed
+revision	2026-12-28T11:40:25Z	revision-claude.txt	a8f4985cf286bf60f6d06411a557cf879b28a9a13948559c0ae8357738edb53c	claude	default	claude-opus-5-6	accepted
+revision	2026-12-28T11:40:25Z	revision-codex.txt	cc2a8aa2222278ceecf4a9f9cdf4101b902b218a6c8f8df3e521a98665a13da1	codex	default	unreported	accepted
+revision	2026-12-28T11:40:25Z	revision-agy.txt	ec5e7d753406afb72d62fd3872df673c34239914dc4b2fc027f9c07c78e176b3	agy	gemini-4-neon-high	unreported	accepted
+synthesis	2026-12-28T11:46:17Z	synthesis.txt	fada65bb1f8ff5bcd5ae7d9fd4719ac154cd14650dabc5e8408f16944c18edbd	claude	default	claude-opus-5-6
+bounds	2026-12-28T12:20:26Z	bounds.md	2f9b685bdf0a7a074fd3f6552c18d03c3a3bf90ed4038dc9a6bceaafa71e0340
+candidate	2026-12-28T12:20:26Z	candidate.tsv	592233add9b1ae9d38079165d6dfe68fd1982c8fe27606bbf667a88d6467458e
+public	2026-12-28T12:20:26Z	public.tsv	ab61200d134bebd886a66d035561a6af615c2832681efd75fad6919e1e9fb922
+private	2026-12-28T12:20:26Z	private.tsv	db011a7175a77caf3fcf2f007846f2d48848d1e23ed4f5077095793fd52e49b5	6e8f4587423db76b210ff19d047fe0af65c13387	private.sha256	1924cfac58caa1d7127006b66b68304e4b54c98f50f2ee0ab31418508f709a84
+rule	2026-12-28T12:20:26Z	rule.md	fc290eaf0072ce00a92167bfcc7482e9b5a7c0be45315454121885c0db0d3ea3	Validate argv before effects with counted byte-exact scalar scans and resumable diagnostics; omit the body only for a proved empty return.
+unrelated	2026-12-28T12:20:26Z	unrelated.tsv	e8d44f565f1a3fe4f7d025608187eaada1d36f02f88ecf7662c10eab301c1ac8
+covers	cli_startup.Asm	cca90fedd2b55fd9c694311bc7b3e2fbbe53fc39a7cd5b538b746df0b5d53594
+covers	cli_startup.Options	3defb8a39a201fab64b1907ac5bbf4271162a650c6f4c026d0e03f5da751c31c
+covers	cli_startup.diagnostic	86bb4fa4d0214c20ccf970846aa87fa310779ba5fa2d3a38ed3a00e43be6bc01
+covers	cli_startup.std	93a64b350e7653f1a4187097b28df7b5af60cb3f97f267b39642e4c7a4c7997b
+covers	cli_startup.x	5c11839f14359d84dd3f5c64d7e77a92c4f66c3e2ae90156de0940e2dd923fad
+covers	fn.cli_startup.advance	661746cad88d0da778bc748d0d47c958118d09bf2d77425aa8d2b4f2fc9404ea
+covers	fn.cli_startup.cmpLead	b638bb66c93ca17e8329548a21c34c0fedef20a63e238470da658785583e55a2
+covers	fn.cli_startup.compile	d415b4dec494f8e9c33fd32c837514889a22a72d7948c7c272809dd45fbb899e
+covers	fn.cli_startup.continuation	cfac9bcbe1ebebdc29b47d9a791d6ffd81eefcdd99ee9d8772b15abf00072165
+covers	fn.cli_startup.emitArgvUtf8Prelude	e49cf56b991c6ae78c785193f8202c467e8a53dcc7f9905abc374518cf792403
+covers	fn.cli_startup.emitDiagnostic	7b074d8dac6c7cb16708c79a83bc47e0db55e43857b0d0730c56da601629dd96
+covers	fn.cli_startup.emitValidator	88b23a9e5e2e6f440f6c999d1eba691ad22f2131625d80415c5a183fcd7eed0e
+covers	fn.cli_startup.emitWide	fe630ab310784d64dbdb15eb171e2d3830693bf9af8d09dc5679b167788b6fdd
+covers	fn.cli_startup.following	8d2036dbbcfbdf3cc9148ef7d42525e0d294c8db666ec5c68c2fac0167c97f5e
+covers	fn.cli_startup.linuxExit	7f3734dd54bd53f337e25dc08353063817003ed04695ef3d5c8643aed294b7f5
+covers	fn.cli_startup.restricted	e7768580e0f88a28d2e3c53d2e0088971ddb825d733ea95f6a2bc073e64af2fe
+covers	fn.compile.compile	933c8f5f731c03ef3860e9ed5b200a8e8cbe047a30f5c0966fa118ccff45ba92
+reason	public	no_args	previous	warm_ns	+4000 ns; candidate/previous spreads 105000/107000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	public	multibyte	previous	cold_ns	+1000 ns; candidate/previous spreads 82000/82000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	public	many_args	previous	compile_ns	+47000 ns; candidate/previous spreads 148000/203000 ns. Direct assembly and fixups replace copying a leaf; keep the smaller executable without claiming a compile win.
+reason	public	reader_limit	previous	warm_ns	+3000 ns; candidate/previous spreads 44000/42000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	public	reader_limit	previous	compile_ns	+12000 ns; candidate/previous spreads 314000/215000 ns. Direct assembly and fixups replace copying a leaf; keep the smaller executable without claiming a compile win.
+reason	private	priv_36544a1398db	previous	cold_ns	+1000 ns; candidate/previous spreads 48000/99000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	private	priv_4b0d60322d7a	previous	cold_ns	+26000 ns; candidate/previous spreads 98000/47000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	private	priv_4b0d60322d7a	previous	compile_ns	+65000 ns; candidate/previous spreads 142000/180000 ns. Direct assembly and fixups replace copying a leaf; keep the smaller executable without claiming a compile win.
+reason	private	priv_55ad47bfe968	previous	warm_ns	+11000 ns; candidate/previous spreads 52000/62000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	private	priv_55ad47bfe968	previous	compile_ns	+16000 ns; candidate/previous spreads 183000/237000 ns. Direct assembly and fixups replace copying a leaf; keep the smaller executable without claiming a compile win.
+reason	private	priv_63676eb9d4b7	previous	cold_ns	+53000 ns; candidate/previous spreads 89000/336000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	private	priv_7d58857427ac	previous	warm_ns	+37000 ns; candidate/previous spreads 104000/78000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	private	priv_7d58857427ac	previous	cold_ns	+12000 ns; candidate/previous spreads 45000/204000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	private	priv_7d58857427ac	previous	compile_ns	+20000 ns; candidate/previous spreads 136000/197000 ns. Direct assembly and fixups replace copying a leaf; keep the smaller executable without claiming a compile win.
+reason	private	priv_8ea46e7de684	previous	compile_ns	+117000 ns; candidate/previous spreads 97000/275000 ns. Direct assembly and fixups replace copying a leaf; keep the smaller executable without claiming a compile win.
+reason	private	priv_9a7aa273b946	previous	cold_ns	+42000 ns; candidate/previous spreads 23000/149000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	unrelated	empty	previous	warm_ns	+54000 ns; candidate/previous spreads 87000/111000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	unrelated	empty	previous	cold_ns	+9000 ns; candidate/previous spreads 235000/190000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
+reason	unrelated	format_comment	previous	warm_ns	+11000 ns; candidate/previous spreads 312000/43000 ns. Keep strict retry handling and the smaller one-syscall image; process medians do not uniformly improve.
