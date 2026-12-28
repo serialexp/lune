@@ -168,6 +168,17 @@ local function rejects(provider, stream, expected)
     assert(not ok and err:find(expected, 1, true), provider .. ": expected " .. expected)
 end
 
+do
+    local reconnect = '{"type":"error","message":"Reconnecting 1/2"}\n'
+    local answer = '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+    local done = '{"type":"turn.completed"}'
+    local meta = {}
+    assert(p.response("codex", reconnect .. answer .. done, false, meta) == "ok")
+    assert(meta.connection_events == 1)
+    assert(not pcall(p.response, "codex", answer .. reconnect .. done, false, {}))
+    assert(not pcall(p.response, "codex", reconnect .. answer, false, {}))
+end
+
 local rejected = {
     {
         "claude",

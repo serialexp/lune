@@ -298,7 +298,7 @@ function p.response(provider, stream, lab, diagnostics)
         -- Codex emits transient connection errors before reconnecting. Require
         -- a completed turn after any such event, never accept a failed turn.
         if provider == "codex"
-            and lab
+            and (lab or diagnostics)
             and kind == "error"
             and type(event.message) == "string"
             and event.message:match("^Reconnecting")

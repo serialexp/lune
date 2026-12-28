@@ -3,8 +3,8 @@ Native cost study: read [CPU findings by phenomenon](aot/cost/FINDINGS.md) befor
 Steering correction: exactly five scripts through one general compiler. No support runtime or generic library calls; emit native code for each operation, reject what lacks coverage. Apply native-first gates (contract, measure own reference, bounds, general lowering, compile time); own provisional code allowed. Blind rounds authorized for uncovered operations only: Claude, Codex and Antigravity Neon, one attempt each then one private revision each, one separate synthesis. No Grok, retries, design reviews, live JIT or sealed-record changes. Baseline/recheck when shared witness code changes. Continue through committed 5/5 standalone coverage; report decisions to @spry-crane.
 
 Native gaps (contract / own reference / first / revision / synthesis / bounds / lowering / compile time; – = pending):
-- Signed decimal output including width 8: decimal-v1 / measured pair digits / – / – / – / – / – / –
-- argv tonumber: draft / integer stage written / – / – / – / – / – / –
+- Signed decimal output including width 8: decimal-v1 / measured pair digits / in flight (Codex failed response validation, consumed) / – / – / – / – / –
+- argv tonumber: number-v1 / measured integer and float / – / – / – / – / – / –
 - General float format: – / – / – / – / – / – / – / –
 - UTF-8 argv validation: – / – / – / – / – / – / – / –
 - Arrays: extent available before fill in all five (constant, TRIPS, m); prove once, no growth cohort. Control flow, calls, tables and arithmetic must be generated, not stencils.

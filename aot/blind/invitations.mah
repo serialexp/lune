@@ -214,11 +214,11 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
                 provider,
                 stream,
                 spec.lab,
-                spec.lab and meta or nil
+                (spec.lab or spec.text_leaf) and meta or nil
             )
         end
         if not accepted then
-            if spec.lab and stream then
+            if (spec.lab or spec.text_leaf) and stream then
                 -- Retain a bounded category, not raw tool traffic or model reasoning.
                 meta.validation = P.failureCategory(answer)
             end

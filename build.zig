@@ -297,7 +297,7 @@ pub fn build(b: *std.Build) void {
         });
         trial_tools.dependOn(&b.addInstallFile(lab.getEmittedBin(), "trial-lab.o").step);
         const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
-        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "decimal-v1" }) |id| {
+        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "decimal-v1", "number-v1" }) |id| {
             const judge_module = b.createModule(.{
                 .root_source_file = b.path("aot/blind/" ++ id ++ "/judge.zig"),
                 .target = target,
@@ -305,10 +305,13 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .stack_protector = false,
             });
-            if (comptime std.mem.eql(u8, id, "ring-v2") or std.mem.eql(u8, id, "sieve-v1") or std.mem.eql(u8, id, "decimal-v1")) {
+            if (comptime std.mem.eql(u8, id, "ring-v2") or std.mem.eql(u8, id, "sieve-v1") or std.mem.eql(u8, id, "decimal-v1") or std.mem.eql(u8, id, "number-v1")) {
                 judge_module.addImport("ring_common", b.createModule(.{
                     .root_source_file = b.path("aot/blind/ring/common.zig"),
                 }));
+            }
+            if (comptime std.mem.eql(u8, id, "number-v1")) {
+                judge_module.addImport("numeral", b.createModule(.{ .root_source_file = b.path("src/numeral.zig") }));
             }
             runner.addImports(judge_module);
             const judge = b.addObject(.{ .name = "trial-" ++ id, .root_module = judge_module });

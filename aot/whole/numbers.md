@@ -30,3 +30,17 @@ Single vs pair ns/call: full-range width zero 17.00 vs 7.05, width eight
 favored pairs (1.72 vs 1.61), contrary to prediction. Mixed width zero-value
 13.29 vs 13.39. Width 255 40.80 vs 32.19. All 52 regions are retained.
 The integrated judge uses ns rather than raw TSC and includes pointer stores.
+## number-v1 before invitations
+
+Single pass checked integer, then floating grammar only on demand. For
+short decimal significands and exact powers of ten one binary64 operation
+rounds once. Longer inputs use bounded integer numerator and denominator
+and round the normalized quotient with a sticky bit. At most 800 decimal
+or 270 hexadecimal significant digits are retained; exact binary64 midpoint
+expansions terminate within that precision. O(length) scan, constant scratch.
+The complete operation returns kind 2 with binary64 bits, not a retry signal.
+
+Isolated CPU 3, five process medians (`~/Projects/number-v1-trial-runs/own/results.json`):
+short 11.91 ns, signed edges 56.66, hex 98.63, fractions 36.63, exponents
+725.75, rounding 552.91, invalid 9.41, mixed 78940.06. Endpoint 131071
+bytes 142255.50 ns, empty 8.13. All ten lengths retained separately.

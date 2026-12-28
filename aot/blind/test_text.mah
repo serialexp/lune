@@ -45,5 +45,11 @@ exercise(
     "export fn decimal(_:i64,e:[*]u8,_:u8)[*]u8{return e;}",
     52
 )
+exercise(
+    "number-v1",
+    "aot/whole/number.zig",
+    "const R=extern struct{bits:i64,kind:u64};export fn number(_:[*]const u8)R{return .{.bits=0,.kind=0};}",
+    18
+)
 F.cmd({ "rm", "-r", "--", root })
 print("Text leaves: mock Neon routing, sandboxed reference, coverage and refusal: OK")
