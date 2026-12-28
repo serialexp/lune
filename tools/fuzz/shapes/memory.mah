@@ -1,0 +1,436 @@
+-- Memory shape: loads and stores that may or may not name the same cell.
+-- One body reads and writes three tables, fresh tables, a grid and upvalue
+-- cells through constant and variable keys. Later calls pass the same table
+-- twice, or a variable key equal to a constant one.
+
+local Program = require("tools.fuzz.program")
+
+local Memory = Program.subclass({})
+
+Memory.FIELDS = { "x", "y", "z" }
+Memory.INDICES = { "i", "j", "i + 1", "i + 2", "j + 1", "1", "2", "3", "m" }
+Memory.PARAMETERS = "a, b, c, k, l, i, j, m, v, w"
+
+function Memory.new(rng)
+    return setmetatable(Program.new(rng), Memory)
+end
+
+function Memory:build()
+    self.effects = self:chance(0.35)
+    self.fresh_tables = self:chance(0.35)
+    self.grid = self:chance(0.2)
+    self.cells = self:chance(0.25)
+    self.nils = self:chance(0.2)
+    -- How often a hash key is a variable, for the stores and for the loads.
+    self.variable_store = self.r:choice({ 0, 0, 0.3, 0.6, 1 })
+    self.variable_load = self.r:choice({ 0, 0.3, 0.6, 1, 1 })
+    self.hash = self.r:choice({ 0.3, 0.6, 0.9 })
+    self:setup()
+    self:block("local function body(" .. Memory.PARAMETERS .. ", q)", function()
+        self:body()
+    end)
+    local driver = self.r:choice({
+        "straight",
+        "straight",
+        "swapped",
+        "protected",
+        "function_roots",
+        "recursive",
+        "local_table",
+        "type_change",
+    })
+    self[driver](self)
+    self:calls()
+end
+
+function Memory:setup()
+    self:add("local kept, rare = {}, -1")
+    self:add("local mt = { __index = function(t, k) return 6 end }")
+    self:add(
+        "local function make(o) return { x = 1 + o, y = 2, z = 3 + o, 1, 2, 3 + o, 4, 5, 6, 7, 8 } end"
+    )
+    self:block("local function show(t)", function()
+        self:add("local r = {}")
+        self:add("for i = 1, #t do r[#r + 1] = tostring(rawget(t, i)) end")
+        self:add(
+            "for _, k in ipairs({ 'x', 'y', 'z', 'n1', 'n2' }) do r[#r + 1] = tostring(rawget(t, k)) end"
+        )
+        self:add("print(table.concat(r, ','))")
+    end)
+    if self.cells then
+        self:add(
+            "local function cell() local n = 0 return function() return n end, function(x) n = x end end"
+        )
+        self:add("local get1, set1 = cell()")
+        self:add("local get2, set2 = cell()")
+    end
+    if self.grid then
+        self:add("local g, h = {}, {}")
+        self:add(
+            "for r = 1, 6 do g[r], h[r] = {}, {} for c = 1, 6 do g[r][c], h[r][c] = r * c, r + c end end"
+        )
+        self:add("g[1][1] = 1 h[1][1] = 2")
+    end
+end
+
+function Memory:table_var()
+    if self.fresh_tables and self:chance(0.35) then
+        return self.r:choice({ "e", "f" })
+    end
+    return self.r:choice({ "a", "a", "b", "c" })
+end
+
+function Memory:cell(variable)
+    local t = self:table_var()
+    if not self:chance(self.hash) then
+        return t .. "[" .. self.r:choice(Memory.INDICES) .. "]"
+    end
+    if self:chance(variable) then
+        return t .. "[" .. self.r:choice({ "k", "k", "l" }) .. "]"
+    end
+    return t .. "." .. self.r:choice(Memory.FIELDS)
+end
+
+function Memory:grid_cell()
+    return self.r:choice_char("gh")
+        .. "["
+        .. self.r:choice_char("ij2")
+        .. "]["
+        .. self.r:choice_char("ij3")
+        .. "]"
+end
+
+function Memory:load()
+    local value
+    if self.cells and self:chance(0.3) then
+        value = self.r:choice({ "get1()", "get2()" })
+    elseif self.grid and self:chance(0.4) then
+        value = self:grid_cell()
+    elseif self:chance(0.12) then
+        value = "#" .. self:table_var()
+    else
+        value = self:cell(self.variable_load)
+        local first_ch = string.sub(value, 1, 1)
+        if self.nils or self.effects or first_ch == "e" or first_ch == "f" then
+            value = "(" .. value .. " or 0)"
+        end
+    end
+    self:add("s = s + " .. value .. self.r:choice({ "", " * 2", " * 3" }))
+end
+
+function Memory:store()
+    if self.cells and self:chance(0.3) then
+        self:add(self.r:choice({ "set1(q)", "set2(q + 9)" }))
+        return
+    end
+    if self.grid and self:chance(0.4) then
+        self:add(self:grid_cell() .. " = " .. self.r:choice({ "q", "q + 5" }))
+        return
+    end
+    local value = self.r:choice({
+        "q", "q + 7", "q * 2", "q + 100", "v", "v", "w", "3", "2.5", "-0.0",
+    })
+    if self.nils and self:chance(0.1) then
+        value = "nil"
+    end
+    self:add(self:cell(self.variable_store) .. " = " .. value)
+end
+
+function Memory:effect()
+    local t = self:table_var()
+    self:add(self.r:choice({
+            "table.insert(" .. t .. ", q)",
+            "table.insert(" .. t .. ", 1, q)",
+            t .. "[#" .. t .. " + 1] = q",
+            "if #" .. t .. " > 9 then table.remove(" .. t .. ") end",
+            "table.move(a, 1, 3, 2, " .. t .. ")",
+            "table.sort(" .. t .. ")",
+            t .. ".n" .. self.r:choice_char("12") .. " = q",
+            "s = s + (" .. t .. "." .. self.r:choice({ "zz", "n1" }) .. " or 1)",
+            "setmetatable(" .. t .. ", " .. self.r:choice({ "mt", "mt", "nil" }) .. ")",
+            "s = s + (table.isfrozen(" .. t .. ") and 1 or 0)",
+            "if q == rare then table.freeze(" .. t .. ") end",
+            "kept.t = " .. t,
+            "if kept.t then kept.t.x = q end",
+            "kept[1] = " .. t .. " kept[1][2] = q",
+            "local d = table.clone(" .. t .. ") d[1] = q s = s + (d[k] or 0) + (" .. t .. "[1] or 0)",
+            "local d = { q, x = q } kept.d = d d.x = q + 1 s = s + kept.d.x",
+            "for _ in pairs(" .. t .. ") do s = s + 1 end",
+            "for n = 1, 3 do s = s + (" .. t .. "[n] or 0) " .. t .. "[n] = q end",
+            "if q == rare then " .. t .. ".x = 1.5 end",
+            "s = s + (q % 37 == 0 and 1 or 0)",
+            "if v ~= 11 then s = s + 1 end",
+            "s = s + select(2, pcall(function() return q + (" .. t .. ".y or 0) end))",
+            "string.gsub('abc', '%w', function(m) " .. t .. ".y = q return m end)",
+            "do local d <close> = setmetatable({}, { __close = function() "
+                .. t
+                .. ".x = q end }) s = s + 1 end",
+        }))
+end
+
+function Memory:probe()
+    local first = self:cell(self.variable_store)
+    local second = self:cell(self.variable_store)
+    self:add(first .. " = q")
+    self:add(second .. " = q + 1000")
+    self:add("s = s + (" .. first .. " or 0)")
+end
+
+function Memory:body()
+    self:add("local s = 0")
+    if self.fresh_tables then
+        self:add("local e = { x = 1, y = 2, z = 3, 1, 2, 3 }")
+        self:add("local f = " .. self.r:choice({ "{}", "{ x = q }", "table.clone(a)" }))
+    end
+    if self:chance(0.7) then
+        for _ = 1, self.r:randrange(0, 4) do
+            self:store()
+        end
+        if self:chance(0.6) then
+            self:probe()
+        end
+        for _ = 1, self.r:randrange(1, 5) do
+            self:load()
+        end
+        if self.effects then
+            self:effect()
+        end
+        if self:chance(0.3) then
+            self:store()
+        end
+    else
+        for _ = 1, self.r:randrange(3, 9) do
+            if self.effects and self:chance(0.3) then
+                self:effect()
+            else
+                local op = self.r:choice({ "load", "store", "probe" })
+                self[op](self)
+            end
+        end
+        self:load()
+    end
+    self:add("return s")
+end
+
+function Memory:straight()
+    self:block("local function run(" .. Memory.PARAMETERS .. ", n)", function()
+        self:add("local s = 0")
+        self:add("for q = 1, n do s = s + body(" .. Memory.PARAMETERS .. ", q) end")
+        self:add("return s")
+    end)
+end
+
+function Memory:swapped()
+    self:block("local function run(" .. Memory.PARAMETERS .. ", n)", function()
+        self:add("local s = 0")
+        self:block("for q = 1, n do", function()
+            self:add("if q % 2 == 0 then s = s + body(" .. Memory.PARAMETERS .. ", q)")
+            self:add("else s = s + body(b, a, c, l, k, i, j, m, v, w, q) end")
+        end)
+        self:add("return s")
+    end)
+end
+
+function Memory:protected()
+    self:block("local function run(" .. Memory.PARAMETERS .. ", n)", function()
+        self:add("local s, q = 0, 1")
+        self:block("while q <= n do", function()
+            self:add(
+                "s = s + (pcall(body, "
+                    .. Memory.PARAMETERS
+                    .. ", q) and 1 or 0) + body("
+                    .. Memory.PARAMETERS
+                    .. ", q)"
+            )
+            self:add("q = q + 1")
+        end)
+        self:add("return s")
+    end)
+end
+
+function Memory:function_roots()
+    self:add("local fs = { body, function(...) return body(...) end, body,")
+    self:add("  function(a, ...) local s = body(a, ...) return s end }")
+    self:block("local function run(" .. Memory.PARAMETERS .. ", n)", function()
+        self:add("local s = 0")
+        self:add(
+            "for q = 1, n do s = s + fs[(q * q + q // 3) % 4 + 1](" .. Memory.PARAMETERS .. ", q) end"
+        )
+        self:add("return s")
+    end)
+end
+
+function Memory:recursive()
+    self:block("local function run(" .. Memory.PARAMETERS .. ", n)", function()
+        self:block("local function go(q, s)", function()
+            self:add("if q > n then return s end")
+            self:add("local v = q % 41 == 0 and 0.5 or v")
+            self:add("return go(q + 1, s + body(" .. Memory.PARAMETERS .. ", q))")
+        end)
+        self:add("return go(1, 0)")
+    end)
+end
+
+function Memory:local_table()
+    self:block("local function run(" .. Memory.PARAMETERS .. ", n)", function()
+        self:add("local s, b = 0, nil")
+        self:block("for q = 1, n do", function()
+            self:add("if not b then b = make(5) end")
+            self:add("local v = q > n - 5 and 1.5 or v")
+            self:add("s = s + b.x + body(" .. Memory.PARAMETERS .. ", q)")
+            self:add("if q % 50 == 0 then b = nil end")
+        end)
+        self:add("return s")
+    end)
+end
+
+function Memory:type_change()
+    self:block("local function run(" .. Memory.PARAMETERS .. ", n)", function()
+        self:add("local s, q, x = 0, 1, 1")
+        self:block("while q <= n do", function()
+            self:add("a[i] = x")
+            self:add("x = x + 0.5")
+            self:add("s = s + (a[j] or 0) + x + body(" .. Memory.PARAMETERS .. ", q)")
+            self:add("q = q + 1")
+        end)
+        self:add("return s")
+    end)
+end
+
+function Memory:arguments(distinct)
+    local keys = { "'x'", "'y'", "'z'" }
+    if distinct then
+        local pair = self.r:sample(keys, 2)
+        return "A, B, C, " .. pair[1] .. ", " .. pair[2] .. ", 1, 3, 4, 11, 12"
+    end
+    return table.concat(
+        {
+            "A",
+            self.r:choice_char("AB"),
+            self.r:choice_char("ABCCC"),
+            self.r:choice(keys),
+            self.r:choice(keys),
+            tostring(self.r:randrange(1, 5)),
+            tostring(self.r:randrange(1, 5)),
+            self.r:choice({ "2", "4", "1.0", "3.0" }),
+            self.r:choice({ "11", "11.5", "9", "-0.0" }),
+            self.r:choice({ "12", "2.5" }),
+        },
+        ", "
+    )
+end
+
+function Memory:calls()
+    self:add("local A, B, C = make(0), make(10), make(20)")
+    local phases = { "print(pcall(run, " .. self:arguments(true) .. ", 150))" }
+    local count = self.r:randrange(4, 8)
+    for _ = 1, count do
+        if self:chance(0.25) then
+            phases[#phases + 1] = "A, B, C = make(1), make(2), make(3)"
+        end
+        phases[#phases + 1] = "print(pcall(run, "
+            .. self:arguments(self:chance(0.15))
+            .. ", "
+            .. tostring(self.r:choice({ 3, 70, 130 }))
+            .. "))"
+        phases[#phases + 1] = "show(A) show(B) show(C)"
+    end
+    -- Two names for one cell or one grid, from some later call on.
+    if self.cells then
+        table.insert(phases, self.r:randrange(2, #phases + 1), "get2, set2 = get1, set1")
+    end
+    if self.grid then
+        table.insert(phases, self.r:randrange(2, #phases + 1), "h = g")
+    end
+    table.insert(phases, self.r:randrange(2, #phases + 1), "rare = 40")
+    for i = 1, #phases do
+        self:add(phases[i])
+    end
+    if self.grid then
+        self:grid_rows()
+    end
+    self:add("print(tostring({}))")
+end
+
+function Memory:grid_rows()
+    local n_grids = self.r:choice({ 120, 180 })
+    local row_k = tostring(self.r:choice({ 1, 2, 3 }))
+    local precise_body = self:chance(0.5)
+    local ng = tostring(n_grids)
+    self:block("do", function()
+        self:add("local gs, rows, sink = {}, {}, {}")
+        self:add(
+            "for idx = 1, "
+                .. ng
+                .. " do gs[idx] = { { 1, 2, 3 }, { 4, idx, 6 }, { 7, 8, 9 } } gs[idx][1][2] = idx end"
+        )
+        self:add("local last")
+        self:block("for idx = 1, " .. ng .. " do", function()
+            self:add("local gt = gs[idx]")
+            if precise_body then
+                self:add("local scratch = { idx } sink[1] = scratch")
+            end
+            self:add("local row = gt[" .. row_k .. "]")
+            self:add("rows[idx] = row")
+            self:add("last = row")
+        end)
+        self:add("local rlen_sum, glen_sum, eq_cnt, miss_cnt = 0, 0, 0, 0")
+        self:block("for idx = 1, " .. ng .. " do", function()
+            self:add("local gt = gs[idx]")
+            self:add("local row = rows[idx]")
+            self:add("if gt[" .. row_k .. "] == row then eq_cnt = eq_cnt + 1 end")
+            self:add("rlen_sum = rlen_sum + #row")
+            self:add("glen_sum = glen_sum + #gt")
+            self:add("if idx % 29 == 0 and gt[9] == nil then miss_cnt = miss_cnt + 1 end")
+            self:add("row[2] = row[2] + 3")
+            self:add("gt[" .. row_k .. "][3] = gt[" .. row_k .. "][3] + idx")
+            if self:chance(0.5) then
+                self:add(
+                    "if idx % 37 == 0 then setmetatable(row, { __index = function(_, k) return k * 11 end }) end"
+                )
+            end
+            if self:chance(0.5) then
+                self:add(
+                    "if idx % 41 == 0 then setmetatable(gt, { __index = function(_, k) return k * 13 end }) end"
+                )
+            end
+        end)
+        self:add("local tail_ref = gs[" .. ng .. "][" .. row_k .. "]")
+        self:add("last[2] = 77")
+        self:add(
+            "print(tail_ref[2], last[2], last[3], tail_ref == last, rlen_sum, glen_sum, eq_cnt, miss_cnt)"
+        )
+        self:add("tail_ref[2] = 5")
+        self:add(
+            "print(last[2], gs[" .. ng .. "][" .. row_k .. "][2], last[9] or -1, gs[" .. ng .. "][9] or -2)"
+        )
+        -- Mixed plain + still-grid absent read / rawget / ipairs EOF
+        local probe_kind = self.r:choice({
+            "field", "index", "rawget_str", "rawget_int", "ipairs_eof",
+        })
+        self:add("local dg = { { 1, 2, 3 }, { 4, 5, 6 }, { 7, 8, 9 } } dg[1][2] = 2")
+        self:add("local plain, xs = {}, {}")
+        self:add("for idx = 1, 80 do xs[idx] = plain end")
+        self:add("xs[81] = dg")
+        if probe_kind == "ipairs_eof" then
+            self:add("local it = ipairs(plain)")
+        end
+        self:add("local abs_cnt = 0")
+        self:block("for idx = 1, 81 do", function()
+            if probe_kind == "field" then
+                self:add("if xs[idx].missing == nil then abs_cnt = abs_cnt + 1 end")
+            elseif probe_kind == "index" then
+                self:add("if xs[idx][9] == nil then abs_cnt = abs_cnt + 1 end")
+            elseif probe_kind == "rawget_str" then
+                self:add('if rawget(xs[idx], "missing") == nil then abs_cnt = abs_cnt + 1 end')
+            elseif probe_kind == "rawget_int" then
+                self:add("if rawget(xs[idx], 9) == nil then abs_cnt = abs_cnt + 1 end")
+            else
+                self:add("if it(xs[idx], 9) == nil then abs_cnt = abs_cnt + 1 end")
+            end
+        end)
+        self:add("print(abs_cnt, tostring({}))")
+    end)
+end
+
+return Memory

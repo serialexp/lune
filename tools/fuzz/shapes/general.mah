@@ -1,0 +1,519 @@
+-- General and frames shapes: helpers of varied kinds called from branches in hot loops.
+-- Kinds: p plain function, e function that may raise, c pair of closures,
+-- m method, o object with a metamethod per event, L looping function that is also a handler.
+
+local Program = require("tools.fuzz.program")
+
+local General = Program.subclass({})
+
+local function copy_list(src)
+    local out = {}
+    for i = 1, #src do
+        out[i] = src[i]
+    end
+    return out
+end
+
+function General.new(rng, kinds)
+    local self = setmetatable(Program.new(rng), General)
+    self.kinds = kinds
+    self.helpers = {}
+    return self
+end
+
+function General:build()
+    self:add("local t = { 1, 2, 3, 4, 5, 6, 7 }")
+    self:add("local u = { 1, 2.5, 3, 4.25, 5 }")
+    self:add("local g1 = {} for i = 1, 64 do g1[i] = i end")
+    self:add("local rec = { x = 1, y = 2.5, n = 0, c = 0 }")
+    self:add("local cnt = 0")
+    self:add("local function pick(ok, v, w) return v, w end")
+    self:add("local function eh(e) return e + 0.5 end")
+    self:add(
+        "local function pc(f, i, x) local ok, v = pcall(f, i, x) if ok then return v end return v % 13 end"
+    )
+    self:add("local function xp(f, i, x) local ok, v = xpcall(f, eh, i, x) return v end")
+    local count = self.r:randrange(1, 5)
+    for n = 0, count - 1 do
+        self:helper("f" .. tostring(n), self.r:choice_char(self.kinds))
+    end
+    if self:chance(0.3) then
+        self:block(
+            "local co = coroutine.wrap(function()",
+            function()
+                self:main(true)
+            end,
+            "end)"
+        )
+        self:add("for _ = 1, 3 do local ok, a, b = pcall(co) print(ok, a, b) end")
+    else
+        self:main(false)
+    end
+    if self:chance(0.3) then
+        self:block("do", function()
+            self:main(false)
+        end)
+    end
+    self:add("local h = 0 for i = 1, 64 do h = (h * 31 + g1[i]) % 1000003 end")
+    self:add("print(h, rec.x, rec.y, rec.c, cnt)")
+end
+
+function General:cond(v)
+    local m = self.r:choice({ 2, 3, 4, 5, 7 })
+    local k = self.r:randrange(m)
+    local ms = tostring(m)
+    local ks = tostring(k)
+    return self.r:choice({
+        "t[" .. v .. " % 7 + 1] > " .. tostring(self.r:randrange(1, 7)),
+        v .. " % " .. ms .. " == " .. ks,
+        v .. " % " .. ms .. " ~= " .. ks,
+        v .. " < " .. tostring(self.r:choice({ 150, 700, 1500 })),
+        "u[" .. v .. " % 5 + 1] > 2.7",
+        "t[" .. v .. " % " .. ms .. " + 1] == " .. tostring(k + 1),
+    })
+end
+
+function General:expr(scope)
+    local a = self.r:choice(scope)
+    local b = self.r:choice(scope)
+    return self.r:choice({
+        a,
+        a .. " + " .. b,
+        a .. " * " .. self.r:choice({ "2", "0.5", "3" }),
+        a .. " - " .. b,
+        self.r:choice({ "1", "2", "3", "0.5" }),
+        "u[i % 5 + 1]",
+        "rec." .. self.r:choice_char("xy") .. " + " .. a,
+        "g1[i % 64 + 1]",
+        a .. " % 1000 + " .. b .. " % 77",
+    })
+end
+
+function General:call(scope)
+    if #self.helpers == 0 then
+        return self:expr(scope)
+    end
+    local h = self.r:choice(self.helpers)
+    local f, kind = h[1], h[2]
+    local x = self.r:choice(scope)
+    if kind == "e" or (kind == "p" and self:chance(0.6)) then
+        return self.r:choice({
+            "pc(" .. f .. ", i, " .. x .. ")",
+            "xp(" .. f .. ", i, " .. x .. ")",
+            "(pick(pcall(" .. f .. ", i, " .. x .. ")))",
+            "(pick(xpcall(" .. f .. ", eh, i, " .. x .. ")))",
+            "(select(2, pcall(" .. f .. ", i, " .. x .. ")))",
+        })
+    end
+    if kind == "p" then
+        return f .. "(i, " .. x .. ")"
+    end
+    if kind == "c" then
+        return f .. "[i % 2 + 1](i, " .. x .. ")"
+    end
+    if kind == "m" then
+        return f .. ":go(i, " .. x .. ")"
+    end
+    if kind == "L" then
+        return self.r:choice({ f .. "F(i)", f .. "F(i)", f .. "G(i)", self:entry(f, "i") })
+    end
+    return self.r:choice({
+        f .. "[i]",
+        "(" .. f .. " + i)",
+        "(i - " .. f .. ")",
+        "(-" .. f .. ")",
+        "#" .. f,
+        "(" .. f .. " < " .. f .. "b and 1 or 2)",
+        "(" .. f .. " <= " .. f .. "b and 3 or 4)",
+        "(" .. f .. " == " .. f .. "b and 5 or 6)",
+        f .. "d[1][i]",
+        f .. "r[i][i % 5 + 1]",
+        "#`{" .. f .. "}`",
+        "(" .. f .. " .. 'k')",
+        "(" .. f .. " * 5)",
+    })
+end
+
+function General:object_statement(scope)
+    local objects = {}
+    for i = 1, #self.helpers do
+        if self.helpers[i][2] == "o" then
+            objects[#objects + 1] = self.helpers[i][1]
+        end
+    end
+    if #objects == 0 then
+        return
+    end
+    local g = self.r:choice(objects)
+    local x = self.r:choice(scope)
+    self:add(self.r:choice({
+            g .. "[i] = " .. x,
+            g .. ".zz = " .. x,
+            g .. "d[1][i] = " .. x,
+            g .. "r[i][i % 5 + 1] = " .. x .. " % 1000",
+            "do local c <close> = " .. g .. " end",
+            "do local c <close> = " .. g .. " local d <close> = " .. g .. "b end",
+            "if " .. g .. " < " .. g .. "b then rec.x = rec.x + 1 else rec.x = rec.x + 2 end",
+            "if " .. g .. " <= " .. g .. "b then rec.x = rec.x + 1 else rec.x = rec.x + 2 end",
+            "if " .. g .. " == " .. g .. "b then rec.x = rec.x + 1 else rec.x = rec.x + 2 end",
+            "if " .. g .. " < " .. g .. "b then cnt = cnt + 1 end",
+            "if not (" .. g .. " <= " .. g .. "b) then cnt = cnt + 2 end",
+            "if " .. g .. " ~= " .. g .. "b then cnt = cnt + 1 else cnt = cnt + 3 end",
+        }))
+end
+
+function General:body(in_scope, counter, nesting, returns)
+    nesting = nesting or 0
+    returns = returns or false
+    local scope = copy_list(in_scope)
+    local stmts = self.r:randrange(1, 4)
+    for _ = 1, stmts do
+        local c = self.r:randrange(14)
+        if c >= 12 then
+            self:object_statement(scope)
+        elseif c <= 2 then
+            local v = self:fresh("v")
+            local rhs = self:chance(0.45) and self:call(scope) or self:expr(scope)
+            self:add("local " .. v .. " = " .. rhs)
+            scope[#scope + 1] = v
+        elseif c <= 5 and nesting < 2 then
+            self:add("if " .. self:cond("i") .. " then")
+            self.depth = self.depth + 1
+            self:body(scope, counter, nesting + 1, returns)
+            if returns and self:chance(0.6) then
+                self:add("do return " .. self:expr(scope) .. " end")
+            end
+            self.depth = self.depth - 1
+            if self:chance(0.5) then
+                self:add("else")
+                self.depth = self.depth + 1
+                self:body(scope, counter, nesting + 1, returns)
+                self.depth = self.depth - 1
+            end
+            self:add("end")
+        elseif c == 6 then
+            self:add("g1[i % 64 + 1] = " .. self:expr(scope) .. " % 1000")
+        elseif c == 7 then
+            self:add("rec." .. self.r:choice_char("xy") .. " = " .. self:expr(scope) .. " % 1000")
+        elseif c == 8 and counter then
+            self:add(counter .. " = " .. counter .. " + 1")
+        elseif c == 9 and #scope > 1 then
+            local pair = self.r:sample(scope, 2)
+            local a, b = pair[1], pair[2]
+            if a ~= "i" and a ~= "j" and b ~= "i" and b ~= "j" then
+                self:add(a .. ", " .. b .. " = " .. b .. ", " .. a)
+            end
+        elseif c == 10 and self:chance(0.3) then
+            self:add("local z = tostring(" .. self.r:choice(scope) .. ") cnt = cnt + #z")
+        elseif c == 11 and nesting < 2 and self:chance(0.4) then
+            local lim = self.r:randrange(1, 5)
+            self:block("for j = 1, " .. tostring(lim) .. " do", function()
+                local inner_scope = copy_list(scope)
+                inner_scope[#inner_scope + 1] = "j"
+                self:body(inner_scope, counter, nesting + 1, false)
+            end)
+        else
+            local v = self.r:choice(scope)
+            if v ~= "i" and v ~= "j" then
+                local rhs = self:chance(0.4) and self:call(scope) or self:expr(scope)
+                self:add(v .. " = " .. rhs)
+            end
+        end
+    end
+    return scope
+end
+
+function General:helper(f, kind)
+    if kind == "p" or kind == "e" then
+        self:build_function(f, kind)
+    elseif kind == "c" then
+        self:build_closures(f)
+    elseif kind == "m" then
+        self:build_method(f)
+    elseif kind == "o" then
+        self:build_object(f)
+    elseif kind == "L" then
+        self:build_looping(f)
+    end
+    self.helpers[#self.helpers + 1] = { f, kind }
+end
+
+function General:build_function(f, kind)
+    self:block("local function " .. f .. "(i, a)", function()
+        local scope = self:body({ "i", "a" }, nil, 0, true)
+        if self:chance(0.15) then
+            self:add(
+                "if i % 11 == 3 and a ~= a + 1 and i > 4 then return " .. f .. "(i // 2, 1) end"
+            )
+        end
+        if kind == "e" then
+            self:add("if i % " .. tostring(self.r:choice({
+                            97, 41, 311,
+                        })) .. " == 5 then error(i, 0) end")
+        end
+        local second = self:chance(0.4) and (", " .. self:expr(scope)) or ""
+        self:add("return " .. self:expr(scope) .. second)
+    end)
+end
+
+function General:build_closures(f)
+    self:block("local function " .. f .. "k(k)", function()
+        self:add("local n = 0")
+        self:block("return function(i, a)", function()
+            local counter = self.r:choice({ false, "n" })
+            local scope = self:body({ "i", "a", "k" }, counter or nil, 0, true)
+            self:add("return " .. self:expr(scope))
+        end)
+    end)
+    self:add("local " .. f .. " = { " .. f .. "k(1), " .. f .. "k(100.5) }")
+end
+
+function General:build_method(f)
+    self:block(
+        "local " .. f .. "c = { go = function(self, i, a)",
+        function()
+            local scope = self:body({ "i", "a", "self.w" }, nil, 0, true)
+            self:add("return " .. self:expr(scope))
+        end,
+        "end }"
+    )
+    self:add("local " .. f .. " = setmetatable({ w = 3 }, { __index = " .. f .. "c })")
+end
+
+local OBJECT_EVENTS = {
+    { "index", "o, i" },
+    { "add", "o, i" },
+    { "sub", "i, o" },
+    { "mul", "o, q" },
+    { "unm", "o" },
+    { "len", "o" },
+    { "lt", "o, y" },
+    { "le", "o, y" },
+    { "eq", "o, y" },
+    { "concat", "o, q" },
+    { "newindex", "o, i, a" },
+    { "tostring", "o" },
+    { "close", "o" },
+}
+
+function General:build_object(f)
+    self:add("local " .. f .. "m = {}")
+    for i = 1, #OBJECT_EVENTS do
+        local event, params = OBJECT_EVENTS[i][1], OBJECT_EVENTS[i][2]
+        self:block(f .. "m.__" .. event .. " = function(" .. params .. ")", function()
+            self:handler_body(event)
+        end)
+    end
+    self:add(
+        "local "
+            .. f
+            .. ", "
+            .. f
+            .. "b = setmetatable({ v = 3 }, "
+            .. f
+            .. "m), setmetatable({ v = 1.5 }, "
+            .. f
+            .. "m)"
+    )
+    self:add("local " .. f .. "d = { " .. f .. " }")
+    self:add("local " .. f .. "w = { { 1, 2, 3, 4, 5 }, { 5, 4.5, 3, 2, 1 } }")
+    self:add(
+        "local "
+            .. f
+            .. "r = setmetatable({}, { __index = function(_, k) "
+            .. "if "
+            .. self:cond("k")
+            .. " then return "
+            .. f
+            .. "w[1] end return "
+            .. f
+            .. "w[2] end })"
+    )
+end
+
+function General:handler_body(event)
+    self:add("rec.c = rec.c + 1")
+    if event == "newindex" then
+        self:add("local i = i == 'zz' and rec.n or i")
+    else
+        self:add("local a = o.v")
+    end
+    if event ~= "index" and event ~= "add" and event ~= "sub" and event ~= "newindex" then
+        self:add("local i = rec.n")
+    end
+    local scope = { "i", "a" }
+    if self:chance(0.5) then
+        -- Often a leaf: handlers that call each other's objects get deep.
+        local saved_helpers = self.helpers
+        if self:chance(0.6) then
+            self.helpers = {}
+        end
+        local numeric = event == "index"
+            or event == "add"
+            or event == "sub"
+            or event == "mul"
+            or event == "unm"
+            or event == "len"
+        scope = self:body(scope, nil, 1, numeric)
+        self.helpers = saved_helpers
+    end
+    if event == "lt" or event == "le" or event == "eq" then
+        if self:chance(0.6) then
+            local thresh = self.r:choice({ 70, 75, 80, 90 })
+            local op_cmp = self.r:choice({ "<", ">=" })
+            self:add("return i " .. op_cmp .. " " .. tostring(thresh))
+        else
+            self:add("if " .. self:cond("i") .. " then return " .. self:cond("i") .. " end")
+            self:add("return a > 2")
+        end
+    elseif event == "tostring" then
+        self:add("if " .. self:cond("i") .. " then return 'ab' end")
+        self:add("return 'c'")
+    elseif event == "newindex" or event == "close" then
+        self:add("if " .. self:cond("i") .. " then cnt = cnt + 1 else rec.x = a end")
+    else
+        self:add("if " .. self:cond("i") .. " then return " .. self:expr(scope) .. " end")
+        self:add("return " .. self:expr(scope))
+    end
+end
+
+function General:build_looping(f)
+    local function make_loop(n)
+        local step = "s = (s + " .. self.r:choice({
+                "g1[j]",
+                "g1[j % 64 + 1]",
+                "u[j % 5 + 1]",
+                "j",
+            }) .. ") % 1009"
+        if self:chance(0.3) then
+            step = step .. " if " .. self:cond("j") .. " then s = s + " .. self.r:choice({
+                    "1", "0.5", "j",
+                }) .. " end"
+        end
+        return self:loop(n, step)
+    end
+
+    self:add("local " .. f .. "q = { n = 0 }")
+    self:add("local function " .. f .. "L(n) local s = 0 " .. make_loop("n") .. " return s end")
+    self:block("local function " .. f .. "()", function()
+        if self:chance(0.8) then
+            local skip = self.r:choice({ "< 0", "% 2 == 0", "== 0" })
+            self:add("if " .. f .. "q.n " .. skip .. " then return " .. self.r:choice({
+                        "1", "2.5",
+                    }) .. " end")
+        end
+        self:add(
+            "local s = 0 " .. make_loop(self.r:randrange(1, 40)) .. " return s + " .. f .. "q.n % 10"
+        )
+    end)
+    self:handler_objects(f)
+    for _, g in ipairs({ "F", "G" }) do
+        self:block("local function " .. f .. g .. "(i)", function()
+            local results = {}
+            local count = self.r:randrange(2, 6)
+            for _ = 1, count do
+                if self:chance(0.45) then
+                    self:add(self.r:choice({ f .. "q.n = " .. self.r:choice({
+                                    "i", "-1", "0", "i // 2",
+                                }), self:entry_statement(f, "i"), self:entry_statement(f, "i") }))
+                end
+                local x = self:fresh("x")
+                local enter = self.r:choice({
+                    f .. "()",
+                    f .. "L(" .. tostring(self.r:randrange(1, 30)) .. ")",
+                    self:entry(f, "i"),
+                    self:entry(f, "i"),
+                    self:entry(f, "i"),
+                })
+                self:add("local " .. x .. " = " .. enter)
+                results[#results + 1] = x
+            end
+            self:add("return " .. table.concat(results, " + "))
+        end)
+    end
+end
+
+function General:main(in_coroutine)
+    local n = self.r:choice({ 900, 2500, 4000 })
+    self:add("local s, w = 0, 1.5")
+    local choice = self.r:choice({
+        { "for i = 1, " .. tostring(n) .. " do", "end" },
+        { "local i = 0 while i < " .. tostring(n) .. " do i = i + 1", "end" },
+        { "for r = 1, " .. tostring(n // 40) .. " do for i = 1, 40 do", "end end" },
+        { "for r = 1, " .. tostring(n // 40) .. " do for i, vv in ipairs(g1) do", "end end" },
+        { "for r = 1, " .. tostring(n // 20) .. " do for i = 1, 10 do s = s + " .. self:call({
+                    "i", "s",
+                }) .. " % 1000 end " .. "for i = 1, 10 do", "end end" },
+    })
+    self:block(
+        choice[1],
+        function()
+            self:add("rec.n = i")
+            local scope = self:body({ "i", "s", "w" })
+            self:add("s = (s + " .. self:call(scope) .. ") % 100003")
+            self:add("w = " .. self:call(scope) .. " % 1000")
+            if self:chance(0.3) then
+                self:add(
+                    "s = (s + " .. self:call(scope) .. " * " .. self:call(scope) .. ") % 100003"
+                )
+            end
+            if in_coroutine and self:chance(0.5) then
+                self:add("if i % 50 == 0 then coroutine.yield(s) end")
+            end
+        end,
+        choice[2]
+    )
+
+    local objects = {}
+    for i = 1, #self.helpers do
+        if self.helpers[i][2] == "o" then
+            objects[#objects + 1] = self.helpers[i][1]
+        end
+    end
+    if #objects > 0 and self:chance(0.7) then
+        local g = self.r:choice(objects)
+        local op = self.r:choice({ "<", "<=", "==" })
+        local k_lim = self.r:choice({ 85, 100, 120 })
+        local pad_parts = {}
+        local pad_n = self.r:randrange(1, 5)
+        for i = 1, pad_n do
+            pad_parts[i] = "if k > 0 then p = p + 1 end"
+        end
+        local pads = table.concat(pad_parts, " ")
+        self:add("rec.n = 0")
+        if self:chance(0.5) then
+            self:add(
+                "do local k, p = 0, 0 repeat k = k + 1 rec.n = k "
+                    .. pads
+                    .. " if k >= "
+                    .. tostring(k_lim)
+                    .. " then break end until "
+                    .. g
+                    .. " "
+                    .. op
+                    .. " "
+                    .. g
+                    .. "b "
+                    .. "s = (s + k + p) % 100003 end"
+            )
+        else
+            self:add(
+                "do local k, p = 0, 0 while "
+                    .. g
+                    .. " "
+                    .. op
+                    .. " "
+                    .. g
+                    .. "b do k = k + 1 rec.n = k "
+                    .. pads
+                    .. " if k >= "
+                    .. tostring(k_lim)
+                    .. " then break end end "
+                    .. "s = (s + k + p) % 100003 end"
+            )
+        end
+    end
+    self:add(in_coroutine and "return s, w" or "print(s, w)")
+end
+
+return General

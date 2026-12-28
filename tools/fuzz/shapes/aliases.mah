@@ -1,0 +1,131 @@
+-- Aliases shape: fresh tables (`tnew`, `tclone`, `sencode`) mutated through
+-- aliases (`table.freeze`, `setmetatable` with `__newindex`/`__index`) after
+-- trace recording.
+
+local Program = require("tools.fuzz.program")
+
+local Aliases = Program.subclass({})
+
+function Aliases.new(rng)
+    return setmetatable(Program.new(rng), Aliases)
+end
+
+function Aliases:build()
+    local origin = self.r:choice({
+        "tnew_empty", "tnew_list", "tclone_plain", "tclone_meta", "sencode",
+    })
+    local escape = self.r:choice({ "bucket_array", "bucket_hash", "nested_ctor" })
+    local mutation = self.r:choice({ "freeze", "setmt_newindex", "setmt_index" })
+    local op = self.r:choice({ "tset_arr", "tset_hash", "rawset", "tinsert", "tremove", "tsort" })
+    local trigger = self.r:randint(130, 170)
+    local iters = trigger + self.r:randint(25, 60)
+    local control = self.r:choice({ true, false })
+
+    self:add("local hits = 0")
+    self:add(
+        "local mt_ni = { __newindex = function(t, k, v) hits = hits + 1 rawset(t, k, (v or 0) + 10) end }"
+    )
+    self:add("local mt_idx = { __index = function(t, k) hits = hits + 1 return 77 end }")
+    self:add("local out = { last = 0, acc = 0 }")
+
+    self:block("local function run()", function()
+        self:add("local src = { 3, 1, 2 }")
+        self:add("local mt_plain = {}")
+        self:add("local src_m = setmetatable({ 3, 1, 2 }, mt_plain)")
+        self:add("local k = {}")
+        self:add("for i = 1, " .. tostring(iters) .. " do k[i] = 1 end")
+        if self.r:choice({ true, false }) then
+            self:add("k[" .. tostring(trigger) .. "] = 2")
+        else
+            self:add(
+                "for i = " .. tostring(trigger) .. ", " .. tostring(iters) .. ", " .. tostring(self.r:choice({
+                            1, 2, 3,
+                        })) .. " do k[i] = 2 end"
+            )
+        end
+        if escape == "bucket_array" then
+            self:add("local b = { {} }")
+        elseif escape == "bucket_hash" then
+            self:add("local b = { a = {} }")
+            self:add(
+                "local fk = {} for i = 1, " .. tostring(iters) .. " do fk[i] = (k[i] == 1) and 'a' or 'b' end"
+            )
+        end
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. tostring(iters) .. " do", function()
+            if origin == "tnew_empty" then
+                self:add("local t = {}")
+            elseif origin == "tnew_list" then
+                self:add("local t = { 3, 1, 2 }")
+            elseif origin == "tclone_plain" then
+                self:add("local t = table.clone(src)")
+            elseif origin == "tclone_meta" then
+                self:add("local t = table.clone(src_m)")
+            else
+                self:add('local t = string.encode("cba")')
+            end
+
+            if control then
+                self:add("local unescaped = { i, i + 1 }")
+                self:add("local decoy = {}")
+                self:add("table.freeze(decoy)")
+                self:add("unescaped[3] = i + 2")
+                self:add("acc = acc + unescaped[3]")
+            end
+
+            if escape == "bucket_array" then
+                self:add("b[2] = t")
+                self:add("local u = b[k[i]]")
+            elseif escape == "bucket_hash" then
+                self:add("b.b = t")
+                self:add("local u = b[fk[i]]")
+            else
+                self:add("local pair = { {}, t }")
+                self:add("local u = pair[k[i]]")
+            end
+
+            if mutation == "freeze" then
+                self:add("table.freeze(u)")
+            elseif mutation == "setmt_newindex" then
+                self:add("setmetatable(u, mt_ni)")
+            else
+                self:add("setmetatable(u, mt_idx)")
+            end
+
+            if op == "tset_arr" then
+                self:add("t[5] = 99")
+                self:add("acc = acc + t[5]")
+            elseif op == "tset_hash" then
+                self:add("t.extra = 99")
+                self:add("acc = acc + t.extra")
+            elseif op == "rawset" then
+                self:add("rawset(t, 5, 99)")
+                self:add("acc = acc + rawget(t, 5)")
+            elseif op == "tinsert" then
+                self:add("table.insert(t, 99)")
+                self:add("acc = acc + #t")
+            elseif op == "tremove" then
+                self:add("table.remove(t)")
+                self:add("acc = acc + #t")
+            else
+                self:add("table.sort(t)")
+                self:add("acc = acc + #t")
+            end
+
+            if mutation == "setmt_index" then
+                self:add("acc = acc + (t.missing or 0)")
+            end
+            self:add("out.last = i")
+            self:add("out.acc = acc")
+            if escape == "bucket_array" then
+                self:add("b[1] = {}")
+            elseif escape == "bucket_hash" then
+                self:add("b.a = {}")
+            end
+        end)
+    end)
+    self:add("local ok = pcall(run)")
+    self:add("print(ok, out.last, hits, out.acc, tostring({}))")
+end
+
+return Aliases

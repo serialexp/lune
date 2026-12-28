@@ -1,0 +1,135 @@
+-- Base builder for generated mahina/Lua test programs.
+
+local M = {}
+M.__index = M
+
+-- Every event a looping function is installed for, so that one function can be
+-- entered from any instruction that calls a handler.
+M.EVENTS = {
+    "index", "newindex", "add", "sub", "unm", "len", "concat", "lt", "le", "eq", "tostring",
+    "close", "call",
+}
+
+function M.new(rng)
+    return setmetatable(
+        {
+            r = rng,
+            lines = {},
+            depth = 0,
+            names = 0,
+        },
+        M
+    )
+end
+
+function M.subclass(cls)
+    cls.__index = cls
+    return setmetatable(cls, { __index = M })
+end
+
+function M:source()
+    self:build()
+    return table.concat(self.lines, "\n") .. "\n"
+end
+
+function M:add(line)
+    if self.depth > 0 then
+        self.lines[#self.lines + 1] = string.rep("  ", self.depth) .. line
+    else
+        self.lines[#self.lines + 1] = line
+    end
+end
+
+function M:block(head, fn, end_tok)
+    self:add(head)
+    self.depth = self.depth + 1
+    fn()
+    self.depth = self.depth - 1
+    self:add(end_tok or "end")
+end
+
+function M:fresh(prefix)
+    self.names = self.names + 1
+    return prefix .. tostring(self.names)
+end
+
+function M:chance(p)
+    return self.r:chance(p)
+end
+
+-- A loop over j = 1..n, of any kind, on one line.
+function M:loop(n, step)
+    local ns = tostring(n)
+    return self.r:choice({
+        "for j = 1, " .. ns .. " do " .. step .. " end",
+        "for j = 1, " .. ns .. " do " .. step .. " end",
+        "for j = " .. ns .. ", 1, -1 do " .. step .. " end",
+        "local j = 0 while j < " .. ns .. " do j = j + 1 " .. step .. " end",
+        "local j = 0 repeat j = j + 1 " .. step .. " until j >= " .. ns,
+    })
+end
+
+-- Two objects whose every metamethod is `f`, and a table holding one.
+function M:handler_objects(f)
+    local parts = {}
+    for i = 1, #M.EVENTS do
+        parts[i] = "__" .. M.EVENTS[i] .. " = " .. f
+    end
+    local events = table.concat(parts, ", ")
+    self:add("local " .. f .. "m = { " .. events .. " }")
+    self:add(
+        "local " .. f .. "o, " .. f .. "p = setmetatable({}, " .. f .. "m), setmetatable({}, " .. f .. "m)"
+    )
+    self:add("local " .. f .. "b = { " .. f .. "o }")
+end
+
+-- An expression that enters `f` as a handler or protected.
+function M:entry(f, k)
+    local o = f .. "o"
+    local pool = {
+        k,
+        "7",
+        "8",
+        "9",
+        "1",
+    }
+    local argc = self.r:randrange(6)
+    local arg_list = {}
+    for i = 1, argc do
+        arg_list[i] = pool[i]
+    end
+    local args = table.concat(arg_list, ", ")
+    -- The arguments of a `__call` shift by one, past the caller's window
+    -- when there are enough of them.
+    return self.r:choice({
+        o .. "[" .. k .. "]",
+        f .. "b[1][" .. k .. "]",
+        "(" .. o .. " + " .. k .. ")",
+        "(" .. k .. " - " .. o .. ")",
+        "(-" .. o .. ")",
+        "#" .. o,
+        "(" .. o .. " .. 'x')",
+        "(" .. o .. " < " .. f .. "p and 1 or 2)",
+        "(" .. o .. " == " .. f .. "p and 1 or 2)",
+        "#`{" .. o .. "}`",
+        "(select(2, pcall(" .. f .. ", " .. o .. ", " .. k .. ")))",
+        "(select(2, xpcall(" .. f .. ", eh, " .. o .. ", " .. k .. ")))",
+        o .. "(" .. args .. ")",
+        o .. "(" .. args .. ")",
+        o .. "(" .. args .. ")",
+    })
+end
+
+function M:entry_statement(f, k)
+    local o = f .. "o"
+    return self.r:choice({
+        o .. "[" .. k .. "] = 1",
+        f .. "b[1][" .. k .. "] = 1",
+        "do local c <close> = " .. o .. " end",
+        "pcall(" .. f .. ", " .. o .. ")",
+        "xpcall(" .. f .. ", eh, " .. o .. ")",
+        f .. "(" .. o .. ")",
+    })
+end
+
+return M

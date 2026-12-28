@@ -1,0 +1,115 @@
+-- Strings shape: string builtins and table-returning string ops in loop-carried slots.
+
+local Program = require("tools.fuzz.program")
+
+local Strings = Program.subclass({})
+
+local WORDS = {
+    "hi", "abc", "hello", "abcdefgh", "mahina", "xyz123", "AbCdEf", "foo_bar", "a1b2c3", "quux",
+}
+
+local SEPS = { "", "-", ":", "," }
+
+function Strings.new(rng)
+    return setmetatable(Program.new(rng), Strings)
+end
+
+function Strings:build()
+    local w0 = self.r:choice(WORDS)
+    local w1 = self.r:choice(WORDS)
+    local w2 = self.r:choice(WORDS)
+    local sep = self.r:choice(SEPS)
+    local outer = self.r:choice({ 120, 160, 200 })
+    local inner = self.r:choice({ 3, 4, 5, 6 })
+    local mode = self.r:choice({
+        "carry_encode",
+        "carry_encode",
+        "carry_encode_decode",
+        "carry_decode",
+        "carry_mixed",
+    })
+    local use_gsub = self:chance(0.6)
+    local use_fmt = self:chance(0.5)
+    local use_tconcat = self:chance(0.5)
+    local use_rep = self:chance(0.4)
+    local use_char = self:chance(0.4)
+    local consumer = self.r:choice({ "len", "len", "sub_len", "rev_len", "upper_len" })
+
+    self:add('local repl_tbl = { a = "A", b = "B", e = "E", h = "H", x = "X" }')
+    self:add('local parts = { "' .. w0 .. '", "' .. w1 .. '", "' .. w2 .. '" }')
+
+    self:block("local function step_str(init_v, s, k)", function()
+        self:add("local cur = init_v")
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. tostring(inner) .. " do", function()
+            if mode == "carry_encode" then
+                if consumer == "len" then
+                    self:add("acc = acc + #cur")
+                elseif consumer == "sub_len" then
+                    self:add("acc = acc + #cur")
+                    self:add('if type(cur) == "string" then acc = acc + #string.sub(cur, 1, 2) end')
+                elseif consumer == "rev_len" then
+                    self:add("acc = acc + #cur")
+                    self:add('if type(cur) == "string" then acc = acc + #string.reverse(cur) end')
+                else
+                    self:add("acc = acc + #cur")
+                    self:add('if type(cur) == "string" then acc = acc + #string.upper(cur) end')
+                end
+                self:add('cur = string.encode("' .. w1 .. '")')
+            elseif mode == "carry_encode_decode" then
+                self:add("acc = acc + #cur")
+                self:add('if type(cur) == "string" then')
+                self:add("  cur = string.encode(cur)")
+                self:add("else")
+                self:add("  cur = string.decode(cur)")
+                self:add("end")
+            elseif mode == "carry_decode" then
+                self:add("acc = acc + #cur")
+                self:add('if type(cur) == "table" then')
+                self:add("  cur = string.decode(cur)")
+                self:add("else")
+                self:add('  cur = string.encode("' .. w2 .. '")')
+                self:add("end")
+            else
+                self:add("acc = acc + #cur")
+                self:add("if i == 1 then")
+                self:add('  cur = string.encode("' .. w1 .. '")')
+                self:add("else")
+                self:add('  cur = string.lower("' .. w2 .. '")')
+                self:add("end")
+            end
+            if use_gsub then
+                self:add('local g1 = string.gsub(s, "%a", repl_tbl)')
+                self:add("acc = acc + #g1")
+            end
+            if use_fmt then
+                self:add('local f1 = string.format("%s:%d", s, i)')
+                self:add("acc = acc + #f1")
+            end
+            if use_tconcat then
+                self:add('local tc = table.concat(parts, "' .. sep .. '")')
+                self:add("acc = acc + #tc")
+            end
+            if use_rep then
+                self:add("acc = acc + #string.rep(s, 2)")
+            end
+            if use_char then
+                self:add("acc = acc + #string.char(65 + (k % 26))")
+            end
+        end)
+        self:add("return acc")
+    end)
+
+    self:add("local tot = 0")
+    self:block("for k = 1, " .. tostring(outer) .. " do", function()
+        if mode == "carry_decode" then
+            self:add('local init_v = string.encode("' .. w0 .. '")')
+            self:add('tot = tot + step_str(init_v, "' .. w0 .. '", k)')
+        else
+            self:add('tot = tot + step_str("' .. w0 .. '", "' .. w0 .. '", k)')
+        end
+    end)
+    self:add("print(tot)")
+end
+
+return Strings

@@ -1,0 +1,120 @@
+-- Deterministic 64-bit SplitMix64 PRNG keyed by an arbitrary seed string.
+-- Uses no global state so seed order, machine, and binary never perturb output.
+
+local M = {}
+M.__index = M
+
+local function splitmix64(x)
+    local z = x + 0x9e3779b97f4a7c15
+    z = (z ~ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ~ (z >> 27)) * 0x94d049bb133111eb
+    return z ~ (z >> 31)
+end
+
+local function hash_seed(seed)
+    local s = tostring(seed)
+    local bytes = string.encode(s)
+    local h = 0xcbf29ce484222325
+    for i = 1, #bytes do
+        h = (h ~ bytes[i]) * 0x100000001b3
+        h = splitmix64(h ~ i)
+    end
+    return splitmix64(h ~ #bytes)
+end
+
+function M.new(seed)
+    return setmetatable({ state = hash_seed(seed) }, M)
+end
+
+function M:next_u64()
+    self.state = self.state + 0x9e3779b97f4a7c15
+    local z = self.state
+    z = (z ~ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ~ (z >> 27)) * 0x94d049bb133111eb
+    return z ~ (z >> 31)
+end
+
+function M:random()
+    return (self:next_u64() >> 11) * (1.0 / 9007199254740992.0)
+end
+
+function M:chance(p)
+    return self:random() < p
+end
+
+-- Unbiased integer in [0, bound - 1] for bound >= 1.
+function M:below(bound)
+    if bound <= 1 then
+        return 0
+    end
+    local limit = (0x7fffffffffffffff // bound) * bound
+    while true do
+        local x = self:next_u64() >> 1
+        if x < limit then
+            return x % bound
+        end
+    end
+end
+
+-- Matches Python's randrange(stop) and randrange(start, stop):
+-- half-open [0, a) when b is nil, or [a, b) when b is given.
+function M:randrange(a, b)
+    if b == nil then
+        return self:below(a)
+    end
+    return a + self:below(b - a)
+end
+
+-- Inclusive [lo, hi].
+function M:randint(lo, hi)
+    return lo + self:below(hi - lo + 1)
+end
+
+function M:choice(seq)
+    return seq[self:below(#seq) + 1]
+end
+
+function M:choice_char(str)
+    local i = self:below(#str) + 1
+    return string.sub(str, i, i)
+end
+
+function M:choices_weighted(items, weights)
+    local total = 0
+    for i = 1, #weights do
+        total = total + weights[i]
+    end
+    local target = self:random() * total
+    local acc = 0
+    for i = 1, #items do
+        acc = acc + weights[i]
+        if target < acc then
+            return items[i]
+        end
+    end
+    return items[#items]
+end
+
+function M:shuffle(list)
+    for i = #list, 2, -1 do
+        local j = self:below(i) + 1
+        list[i], list[j] = list[j], list[i]
+    end
+    return list
+end
+
+function M:sample(seq, k)
+    local copy = {}
+    for i = 1, #seq do
+        copy[i] = seq[i]
+    end
+    local out = {}
+    for i = 1, k do
+        local j = i + self:below(#copy - i + 1)
+        copy[i], copy[j] = copy[j], copy[i]
+        out[i] = copy[i]
+    end
+    return out
+end
+
+return M

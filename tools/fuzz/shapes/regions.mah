@@ -1,0 +1,168 @@
+-- Regions shape: short branchy nested loops and callees with multi-phase regime
+-- shifts designed to make trace regions, exit-side chains, glue bursts, and
+-- silent sets form, promote, demote, and re-form.
+
+local Program = require("tools.fuzz.program")
+
+local Regions = Program.subclass({})
+
+function Regions.new(rng)
+    return setmetatable(Program.new(rng), Regions)
+end
+
+function Regions:build()
+    self:add("local t = { 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8 }")
+    self:add("local p = {} for i = 1, 32 do p[i] = (i % 3 == 0) end")
+    self:add("local h = { a = 1, b = 2, c = 3, m = 0 }")
+    self:add("local x, c, f = 0, 0, 0.0")
+    local outer_n = self.r:choice({ 600, 900, 1200, 1800, 2500 })
+    local inner_n = self.r:choice({ 2, 3, 4, 5, 8 })
+    local phase1 = self.r:choice({ outer_n // 4, outer_n // 3, 200, 350 })
+    local phase2 = self.r:choice({
+        outer_n // 2,
+        (outer_n * 2) // 3,
+        math.min(outer_n - 50, phase1 + 250),
+    })
+    local p_mod1 = self.r:choice({ 2, 3, 4, 5, 7 })
+    local p_mod2 = self.r:choice({ 3, 5, 7, 11 })
+    local use_repeat = self:chance(0.65)
+    local use_while = self:chance(0.45)
+    local use_flip_bool = self:chance(0.75)
+    local use_second_helper = self:chance(0.5)
+    local use_pcall = self:chance(0.25)
+    local use_type_shift = self:chance(0.35)
+    local use_mt_call = self:chance(0.25)
+
+    local pm1 = tostring(p_mod1)
+    local pm2 = tostring(p_mod2)
+    local ph1 = tostring(phase1)
+    local ph2 = tostring(phase2)
+
+    if use_second_helper then
+        self:block("local function h2(r, y)", function()
+            self:add("local s = y")
+            local lim = tostring(self.r:choice({ 2, 3, 4 }))
+            self:block("for k = 1, " .. lim .. " do", function()
+                self:add("if (r + k) % " .. pm2 .. " == 0 then break end")
+                self:add("s = (s + t[(k % 12) + 1]) % 2003")
+                if self:chance(0.5) then
+                    self:add("h.a = (h.a + k) % 997")
+                end
+            end)
+            self:add("return s")
+        end)
+    end
+
+    if use_mt_call then
+        self:add(
+            "local mt_o = setmetatable({ v = 1 }, { __call = function(o, k) o.v = (o.v + k) % 997; return o.v end })"
+        )
+    end
+
+    self:block("local function g(r, x0)", function()
+        self:add("local lx = x0")
+        self:block("for i = 1, " .. tostring(inner_n) .. " do", function()
+            if use_repeat then
+                local rep_lim = tostring(self.r:choice({ 2, 3, 4 }))
+                self:block("do", function()
+                    self:add("local w = 0")
+                    self:block(
+                        "repeat",
+                        function()
+                            self:add("w = w + 1")
+                            self:add("if (i * r) % " .. pm1 .. " == 1 then break end")
+                            self:add("lx = (lx * 3 + i) % 1009")
+                        end,
+                        "until w >= " .. rep_lim
+                    )
+                end)
+                if self:chance(0.6) then
+                    self:block("do", function()
+                        self:add("local w = 0")
+                        self:block(
+                            "repeat",
+                            function()
+                                self:add("w = w + 1")
+                                self:add("if r % " .. pm2 .. " < " .. tostring(self.r:choice({
+                                                2, 3,
+                                            })) .. " then break end")
+                                self:add("lx = lx + t[(i % 12) + 1]")
+                            end,
+                            "until w >= " .. rep_lim
+                        )
+                    end)
+                end
+            end
+            if use_while then
+                local w_lim = tostring(self.r:choice({ 2, 3, 4 }))
+                self:add("local ww = 0")
+                self:block("while ww < " .. w_lim .. " do", function()
+                    self:add("ww = ww + 1")
+                    self:add("if (r + ww) % " .. pm1 .. " == 0 then break end")
+                    self:add("lx = (lx + t[((i + ww) % 12) + 1]) % 2003")
+                end)
+            end
+            if not use_repeat and not use_while then
+                self:add(
+                    "if (i + r) % " .. pm1 .. " == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 1 end"
+                )
+                self:add("if i % 2 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 2 end")
+            end
+            if use_flip_bool then
+                self:add("p[i] = not p[i]")
+                if self:chance(0.4) then
+                    self:add("if p[i] then lx = lx + 1 else lx = lx + 2 end")
+                end
+            end
+            if use_second_helper and self:chance(0.5) then
+                self:add("lx = h2(r + i, lx)")
+            end
+            if use_mt_call and self:chance(0.5) then
+                self:add("lx = (lx + mt_o(i)) % 2003")
+            end
+        end)
+        self:add("return lx")
+    end)
+
+    if use_pcall then
+        self:block("local function g_wrap(r, x0)", function()
+            self:add("if r == " .. ph1 .. " or r == " .. ph2 .. " then error('phase') end")
+            self:add("return g(r, x0)")
+        end)
+    end
+
+    self:block("for r = 1, " .. tostring(outer_n) .. " do", function()
+        local arg_mod = tostring(self.r:choice({ 1, 2, 3, 4, 5 }))
+        local arg_expr = "(r % " .. arg_mod .. " == 0 and x or 1)"
+        if use_pcall then
+            self:add("local ok, v = pcall(g_wrap, r, " .. arg_expr .. ")")
+            self:add("if ok then x = (x + v) % 2003 else c = c + 1 end")
+        else
+            self:add("local v = g(r, " .. arg_expr .. ")")
+            self:add("if r > " .. ph1 .. " and r <= " .. ph2 .. " then")
+            self:add(
+                "  if r % " .. pm1 .. " == 0 then x = (x + v) % 2003 else c = (c + v) % 2003 end"
+            )
+            self:add("elseif r > " .. ph2 .. " then")
+            self:add("  x = (x + v) % 2003")
+            if use_type_shift then
+                self:add("  f = f + (v % 7) * 0.25")
+            end
+            self:add("else")
+            self:add("  if r % " .. pm2 .. " == 0 then x = (x + v) % 2003 end")
+            self:add("end")
+        end
+        if use_second_helper then
+            self:add("if r % " .. pm2 .. " == 1 then c = (c + h2(r, c)) % 2003 end")
+        end
+        if self:chance(0.3) then
+            self:add(
+                "if r == " .. ph1 .. " then h.m = 1 elseif r == " .. ph2 .. " then h.m = 2 end"
+            )
+        end
+    end)
+    self:add("local ps = 0 for i = 1, 32 do if p[i] then ps = ps + i end end")
+    self:add("print(x, c, f, h.a, h.m, ps, tostring({}))")
+end
+
+return Regions

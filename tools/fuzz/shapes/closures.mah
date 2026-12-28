@@ -1,0 +1,268 @@
+-- Closures shape: closure factory returning closed, open-here and foreign-coroutine
+-- upvalues invoked in varying orders across warm and hot loops.
+
+local Program = require("tools.fuzz.program")
+
+local Closures = Program.subclass({})
+
+function Closures.new(rng)
+    return setmetatable(Program.new(rng), Closures)
+end
+
+function Closures:build()
+    self:add("local keep = {}")
+    self:add("local function mk_closed(init)")
+    self:add("  local y = init")
+    self:add("  return function(d) y = y + d return y end")
+    self:add("end")
+    self:add("local function mk_foreign(init)")
+    self:add("  local h")
+    self:add("  local co = coroutine.wrap(function()")
+    self:add("    local y = init")
+    self:add("    h = function(d) y = y + d return y end")
+    self:add("    while true do")
+    self:add("      coroutine.yield()")
+    self:add("    end")
+    self:add("  end)")
+    self:add("  co()")
+    self:add("  keep[#keep + 1] = co")
+    self:add("  return h, co")
+    self:add("end")
+    self:add("local function mk_ro_closed(v) return function() return v end end")
+    self:add("local function mk_ro_foreign(v)")
+    self:add("  local h")
+    self:add("  local co = coroutine.wrap(function()")
+    self:add("    local y = v")
+    self:add("    h = function() return y end")
+    self:add("    while true do coroutine.yield() end")
+    self:add("  end)")
+    self:add("  co()")
+    self:add("  keep[#keep + 1] = co")
+    self:add("  return h, co")
+    self:add("end")
+    self:add("local c1 = mk_closed(0)")
+    self:add("local f1, co1 = mk_foreign(0)")
+    self:add("local rc1 = mk_ro_closed(3)")
+    self:add("local rf1, rco1 = mk_ro_foreign(5)")
+
+    local mutate_local = self:chance(0.85)
+    local ro_only = self:chance(0.65)
+    local with_glue = self:chance(0.4)
+    local in_pcall = self:chance(0.3)
+    local in_co = self:chance(0.3)
+    local ro_first = self:chance(0.75)
+    local hoist_callee = self:chance(0.75)
+
+    if with_glue then
+        self:add("local function sumloop(n) local s = 0 for j = 1, n do s = s + j end return s end")
+        self:add("local function leaf(fn, d) return fn(d) end")
+    end
+
+    self:block("local function run(ext, ro_ext, n, flip, yield_early)", function()
+        self:add("local x = 0")
+        self:add("local rx = 7")
+        self:add("local function inc(d) x = x + d return x end")
+        self:add("local function rget() return rx end")
+        self:add("if yield_early then coroutine.yield(inc, rget) end")
+        if hoist_callee then
+            self:add("local h = ext or inc")
+            self:add("local rh = ro_ext or rget")
+        end
+        self:add("local s = 0")
+        self:block("for i = 1, n do", function()
+            if mutate_local or ro_only then
+                self:add("x = x + i")
+                if ro_only then
+                    self:add("rx = rx + 1")
+                else
+                    self:add("rx = rx + (i % 5)")
+                end
+            end
+            if hoist_callee then
+                self:add("if flip and i > flip then h = inc rh = rget end")
+            else
+                self:add("local h = (flip and i > flip) and inc or (ext or inc)")
+                self:add("local rh = (flip and i > flip) and rget or (ro_ext or rget)")
+            end
+            if ro_only then
+                if in_pcall then
+                    self:add("local _, b = pcall(rh)")
+                else
+                    self:add("local b = rh()")
+                end
+                if with_glue then
+                    self:add("s = (s + leaf(rh, 0) + sumloop(4) + b) % 1000003")
+                else
+                    self:add("s = (s + b) % 1000003")
+                end
+            else
+                if ro_first then
+                    if in_pcall then
+                        self:add("local _, b = pcall(rh)")
+                        self:add("local _, a = pcall(h, 1)")
+                    else
+                        self:add("local b = rh()")
+                        self:add("local a = h(1)")
+                    end
+                else
+                    if in_pcall then
+                        self:add("local _, a = pcall(h, 1)")
+                        self:add("local _, b = pcall(rh)")
+                    else
+                        self:add("local a = h(1)")
+                        self:add("local b = rh()")
+                    end
+                end
+                if with_glue then
+                    self:add("s = (s + leaf(h, 1) + sumloop(4) + a + b) % 1000003")
+                else
+                    self:add("s = (s + a + b) % 1000003")
+                end
+            end
+        end)
+        self:add("return (s + x + rx) % 1000003, inc, rget")
+    end)
+
+    -- Same-proto closed and foreign-open closures captured from `run` itself.
+    self:add("local _, same_c, same_rc = run(nil, nil, 3, nil, false)")
+    self:add("local same_co = coroutine.wrap(function() run(nil, nil, 1, nil, true) end)")
+    self:add("local same_f, same_rf = same_co()")
+    self:add("keep[#keep + 1] = same_co")
+
+    local modes
+    if self:chance(0.5) then
+        local first = self.r:choice({ "same_closed", "same_foreign" })
+        local all = { "closed", "same_closed", "foreign", "same_foreign" }
+        local rest = {}
+        for i = 1, #all do
+            if all[i] ~= first then
+                rest[#rest + 1] = all[i]
+            end
+        end
+        self.r:shuffle(rest)
+        modes = { first, "open" }
+        for i = 1, #rest do
+            modes[#modes + 1] = rest[i]
+        end
+    else
+        modes = { "closed", "same_closed", "foreign", "same_foreign", "open" }
+        self.r:shuffle(modes)
+        if self:chance(0.5) then
+            modes[#modes + 1] = "open"
+        end
+    end
+
+    self:add("local total = 0")
+    local args_map = {
+        closed = "c1, rc1",
+        same_closed = "same_c, same_rc",
+        foreign = "f1, rf1",
+        same_foreign = "same_f, same_rf",
+        open = "nil, nil",
+    }
+    for idx = 1, #modes do
+        local m = modes[idx]
+        local is_same = m == "same_closed" or m == "same_foreign" or m == "open"
+        local laps = is_same and self.r:choice({ 120, 200 }) or self.r:choice({ 20, 120, 200 })
+        local flip = self:chance(0.75) and "nil" or tostring(laps // 2)
+        local arg = args_map[m]
+        local reps = is_same and self.r:choice({ 4, 6 }) or self.r:choice({ 3, 5 })
+        if in_co and idx == #modes then
+            self:add(
+                "local rco = coroutine.wrap(function() local acc = 0 for k = 1, "
+                    .. tostring(reps)
+                    .. " do local v = run("
+                    .. arg
+                    .. ", "
+                    .. tostring(laps)
+                    .. ", "
+                    .. flip
+                    .. ", false) acc = (acc + v) % 1000003 end return acc end)"
+            )
+            self:add("total = (total + rco()) % 1000003")
+        else
+            self:add(
+                "for k = 1, "
+                    .. tostring(reps)
+                    .. " do local v = run("
+                    .. arg
+                    .. ", "
+                    .. tostring(laps)
+                    .. ", "
+                    .. flip
+                    .. ", false) total = (total + v) % 1000003 end"
+            )
+        end
+        if m == "foreign" and self:chance(0.4) then
+            self:add("co1() rco1()")
+        end
+    end
+
+    local rot_kind = self.r:choice({
+        "ro_swap", "ro_nested", "ro_return", "slot_alias", "mutable_cell", "all",
+    })
+    local rot_n = tostring(self.r:choice({ 120, 180, 250 }))
+    self:add("local rot_sum = 0")
+    if rot_kind == "ro_swap" or rot_kind == "all" then
+        self:add("local function mk_add(k) return function(x) return x + k end end")
+        self:add("local rf_a, rf_b, rf_inv = mk_add(1), mk_add(100), mk_add(7)")
+        self:add("local r3 = mk_add(13)")
+        self:block("for i = 1, " .. rot_n .. " do", function()
+            self:add("rot_sum = (rot_sum + rf_a(i) + rf_inv(1)) % 1000003")
+            if self:chance(0.5) then
+                self:add("rf_a, rf_b = rf_b, rf_a")
+            else
+                self:add("rf_a, rf_b, r3 = rf_b, r3, rf_a")
+            end
+        end)
+    end
+    if rot_kind == "ro_nested" or rot_kind == "all" then
+        self:add(
+            "local function mk_nest(k) local function inn(x) return x + k end return function(x) return inn(x) end end"
+        )
+        self:add("local nf_a, nf_b = mk_nest(2), mk_nest(50)")
+        self:block("for i = 1, " .. rot_n .. " do", function()
+            self:add("rot_sum = (rot_sum + nf_a(i)) % 1000003")
+            self:add("nf_a, nf_b = nf_b, nf_a")
+        end)
+    end
+    if rot_kind == "ro_return" or rot_kind == "all" then
+        self:add(
+            "local function mk_step(k) local nxt; local function fn(x) return x + k, nxt end return fn, function(p) nxt = p end end"
+        )
+        self:add("local sf_a, set_a = mk_step(3)")
+        self:add("local sf_b, set_b = mk_step(40)")
+        self:add("set_a(sf_b) set_b(sf_a)")
+        self:block("for i = 1, " .. rot_n .. " do", function()
+            self:add("local dv; dv, sf_a = sf_a(i)")
+            self:add("rot_sum = (rot_sum + dv) % 1000003")
+        end)
+    end
+    if rot_kind == "slot_alias" or rot_kind == "all" then
+        self:block("local function rot_alias(other)", function()
+            self:add("local a = 10")
+            self:add("local function rd() return a end")
+            self:add("if other == nil then return rot_alias(rd) end")
+            self:add("local fa, fb = rd, other")
+            self:add("local acc = 0")
+            self:block("for i = 1, " .. rot_n .. " do", function()
+                self:add("acc = (acc + fa()) % 1000003")
+                self:add("a = i")
+                self:add("fa, fb = fb, fa")
+            end)
+            self:add("return acc")
+        end)
+        self:add("rot_sum = (rot_sum + rot_alias(nil)) % 1000003")
+    end
+    if rot_kind == "mutable_cell" or rot_kind == "all" then
+        self:add("local mc_a, mc_b = mk_closed(0), mk_closed(5)")
+        self:block("for i = 1, " .. rot_n .. " do", function()
+            self:add("rot_sum = (rot_sum + mc_a(1)) % 1000003")
+            self:add("mc_a, mc_b = mc_b, mc_a")
+        end)
+        self:add("rot_sum = (rot_sum + mc_a(0) * 17 + mc_b(0) * 31) % 1000003")
+    end
+    self:add("print(total, c1(0), f1(0), same_rc(), rot_sum)")
+end
+
+return Closures

@@ -1,0 +1,129 @@
+-- Glue shape: helpers that loop, called one after another from a hot caller.
+-- `h<n>` is entered plainly, as every kind of handler and protected, and
+-- returns early or loops depending on `q.n`, so the depth at which a loop
+-- starts keeps its proto but changes its frame.
+
+local Program = require("tools.fuzz.program")
+
+local Glue = Program.subclass({})
+
+function Glue.new(rng)
+    return setmetatable(Program.new(rng), Glue)
+end
+
+function Glue:build()
+    self:add("local t = {} for i = 1, 64 do t[i] = i end")
+    self:add("local u = {} for i = 1, 64 do u[i] = i * 0.5 end")
+    self:add("local q = { n = 0, c = 0 }")
+    self:add("local function eh(e) return 1 end")
+    self.handlers = self.r:randrange(1, 4)
+    for h = 0, self.handlers - 1 do
+        self:helper(h)
+    end
+    local callers = self.r:randrange(1, 3)
+    for n = 0, callers - 1 do
+        self:caller(n)
+    end
+    local call = callers == 1 and "f0(k)" or self.r:choice({
+            "f0(k) + f1(k)",
+            "(k % 3 == 0 and f0 or f1)(k)",
+        })
+    local rounds = self.r:choice({ 4, 20, 40 })
+    local laps = self.r:choice({ 100, 40, 250 })
+    local hot = "for r = 1, "
+        .. tostring(rounds)
+        .. " do for k = 1, "
+        .. tostring(laps)
+        .. " do a = (a + "
+        .. call
+        .. ") % 1000003 end end"
+    if self:chance(0.2) then
+        self:add("local co = coroutine.wrap(function() local a = 0 " .. hot .. " return a end)")
+        self:add("print(pcall(co))")
+    else
+        self:add("local a = 0")
+        self:add(hot)
+        self:add("print(a)")
+    end
+    self:add("local s = 0 for i = 1, 64 do s = s + t[i] end print(s, q.c)")
+end
+
+function Glue:sum_loop(n)
+    local step = "s = s + " .. self.r:choice({ "t[j]", "t[j]", "t[j]", "u[j]", "j" })
+    if self:chance(0.15) then
+        step = step .. " if j % " .. tostring(self.r:choice({
+                    2, 3, 7,
+                })) .. " == 1 then s = s + 1 end"
+    end
+    return self:loop(n, step)
+end
+
+function Glue:helper(h)
+    local hs = tostring(h)
+    self:add(
+        "local function in" .. hs .. "(n) local s = 0 " .. self:sum_loop("n") .. " return s end"
+    )
+    local early = self.r:choice({
+        "q.n < 0",
+        "q.n < 0",
+        "q.n < 0",
+        "q.n % 16 == 0",
+        "q.n > 900",
+    })
+    local effect = self:chance(0.6) and "" or self.r:choice({ "q.c = q.c + 1 ", "t[1] = 1 " })
+    local params = self.r:choice({ "", "o", "o, k", "o, k, z" })
+    self:block("local function h" .. hs .. "(" .. params .. ")", function()
+        self:add("q.c = q.c + 1")
+        self:add("if " .. early .. " then return " .. self.r:choice({ "1", "1", "2.5" }) .. " end")
+        self:add("local s = 0 " .. self:sum_loop(self.r:randrange(2, 40)))
+        self:add(effect .. "return s + " .. self.r:choice({ "1", "q.n", "0.5" }))
+    end)
+    self:handler_objects("h" .. hs)
+    local before = self.r:choice({ "", "local a = in" .. hs .. "(9) " })
+    self:add(
+        "local function w" .. hs .. "(k) " .. before .. "return h" .. hs .. "(h" .. hs .. "o, k) + 0 end"
+    )
+end
+
+function Glue:plain()
+    local h = tostring(self.r:randrange(self.handlers))
+    return self.r:choice({
+        "in" .. h .. "(" .. tostring(self.r:randrange(2, 40)) .. ")",
+        "in" .. h .. "(" .. tostring(self.r:randrange(2, 40)) .. ")",
+        "h" .. h .. "(h" .. h .. "o, k)",
+        "w" .. h .. "(k)",
+    })
+end
+
+function Glue:handled()
+    return self:entry("h" .. tostring(self.r:randrange(self.handlers)), "k")
+end
+
+function Glue:caller(n)
+    self:block("local function f" .. tostring(n) .. "(k)", function()
+        local results = {}
+        local steps = self.r:randrange(2, 7)
+        for _ = 1, steps do
+            if self:chance(0.3) then
+                self:add(self.r:choice({ "q.n = -1", "q.n = -1", "q.n = k" }))
+            end
+            if self:chance(0.15) then
+                self:add(
+                    self:entry_statement("h" .. tostring(self.r:randrange(self.handlers)), "k")
+                )
+            else
+                local x = self:fresh("x")
+                local rhs = self:chance(0.6) and self:plain() or self:handled()
+                self:add("local " .. x .. " = " .. rhs)
+                results[#results + 1] = x
+            end
+        end
+        self:add("q.n = k")
+        local rhs = self:chance(0.6) and self:handled() or self:plain()
+        self:add("local y = " .. rhs)
+        results[#results + 1] = "y"
+        self:add("return " .. table.concat(results, " + "))
+    end)
+end
+
+return Glue

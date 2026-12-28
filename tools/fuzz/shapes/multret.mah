@@ -1,0 +1,240 @@
+-- Multret shape: consumers that take every result of a producer, and change callee.
+-- The count a producer returns changes too: a lap run on tier 0 just before
+-- the failing guard leaves a different result count behind than the one the
+-- exit must publish.
+
+local Program = require("tools.fuzz.program")
+
+local Multret = Program.subclass({})
+
+Multret.CONSUMERS = { "math.min", "math.max", "last", "third", "count", "total" }
+
+function Multret.new(rng)
+    return setmetatable(Program.new(rng), Multret)
+end
+
+function Multret:build()
+    self.n = self.r:choice({ 100, 200, 400 })
+    self:add("local t = {} for i = 1, 64 do t[i] = i end")
+    self:add("local seen = { 0 }")
+    self:add("local function eh(e) return 1 end")
+    self:add("local function last(...) return (select(-1, ...)) end")
+    self:add("local function third(a, b, c) return c or b or a end")
+    self:add("local function count(...) return select('#', ...) end")
+    self:add(
+        "local function total(...) local s = 0 for _, v in ipairs({ ... }) do s = s + v end return s end"
+    )
+    self:add("local function outer(fn, i, make) local v = fn(make(i)) return v + 1 end")
+    self:add("local function tail(fn, i, make) return fn(make(i)) end")
+    self.producers = {}
+    local n_prod = self.r:randrange(1, 4)
+    for n = 0, n_prod - 1 do
+        self:producer("g" .. tostring(n))
+    end
+    self.tables = self.r:randrange(1, 3)
+    for n = 0, self.tables - 1 do
+        self:callees("fs" .. tostring(n))
+    end
+    for n = 0, self.tables - 1 do
+        local ns = tostring(n)
+        self:add(
+            "local o"
+                .. ns
+                .. " = setmetatable({}, { __index = function(_, k) "
+                .. "return fs"
+                .. ns
+                .. "[k]("
+                .. self:arguments("k")
+                .. ") end })"
+        )
+    end
+    local driver = self.r:choice({ "flat", "laps", "scan" })
+    self[driver](self)
+    self:add("print(s, seen[1])")
+end
+
+-- 1 to `most` results, some past any register window.
+function Multret:values(most)
+    most = most or 10
+    local n = self.r:choice({
+        1,
+        1,
+        2,
+        2,
+        3,
+        self.r:randrange(1, most + 1),
+    })
+    local parts = { "i" }
+    for k = 1, n - 1 do
+        local ks = tostring(k)
+        parts[#parts + 1] = self.r:choice({
+            "i + " .. ks,
+            "i - " .. ks,
+            "i * 0.5",
+            "t[i % 64 + 1]",
+            ks,
+        })
+    end
+    return table.concat(parts, ", ")
+end
+
+function Multret:producer(g)
+    local function result()
+        local inner = (#self.producers > 0 and self:chance(0.35)) and self.r:choice(self.producers)
+            or nil
+        if inner then
+            return self.r:choice({
+                inner .. "(i)",
+                "i, " .. inner .. "(i)",
+                "2, i, " .. inner .. "(i)",
+            })
+        end
+        return self:values()
+    end
+
+    local rare = self.r:choice({ "i == " .. tostring(self.n - 1), "i % " .. tostring(self.r:choice({
+                    2, 3, 10, 33,
+                })) .. " == 0", false })
+    self:block("local function " .. g .. "(i)", function()
+        if rare then
+            self:add("if " .. rare .. " then return " .. result() .. " end")
+        end
+        self:add("return " .. result())
+    end)
+    self.producers[#self.producers + 1] = g
+end
+
+-- One callee per index: one that is common and one that is not.
+function Multret:callees(fs)
+    local pair = self.r:sample(Multret.CONSUMERS, 2)
+    local a, b = pair[1], pair[2]
+    local rare = self.r:choice({
+        "i == " .. tostring(self.n),
+        "i == " .. tostring(self.n // 2),
+        "i > " .. tostring(self.n // 2) .. " and i % 2 == 0",
+        "i % " .. tostring(self.r:choice({ 7, 25 })) .. " == 0",
+    })
+    self:add(
+        "local "
+            .. fs
+            .. " = {} for i = 1, "
+            .. tostring(self.n)
+            .. " do "
+            .. fs
+            .. "[i] = ("
+            .. rare
+            .. ") and "
+            .. a
+            .. " or "
+            .. b
+            .. " end"
+    )
+end
+
+function Multret:arguments(i)
+    local g = self.r:choice(self.producers)
+    return self.r:choice({
+        g .. "(" .. i .. ")",
+        g .. "(" .. i .. ")",
+        g .. "(" .. i .. ")",
+        i .. ", " .. g .. "(" .. i .. ")",
+        "1, " .. i .. ", " .. g .. "(" .. i .. ")",
+    })
+end
+
+function Multret:consume(i)
+    local n = tostring(self.r:randrange(self.tables))
+    local g = self.r:choice(self.producers)
+    local call = "fs" .. n .. "[" .. i .. "](" .. self:arguments(i) .. ")"
+    return self.r:choice({
+        call,
+        call,
+        call,
+        "outer(fs" .. n .. "[" .. i .. "], " .. i .. ", " .. g .. ")",
+        "tail(fs" .. n .. "[" .. i .. "], " .. i .. ", " .. g .. ")",
+        "o" .. n .. "[" .. i .. "]",
+        "(select(2, pcall(fs" .. n .. "[" .. i .. "], " .. self:arguments(i) .. ")))",
+        "(select(2, xpcall(outer, eh, fs" .. n .. "[" .. i .. "], " .. i .. ", " .. g .. ")))",
+        "#{ " .. self:arguments(i) .. " }",
+        "math.max(" .. self:arguments(i) .. ")",
+    })
+end
+
+-- One iteration: effects, so an exit can't replay it, then consumers.
+function Multret:lap(i)
+    local steps = self.r:randrange(1, 4)
+    for _ = 1, steps do
+        if self:chance(0.7) then
+            self:add("seen[1] = seen[1] + 1")
+        end
+        if self:chance(0.15) then
+            self:add("t[" .. i .. " % 64 + 1] = " .. i)
+        end
+        self:add("s = (s + " .. self:consume(i) .. ") % 1000003")
+    end
+end
+
+function Multret:flat()
+    self:add("local s = 0")
+    self:block("for i = 1, " .. tostring(self.n) .. " do", function()
+        if self:chance(0.4) then
+            self:add(self:loop(16, "s = s + j"))
+        end
+        self:lap("i")
+    end)
+end
+
+-- The loop again and again, with a callee replaced between laps.
+function Multret:laps()
+    self:block("local function run()", function()
+        self:add("local s = 0")
+        self:block("for i = 1, " .. tostring(self.n) .. " do", function()
+            self:lap("i")
+        end)
+        self:add("return s")
+    end)
+    self:add("local s = 0")
+    local reps = self.r:choice({ 2, 5, 12 })
+    self:block("for r = 1, " .. tostring(reps) .. " do", function()
+        self:add("s = s + run()")
+        self:add(
+            "fs0[" .. tostring(self.r:randrange(1, self.n + 1)) .. "] = " .. self.r:choice(Multret.CONSUMERS)
+        )
+    end)
+end
+
+-- A plain loop in one helper, then the consumers' loop in the next.
+function Multret:scan()
+    self:add("local data = {} for i = 1, 16 do data[i] = i * " .. tostring(self.n // 16) .. " end")
+    self:add("local function sum(d) local s = 0 for i = 1, #d do s = s + d[i] end return s end")
+    self:block("local function scan(d)", function()
+        self:add("local k, s = 1, 0")
+        self:block("while k <= #d do", function()
+            self:add("local i = d[k]")
+            self:lap("i")
+            self:add("k = k + 1")
+        end)
+        self:add("return s")
+    end)
+    local rounds = self.r:choice({ 80, 200 })
+    self:add("local s = 0")
+    self:block("for r = 1, " .. tostring(rounds) .. " do", function()
+        if self:chance(0.6) then
+            self:add(
+                "if r == " .. tostring(rounds - 1) .. " then data[16] = " .. tostring(self.n - 1) .. " end"
+            )
+        end
+        if self:chance(0.6) then
+            self:add(
+                "if r == "
+                    .. tostring(rounds)
+                    .. " then fs0[data[1]] = "
+                    .. self.r:choice(Multret.CONSUMERS)
+                    .. " end"
+            )
+        end
+        self:add("s = (s + sum(data) + scan(data)) % 1000003")
+    end)
+end
+
+return Multret

@@ -1,0 +1,141 @@
+-- Long shape: long loop bodies that stress default snapshot and record budgets.
+
+local Program = require("tools.fuzz.program")
+
+local Long = Program.subclass({})
+
+function Long.new(rng)
+    return setmetatable(Program.new(rng), Long)
+end
+
+function Long:build()
+    self:add(
+        "local rec = { c = 0, n = 0, x = 1, y = 2.5, f1 = 0, f2 = 0, f3 = 0, "
+            .. "f4 = 0, f5 = 0, f6 = 0, f7 = 0, f8 = 0, f9 = 0, f10 = 0, f11 = 0, f12 = 0 }"
+    )
+    self:add("local arr = {} for i = 1, 64 do arr[i] = i end")
+    local pure_add = self:chance(0.75)
+    local add_body = pure_add and "return 10" or "return t.v + n"
+    self:add(
+        "local cfg = setmetatable({ v = 3, hits = 0 }, { "
+            .. "__add = function(t, n) "
+            .. add_body
+            .. " end, "
+            .. "__index = function(t, k) return (type(k) == 'number' and k or 1) * 2 end, "
+            .. "__lt = function(a, b) rec.x = rec.x + 1 return rec.n < 75 end, "
+            .. "__close = function(t) end })"
+    )
+    self:add("local cfgb = setmetatable({ v = 1, hits = 0 }, getmetatable(cfg))")
+    local has_helper = false
+    if self:chance(0.5) then
+        self:add("local function hstep(a, b) if a % 7 == 0 then return b + 2 end return b + 1 end")
+        has_helper = true
+    end
+
+    self:add(
+        "local function warm_up(n) local s = 0 for k = 1, n do s = (s + arr[k % 64 + 1]) % 100003 end return s end"
+    )
+    self:add("local warm = warm_up(120)")
+
+    local regime = self.r:choice({ "slots", "slots", "slots_close", "too_long", "medium" })
+    local n_live, chain_len
+    if regime == "slots" or regime == "slots_close" then
+        n_live = self.r:randrange(205, 232)
+        chain_len = self.r:randrange(295, 410)
+    elseif regime == "too_long" then
+        n_live = self.r:randrange(24, 65)
+        chain_len = self.r:randrange(2050, 2400)
+    else
+        n_live = self.r:randrange(60, 140)
+        chain_len = self.r:randrange(100, 240)
+    end
+
+    local rounds = self.r:choice({ 140, 180, 220 })
+    local inner = self.r:choice({ 2, 3, 4 })
+    local n_sunk = self.r:randrange(9, 13)
+    local use_lt = regime == "slots_close" or self:chance(0.4)
+    local use_close = regime == "slots_close" or self:chance(0.25)
+    local use_while = self:chance(0.15)
+    local bump_n = self:chance(0.5)
+    local mod_d = self.r:choice({ 3, 5, 7 })
+    local thresh = self.r:choice({ 600, 1000, 1500 })
+
+    self:block("local function run(cfg, cfgb, rec)", function()
+        self:add("local cnt = 0")
+        self:block("for r = 1, " .. tostring(rounds) .. " do", function()
+            self:block("if r < " .. tostring(thresh) .. " then", function()
+                local loop_head = use_while
+                    and ("local j = 0 while j < " .. tostring(inner) .. " do j = j + 1")
+                    or ("for j = 1, " .. tostring(inner) .. " do")
+                self:block(loop_head, function()
+                    if pure_add or self:chance(0.7) then
+                        self:add("local x0 = cfg + 1")
+                    else
+                        self:add("local x0 = arr[1] + 1")
+                    end
+                    for k = 1, n_live - 1 do
+                        local step_k = pure_add and "1" or self.r:choice({ "1", "1", "2" })
+                        self:add(
+                            "local x" .. tostring(k) .. " = x" .. tostring(k - 1) .. " + " .. step_k
+                        )
+                    end
+                    self:add("local y = x0")
+                    local step_kind = self.r:choice({ "inc", "inc", "mixed", "guarded" })
+                    for m = 0, chain_len - 1 do
+                        if step_kind == "inc" then
+                            self:add("y = y + 1")
+                        elseif step_kind == "guarded" and m % 12 == 0 then
+                            self:add("if y % " .. tostring(self.r:choice({
+                                            2, 3, 5,
+                                        })) .. " == 0 then y = y + 2 else y = y + 1 end")
+                        elseif step_kind == "mixed" and m % 17 == 0 and has_helper then
+                            self:add("y = hstep(y, y)")
+                        else
+                            self:add("y = y + " .. self.r:choice({ "1", "1", "2" }))
+                        end
+                    end
+                    self:add("if j < 0 then")
+                    self:add("  cnt = cnt + y")
+                    for base = 0, n_live - 1, 30 do
+                        local hi = math.min(base + 30, n_live) - 1
+                        local vars = {}
+                        for k = base, hi do
+                            vars[#vars + 1] = "x" .. tostring(k)
+                        end
+                        self:add("  cnt = cnt + " .. table.concat(vars, " + "))
+                    end
+                    self:add("end")
+                    if use_close then
+                        self:add("do local c <close> = cfg end")
+                    end
+                    self:add("local rem = (rec.n + j) % " .. tostring(mod_d))
+                    if use_lt then
+                        self:add("if rem < 10 and cfg < cfgb then cnt = cnt + 1 end")
+                    else
+                        self:add("if rem < 10 and rec.n < 75 then cnt = cnt + 1 end")
+                    end
+                    if bump_n then
+                        self:add("rec.n = rec.n + 1")
+                    end
+                    self:add("local c0 = rec.c + 1 + (rem - rem)")
+                    for s_idx = 1, n_sunk do
+                        local ss = tostring(s_idx)
+                        self:add("local v" .. ss .. " = c0 + " .. ss)
+                    end
+                    self:add("rec.c = v1")
+                    for s_idx = 1, n_sunk do
+                        local ss = tostring(s_idx)
+                        self:add("rec.f" .. ss .. " = v" .. ss)
+                    end
+                end)
+            end)
+        end)
+        self:add(
+            "return rec.c, rec.f1, rec.f2, rec.f3, rec.f4, rec.f5, rec.f6, "
+                .. "rec.f7, rec.f8, rec.f9, rec.f10, rec.f11, rec.f12, cnt"
+        )
+    end)
+    self:add("print(run(cfg, cfgb, rec), warm, cfg.hits, cfgb.hits)")
+end
+
+return Long
