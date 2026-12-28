@@ -1,0 +1,26 @@
+-- Stable relative paths keep diagnostic locations identical in the ELF.
+-- Compile only, never run a program here. A frontend drift is not an exemption
+-- for backend changes: compare only after the ledger has passed.
+local H = require("aot.trials.history")
+return function()
+    local root = H.run({ "mktemp", "-d", ".zig-cache/ledger.XXXXXXXX" }):match("^([^\n]+)")
+    local binary = H.run({ "realpath", ".zig-cache/aot-compile" }):match("^([^\n]+)")
+    local out = {}
+    for _, name in ipairs({
+        "frames", "inventory", "interest", "random", "seating", "survey", "oscillator", "dirty",
+        "sensors",
+    }) do
+        local source = name .. ".mah"
+        H.run({ "cp", "aot/whole/examples/" .. source, root .. "/" .. source })
+        local result = proc.run({ binary, source, cwd = root, check = false })
+        local digest = "refused"
+        if result.ok then
+            digest = H.run({ "sha256sum", root .. "/" .. name }):sub(1, 64)
+            os.remove(root .. "/" .. name)
+        end
+        os.remove(root .. "/" .. source)
+        out[name] = digest
+    end
+    H.run({ "rmdir", root })
+    return out
+end

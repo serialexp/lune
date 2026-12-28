@@ -1,0 +1,94 @@
+-- TSV fields have no escaping. Reject empty, duplicate and extra columns.
+local M = {}
+
+function M.rows(text)
+    assert(#text > 0 and text:sub(-1) == "\n" and not text:find("[%z\r]"), "invalid TSV")
+    local out = {}
+    for line in text:gmatch("([^\n]*)\n") do
+        local row = {}
+        for field in (line .. "\t"):gmatch("([^\t]*)\t") do
+            assert(field:find("%S"), "blank field")
+            row[#row + 1] = field
+        end
+        out[#out + 1] = row
+    end
+    return out
+end
+
+function M.hex(s, n)
+    assert(s and #s == (n or 64) and s:match("^[a-f0-9]+$"), "invalid digest")
+    return s
+end
+
+local engines = { "candidate", "previous", "tier0", "jit", "native" }
+local metrics = {
+    "warm_ns",
+    "cold_ns",
+    "peak_bytes",
+    "image_bytes",
+    "syscall_count",
+    "compile_ns",
+}
+
+function M.check(suite, text, programs, losses, report)
+    local ids, scores = {}, {}
+    for _, row in ipairs(M.rows(text)) do
+        local id, engine = row[1], row[2]
+        assert(id:match("^[a-z0-9_-]+$") and engine, "invalid program")
+        if not scores[id] then
+            assert(not programs[id], "reused program " .. id)
+            programs[id] = true
+            ids[#ids + 1] = id
+            scores[id] = {}
+        end
+        local group = scores[id]
+        assert(not group[engine], "duplicate score")
+        group[engine] = row
+        if engine == "native" and row[3] == "absent" then
+            assert(#row == 3, "invalid absent reference")
+        else
+            assert(#row == 14, "missing metric or spread")
+            for i = 3, 14 do
+                local n = tonumber(row[i])
+                local minimum = 1
+                if i == 7 or i == 10 or i == 12 or i == 14 then
+                    minimum = 0
+                end
+                if i == 9 or i == 11 or i == 13 then
+                    minimum = 3
+                end
+                assert(
+                    row[i]:match("^%d+$") and math.type(n) == "integer" and n >= minimum,
+                    "invalid sample or metric"
+                )
+                row[i] = n
+            end
+        end
+    end
+    assert(#ids >= (suite == "unrelated" and 2 or 1), "missing whole programs")
+    for _, id in ipairs(ids) do
+        local group = scores[id]
+        local candidate = assert(group.candidate, "missing candidate")
+        for _, engine in ipairs(engines) do
+            local row = assert(group[engine], "missing " .. engine)
+            group[engine] = nil
+            if row[3] ~= "absent" then
+                for m, metric in ipairs(metrics) do
+                    local a, b = candidate[m + 2], row[m + 2]
+                    if a > b then
+                        local key = table.concat({ suite, id, engine, metric }, "\t")
+                        losses[key] = true
+                        local defect = engine == "jit" and metric:match("_ns$")
+                        report(
+                            (defect and "JIT DEFECT " or "REGRESSION ") .. key .. ": " .. b .. " -> " .. a
+                        )
+                    end
+                end
+            end
+        end
+        assert(next(group) == nil, "unknown engine")
+    end
+    return table.concat(ids, ",")
+end
+
+return M

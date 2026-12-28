@@ -1,0 +1,146 @@
+-- Local history only. No private suite checkout or network access.
+local S = require("aot.trials.score")
+local L = require("aot.trials.ledger")
+local M = { report = print }
+local ledger = "aot/trials/ledger.tsv"
+local public = "../aot-open-corpus"
+local target = "HEAD"
+
+local function run(argv)
+    argv.check = false
+    argv.max_bytes = 4194304
+    argv.timeout = 30
+    local r = proc.run(argv)
+    assert(
+        r.ok and not r.truncated,
+        "trial check failed: " .. table.concat(argv, " ") .. ": " .. string.decode(r.stderr)
+    )
+    return string.decode(r.stdout)
+end
+
+M.run = run
+
+function M.digest(data)
+    return run({ "sha256sum", stdin = data }):sub(1, 64)
+end
+
+function M.binary()
+    return run({ "sha256sum", ".zig-cache/aot-compile" }):sub(1, 64)
+end
+
+function M.read(path)
+    local actual = run({ "realpath", "--relative-to=.", "--", path })
+    assert(actual == path .. "\n", "unexpected symlink or alias: " .. path)
+    return run({ "cat", "--", path })
+end
+
+local function git(...)
+    return run({ "git", "--no-replace-objects", ... })
+end
+
+function M.ancestor(base, head)
+    git("merge-base", "--is-ancestor", base, head)
+end
+
+local function blob(commit, path)
+    return git("show", commit .. ":" .. path)
+end
+
+function M.freeze(dir, base, expected, packet, own)
+    local path = dir .. "freeze.tsv"
+    local commit = S.hex(
+        git("log", "--format=%H", "--diff-filter=A", target, "--", path):match("^(%x+)\n$"),
+        40
+    )
+    M.ancestor(base, commit)
+    assert(blob(commit, path) == expected and M.read(path) == expected, "incorrect freeze")
+    for _, row in ipairs({ packet, own }) do
+        assert(M.digest(blob(commit, dir .. row[3])) == row[4], "artifact not frozen")
+    end
+    return commit
+end
+
+function M.submission(frozen, hash, path, text)
+    -- A hash appearing in an earlier file also counts. Check all additions
+    -- since the repository's root, not just the current artifact path.
+    local commits = git("log", "--format=%H", "-m", "-S" .. hash, "--no-renames", target, "--")
+    assert(#commits > 0, "submission hash not committed")
+    for commit in commits:gmatch("(%x+)\n") do
+        assert(commit ~= frozen, "submission included in freeze")
+        M.ancestor(frozen, commit)
+    end
+    assert(blob(target, path) == text, "submission not committed")
+end
+
+function M.attest(cohort, commit, copy, new)
+    if not proc.run({ "test", "-d", public, check = false }).ok then
+        print("attestation commit not verified: " .. cohort)
+        assert(not new, "new trial requires attestation repository")
+        return
+    end
+    local path = "attest/" .. cohort .. "/private.sha256"
+    run({
+        "git",
+        "-C",
+        public,
+        "--no-replace-objects",
+        "merge-base",
+        "--is-ancestor",
+        commit,
+        "HEAD",
+    })
+    assert(run({
+            "git",
+            "-C",
+            public,
+            "--no-replace-objects",
+            "show",
+            commit .. ":" .. path,
+        }) == copy, "unverified private scores")
+end
+
+function M.guard(pin)
+    M.ancestor(S.hex(pin, 40), "HEAD")
+    assert(git("rev-parse", "--is-shallow-repository") == "false\n", "full history required")
+    local changed = git(
+        "diff",
+        "--no-ext-diff",
+        "--name-only",
+        pin,
+        "--",
+        ":(glob)aot/trials/*.mah",
+        "aot/trials/inventory.zig",
+        "aot/trials/images.tsv"
+    )
+    assert(changed == "", "TRIAL CHECKER EDITED: " .. changed)
+end
+
+function M.check(pin, inventory)
+    local baseline = L.parse(blob(pin, ledger))
+    assert(not next(baseline.records), "expected initial debt only")
+    local state = {
+        current = baseline,
+        used = {},
+    }
+    local history = git(
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--format=%H",
+        pin .. "..HEAD",
+        "--",
+        ledger
+    )
+    local head = git("rev-parse", "HEAD"):sub(1, 40)
+    for commit in history:gmatch("(%x+)\n") do
+        target = commit
+        L.transition(M, state, L.parse(blob(commit, ledger)), commit == head)
+    end
+    target = "HEAD"
+    local live = L.parse(M.read(ledger))
+    L.compare(live, inventory)
+    L.transition(M, state, live, true)
+    L.summary(live)
+end
+
+return M

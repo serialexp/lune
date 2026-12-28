@@ -1,0 +1,281 @@
+-- The fixture supplies local blobs and an ancestry oracle. Production never
+-- accepts switches, alternate roots, environment pins or fixture records.
+local H = require("aot.trials.history")
+local L = require("aot.trials.ledger")
+local S = require("aot.trials.score")
+local checks = 0
+
+local function reject(why, fn)
+    local ok, err = pcall(fn)
+    assert(
+        not ok and tostring(err):find(why, 1, true),
+        "expected " .. why .. ", got " .. tostring(err)
+    )
+    checks = checks + 1
+end
+
+local hex = string.rep("a", 64)
+local other = string.rep("b", 64)
+local sha = string.rep("1", 40)
+local dir = "aot/trials/records/unit-v1/"
+local path = dir .. "seal.tsv"
+local inventory = "fn.heap.alloc\t" .. hex .. "\nir.Inst.alloc\t" .. other .. "\n"
+local debt = L.parse(
+    "fn.heap.alloc\t" .. hex .. "\tuntrialed\nir.Inst.alloc\t" .. other .. "\tuntrialed\n"
+)
+
+local function state()
+    return {
+        current = debt,
+        used = {},
+    }
+end
+
+local function fixture()
+    local files, rows, log = {}, {}, {}
+    -- A deterministic content-addressed test store; real SHA-256 is exercised
+    -- for the inventory and checker itself by the gate.
+    local ids, count = {}, 0
+    local function digest(data)
+        if not ids[data] then
+            count = count + 1
+            ids[data] = string.format("%064x", count)
+        end
+        return ids[data]
+    end
+    local function save(name, data)
+        files[dir .. name] = data
+        return digest(data)
+    end
+    local function row(...)
+        rows[#rows + 1] = table.concat({ ... }, "\t") .. "\n"
+    end
+    row("trial-v1", "unit-v1", sha)
+    local function stage(kind, file, data, ...)
+        row(kind, string.format("2026-12-28T00:00:%02dZ", #rows), file, save(file, data), ...)
+    end
+    stage("packet", "task.md", "packet", "claude,codex,agy")
+    stage("own", "own.md", "reference")
+    save("freeze.tsv", table.concat(rows))
+    for _, round in ipairs({ "first", "revision" }) do
+        for _, route in ipairs({ "claude", "codex", "agy" }) do
+            local file = round .. "-" .. route
+            local model = ({
+                claude = "claude-opus-5-6",
+                codex = "unreported",
+                agy = "gemini-4-neon-high",
+            })[route]
+            stage(
+                round,
+                file,
+                digest(file) .. "\n" .. file,
+                route,
+                route == "agy" and model or "default",
+                model,
+                route == "codex" and "failed" or "accepted"
+            )
+        end
+    end
+    stage("synthesis", "synth.md", "synth", "claude", "default", "claude-opus-5-6")
+    stage("bounds", "bounds.md", "bounds")
+    local manifest = "binary\t" .. hex .. "\n" .. inventory
+    stage("candidate", "candidate.tsv", manifest)
+    local function scores(id)
+        local lines = {}
+        for _, engine in ipairs({ "candidate", "previous", "tier0", "jit", "native" }) do
+            lines[#lines + 1] = id
+                .. "\t"
+                .. engine
+                .. "\t"
+                .. (engine == "jit" and "7" or "9")
+                .. "\t9\t9\t9\t0\t9\t5\t1\t5\t1\t5\t1\n"
+        end
+        return table.concat(lines)
+    end
+    stage("public", "public.tsv", scores("open"))
+    local private = scores("opaque")
+    local copy = "sha256 "
+        .. digest(private)
+        .. "\ncandidate "
+        .. digest(manifest)
+        .. "\nids opaque\n"
+    stage("private", "private.tsv", private, sha, "private.sha256", save("private.sha256", copy))
+    stage("rule", "rule.md", "proof", "general rule")
+    stage("unrelated", "unrelated.tsv", scores("other") .. scores("another"))
+    row("covers", "fn.heap.alloc", hex)
+    row("covers", "ir.Inst.alloc", other)
+    for _, s in ipairs({
+        { "public", "open" },
+        { "private", "opaque" },
+        { "unrelated", "other" },
+        { "unrelated", "another" },
+    }) do
+        row("reason", s[1], s[2], "jit", "warm_ns", "additional branch")
+    end
+    local env = {
+        read = function(p)
+            return assert(files[p], "missing file")
+        end,
+        digest = digest,
+        binary = function()
+            return hex
+        end,
+        report = function(s)
+            log[#log + 1] = s
+        end,
+        freeze = function(_, base, text)
+            assert(base == sha and files[dir .. "freeze.tsv"] == text, "incorrect freeze")
+            return sha
+        end,
+        submission = function(base)
+            assert(base == sha)
+        end,
+        attest = function(_, _, value)
+            assert(value == copy, "invalid attestation")
+        end,
+    }
+    local function ledger()
+        local seal = save("seal.tsv", table.concat(rows))
+        local suffix = "\ttrialed\t" .. path .. "\t" .. seal .. "\n"
+        return L.parse("fn.heap.alloc\t" .. hex .. suffix .. "ir.Inst.alloc\t" .. other .. suffix)
+    end
+    return env, rows, files, ledger, log
+end
+
+local env, rows, files, ledger, log = fixture()
+local st = state()
+L.compare(debt, inventory)
+L.transition(env, st, ledger(), true)
+assert(#log == 6 and log[3]:find("JIT DEFECT"))
+reject("new or changed untrialed", function()
+    L.transition(env, st, debt, true)
+end)
+reject("sealed code changed", function()
+    L.compare(debt, (inventory:gsub(hex, other)))
+end)
+reject("missing trial ledger entry", function()
+    L.compare(debt, inventory .. "new\t" .. hex .. "\n")
+end)
+reject("new or changed untrialed", function()
+    L.transition(env, state(), L.parse("new\t" .. hex .. "\tuntrialed\n"), true)
+end)
+reject("new or changed untrialed", function()
+    L.transition(env, state(), L.parse("fn.heap.alloc\t" .. other .. "\tuntrialed\n"), true)
+end)
+reject("no exemptions", function()
+    L.parse("op\t" .. hex .. "\texempt\n")
+end)
+reject("duplicate ledger", function()
+    L.parse(string.rep("op\t" .. hex .. "\tuntrialed\n", 2))
+end)
+reject("trial record reused", function()
+    local item = ledger()
+    item.rows.extra = item.rows["ir.Inst.alloc"]
+    L.transition(env, st, item, true)
+end)
+
+local function attack(why, edit)
+    local e, r, f, make = fixture()
+    edit(e, r, f)
+    reject(why, function()
+        L.transition(e, state(), make(), true)
+    end)
+end
+
+for i = 1, 16 do
+    local stage = rows[i]:match("^[^\t]+")
+    attack(i <= 3 and ("expected " .. stage) or "expected", function(_, r)
+        table.remove(r, i)
+    end)
+end
+attack("missing regression reason", function(_, r)
+    table.remove(r)
+end)
+attack("missing file", function(_, _, f)
+    f[dir .. "bounds.md"] = nil
+end)
+attack("missing or corrupt", function(_, _, f)
+    f[dir .. "private.tsv"] = "altered"
+end)
+attack("candidate binary changed", function(e)
+    e.binary = function()
+        return other
+    end
+end)
+attack("incorrect freeze", function(_, _, f)
+    f[dir .. "freeze.tsv"] = "rewritten"
+end)
+attack("unauthorized route", function(_, r)
+    r[4] = r[4]:gsub("\tclaude\t", "\tgrok\t")
+end)
+for _, model in ipairs({ "helium", "hydrogen", "grok", "gemini-4-neon-low" }) do
+    attack("unauthorized model", function(_, r)
+        r[6] = r[6]:gsub("gemini%-4%-neon%-high\taccepted", model .. "\taccepted")
+    end)
+end
+attack("duplicate provider", function(_, r)
+    r[5] = r[5]:gsub("\tcodex\t", "\tclaude\t")
+end)
+attack("out of order", function(_, r)
+    r[4] = r[4]:gsub("2026", "2025")
+end)
+attack("unmatched trial claim", function(_, r)
+    r[17] = r[17]:gsub("fn.heap.alloc", "extra")
+end)
+for i = 3, 14 do
+    local fields = S.rows(files[dir .. "private.tsv"])[1]
+    fields[i] = "invalid"
+    reject("invalid sample or metric", function()
+        S.check("private", table.concat(fields, "\t") .. "\n", {}, {}, print)
+    end)
+end
+reject("missing jit", function()
+    S.check("private", (files[dir .. "private.tsv"]:gsub("opaque\tjit[^\n]+\n", "")), {}, {}, print)
+end)
+assert(H.digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+reject("trial check failed", function()
+    H.ancestor(string.rep("0", 40), "HEAD")
+end)
+reject("trial check failed", function()
+    H.ancestor("HEAD", "HEAD~1")
+end)
+attack("invalid attestation", function(e)
+    e.attest = function()
+        error("invalid attestation")
+    end
+end)
+attack("missing or corrupt", function(_, _, f)
+    f[dir .. "private.sha256"] = "forged"
+end)
+attack("wrong synthesis route", function(_, r)
+    r[10] = r[10]:gsub("claude", "codex")
+end)
+attack("incorrect freeze", function(e)
+    e.freeze = function()
+        error("incorrect freeze")
+    end
+end)
+attack("submission included in freeze", function(e)
+    e.submission = function()
+        error("submission included in freeze")
+    end
+end)
+reject("missing or corrupt", function()
+    local item = ledger()
+    item.records[path] = other
+    L.transition(env, state(), item, true)
+end)
+reject("edited sealed record", function()
+    local item = ledger()
+    item.records[path] = other
+    L.transition(env, st, item, true)
+end)
+reject("stale ledger entry", function()
+    L.compare(debt, "fn.heap.alloc\t" .. hex .. "\n")
+end)
+local shrunk = state()
+L.transition(env, shrunk, L.parse("fn.heap.alloc\t" .. hex .. "\tuntrialed\n"), true)
+reject("new or changed untrialed", function()
+    L.transition(env, shrunk, debt, true)
+end)
+print("trial ledger rejection checks: " .. checks)

@@ -1,0 +1,16 @@
+local H = require("aot.trials.history")
+local pin = assert(arg[1], "missing trial checker seal")
+H.guard(pin)
+local inventory = H.run({ "zig", "run", "aot/trials/inventory.zig" })
+H.check(pin, inventory)
+do
+    local actual = require("aot.trials.images")()
+    local expected = H.read("aot/trials/images.tsv")
+    for name, hash in expected:gmatch("([^\t\n]+)\t(%x+)\n") do
+        if actual[name] ~= hash then
+            print("RESCORE: open image changed since baseline: " .. name)
+        end
+        actual[name] = nil
+    end
+    assert(not next(actual), "unpinned example")
+end

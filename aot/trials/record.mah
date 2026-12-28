@@ -1,0 +1,165 @@
+local S = require("aot.trials.score")
+local M = {}
+local routes = {
+    claude = "^claude%-%w[%w.-]*$",
+    codex = "^gpt%-%w[%w.-]*$",
+    agy = "^gemini%-4%-neon%-high$",
+}
+
+local function model(row, report)
+    local route, request, result = row[5], row[6], row[7]
+    assert(
+        routes[route] and request == (route == "agy" and "gemini-4-neon-high" or "default"),
+        "unauthorized route or request"
+    )
+    if result == "unreported" then
+        assert(route ~= "claude" or row[8] == "failed", "missing Claude model")
+        report(route .. " model unreported")
+    else
+        local lower = result:lower()
+        assert(
+            result:match(routes[route])
+                and not lower:match("grok")
+                and not lower:match("helium")
+                and not lower:match("hydrogen"),
+            "unauthorized model"
+        )
+    end
+end
+
+local function date(s)
+    local y, m, d, h, t, u = s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)Z$")
+    assert(y and h < "24" and t < "60" and u < "60", "invalid UTC time")
+    local year = tonumber(y)
+    local leap = year % 4 == 0 and (year % 100 ~= 0 or year % 400 == 0)
+    local days = {
+        31,
+        leap and 29 or 28,
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    }
+    assert(tonumber(d) >= 1 and tonumber(d) <= days[tonumber(m)], "invalid UTC date")
+end
+
+function M.verify(env, path, digest, manifest, new)
+    local cohort = assert(
+        path:match("^aot/trials/records/([a-z0-9][a-z0-9-]*)/seal%.tsv$"),
+        "bad seal path"
+    )
+    local dir = "aot/trials/records/" .. cohort .. "/"
+    local seen, hashes = {}, {}
+    local function evidence(name, hash)
+        assert(
+            name:match("^[a-z0-9][a-z0-9_.-]*$") and not seen[name] and not hashes[hash],
+            "invalid or reused artifact"
+        )
+        seen[name], hashes[hash] = true, true
+        local text = env.read(dir .. name)
+        assert(text:find("%S") and env.digest(text) == S.hex(hash), "missing or corrupt " .. name)
+        return text
+    end
+    local seal = evidence("seal.tsv", digest)
+    local rows = S.rows(seal)
+    local n, previous = 0, ""
+    local function take(kind, count)
+        n = n + 1
+        local row = rows[n]
+        assert(row and row[1] == kind and #row == count, "expected " .. kind .. " in " .. path)
+        return row
+    end
+    local function stage(kind, count)
+        local row = take(kind, count or 4)
+        date(row[2])
+        assert(row[2] >= previous, "out of order " .. kind)
+        previous = row[2]
+        return row, evidence(row[3], row[4])
+    end
+    local header = take("trial-v1", 3)
+    assert(header[2] == cohort, "wrong cohort")
+    local packet = stage("packet", 5)
+    assert(packet[5] == "claude,codex,agy", "incomplete roster")
+    local own = stage("own")
+    local freeze = seal:match("^[^\n]+\n[^\n]+\n[^\n]+\n")
+    local frozen = env.freeze(dir, S.hex(header[3], 40), freeze, packet, own)
+    for _, round in ipairs({ "first", "revision" }) do
+        local used, accepted = {}, 0
+        for i = 1, 3 do
+            local row, artifact = stage(round, 8)
+            assert(
+                row[2] > own[2] and not used[row[5]],
+                "duplicate provider or premature submission"
+            )
+            used[row[5]] = true
+            model(row, env.report)
+            assert(row[8] == "accepted" or row[8] == "failed", "unrecorded outcome")
+            if row[8] == "accepted" then
+                accepted = accepted + 1
+            end
+            local hash = S.hex(artifact:match("^([^\n]+)\n"))
+            env.submission(frozen, hash, dir .. row[3], artifact)
+        end
+        assert(round ~= "first" or accepted > 0, "nothing to synthesize")
+    end
+    local synthesis = stage("synthesis", 7)
+    assert(synthesis[5] == "claude", "wrong synthesis route")
+    model(synthesis, env.report)
+    stage("bounds")
+    local candidate, content = stage("candidate")
+    local binary, inventory = content:match("^binary\t([^\n]+)\n(.*)$")
+    S.hex(binary)
+    assert(candidate[3] == "candidate.tsv" and inventory == manifest, "wrong candidate inventory")
+    if new then
+        assert(env.binary() == binary, "candidate binary changed")
+    end
+    local programs, losses = {}, {}
+    for _, suite in ipairs({ "public", "private", "unrelated" }) do
+        if suite == "unrelated" then
+            local rule = stage("rule", 5)
+            assert(rule[5]:find("%a"), "missing general rule")
+        end
+        local row, text = stage(suite, suite == "private" and 7 or 4)
+        assert(row[3] == suite .. ".tsv", "wrong score file")
+        local ids = S.check(suite, text, programs, losses, env.report)
+        if suite == "private" then
+            local copy = evidence(row[6], row[7])
+            assert(
+                row[6] == "private.sha256"
+                    and copy
+                        == "sha256 "
+                            .. row[4]
+                            .. "\ncandidate "
+                            .. candidate[4]
+                            .. "\nids "
+                            .. ids
+                            .. "\n",
+                "wrong private attestation"
+            )
+            env.attest(cohort, S.hex(row[5], 40), copy, new)
+        end
+    end
+    local covers = {}
+    while rows[n + 1] and rows[n + 1][1] == "covers" do
+        local r = take("covers", 3)
+        assert(not covers[r[2]], "duplicate coverage")
+        covers[r[2]] = S.hex(r[3])
+    end
+    assert(next(covers), "empty coverage")
+    while n < #rows do
+        local r = take("reason", 6)
+        local key = table.concat({ r[2], r[3], r[4], r[5] }, "\t")
+        assert(losses[key] and r[6]:find("%a"), "invalid reason " .. key)
+        losses[key] = nil
+    end
+    assert(not next(losses), "missing regression reason: " .. tostring(next(losses)))
+    return covers
+end
+
+return M

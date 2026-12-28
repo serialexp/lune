@@ -1,0 +1,112 @@
+local S = require("aot.trials.score")
+local R = require("aot.trials.record")
+local M = {}
+local groups = { "ir.Inst", "ir.Binary", "ir.Test", "ir.Term", "ir.Library", "ir.Builtin", "leaf" }
+
+function M.parse(text)
+    local rows, inventory, records = {}, {}, {}
+    for i, row in ipairs(S.rows(text)) do
+        local id, hash, status, path, digest = table.unpack(row)
+        assert(not rows[id], "duplicate ledger entry " .. id)
+        assert(i == 1 or id > inventory[i - 1]:match("^[^\t]+"), "ledger not sorted: " .. id)
+        inventory[i] = id .. "\t" .. S.hex(hash) .. "\n"
+        if status == "trialed" then
+            assert(
+                #row == 5 and (not records[path] or records[path] == digest),
+                "conflicting trial pins"
+            )
+            records[path] = S.hex(digest)
+        else
+            assert(#row == 3 and status == "untrialed", "no exemptions: " .. id)
+        end
+        rows[id] = row
+    end
+    return {
+        rows = rows,
+        inventory = table.concat(inventory),
+        records = records,
+        count = #inventory,
+    }
+end
+
+-- Every transition is checked, including already committed ones. An item
+-- removed and later reintroduced is new, even if its old digest is reused.
+function M.transition(env, state, ledger, fresh)
+    local prior = state.current
+    local claims = {}
+    for path, digest in pairs(ledger.records) do
+        if not state.used[path] then
+            local covered = R.verify(env, path, digest, ledger.inventory, fresh)
+            state.used[path] = digest
+            for id, hash in pairs(covered) do
+                local row = ledger.rows[id]
+                assert(row and row[2] == hash and row[4] == path, "unmatched trial claim: " .. id)
+                claims[id] = path
+            end
+        else
+            assert(state.used[path] == digest, "edited sealed record: " .. path)
+        end
+    end
+    for id, row in pairs(ledger.rows) do
+        local before = prior.rows[id]
+        if row[3] == "untrialed" then
+            assert(
+                before and before[3] == "untrialed" and before[2] == row[2],
+                "new or changed untrialed code (including bug fixes): " .. id
+            )
+        elseif not before or before[2] ~= row[2] or before[4] ~= row[4] then
+            assert(claims[id] == row[4], "trial record reused: " .. id)
+        end
+    end
+    state.current = ledger
+end
+
+function M.compare(ledger, inventory)
+    if ledger.inventory == inventory then
+        return
+    end
+    local present = {}
+    for _, row in ipairs(S.rows(inventory)) do
+        local id = row[1]
+        local item = assert(ledger.rows[id], "missing trial ledger entry: " .. id)
+        assert(
+            row[2] == item[2],
+            "sealed code changed: " .. id .. "; trial required even for a bug fix"
+        )
+        present[id] = true
+    end
+    for id in pairs(ledger.rows) do
+        assert(present[id], "stale ledger entry: " .. id)
+    end
+    error("malformed or duplicate source inventory")
+end
+
+function M.summary(ledger)
+    local total, trialed, counts = 0, 0, {}
+    for _, prefix in ipairs(groups) do
+        local n, done = 0, 0
+        for id, row in pairs(ledger.rows) do
+            if id:sub(1, #prefix + 1) == prefix .. "." and not id:find(".", #prefix + 2, true) then
+                n = n + 1
+                if row[3] == "trialed" then
+                    done = done + 1
+                end
+            end
+        end
+        counts[#counts + 1] = prefix .. " " .. done .. "/" .. (n - done)
+        total, trialed = total + n, trialed + done
+    end
+    print("AOT trials (trialed/untrialed): " .. table.concat(counts, ", "))
+    print(
+        total
+            .. " operations and leaves: "
+            .. trialed
+            .. " trialed, "
+            .. (total - trialed)
+            .. " untrialed; "
+            .. ledger.count
+            .. " raw rows"
+    )
+end
+
+return M
