@@ -10,7 +10,7 @@ return function(root)
         cmd.max_bytes = 1048576
         local r = proc.run(cmd)
         assert(not r.signal and not r.timed_out and not r.truncated, cmd[1])
-        assert(r.ok == not reject, cmd[1] .. ": " .. string.decode(r.stderr))
+        assert(r.ok == not reject, cmd[1] .. " " .. cmd[#cmd] .. ": " .. string.decode(r.stderr))
         return string.decode(reject and r.stderr or r.stdout)
     end
     local function program(name, source, args)
@@ -138,6 +138,27 @@ for i=1,n do flag=i*2 end print(flag)]], { n })
     end
     program("global-loop", [[counter=7 while counter>0 do counter=counter-1 end print(counter)
 left="x" right="x" print(left==right,left=="x") right="y" print(left==right)]], {})
+    program("rebind", [[total=8 function step(n) total=total+n return total end
+local first=step for i=1,9 do if i==4 then function step(n) total=total-n return total end end
+print(step(i),first(1)) end step=nil print(step,total)]], {})
+    program("captures", [=[local function make(x)
+local function change(n) x=x+n return x end local function get() return x end
+return {change,get} end
+local a,b=make(5),make(21)
+for i=1,12 do local f=a[1] f(i) end print(a[2](),b[1](9),b[2]())]=], {})
+    program("transitive", [[local function maker(x) local function inner()
+return function(v) x=x+v return x end end return inner() end
+local a,b=maker(8),maker(10) print(a(4),a(5),b(7),a==a,a==b)]], {})
+    program("owner", [[local x=4 local function bump() x=x+1 end
+x=9 bump() print(x) x=3 bump() print(x)]], {})
+    program("method", [[local obj={x=2} function obj:run(n) self.x=self.x+n return self.x end
+print(obj:run(5),obj.x)]], {})
+    program("receiver-once", [[local n=0 local obj={x=3}
+function obj:f(y) self.x=self.x+y return self.x end
+local function get() n=n+1 return obj end print(get():f(4),n)]], {})
+    program("arg-adjust", [[local function f(a,b) return a,b end print(f(7),f(8,9,10))]], {})
+    program("loop-closures", [=[local t={} for i=1,37 do t[i]=function() return i end end
+print(t[1](),t[29](),t[37]())]=], {})
     program("dead", [[if false then print({}) end]], {})
     local recurrence = [[local n=tonumber(arg[2]) or 7
 local x=17
@@ -257,7 +278,10 @@ local s=0
 for i=1,n do local u={i,i+1} s=s+u[1]+u[2] end
 print(s,t[1],t[2])]=]
     program("heap", churn, { "20000" })
-    for i, source in ipairs({ churn, cycles }) do
+    local closures = [=[local n=tonumber(arg[1]) or 70 local t={}
+for i=1,n do local x=i t[i]=function(k) x=x+k return x end end
+print(t[1](5),t[2](6),t[1](7),t[n](8))]=]
+    for i, source in ipairs({ churn, cycles, closures }) do
         local stress = root .. "/stress" .. i
         F.write(stress .. ".lua", source)
         invoke({ compiler, "--stress-gc", "--slab-kib=8", stress .. ".lua" })
@@ -363,6 +387,13 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         { [[local x=tonumber(arg[1]) or 1 print(4//x)]], "0" },
         { [[local x=tonumber(arg[1]) or 1 print(~x)]], "2.0" },
         { [[local x=tonumber(arg[1]) or 1 print(5&x)]], "2.75" },
+        { [=[local t={} local function f() return 0 end t.f=f t.f=nil t.f()]=], "" },
+        { [=[local t={function(k) return k+1 end} t[1]()]=], "" },
+        { [=[local function f() error("bad") end f()]=], "" },
+        { [=[local function f() assert(false) end f()]=], "" },
+        { [=[local function f() return 1//0 end
+local function g() return f() end
+print(g())]=], "" },
         { [=[local t={} print(t.missing.v)]=], "" },
         { [=[local t={} print(t[1][2])]=], "" },
         { [=[local t={x={}} print(t.x+1)]=], "" },
@@ -412,7 +443,10 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
     for _, source in ipairs({
         "print('before')\nlocal t = {}; print(t)",
         "local t=nil if tonumber(arg[1]) then t={} end print(t)",
+        "local t={function() return 1 end} print(t[1])",
         "local t={x={}} print(t.x)",
+        "local x=0 local function f() x={} end f() print(x)",
+        "local n=tonumber(arg[1]) or 2 local f=function() return 1 end for i=1,n do print(f()) f=function() return 2 end end",
         "local t={} t[1]=t print(t[1])",
         "local t={x='hello'} print(t.x.len)",
         "while true do end",

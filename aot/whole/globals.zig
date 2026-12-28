@@ -31,26 +31,20 @@ pub const Globals = struct {
     }
     pub fn read(self: Globals, g: *ir.Graph, name: []const u8, dst: ir.Id) !?ir.Type {
         const cell = self.names.getPtr(name) orelse return null;
-        if (cell.direct) |t| return t;
         cell.scalar = true;
         try g.add(.{ .copy = .{ .src = .{ .reg = cell.id }, .dst = dst } });
-        return .{ .kind = .mixed };
+        return cell.direct orelse ir.Type{ .kind = .mixed };
     }
     pub fn write(self: Globals, g: *ir.Graph, name: []const u8, src: ir.Id, t: ir.Type, define: bool, unconditional: bool, strings: []const []const u8) !void {
         const cell = self.names.getPtr(name).?;
         if (define) try g.add(.{ .check_global = .{ .id = cell.id, .name = name } });
         if (t.kind == .closure) {
-            if (cell.writes != 1 or cell.scalar or !unconditional) return error.UnsupportedIndirectCall;
-            // A declaration may execute again via a backwards edge.
-            // Keep its presence separate from the compile-time callee.
-            if (define) try g.add(.{ .copy = .{ .dst = cell.id, .src = .{ .boolean = true } } });
-            cell.direct = t;
-            return;
+            if (cell.writes == 1 and !cell.scalar and unconditional) cell.direct = t else g.functions = true;
         }
         if (t.kind == .table) g.general = true;
         switch (t.kind) {
             .string => try g.add(.{ .literal_string = .{ .dst = cell.id, .bytes = strings[t.info] } }),
-            .table, .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .copy = .{ .dst = cell.id, .src = .{ .reg = src } } }),
+            .closure, .table, .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .copy = .{ .dst = cell.id, .src = .{ .reg = src } } }),
             else => return error.UnsupportedGlobalValue,
         }
     }

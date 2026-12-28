@@ -62,7 +62,7 @@ pub const Code = struct {
                 const table = try a.label();
                 try a.cmpRegImm32(.r8, heap.tag);
                 try a.jcc(.e, table);
-                inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" } }) |kind| {
+                inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" }, .{ 7, "function" } }) |kind| {
                     try a.cmpRegImm32(.r8, kind[0]);
                     try a.jcc(.e, try ctx.fault("attempt to get length of a {s} value at {s}:{d}", .{ kind[1], ctx.path, ctx.line }));
                 }

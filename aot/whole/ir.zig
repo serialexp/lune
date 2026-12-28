@@ -13,14 +13,15 @@ pub const Type = struct {
     pub fn numeric(t: Type) bool {
         return t.kind == .int or t.kind == .float or t.kind == .numeric;
     }
-    fn tagged(t: Type) bool {
+    pub fn tagged(t: Type) bool {
         return switch (t.kind) {
-            .nil, .boolean, .mixed, .int, .float, .numeric, .optional, .string, .table => true,
+            .nil, .boolean, .mixed, .int, .float, .numeric, .optional, .string, .table, .closure => true,
             else => false,
         };
     }
     pub fn join(x: Type, y: Type, g: *Graph) Type {
         if (x.kind == y.kind and x.info == y.info) return .{ .kind = x.kind, .info = x.info, .literal = if (x.literal == y.literal) x.literal else null };
+        if (x.kind == .closure or y.kind == .closure) g.functions = true;
         if (x.kind == .table or y.kind == .table) g.general = true;
         if (x.kind == .table and y.kind == .table) return .{ .kind = .table, .info = 0xffffffff };
         if (x.numeric() and y.numeric()) return .{ .kind = .numeric };
@@ -42,6 +43,11 @@ pub const Inst = union(enum) {
     binary: struct { dst: Id, same_tag: bool = false, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },
     parse: struct { dst: Id, index: u16 },
     text: []const u8,
+    environment: struct { dst: Id, slots: u32, target: ?Id = null },
+    get_slot: struct { dst: Id, env: Id, origin: ?Id = null, index: u32 = 0, capture: bool = false },
+    put_slot: struct { src: Id, env: Id, origin: ?Id = null, index: u32 = 0, capture: bool = false },
+    entry_id: struct { dst: Id, src: Id, info: []const u8, targets: u64 },
+    unknown_entry,
     check_global: struct { id: Id, name: []const u8 },
     literal_string: struct { dst: Id, bytes: []const u8 },
     format: struct { dst: Id, src: Id, precision: u8 = 0, width: u8 = 0, arg: u16 },
@@ -72,7 +78,8 @@ pub const Term = union(enum) {
     branch: struct { condition: Test, yes: Id, no: Id },
     counted: struct { base: Id, advance: bool, integral: bool, body: Id, done: Id, initial: ?i64, step: ?i64, limit: ?i64 },
 };
-pub const Block = struct { typed: bool = false, live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
+pub const Frame = struct { target: Id, name: []const u8, caller_line: u32, parent: ?*const Frame };
+pub const Block = struct { dispatch: ?struct { src: Id, target: Id } = null, frame: ?*const Frame = null, typed: bool = false, live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
 pub const Graph = struct {
     arena: std.mem.Allocator,
     options: *@import("passes.zig").Options,
@@ -81,6 +88,7 @@ pub const Graph = struct {
     count: Id = 0,
     proof_line: u32 = 1,
     general: bool = false,
+    functions: bool = false,
     fields: []Field = &.{},
     pub const Field = struct { owner: Id, name: []const u8, slot: Id };
     pub fn reserve(self: *Graph, n: usize) !Id {

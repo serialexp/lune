@@ -34,8 +34,16 @@ const Stripe = struct {
             },
             .parse => |v| s.def(v.dst),
             .literal_string => |v| s.def(v.dst),
-            .array => |v| s.def(v.dst),
-            inline .floor, .logical_not => |v| {
+            inline .array, .environment => |v| s.def(v.dst),
+            .get_slot => |v| {
+                s.def(v.dst);
+                s.use(v.env);
+            },
+            .put_slot => |v| {
+                s.use(v.env);
+                s.use(v.src);
+            },
+            inline .floor, .logical_not, .entry_id => |v| {
                 s.def(v.dst);
                 s.use(v.src);
             },
@@ -71,7 +79,7 @@ const Stripe = struct {
                 s.def(v.dst);
                 s.use(v.table);
             },
-            .nop, .buffer, .text, .argument, .error_start, .error_end => {},
+            .nop, .unknown_entry, .buffer, .text, .argument, .error_start, .error_end => {},
         }
     }
     fn end(s: *Stripe, term: ir.Term, rows: []const u64) void {
@@ -99,6 +107,37 @@ const Stripe = struct {
         }
     }
 };
+/// Drop speculative capture reloads unless the lowered instruction reads
+/// the slot before redefining it. Capture stores remain observable by any
+/// child call. A later bytecode block reloads from its own lexical binding.
+pub fn trimReloads(g: *ir.Graph, block: ir.Block, after: usize) void {
+    for (g.ops.items[block.first..after]) |*op| {
+        if (op.* != .get_slot) continue;
+        const dst = op.get_slot.dst;
+        var s = Stripe{ .base = dst };
+        switch (block.term) {
+            .branch => |br| switch (br.condition) {
+                .truth, .present => |id| s.use(id),
+                .compare => |c| {
+                    s.operand(c.x);
+                    s.operand(c.y);
+                },
+            },
+            .counted => |c| {
+                s.use(c.base);
+                s.use(c.base + 1);
+                s.use(c.base + 2);
+            },
+            else => {},
+        }
+        var i = block.end;
+        while (i > after) {
+            i -= 1;
+            s.step(g.ops.items[i]);
+        }
+        if (s.bits & 1 == 0) op.* = .nop;
+    }
+}
 const Edge = struct { from: Id, next: ?Id };
 const Flow = struct {
     heads: []?Id,
@@ -216,4 +255,22 @@ test "counted loop only defines the induction value on the body edge" {
     g.ops.items[2] = .{ .assertion = 3 };
     try std.testing.expect((try maps(&g, &.{0}))[0] == 15);
     try std.testing.expect((try maps(&g, &.{})).len == 0);
+}
+test "closure allocation keeps the shared cell, not an overwritten result or dead reload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var options = @import("passes.zig").Options{};
+    var g = ir.Graph{ .arena = arena.allocator(), .options = &options };
+    _ = try g.regs(7);
+    _ = try g.reserve(1);
+    try g.add(.{ .get_slot = .{ .dst = 0, .env = 1 } });
+    try g.add(.{ .get_slot = .{ .dst = 2, .env = 3 } });
+    try g.add(.{ .environment = .{ .dst = 2, .slots = 1, .target = 0 } });
+    try g.add(.{ .put_slot = .{ .env = 2, .src = 4, .capture = true } });
+    try g.add(.{ .put_slot = .{ .env = 4, .src = 0 } });
+    g.blocks.items[0] = .{ .end = 5, .term = .exit };
+    trimReloads(&g, g.blocks.items[0], 2);
+    try std.testing.expect(g.ops.items[0] == .get_slot and g.ops.items[1] == .nop);
+    const live = try maps(&g, &.{ 0, 2, 3 });
+    try std.testing.expect(live[0] == 18 and live[1] == 17 and live[2] == 21);
 }

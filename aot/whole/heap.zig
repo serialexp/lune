@@ -44,7 +44,7 @@ pub const Heap = struct {
         var points: std.ArrayList(usize) = .empty;
         for (g.blocks.items) |b| for (b.first..b.end) |i| {
             const op = g.ops.items[i];
-            if ((op == .array and op.array.managed) or (g.general and (op == .store or op == .set_field))) try points.append(g.arena, i);
+            if (op == .environment or (op == .array and op.array.managed) or (g.general and (op == .store or op == .set_field))) try points.append(g.arena, i);
         };
         if (points.items.len == 0) return null;
         const maps = try @import("roots.zig").maps(g, points.items);
@@ -269,7 +269,7 @@ pub const Heap = struct {
         try a.shrRegImm8(.rdx, 1);
         try a.jcc(.ae, skip);
         try a.cmpQwordMemImm32(.rdi, 8, tag);
-        try a.jcc(.ne, skip);
+        try a.jcc(.b, skip);
         try a.movRegMem(.rax, .rdi, 0);
         try h.shade(a);
         a.bind(skip);
@@ -293,7 +293,7 @@ pub const Heap = struct {
         try a.cmpRegReg(.rsi, .rdi);
         try a.jcc(.ae, h.trace);
         try a.cmpQwordMemImm32(.rsi, 8, tag);
-        try a.jcc(.ne, step);
+        try a.jcc(.b, step);
         try a.movRegMem(.rax, .rsi, 0);
         try h.shade(a);
         a.bind(step);

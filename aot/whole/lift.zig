@@ -48,11 +48,12 @@ fn rel(r: bc.CmpRel) ir.Binary {
 fn target(next: Id, delta: i32) Id {
     return @intCast(@as(i64, next) + delta);
 }
-const Return = struct {
+pub const Return = struct {
     to: Id,
     dst: Id,
     want: u16,
     slots: []Type,
+    frame: ?*const ir.Frame = null,
     count: ?usize = null,
     fn send(r: *Return, g: *ir.Graph, first: Id, values: []const Type) !void {
         const n = if (r.want == bc.all_results) values.len else r.want;
@@ -62,12 +63,14 @@ const Return = struct {
             slot.* = if (r.count == null) t else slot.join(t, g);
             if (slot.kind == .unknown) return unsupported;
             const k: Id = @intCast(i);
-            try g.add(.{ .copy = .{ .dst = r.dst + k, .src = if (i < values.len) reg(first + k) else .nil, .kind = t.kind } });
+            if (t.tagged()) try g.add(.{ .copy = .{ .dst = r.dst + k, .src = if (i < values.len) reg(first + k) else .nil, .kind = t.kind } });
         }
         r.count = n;
     }
 };
-const Closure = struct { proto: *const bc.Proto, captures: []const Type };
+const env = @import("environment.zig");
+const Closure = env.Closure;
+const Capture = env.Capture;
 pub const Builder = struct {
     graph: ir.Graph,
     at: *Location,
@@ -82,6 +85,10 @@ pub const Builder = struct {
         switch (t.kind) {
             .nil, .int, .float, .boolean, .numeric, .optional, .mixed, .string => {},
             .table => self.graph.general = true,
+            .closure => {
+                self.graph.general = true;
+                self.graph.functions = true;
+            },
             else => return unsupported,
         }
     }
@@ -106,7 +113,7 @@ pub const Builder = struct {
         if (!shape.found_existing) shape.value_ptr.* = .empty;
         const entry = try shape.value_ptr.getOrPut(g.arena, name);
         if (!entry.found_existing) {
-            const arr = if (owner == 0xffffffff) null else &g.ops.items[g.blocks.items[owner].first].array;
+            const arr = if (g.general or owner == 0xffffffff) null else &g.ops.items[g.blocks.items[owner].first].array;
             entry.value_ptr.* = @intCast(self.fields.items.len);
             try self.fields.append(g.arena, .{ .owner = owner, .name = name, .slot = if (arr) |v| v.fields else 0 });
             if (arr) |v| v.fields += 1;
@@ -118,6 +125,18 @@ pub const Builder = struct {
         try self.globals.initialize(&self.graph);
         _ = try self.frame(p, &.{}, &.{}, null, 0);
         self.graph.fields = self.fields.items;
+        if (self.graph.functions) {
+            self.graph.general = true;
+        } else {
+            // No function value escapes. Keep cell lifetimes explicit but
+            // elide empty environments for statically bound calls.
+            for (self.graph.ops.items) |*op| {
+                if (op.* == .environment and op.environment.target != null and op.environment.slots == 0) {
+                    const dst = op.environment.dst;
+                    op.* = .{ .copy = .{ .dst = dst, .src = .{ .boolean = true } } };
+                }
+            }
+        }
     }
     fn comparisonOperand(self: *Builder, v: Value) !Op {
         if (!v.isHeap()) return operand(v);
@@ -176,7 +195,7 @@ pub const Builder = struct {
         try self.formats.append(g.arena, pieces.items);
         return .{ .kind = .formatted, .info = @intCast(index) };
     }
-    fn frame(self: *Builder, p: *const bc.Proto, args: []const Type, captures: []const Type, ret: ?*Return, depth: usize) anyerror!Id {
+    pub fn frame(self: *Builder, p: *const bc.Proto, args: []const Type, captures: []const Capture, ret: ?*Return, depth: usize) anyerror!Id {
         if (depth > 20 or p.is_vararg or p.num_params != args.len) return unsupported;
         const g = &self.graph;
         // Open calls may return beyond the bytecode's fixed register count.
@@ -187,6 +206,7 @@ pub const Builder = struct {
         };
         const base = try g.regs(size);
         const start = try g.reserve(p.code.len);
+        const scope = try env.Scope.init(g, p, &self.cells);
         const regs = try g.arena.alloc(Type, size);
         @memset(regs, .{ .kind = .unknown });
         @memcpy(regs[0..args.len], args);
@@ -217,16 +237,18 @@ pub const Builder = struct {
             }
             if (!live) continue;
             if (back[pc] != 0) {
+                try scope.checkHeader(p, pc, back[pc]);
                 self.cells += p.num_registers;
                 if (self.cells > 1_000_000) return error.ProofBudget;
                 for (regs[0..p.num_registers], 0..) |*t, i| {
-                    if (t.kind != .table and t.kind != .string and t.kind != .nil) continue;
+                    if (t.kind != .table and t.kind != .string and t.kind != .nil and t.kind != .closure) continue;
                     if (p.reg_live.available() and !p.reg_live.liveIn(@intCast(pc), @intCast(i))) continue;
                     for (p.code[pc..back[pc]], pc..) |op, pos| {
                         self.cells += 1;
                         if (self.cells > 1_000_000) return error.ProofBudget;
                         if (liveness.mayWrite(op, @intCast(pos), p.code.len, @intCast(i))) {
                             if (t.kind == .table) g.general = true;
+                            if (t.kind == .closure) g.functions = true;
                             t.* = .{ .kind = .mixed };
                             break;
                         }
@@ -236,11 +258,13 @@ pub const Builder = struct {
             self.at.* = .{ .proto = p, .pc = pc };
             const id = start + @as(Id, @intCast(pc));
             const next = id + 1;
-            var block = ir.Block{ .base = base, .live = if (p.reg_live.available()) p.reg_live.row(@intCast(pc)) else &.{}, .first = g.ops.items.len, .line = p.spans[pc].line, .term = .{ .jump = next } };
+            var block = ir.Block{ .frame = if (ret) |r| r.frame else null, .base = base, .live = if (p.reg_live.available()) p.reg_live.row(@intCast(pc)) else &.{}, .first = g.ops.items.len, .line = p.spans[pc].line, .term = .{ .jump = next } };
             const a = ins.a;
             const b = ins.b;
             const c = ins.c;
             const dst = base + a;
+            try scope.enter(g, p, pc, base, regs);
+            const after = g.ops.items.len;
             if (bc.arithFormOf(ins.op)) |form| {
                 const op: ir.Binary = switch (form.base) {
                     .add => .add,
@@ -283,6 +307,8 @@ pub const Builder = struct {
                         if (regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
                     }
                 }
+                if (br.cond == .compare and (!regs[b].tagged() or (bc.cmpConstant(ins, p) == null and !regs[c].tagged()))) return unsupported;
+                if (br.cond == .compare and (regs[b].kind == .closure or (bc.cmpConstant(ins, p) == null and regs[c].kind == .closure))) g.functions = true;
                 const condition: ir.Test = switch (br.cond) {
                     .compare => .{ .compare = .{ .op = rel(bc.cmpBranchOf(ins.op).?.rel), .x = reg(base + b), .y = if (bc.cmpConstant(ins, p)) |v| try self.comparisonOperand(v) else reg(base + c) } },
                     .truthy => .{ .truth = dst },
@@ -293,6 +319,8 @@ pub const Builder = struct {
                     block.term = .{ .jump = if (regs[a].kind == .nil) no else yes };
                 } else block.term = .{ .branch = .{ .condition = condition, .yes = yes, .no = no } };
             } else if (bc.eqFormOf(ins.op)) |form| {
+                if (!regs[b].tagged() or (bc.eqConstant(ins, p) == null and !regs[c].tagged())) return unsupported;
+                if (regs[b].kind == .closure or (bc.eqConstant(ins, p) == null and regs[c].kind == .closure)) g.functions = true;
                 try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = if (bc.eqConstant(ins, p)) |v| try self.comparisonOperand(v) else reg(base + c), .op = if (form.negate) .ne else .eq } });
                 regs[a] = .{ .kind = .boolean };
             } else switch (ins.op) {
@@ -321,7 +349,7 @@ pub const Builder = struct {
                 },
                 .move => {
                     regs[a] = regs[b];
-                    try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b), .kind = regs[b].kind } });
+                    if (regs[b].tagged()) try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b), .kind = regs[b].kind } });
                 },
                 .lt, .le, .gt, .ge => {
                     if ((!regs[b].numeric() and regs[b].kind != .mixed) or !regs[c].numeric()) return unsupported;
@@ -346,6 +374,7 @@ pub const Builder = struct {
                     try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = .{ .int = -1 }, .op = if (invert) .bxor else .neg } });
                 },
                 .not => {
+                    if (!regs[b].tagged()) return unsupported;
                     regs[a] = .{ .kind = .boolean };
                     try g.add(.{ .logical_not = .{ .dst = dst, .src = base + b } });
                 },
@@ -460,16 +489,26 @@ pub const Builder = struct {
                 },
                 .closure => {
                     const child = p.protos[b];
-                    const up = try g.arena.alloc(Type, child.upvalues.len);
+                    const up = try g.arena.alloc(Capture, child.upvalues.len);
                     for (child.upvalues, up) |desc, *t| {
-                        t.* = if (desc.in_stack) regs[desc.index] else captures[desc.index];
-                        if (t.kind != .builtin) return unsupported;
-                        for (p.code[pc + 1 ..]) |later| if (desc.in_stack and later.a == desc.index and later.op != .close_upvalues and later.op != .ret and later.op != .jmp and bc.cmpBranchOf(later.op) == null) return unsupported;
+                        t.* = if (desc.in_stack) try scope.capture(pc, desc.index, regs[desc.index]) else captures[desc.index];
                     }
                     regs[a] = .{ .kind = .closure, .info = @intCast(self.closures.items.len) };
                     try self.closures.append(g.arena, .{ .proto = child, .captures = up });
+                    try env.bind(g, dst, regs[a].info, up);
                 },
-                .get_upval => regs[a] = captures[b],
+                .get_upval => switch (captures[b]) {
+                    .builtin => |t| regs[a] = t,
+                    .cell => |cell| {
+                        try g.add(.{ .get_slot = .{ .dst = dst, .env = cell.home, .origin = cell.origin } });
+                        regs[a] = .{ .kind = .mixed };
+                    },
+                },
+                .set_upval => {
+                    if (captures[b] != .cell or !regs[a].tagged()) return error.UnsupportedCapture;
+                    if (regs[a].kind == .closure) g.functions = true;
+                    try g.add(.{ .put_slot = .{ .src = dst, .env = captures[b].cell.home, .origin = captures[b].cell.origin } });
+                },
                 .call => {
                     const end = if (b == bc.all_results) top orelse return unsupported else @as(usize, a) + 1 + b;
                     const params = regs[a + 1 .. end];
@@ -502,16 +541,9 @@ pub const Builder = struct {
                         if (params.len != 1 or params[0].kind != .argument) return unsupported;
                         try g.add(.{ .parse = .{ .dst = dst, .index = @intCast(params[0].info) } });
                         regs[a] = .{ .kind = .optional };
-                    } else if (callee.kind == .closure) {
-                        const cl = self.closures.items[callee.info];
-                        const childbase = g.count;
-                        for (params, 0..) |_, i| try g.add(.{ .copy = .{ .dst = childbase + @as(Id, @intCast(i)), .src = reg(dst + 1 + @as(Id, @intCast(i))) } });
-                        block.end = g.ops.items.len;
-                        var continuation = Return{ .to = next, .dst = dst, .want = c, .slots = regs[a..] };
-                        const entry = try self.frame(cl.proto, params, cl.captures, &continuation, depth + 1);
-                        const count = continuation.count orelse return unsupported;
-                        block.term = .{ .jump = entry };
-                        g.blocks.items[id] = block;
+                    } else if (callee.kind == .closure or callee.kind == .mixed) {
+                        const count = try @import("calls.zig").lower(self, callee, params, regs[a..], dst, c, id, block, depth);
+                        @import("roots.zig").trimReloads(g, g.blocks.items[id], after);
                         if (c == bc.all_results) top = @as(usize, a) + count;
                         continue;
                     } else return unsupported;
@@ -528,7 +560,9 @@ pub const Builder = struct {
                 },
                 else => return unsupported,
             }
+            try scope.leave(g, p, pc, base, regs);
             block.end = g.ops.items.len;
+            @import("roots.zig").trimReloads(g, block, after);
             g.blocks.items[id] = block;
             const edge: ?Id = switch (block.term) {
                 .jump => |j| if (live and j != next) j else null,

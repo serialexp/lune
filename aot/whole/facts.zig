@@ -60,10 +60,10 @@ fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
         .parse => |p| row[p.dst] = number | nil,
         .logical_not => |p| row[p.dst] = boolean,
         .load => |p| row[p.dst] = any,
-        .array => |p| row[p.dst] = any,
+        inline .array, .environment, .get_slot => |p| row[p.dst] = any,
         .get_field => |v| row[v.dst] = any,
         .literal_string => |p| row[p.dst] = any,
-        .len => |p| row[p.dst] = int,
+        inline .entry_id, .len => |p| row[p.dst] = int,
         .floor => |p| row[p.dst] = number,
         .check_number => |*p| {
             if (annotate) p.proven = row[p.src] & ~@as(u8, number) == 0;

@@ -15,6 +15,14 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   across inlined calls. A unique, dominating function definition can be
   called directly. The CLI's own bindings cannot yet be reassigned. Static
   string values use interned, length-prefixed image data, not a heap.
+- **Function values.** Rebound globals, local functions, methods and
+  table-held closures use tagged environments and shared mutable cells.
+  Each lexical activation owns its cells, including captured loop locals.
+  Calls expand to disjoint windows with nil padding and extra-argument
+  truncation. Indirect calls select among a bounded set of generated bodies;
+  the CFG checks that all reachable code IDs are covered, including those
+  on backedges. Recursive calls, indirect factories, variable open result
+  counts and calls outside the expansion budget are still refused.
 - **Managed values.** Fixed list constructors up to 251 items use emitted
   size-class allocation, tagged root maps and iterative mark/sweep. The
   compiler's `--stress-gc` collects before each managed allocation;

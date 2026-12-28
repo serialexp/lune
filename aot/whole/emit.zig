@@ -25,6 +25,8 @@ const Code = struct {
     arena: std.mem.Allocator,
     line: u32 = 1,
     diagnostic: bool = false,
+    frame: ?*const ir.Frame = null,
+    traceback: ?[]const u8 = null,
     faults: std.ArrayList(Literal) = .empty,
 
     parse: Label,
@@ -37,9 +39,25 @@ const Code = struct {
     has_decimal: bool = false,
     pool: std.ArrayList(Literal) = .empty,
     interned: std.StringHashMapUnmanaged(Label) = .empty,
+    fn trace(self: *Code) ![]const u8 {
+        if (self.frame == null) return "";
+        if (self.traceback) |s| return s;
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(self.arena, "stack traceback:\n");
+        var frame = self.frame;
+        var line = self.line;
+        while (frame) |f| {
+            try text.appendSlice(self.arena, try std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '{s}'\n", .{ self.path, line, f.name }));
+            frame = f.parent;
+            line = f.caller_line;
+        }
+        try text.appendSlice(self.arena, try std.fmt.allocPrint(self.arena, "    {s}:{d}: in main chunk\n", .{ self.path, line }));
+        self.traceback = text.items;
+        return text.items;
+    }
     pub fn fault(self: *Code, comptime fmt: []const u8, args: anytype) !Label {
         const label = try self.a.label();
-        const bytes = try std.fmt.allocPrint(self.arena, "mahina: runtime error: " ++ fmt ++ "\n", args);
+        const bytes = try std.fmt.allocPrint(self.arena, "mahina: runtime error: " ++ fmt ++ "\n{s}", args ++ .{try self.trace()});
         try self.faults.append(self.arena, .{ .label = label, .bytes = bytes });
         return label;
     }
@@ -258,6 +276,7 @@ const Code = struct {
         }
         switch (ins) {
             .nop => {},
+            .environment, .get_slot, .put_slot, .entry_id, .unknown_entry => try @import("environment.zig").emit(self, ins),
             .check_global => |cell| {
                 try a.cmpQwordMemImm32(.rbp, V.offset(cell.id) + 8, 0);
                 try a.jcc(.ne, try self.fault("global '{s}' already defined at {s}:{d}", .{ cell.name, self.path, self.line }));
@@ -289,6 +308,7 @@ const Code = struct {
             },
             .error_end => {
                 try self.literal("\n");
+                try self.literal(try self.trace());
                 self.diagnostic = false;
                 try exit(a, 1);
             },
@@ -368,7 +388,7 @@ const Code = struct {
                     try a.cmpRegImm32(.rax, 5);
                     try a.jcc(.e, pass);
                 }
-                inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" }, .{ 5, "string" } }) |kind| {
+                inline for (.{ .{ 0, "nil" }, .{ 3, "boolean" }, .{ 5, "string" }, .{ 7, "function" } }) |kind| {
                     try a.cmpRegImm32(.rax, kind[0]);
                     try a.jcc(.e, try self.fault("attempt to index a {s} value{s} at {s}:{d}", .{ kind[1], n.info, self.path, self.line }));
                 }
@@ -389,6 +409,9 @@ const Code = struct {
                     try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, @import("heap.zig").tag);
                     const table = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with table") else "table with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a table value at {s}:{d}", .{ self.path, self.line });
                     try a.jcc(.e, table);
+                    try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, 7);
+                    const function = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with function") else "function with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a function value at {s}:{d}", .{ self.path, self.line });
+                    try a.jcc(.e, function);
                 }
             },
             .logical_not => |n| {
@@ -631,7 +654,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     try a.movRegReg(.rbp, .rsp);
     const size: i32 = @intCast(g.count * 16 + @import("stream.zig").space);
     const heap_space: i32 = for (g.ops.items) |op| {
-        if (op == .array and op.array.managed) break Heap.space;
+        if (op == .environment or (op == .array and op.array.managed)) break Heap.space;
     } else 0;
     try a.subRegImm32(.rsp, size + 320 + heap_space);
     var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical, .xmm = homes.xmm }, .fp = homes.live[0..homes.count], .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
@@ -642,6 +665,8 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     for (c.labels) |*l| l.* = try a.label();
     c.infallible = g.blocks.items.len == 2 and g.ops.items.len == 1 and g.ops.items[0] == .text and g.ops.items[0].text.len <= 4096;
     for (g.blocks.items, 0..) |block, i| {
+        c.frame = block.frame;
+        c.traceback = null;
         c.line = block.line;
         c.typed = block.typed;
         a.bind(c.labels[i]);
