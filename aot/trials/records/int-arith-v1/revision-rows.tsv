@@ -1,0 +1,3 @@
+revision	2026-12-28T17:39:27Z	revision-claude.txt	4edd760e37547aec66a0f16d0ce0711a46aa88b4751080db286c6544b81a6208	claude	default	claude-opus-5-6	accepted
+revision	2026-12-28T17:39:27Z	revision-codex.txt	24b6a5eb64efab9a623147eb422cc3eb6a07f4d2ab26eada7204443662a30b16	codex	default	unreported	failed
+revision	2026-12-28T17:39:27Z	revision-agy.txt	22aa4d6ed400da625db871b921dfb1c20be122ba04487c1940a4076f69cacafb	agy	gemini-4-neon-high	unreported	failed
