@@ -316,7 +316,7 @@ pub const Registry = struct {
 
         // Ensure cache parent hierarchy exists (0700).
         _ = Dir.cwd().createDirPathStatus(self.io, self.opts.pkg_cache_root, cache.privateDirPerms()) catch return error.CacheFailed;
-        Dir.cwd().setFilePermissions(self.io, self.opts.pkg_cache_root, cache.privateDirPerms(), .{}) catch {};
+        cache.setPathPermissions(Dir.cwd(), self.io, self.opts.pkg_cache_root, cache.privateDirPerms()) catch {};
         _ = Dir.cwd().createDirPathStatus(self.io, parent_path, cache.privateDirPerms()) catch return error.CacheFailed;
 
         var rand_bytes: [8]u8 = undefined;
@@ -526,7 +526,7 @@ fn saveIndexCacheAtomically(
     if (std.mem.indexOfAny(u8, etag, "\r\n") != null) return;
 
     _ = try Dir.cwd().createDirPathStatus(io, cp.dir_path, cache.privateDirPerms());
-    Dir.cwd().setFilePermissions(io, cp.dir_path, cache.privateDirPerms(), .{}) catch {};
+    cache.setPathPermissions(Dir.cwd(), io, cp.dir_path, cache.privateDirPerms()) catch {};
 
     var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);

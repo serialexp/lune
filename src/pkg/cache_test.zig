@@ -95,6 +95,12 @@ test "cache: atomic install, permissions, idempotence, and verify clean" {
         defer gpa.free(tar_path);
         const tar_st = try std.Io.Dir.cwd().statFile(io, tar_path, .{});
         try std.testing.expect(tar_st.permissions.readOnly());
+    } else if (builtin.os.tag == .windows) {
+        try std.testing.expect(try cache.isPathReadOnly(std.Io.Dir.cwd(), io, init_path));
+
+        const tar_path = try cache.archiveFilePath(gpa, res1.pkg_dir);
+        defer gpa.free(tar_path);
+        try std.testing.expect(try cache.isPathReadOnly(std.Io.Dir.cwd(), io, tar_path));
     }
 
     // 2. Second install hits already_present fast path
@@ -270,7 +276,7 @@ test "cache: verify detects every kind of damage" {
     {
         const init_path = try std.fs.path.join(gpa, &.{ res.pkg_dir, "init.mah" });
         defer gpa.free(init_path);
-        try std.Io.Dir.cwd().setFilePermissions(io, init_path, cache.writableFilePerms(), .{});
+        try cache.setPathPermissions(std.Io.Dir.cwd(), io, init_path, cache.writableFilePerms());
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = init_path, .data = "return { answer = 99 }\n" });
         var rep = try cache.verify(gpa, io, cache_root);
         defer rep.deinit(gpa);
@@ -295,7 +301,7 @@ test "cache: verify detects every kind of damage" {
     {
         const sub_path = try std.fs.path.join(gpa, &.{ res.pkg_dir, "sub", "helper.mah" });
         defer gpa.free(sub_path);
-        try std.Io.Dir.cwd().setFilePermissions(io, sub_path, cache.writableFilePerms(), .{});
+        try cache.setPathPermissions(std.Io.Dir.cwd(), io, sub_path, cache.writableFilePerms());
         try std.Io.Dir.cwd().deleteFile(io, sub_path);
         var rep = try cache.verify(gpa, io, cache_root);
         defer rep.deinit(gpa);
@@ -308,7 +314,7 @@ test "cache: verify detects every kind of damage" {
     {
         const tar_path = try cache.archiveFilePath(gpa, res.pkg_dir);
         defer gpa.free(tar_path);
-        try std.Io.Dir.cwd().setFilePermissions(io, tar_path, cache.writableFilePerms(), .{});
+        try cache.setPathPermissions(std.Io.Dir.cwd(), io, tar_path, cache.writableFilePerms());
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tar_path, .data = "corrupted archive" });
         var rep = try cache.verify(gpa, io, cache_root);
         defer rep.deinit(gpa);
@@ -573,4 +579,30 @@ test "cache: clean keeps sibling archive when package directory deletion fails" 
     defer vrep.deinit(gpa);
     try std.testing.expect(vrep.isClean());
     try std.testing.expectEqual(@as(usize, 1), vrep.ok);
+}
+
+test "cache: setPathPermissions toggles file read-only and handles directories" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "sub", cache.privateDirPerms());
+    try cache.setPathPermissions(tmp.dir, io, "sub", cache.privateDirPerms());
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/a.txt", .data = "v1" });
+    try cache.setPathPermissions(tmp.dir, io, "sub/a.txt", cache.readOnlyFilePerms());
+    if (builtin.os.tag != .wasi) {
+        try std.testing.expect(try cache.isPathReadOnly(tmp.dir, io, "sub/a.txt"));
+    }
+
+    try cache.setPathPermissions(tmp.dir, io, "sub/a.txt", cache.writableFilePerms());
+    if (builtin.os.tag != .wasi) {
+        try std.testing.expect(!(try cache.isPathReadOnly(tmp.dir, io, "sub/a.txt")));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/a.txt", .data = "v2" });
+    const got = try tmp.dir.readFileAlloc(io, "sub/a.txt", gpa, .limited(64));
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("v2", got);
+    try tmp.dir.deleteFile(io, "sub/a.txt");
 }

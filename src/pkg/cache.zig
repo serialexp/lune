@@ -153,6 +153,107 @@ pub fn writableFilePerms() File.Permissions {
     return File.Permissions.fromMode(0o600);
 }
 
+const win_attr = struct {
+    const DWORD = u32;
+    const BOOL = i32;
+    const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFF_FFFF;
+    const FILE_ATTRIBUTE_READONLY: DWORD = 0x0000_0001;
+
+    extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) DWORD;
+    extern "kernel32" fn SetFileAttributesW(lpFileName: [*:0]const u16, dwFileAttributes: DWORD) callconv(.winapi) BOOL;
+};
+
+fn windowsPathWide(dir: Dir, io: Io, sub_path: []const u8, wide_buf: *[std.os.windows.PATH_MAX_WIDE:0]u16) ![:0]const u16 {
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try dir.realPathFile(io, sub_path, &real_buf);
+    const wlen = std.unicode.wtf8ToWtf16Le(wide_buf, real_buf[0..real_len]) catch return error.BadPathName;
+    wide_buf[wlen] = 0;
+    return wide_buf[0..wlen :0];
+}
+
+/// Query whether `sub_path` under `dir` is marked read-only.
+/// On Windows, Zig 0.17.0's `fileStatWindows` hardcodes `.permissions = .default_file`,
+/// so we query `GetFileAttributesW` directly.
+pub fn isPathReadOnly(dir: Dir, io: Io, sub_path: []const u8) !bool {
+    if (builtin.os.tag == .windows) {
+        var wide_buf: [std.os.windows.PATH_MAX_WIDE:0]u16 = undefined;
+        const wide = try windowsPathWide(dir, io, sub_path, &wide_buf);
+        const attrs = win_attr.GetFileAttributesW(wide.ptr);
+        if (attrs == win_attr.INVALID_FILE_ATTRIBUTES) return error.FileNotFound;
+        return (attrs & win_attr.FILE_ATTRIBUTE_READONLY) != 0;
+    }
+    const st = try dir.statFile(io, sub_path, .{});
+    if (builtin.os.tag == .wasi) return false;
+    return st.permissions.readOnly();
+}
+
+/// Cross-platform replacement for `dir.setFilePermissions(io, sub_path, perms, .{})`.
+///
+/// Zig 0.17.0's `std.Io.Threaded.dirSetFilePermissions` (and `dirSetPermissions`)
+/// hits `@panic("TODO ...")` on Windows. Moreover, `dir.openFile` cannot clear
+/// `FILE_ATTRIBUTE_READONLY` on Windows (`.read_only` lacks `FILE_WRITE_ATTRIBUTES`,
+/// while `.write_only`/`.read_write` requests `GENERIC_WRITE` which fails with
+/// `ACCESS_DENIED` on an already-read-only file). On Windows we open the target
+/// relative to `dir.handle` with `FILE_WRITE_ATTRIBUTES | SYNCHRONIZE` via
+/// `NtCreateFile` and delegate to `File.setPermissions`, falling back to
+/// `kernel32.SetFileAttributesW` on `ACCESS_DENIED` (needed under Wine, where
+/// `NtCreateFile(FILE_WRITE_ATTRIBUTES)` checks Unix write bits on `0444` files).
+pub fn setPathPermissions(dir: Dir, io: Io, sub_path: []const u8, permissions: File.Permissions) !void {
+    if (builtin.os.tag == .windows) {
+        // `privateDirPerms()` is `.default_dir` (0), which `NtSetInformationFile`
+        // treats as a no-op anyway; skip opening directories when nothing changes.
+        if (@intFromEnum(permissions) == 0) return;
+
+        const w = std.os.windows;
+        const sub_path_w = try std.Io.Threaded.sliceToPrefixedFileW(dir.handle, sub_path, .{});
+        const root_dir: ?w.HANDLE = if (Dir.path.isAbsoluteWindowsWtf16(sub_path_w.span())) null else dir.handle;
+        var io_status_block: w.IO_STATUS_BLOCK = undefined;
+        var handle: w.HANDLE = undefined;
+        const status = w.ntdll.NtCreateFile(
+            &handle,
+            .{
+                .STANDARD = .{ .SYNCHRONIZE = true },
+                .SPECIFIC = .{ .FILE = .{ .WRITE_ATTRIBUTES = true } },
+            },
+            &.{
+                .RootDirectory = root_dir,
+                .ObjectName = @constCast(&sub_path_w.string()),
+            },
+            &io_status_block,
+            null,
+            .{ .NORMAL = true },
+            .VALID_FLAGS,
+            .OPEN,
+            .{
+                .IO = .SYNCHRONOUS_NONALERT,
+                .OPEN_FOR_BACKUP_INTENT = true,
+                .OPEN_REPARSE_POINT = true,
+            },
+            null,
+            0,
+        );
+        switch (status) {
+            .SUCCESS => {
+                const f: File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
+                defer f.close(io);
+                try f.setPermissions(io, permissions);
+                return;
+            },
+            .ACCESS_DENIED => {
+                var wide_buf: [w.PATH_MAX_WIDE:0]u16 = undefined;
+                const wide = try windowsPathWide(dir, io, sub_path, &wide_buf);
+                if (win_attr.SetFileAttributesW(wide.ptr, @intFromEnum(permissions)) == 0) {
+                    return error.AccessDenied;
+                }
+                return;
+            },
+            .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+            else => return error.Unexpected,
+        }
+    }
+    try dir.setFilePermissions(io, sub_path, permissions, .{});
+}
+
 fn nowUnixSeconds(io: Io) i64 {
     const ts = Io.Timestamp.now(io, .real);
     return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_s));
@@ -329,7 +430,7 @@ pub fn installFromReader(
     // 1. Stream archive bytes into `.tmp-*.tar.gz`, hashing and capping at 4 MiB.
     var tmp_tar_created = false;
     defer if (tmp_tar_created) {
-        parent_dir.setFilePermissions(io, tmp_tar_name, writableFilePerms(), .{}) catch {};
+        setPathPermissions(parent_dir, io, tmp_tar_name, writableFilePerms()) catch {};
         parent_dir.deleteFile(io, tmp_tar_name) catch {};
     };
     {
@@ -365,7 +466,7 @@ pub fn installFromReader(
         deleteTreeReadOnlySafe(gpa, io, parent_dir, tmp_dir_name) catch {};
     };
 
-    parent_dir.setFilePermissions(io, tmp_dir_name, privateDirPerms(), .{}) catch {};
+    setPathPermissions(parent_dir, io, tmp_dir_name, privateDirPerms()) catch {};
     {
         var staging_dir = parent_dir.openDir(io, tmp_dir_name, .{}) catch return error.CacheIoFailed;
         defer staging_dir.close(io);
@@ -397,12 +498,21 @@ pub fn installFromReader(
         }
     }
 
-    // Mark kept archive read-only before publishing.
-    parent_dir.setFilePermissions(io, tmp_tar_name, readOnlyFilePerms(), .{}) catch {};
+    // On POSIX, mark the kept archive read-only before publishing so it appears
+    // atomically read-only. On Windows, `Threaded.dirRenameWindowsInner` opens
+    // the source file with `GENERIC_WRITE` (which fails with `AccessDenied` on
+    // an already-read-only file), so we mark `final_tar_name` read-only right
+    // after `rename` succeeds.
+    if (builtin.os.tag != .windows) {
+        setPathPermissions(parent_dir, io, tmp_tar_name, readOnlyFilePerms()) catch {};
+    }
 
     // 3. Publish kept `.tar.gz` first, then `<ver>-<sha256>/` as the commit marker.
     if (parent_dir.rename(tmp_tar_name, parent_dir, final_tar_name, io)) {
         tmp_tar_created = false;
+        if (builtin.os.tag == .windows) {
+            setPathPermissions(parent_dir, io, final_tar_name, readOnlyFilePerms()) catch {};
+        }
     } else |err| switch (err) {
         error.AccessDenied, error.PermissionDenied => {
             // Accept an existing `.tar.gz` only if its SHA-256 matches `key.sha256`;
@@ -414,10 +524,13 @@ pub fn installFromReader(
                 break :blk std.mem.eql(u8, &existing_sha, &key.sha256);
             };
             if (!existing_ok) {
-                parent_dir.setFilePermissions(io, final_tar_name, writableFilePerms(), .{}) catch {};
+                setPathPermissions(parent_dir, io, final_tar_name, writableFilePerms()) catch {};
                 parent_dir.deleteFile(io, final_tar_name) catch {};
                 parent_dir.rename(tmp_tar_name, parent_dir, final_tar_name, io) catch return error.CacheIoFailed;
                 tmp_tar_created = false;
+                if (builtin.os.tag == .windows) {
+                    setPathPermissions(parent_dir, io, final_tar_name, readOnlyFilePerms()) catch {};
+                }
             }
         },
         else => return error.CacheIoFailed,
@@ -451,13 +564,13 @@ pub fn installFromReader(
                 moved_aside = true;
             } else |_| {
                 deleteTreeReadOnlySafe(gpa, io, parent_dir, leaf_name) catch {
-                    parent_dir.setFilePermissions(io, leaf_name, writableFilePerms(), .{}) catch {};
+                    setPathPermissions(parent_dir, io, leaf_name, writableFilePerms()) catch {};
                     parent_dir.deleteFile(io, leaf_name) catch {};
                 };
             }
             defer if (moved_aside) {
                 deleteTreeReadOnlySafe(gpa, io, parent_dir, bad_name) catch {
-                    parent_dir.setFilePermissions(io, bad_name, writableFilePerms(), .{}) catch {};
+                    setPathPermissions(parent_dir, io, bad_name, writableFilePerms()) catch {};
                     parent_dir.deleteFile(io, bad_name) catch {};
                 };
             };
@@ -554,7 +667,7 @@ fn createPrivateSubdirs(root: Dir, io: Io, rel_dir: []const u8) !void {
                 error.PathAlreadyExists => {},
                 else => return err,
             };
-            root.setFilePermissions(io, prefix, privateDirPerms(), .{}) catch {};
+            setPathPermissions(root, io, prefix, privateDirPerms()) catch {};
         }
         i = next_slash + 1;
     }
@@ -562,7 +675,7 @@ fn createPrivateSubdirs(root: Dir, io: Io, rel_dir: []const u8) !void {
 
 fn ensurePrivateDirHierarchy(gpa: std.mem.Allocator, io: Io, cache_root: []const u8, target_dir: []const u8) !void {
     _ = try Dir.cwd().createDirPathStatus(io, cache_root, privateDirPerms());
-    Dir.cwd().setFilePermissions(io, cache_root, privateDirPerms(), .{}) catch {};
+    setPathPermissions(Dir.cwd(), io, cache_root, privateDirPerms()) catch {};
 
     if (std.mem.eql(u8, cache_root, target_dir)) return;
 
@@ -590,7 +703,7 @@ fn ensurePrivateDirHierarchy(gpa: std.mem.Allocator, io: Io, cache_root: []const
 pub fn deleteTreeReadOnlySafe(gpa: std.mem.Allocator, io: Io, parent: Dir, sub_path: []const u8) !void {
     // First make directories and files writable so deletion succeeds on
     // Windows and strict POSIX setups.
-    parent.setFilePermissions(io, sub_path, privateDirPerms(), .{}) catch {};
+    setPathPermissions(parent, io, sub_path, privateDirPerms()) catch {};
     if (parent.openDir(io, sub_path, .{ .iterate = true })) |dir| {
         var d = dir;
         defer d.close(io);
@@ -599,10 +712,10 @@ pub fn deleteTreeReadOnlySafe(gpa: std.mem.Allocator, io: Io, parent: Dir, sub_p
         while (walker.next(io) catch null) |entry| {
             switch (entry.kind) {
                 .directory => {
-                    entry.dir.setFilePermissions(io, entry.basename, privateDirPerms(), .{}) catch {};
+                    setPathPermissions(entry.dir, io, entry.basename, privateDirPerms()) catch {};
                 },
                 .file => {
-                    entry.dir.setFilePermissions(io, entry.basename, writableFilePerms(), .{}) catch {};
+                    setPathPermissions(entry.dir, io, entry.basename, writableFilePerms()) catch {};
                 },
                 else => {},
             }
@@ -1006,7 +1119,7 @@ fn cleanPackageSlot(
                     deleteTreeReadOnlySafe(gpa, io, pkg_parent, entry_name) catch continue;
                     report.freed_bytes += tmp_bytes;
                 } else {
-                    pkg_parent.setFilePermissions(io, entry_name, writableFilePerms(), .{}) catch {};
+                    setPathPermissions(pkg_parent, io, entry_name, writableFilePerms()) catch {};
                     pkg_parent.deleteFile(io, entry_name) catch continue;
                     report.freed_bytes += st.size;
                 }
@@ -1049,7 +1162,7 @@ fn cleanPackageSlot(
             const tar_name = try std.fmt.allocPrint(gpa, "{s}.tar.gz", .{entry_name});
             defer gpa.free(tar_name);
             if (pkg_parent.statFile(io, tar_name, .{})) |tst| {
-                pkg_parent.setFilePermissions(io, tar_name, writableFilePerms(), .{}) catch {};
+                setPathPermissions(pkg_parent, io, tar_name, writableFilePerms()) catch {};
                 if (pkg_parent.deleteFile(io, tar_name)) {
                     report.freed_bytes += tst.size;
                 } else |_| {}
@@ -1081,7 +1194,7 @@ fn cleanPackageSlot(
         // Skip if already deleted above.
         const st = pkg_parent.statFile(io, entry_name, .{}) catch continue;
         if (now_s - timestampToSeconds(st.mtime) >= opts.stale_temp_age_seconds) {
-            pkg_parent.setFilePermissions(io, entry_name, writableFilePerms(), .{}) catch {};
+            setPathPermissions(pkg_parent, io, entry_name, writableFilePerms()) catch {};
             if (pkg_parent.deleteFile(io, entry_name)) {
                 report.freed_bytes += st.size;
                 report.removed_temps += 1;

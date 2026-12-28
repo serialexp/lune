@@ -528,7 +528,7 @@ test "pkg_cli: full command lifecycle (add, update, install --locked, show, VM r
         defer gpa.free(time_dir);
         const init_path = try std.fs.path.join(gpa, &.{ time_dir, "init.mah" });
         defer gpa.free(init_path);
-        Dir.cwd().setFilePermissions(io, init_path, cache.writableFilePerms(), .{}) catch {};
+        cache.setPathPermissions(Dir.cwd(), io, init_path, cache.writableFilePerms()) catch {};
         {
             const f = try Dir.cwd().createFile(io, init_path, .{ .truncate = true });
             defer f.close(io);

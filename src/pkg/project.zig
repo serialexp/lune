@@ -816,7 +816,7 @@ test "project: unreadable ancestor and directory named mahina.toml are skipped d
     // 2. Unreadable `mahina.toml` (0000) in an ancestor directory -> skipped,
     //    so a project-less script in `sub` still returns `.none`.
     //    (Skip permission check when running as root, which bypasses 0000.)
-    if (std.os.linux.geteuid() != 0) {
+    if (builtin.os.tag == .linux and std.os.linux.geteuid() != 0) {
         try tmp.dir.createDirPath(io, "perm_case/sub");
         try tmp.dir.writeFile(io, .{ .sub_path = "perm_case/mahina.toml", .data = "version = 1\n" });
         const f = try tmp.dir.openFile(io, "perm_case/mahina.toml", .{ .mode = .read_only });

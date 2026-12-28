@@ -274,7 +274,7 @@ const ProjectLock = struct {
             eprint(ctx, "mahina {s}: error: cannot create lock directory '{s}': {s}\n", .{ cmd_name, lock_dir, @errorName(err) });
             return null;
         };
-        Dir.cwd().setFilePermissions(ctx.io, lock_dir, cache.privateDirPerms(), .{}) catch {};
+        cache.setPathPermissions(Dir.cwd(), ctx.io, lock_dir, cache.privateDirPerms()) catch {};
 
         const real_root: ?[:0]u8 = Dir.cwd().realPathFileAlloc(ctx.io, project_root, gpa) catch null;
         defer if (real_root) |r| gpa.free(r);
