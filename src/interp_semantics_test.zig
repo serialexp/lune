@@ -5707,3 +5707,72 @@ test "doc 45 D6: a precise head trace whose exit rotates slab-homed parameters r
         \\print(run("left", 2.5, true, flag))
     , "2.5\ttrue\tleft\tnew\n", .{ .hotloop = (@import("trace.zig").TraceConfig{}).hotloop });
 }
+
+test "generic for captures: each iteration owns its variables across iterator windows" {
+    try expectProgram(
+        \\local t = {}
+        \\for k,v in pairs({10,20,30}) do t[k] = function() return k,v end end
+        \\for i=1,3 do print(t[i]()) end
+        \\for k in next, {1,2,3} do t[k] = function() return k end end
+        \\print(t[1](), t[3]())
+        \\for k,v in ipairs({4,5,6}) do t[k] = function() return k end end
+        \\print(t[1](), t[3]())
+        \\for k,v in string.gmatch('a1 b2 c3', '(%a)(%d)') do t[k] = function() return v end end
+        \\print(t.a(), t.c())
+        \\local function step(n,i) if i < n then return i+1,i+2,i+3,i+4,i+5 end end
+        \\for a,b,c in step,8,0 do t[a] = function() return c end end
+        \\print(t[1](), t[8]())
+        \\for a,b,c,d,e in step,8,0 do t[a] = function() return a,e end end
+        \\print(t[1]()); print(t[8]())
+    , "1\t10\n2\t20\n3\t30\n1\t3\n1\t3\n1\t3\n3\t10\n1\t5\n8\t12\n");
+}
+
+test "generic for captures: nested loops close only their own cells, including on break" {
+    try expectProgram(
+        \\local t = {}
+        \\for i in pairs({1,2}) do
+        \\  local offset = 0
+        \\  for j,v in ipairs({10,20,30}) do
+        \\    t[i*10+j] = function() return i,j,v+offset end
+        \\    if j == 2 then break end
+        \\  end
+        \\  offset = i
+        \\end
+        \\print(t[11]()); print(t[12]()); print(t[21]()); print(t[22]())
+    , "1\t1\t11\n1\t2\t21\n2\t1\t12\n2\t2\t22\n");
+}
+
+test "generic for captures: body closers run before capture and iterator closers on exit" {
+    try expectProgram(
+        \\local function run(exit)
+        \\  local t = {}
+        \\  local guard = setmetatable({}, {__close = function() print('done') end})
+        \\  for i in next, {1,2}, nil, guard do
+        \\    local offset = 0
+        \\    local c <close> = setmetatable({}, {__close = function() offset = i * 10 end})
+        \\    t[i] = function() return i,offset end
+        \\    if i == 2 then
+        \\      if exit == 1 then break end
+        \\      if exit == 2 then return t end
+        \\    end
+        \\  end
+        \\  return t
+        \\end
+        \\for exit=0,2 do local t = run(exit); print(t[1]()); print(t[2]()) end
+    , "done\n1\t10\n2\t20\ndone\n1\t10\n2\t20\ndone\n1\t10\n2\t20\n");
+}
+
+test "generic for captures: coroutine yields while loop cells are open" {
+    try expectProgram(
+        \\local t = {}
+        \\local co = coroutine.create(function()
+        \\  for k,v in ipairs({10,20}) do
+        \\    t[k] = function() return k,v end
+        \\    coroutine.yield()
+        \\  end
+        \\end)
+        \\assert(coroutine.resume(co)); assert(coroutine.resume(co))
+        \\print(t[1]()); print(t[2]())
+        \\assert(coroutine.resume(co)); print(t[1]()); print(t[2]())
+    , "1\t10\n2\t20\n1\t10\n2\t20\n");
+}

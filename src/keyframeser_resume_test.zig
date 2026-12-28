@@ -1813,3 +1813,22 @@ test "tnew: replay a partially filled sized record across every cut" {
         gpa.free(try expectResume(gpa, source, .{ .after_safepoints = cut }, ref));
     }
 }
+
+test "generic for captures: resume at every cut across open and closed loop cells" {
+    const gpa = testing.allocator;
+    const source =
+        \\local t = {}
+        \\for k,v in pairs({10,20,30}) do
+        \\    t[k] = function() return k,v end
+        \\    print(t[k]())
+        \\end
+        \\for i=1,3 do print(t[i]()) end
+    ;
+    const ref = try referenceRun(gpa, source);
+    defer ref.deinit(gpa);
+    try testing.expectEqualStrings("1\t10\n2\t20\n3\t30\n1\t10\n2\t20\n3\t30\n", ref.full_out);
+    var cut: u64 = 1;
+    while (cut < ref.total_safepoints) : (cut += 1) {
+        gpa.free(try expectResume(gpa, source, .{ .after_safepoints = cut }, ref));
+    }
+}

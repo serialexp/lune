@@ -2,11 +2,9 @@
 //! (`bytecode.zig`).
 //!
 //! A single straightforward pass with classic stack-discipline register
-//! allocation: locals occupy a contiguous block of low registers for the life of
-//! their scope, and temporaries are allocated above them and freed (by resetting
-//! the high-water mark) as soon as each expression or statement finishes. The
-//! invariant that makes scope exit trivial: **at every statement boundary,
-//! `next_reg` equals the number of live locals** — all temporaries are released.
+//! allocation: register locals are declared in increasing register order, but
+//! loop controls and iterator call windows can leave gaps. At a statement
+//! boundary `next_reg` includes these reservations, not expression temporaries.
 //!
 //! Control flow uses forward jumps with back-patching and the dedicated
 //! `for_prep`/`for_loop` pair for numeric `for`. Short-circuit `and`/`or` lower
@@ -865,7 +863,10 @@ const Compiler = struct {
             // would have captured it may never have been compiled.)
             std.debug.assert(self.recover or local.captured == self.res.binding(local.binding).captured);
             if (local.captured) any_captured = true;
-            self.next_reg -= 1; // local registers are contiguous at the top
+            // Pop to the actual binding, not by count: a generic for with
+            // fewer than three names reserves extra iterator call slots
+            // above them. The last pop marks the scope's lowest register.
+            self.freeTo(local.reg);
         }
         self.locals.items.len = n;
         // Doc 76 §6: run the scope's `__close`s, which may still read a
@@ -3351,6 +3352,7 @@ test "doc 66 P1: a generic `for` steps with one `itern`" {
     const proto = r.chunk.proto;
     var count = std.EnumArray(OpCode, usize).initFill(0);
     for (proto.code) |ins| count.getPtr(ins.op).* += 1;
+    try testing.expectEqual(@as(usize, 0), count.get(.close_upvalues));
     try testing.expectEqual(@as(usize, 3), count.get(.itern));
     try testing.expectEqual(@as(usize, 3), count.get(.tfor_loop));
     // Each test block is the step and the test: the only calls left are
@@ -3371,6 +3373,28 @@ test "doc 66 P1: a generic `for` steps with one `itern`" {
     }
     // A caller suspended in the iterator call is masked like one at a `call`.
     try testing.expect(proto.maskable);
+}
+
+test "generic for captures: both body closes start at the first loop variable" {
+    var r = try run(
+        \\local saved
+        \\for k in pairs({1}) do
+        \\    local guard <close> = nil
+        \\    saved = function() return k end
+        \\end
+        \\return saved()
+    );
+    defer r.deinit();
+    const code = r.chunk.proto.code;
+    for (code, 0..) |ins, pc| {
+        if (ins.op != .itern) continue;
+        try testing.expectEqual(OpCode.close, code[pc - 2].op);
+        try testing.expectEqual(ins.a + 3, code[pc - 2].a);
+        try testing.expectEqual(OpCode.close_upvalues, code[pc - 1].op);
+        try testing.expectEqual(ins.a + 3, code[pc - 1].a);
+        return;
+    }
+    return error.MissingIterator;
 }
 
 test "an operand read before code that can write it keeps its value" {
