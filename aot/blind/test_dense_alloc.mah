@@ -107,6 +107,9 @@ reject(
 reject("alloc_dense:", "alloc_dense:\n    mov eax,39\n    syscall", "sandbox exit")
 reject(".text", ".bss\n.zero 65537\n.text", "static pool budget")
 reject(".text", ".text\n.zero 8192", "object budget")
+local oversized = sandbox.inspect(spec, root .. "/entry.S")
+assert(oversized.sections:find(".text", 1, true) and oversized.disassembly:find("syscall", 1, true))
+assert(oversized.entry_sha256 == F.digest(F.read(root .. "/entry.S")))
 reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
 for _, name in ipairs({ "entry.S", "program.lua", "steps.S" }) do
     assert(os.remove(root .. "/" .. name))

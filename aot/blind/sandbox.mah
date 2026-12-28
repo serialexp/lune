@@ -358,7 +358,7 @@ function M.practice(source, test, listing)
     end)
 end
 
-function M.compiled(spec, source, callback)
+local function prepare(spec, source, callback, inspectOnly)
     local name = source:match("([^/]+)$")
     assert(
         M.validName(spec, name),
@@ -399,6 +399,10 @@ function M.compiled(spec, source, callback)
         end
         local disassembly, sections = inspect_object(obj, spec.exports, spec.imports)
 
+        if inspectOnly then
+            -- Audit even rejected objects, without linking or exposing an executable.
+            return { entry_sha256 = entry_hash, disassembly = disassembly, sections = sections }
+        end
         local startup = spec.id == "cli-startup-v1"
         local allocation = spec.id == "dense-alloc-v1"
         if startup
@@ -614,6 +618,14 @@ function M.compiled(spec, source, callback)
             standalone
         )
     end)
+end
+
+function M.inspect(spec, source)
+    return prepare(spec, source, nil, true)
+end
+
+function M.compiled(spec, source, callback)
+    return prepare(spec, source, callback, false)
 end
 
 -- Local-only oracle export, in the same mount and resource envelope as scoring.

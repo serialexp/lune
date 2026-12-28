@@ -1,0 +1,394 @@
+31d9150cffaa813e51c9cb6c31d336e371859767125663e72cabdc71c3ef6cc8
+entry.c
+#include "alloc.h"
+
+typedef struct {
+    uintptr_t base;
+    uintptr_t end;
+    Dense *head;
+} Region;
+
+enum {
+    PAGE_BYTES = 4096,
+    HUGE_BYTES = 2097152,
+    ARENA_BYTES = 33554432,
+    REGIONS = 6,
+    SMALL_WORDS = 8168
+};
+
+static struct {
+    Region region[REGIONS];
+    uint64_t padding[6];
+    uint64_t small[SMALL_WORDS];
+} storage __attribute__((aligned(64)));
+
+_Static_assert(sizeof(storage) == 65536, "static storage size");
+
+static inline uint64_t
+linux_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c,
+           uint64_t d, uint64_t e, uint64_t f)
+{
+    register uint64_t r10 __asm__("r10") = d;
+    register uint64_t r8 __asm__("r8") = e;
+    register uint64_t r9 __asm__("r9") = f;
+    uint64_t result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(nr), "D"(a), "S"(b), "d"(c),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "cc", "memory"
+    );
+    return result;
+}
+
+static inline int
+failed(uint64_t result)
+{
+    return result >= (uint64_t)-4095;
+}
+
+static inline Dense *
+successor(const Dense *p)
+{
+    return (Dense *)(uintptr_t)p->private_words[1];
+}
+
+static inline uintptr_t
+address(const Dense *p)
+{
+    return (uintptr_t)p->words;
+}
+
+static inline uintptr_t
+beginning(const Region *r)
+{
+    return r == storage.region
+        ? (uintptr_t)storage.small
+        : r->base;
+}
+
+static inline uintptr_t
+ending(const Region *r)
+{
+    return r == storage.region
+        ? (uintptr_t)(storage.small + SMALL_WORDS)
+        : r->end;
+}
+
+static inline void
+copy_forward(uintptr_t dst, uintptr_t src, uint64_t count)
+{
+    if (dst != src && count != 0) {
+        __asm__ volatile (
+            "rep movsq"
+            : "+D"(dst), "+S"(src), "+c"(count)
+            :
+            : "memory"
+        );
+    }
+}
+
+static inline void
+unmap_region(Region *r)
+{
+    linux_call(11, r->base, r->end - r->base, 0, 0, 0, 0);
+    r->base = 0;
+    r->end = 0;
+}
+
+static inline Region *
+owner(uintptr_t a)
+{
+    uintptr_t s = (uintptr_t)storage.small;
+
+    if (a - s < sizeof(storage.small))
+        return storage.region;
+
+    for (unsigned i = 1; i < REGIONS; ++i) {
+        Region *r = storage.region + i;
+        if (a - r->base < r->end - r->base)
+            return r;
+    }
+
+    return (Region *)0;
+}
+
+static inline void
+detach(Region *r, Dense *p)
+{
+    Dense *next = successor(p);
+
+    if (r->head == p) {
+        r->head = next;
+    } else {
+        Dense *prev = r->head;
+
+        while (successor(prev) != p)
+            prev = successor(prev);
+
+        prev->private_words[1] = (uintptr_t)next;
+        prev->private_words[0] =
+            ((next ? address(next) : ending(r)) - address(prev)) >> 3;
+    }
+}
+
+static inline void
+insert(Region *r, Dense *prev, Dense *p,
+       uintptr_t a, uint64_t count)
+{
+    Dense *next = prev ? successor(prev) : r->head;
+
+    p->words = (uint64_t *)a;
+    p->count = count;
+    p->private_words[0] =
+        ((next ? address(next) : ending(r)) - a) >> 3;
+    p->private_words[1] = (uintptr_t)next;
+
+    if (prev) {
+        prev->private_words[0] = (a - address(prev)) >> 3;
+        prev->private_words[1] = (uintptr_t)p;
+    } else {
+        r->head = p;
+    }
+}
+
+static inline void
+release_unused(Region *r)
+{
+    Region *cache = storage.region + 1;
+
+    if (r != storage.region && !r->head) {
+        if (r != cache || !storage.region[0].head ||
+            r->end - r->base > ARENA_BYTES)
+            unmap_region(r);
+    }
+
+    if (r == storage.region && !r->head &&
+        cache->end && !cache->head)
+        unmap_region(cache);
+}
+
+static inline uint64_t
+page_round(uint64_t bytes)
+{
+    return (bytes + PAGE_BYTES - 1) & ~(uint64_t)(PAGE_BYTES - 1);
+}
+
+static inline uint64_t
+preferred_size(uint64_t exact)
+{
+    if (exact <= ARENA_BYTES)
+        return ARENA_BYTES;
+
+    if (exact <= UINT64_MAX - (ARENA_BYTES - 1))
+        return (exact + ARENA_BYTES - 1) &
+               ~(uint64_t)(ARENA_BYTES - 1);
+
+    return exact;
+}
+
+static __attribute__((noinline)) int
+make_region(Region *r, uint64_t bytes)
+{
+    uint64_t exact = page_round(bytes);
+    uint64_t size = preferred_size(exact);
+    uint64_t a = linux_call(9, 0, size, 3, 0x22, UINT64_MAX, 0);
+
+    if (failed(a) && size != exact) {
+        size = exact;
+        a = linux_call(9, 0, size, 3, 0x22, UINT64_MAX, 0);
+    }
+
+    if (failed(a))
+        return 0;
+
+    if (a == 0) {
+        linux_call(11, a, size, 0, 0, 0, 0);
+        return 0;
+    }
+
+    r->base = a;
+    r->end = a + size;
+    r->head = (Dense *)0;
+
+    if (bytes >= HUGE_BYTES)
+        linux_call(28, a, size, 14, 0, 0, 0);
+
+    return 1;
+}
+
+static __attribute__((noinline)) int
+expand_single(Region *r, Dense *p, uint64_t count)
+{
+    uint64_t old_size = r->end - r->base;
+    uint64_t exact = page_round(count << 3);
+    uint64_t size = preferred_size(exact);
+    uintptr_t offset = address(p) - r->base;
+
+    uint64_t a = linux_call(25, r->base, old_size, size, 1, 0, 0);
+
+    if (failed(a) && size != exact) {
+        size = exact;
+        a = linux_call(25, r->base, old_size, size, 1, 0, 0);
+    }
+
+    if (failed(a))
+        return 0;
+
+    copy_forward(a, a + offset, p->count);
+
+    r->base = a;
+    r->end = a + size;
+    p->words = (uint64_t *)(uintptr_t)a;
+    p->count = count;
+    p->private_words[0] = size >> 3;
+
+    return 1;
+}
+
+static __attribute__((noinline)) uint32_t
+place(Dense *p, uint64_t count)
+{
+    uint64_t bytes = count << 3;
+    uint64_t old_count = p->count;
+    uintptr_t old_address = address(p);
+    Region *old = old_count ? owner(old_address) : (Region *)0;
+    Region *vacant = (Region *)0;
+    Region *target = (Region *)0;
+    Dense *before = (Dense *)0;
+    uintptr_t dst = 0;
+
+    if (bytes > UINT64_MAX - (PAGE_BYTES - 1))
+        return OOM;
+
+    for (unsigned i = 0; i < REGIONS; ++i) {
+        Region *r = storage.region + i;
+
+        if (i && !r->end) {
+            if (!vacant)
+                vacant = r;
+            continue;
+        }
+
+        uintptr_t lo = beginning(r);
+        uintptr_t hi = ending(r);
+
+        if (bytes > hi - lo)
+            continue;
+
+        Dense *prev = (Dense *)0;
+        Dense *q = r->head;
+
+        for (;;) {
+            if (q == p)
+                q = successor(q);
+
+            uintptr_t stop = q ? address(q) : hi;
+
+            if (bytes <= stop - lo) {
+                target = r;
+                before = prev;
+                dst = lo;
+                goto found;
+            }
+
+            if (!q)
+                break;
+
+            lo = address(q) + (q->count << 3);
+            prev = q;
+            q = successor(q);
+        }
+    }
+
+    {
+        Region *cache = storage.region + 1;
+
+        if (cache->end && !cache->head) {
+            unmap_region(cache);
+            vacant = cache;
+        }
+    }
+
+    if (old && old != storage.region &&
+        old->head == p && !successor(p)) {
+        if (expand_single(old, p, count))
+            return OK;
+    }
+
+    if (!vacant || !make_region(vacant, bytes))
+        return OOM;
+
+    target = vacant;
+    dst = target->base;
+    before = (Dense *)0;
+
+found:
+    if (old) {
+        copy_forward(dst, old_address, old_count);
+        detach(old, p);
+    }
+
+    insert(target, before, p, dst, count);
+
+    if (old && old != target)
+        release_unused(old);
+
+    return OK;
+}
+
+uint32_t
+alloc_dense(Dense *empty, uint64_t count)
+{
+    if (count > (UINT64_MAX >> 3))
+        return OVERFLOW;
+
+    if (!count)
+        return OK;
+
+    if (count <= SMALL_WORDS && !storage.region[0].head) {
+        storage.region[0].head = empty;
+        empty->words = storage.small;
+        empty->count = count;
+        empty->private_words[0] = SMALL_WORDS;
+        empty->private_words[1] = 0;
+        return OK;
+    }
+
+    return place(empty, count);
+}
+
+uint32_t
+grow_dense(Dense *live, uint64_t new_count)
+{
+    if (new_count > (UINT64_MAX >> 3))
+        return OVERFLOW;
+
+    if (new_count <= live->private_words[0]) {
+        live->count = new_count;
+        return OK;
+    }
+
+    return place(live, new_count);
+}
+
+uint32_t
+free_dense(Dense *live)
+{
+    if (!live->count)
+        return OK;
+
+    Region *r = owner(address(live));
+
+    detach(r, live);
+
+    live->words = (uint64_t *)0;
+    live->count = 0;
+    live->private_words[0] = 0;
+    live->private_words[1] = 0;
+
+    release_unused(r);
+    return OK;
+}
