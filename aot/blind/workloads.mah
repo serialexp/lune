@@ -496,6 +496,52 @@ specs["cli-startup-v1"] = {
         },
     },
 }
+specs["cli-number-v1"] = {
+    packet = root .. "cli-number-v1",
+    header = "number.h",
+    local_only = true,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    hashes = {
+        ["TASK.md"] = "ef73ef7916a1810717470d0b008d8b57d27a063c725c2df1a30bdb33d0c156bc",
+        ["number.h"] = "a6bcb87b414ee97bf81c1206fa1d692dadb5dd902b83669a36e78602ddfa86d6",
+    },
+    reference = root .. "cli-number-v1/reference/entry.S",
+    judge = root .. "cli-number-v1/judge.zig",
+    object = ".zig-cache/trial-cli-number-v1.o",
+    exports = { "parse_number" },
+    sizes = { 1 },
+    unit = "batch",
+    archive = "cli-number-v1-trial-runs",
+    coverage = {
+        axes = {
+            { "length", 0, 131071 },
+            { "count", 1, 256 },
+            { "precision", 1, 900 },
+            { "exponent-offset", 0, 2200 },
+        },
+        mixed = {
+            "small-int",
+            "small-float",
+            "small-base",
+            "small-mixed",
+            "integers",
+            "overflow",
+            "hex-integers",
+            "hex-floats",
+            "scientific",
+            "subnormals",
+            "midpoints",
+            "invalid",
+            "spaces",
+            "all-bases",
+            "mixed-holdout",
+            "recovery-holdout",
+        },
+    },
+}
 local M = {}
 
 function M.get(id)

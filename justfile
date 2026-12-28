@@ -227,6 +227,11 @@ trial-export workload target: build
     ./zig-out/bin/mahina aot/blind/operator.mah export {{quote(workload)}} {{quote(target)}}
 
 # Trusted code only. Submitted source never enters this build.
+trial-tools: _trial-tools
+
+trial-judge-test:
+    zig build trial-judge-test -Dcpu=x86_64_v3 --summary all
+
 _trial-tools: build
     zig build trial-tools -Dcpu=x86_64_v3 --prefix .zig-cache
 
@@ -257,6 +262,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_cli_print.mah
     ./zig-out/bin/mahina aot/blind/test_cli_print_v2.mah
     ./zig-out/bin/mahina aot/blind/test_cli_startup.mah
+    ./zig-out/bin/mahina aot/blind/test_cli_number.mah
 
 # Enumerate the bounded ring grammar and judge each standalone witness.
 trial-ring-bounds output: _trial-tools

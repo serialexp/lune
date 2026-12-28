@@ -1,0 +1,214 @@
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local sandbox = require("aot.blind.sandbox")
+local spec = require("aot.blind.workloads").get("cli-number-v1")
+local corpus = "../aot-open-corpus/"
+local h = dofile(corpus .. "capability/host.lua")
+local root = F.cmd({ "mktemp", "-d", F.cmd({ "realpath", "-e", arg[1] }) .. "/local.XXXXXXXX" })
+assert(#arg == 3 or #arg == 4)
+local cpu = assert(tonumber(arg[3]))
+local seed = arg[4] and tonumber(F.read(arg[4])) or tonumber(F.cmd({
+            "od", "-An", "-N4", "-tu4", "/dev/urandom",
+        }))
+assert(seed > 0 and seed <= 4294967295)
+print(root)
+F.publish(root .. "/seed", tostring(seed) .. "\n")
+local vm = root .. "/vm"
+assert(F.read(arg[2] .. "/revision") == "f866d19342284e8e13da6a049be719531bb5c197\n")
+F.cmd({ "sha256sum", "-c", "SHA256SUMS", cwd = arg[2] })
+assert(
+    F.read(arg[2] .. "/SHA256SUMS")
+        == "95d357f227346b07384ea296eb7f8457f2f3b0e5fb278b0f08cc2554c37d15e7  mahina\n"
+)
+local previous = F.cmd({
+    "realpath",
+    "-e",
+    "../cli-print-v2-trial-runs/gate5-candidate/aot-compile",
+})
+assert(F.cmd({
+        "sha256sum",
+        previous,
+    }):sub(1, 64) == "39f850a8e8e16502e50df5e9bb50eb2b4510ffb17c579efbb0b0374f27bcdd78")
+F.cmd({ "cp", "--reflink=never", arg[2] .. "/mahina", vm })
+local usage = root .. "/usage"
+for _, name in ipairs({ "measure", "cold" }) do
+    F.cmd({
+        "cc",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-o",
+        root .. "/" .. name,
+        corpus .. "memory/" .. name .. ".c",
+    })
+end
+
+local function append(t, list)
+    for _, v in ipairs(list) do
+        t[#t + 1] = v
+    end
+end
+
+local function run(engine, phase, mode, want)
+    local dir = root .. "/" .. mode
+    local script = dir .. "/program.lua"
+    local isVM = engine == "tier0" or engine == "jit"
+    local exe = isVM and vm
+        or (engine == "assembly" or engine == "native") and dir .. "/native"
+        or dir .. "/program"
+    local bind = { "--ro-bind", exe, "/work/program" }
+    if isVM then
+        append(bind, { "--ro-bind", script, "/work/program.lua" })
+    end
+    local cmd = { "/usr/bin/taskset", "-c", tostring(cpu) }
+    if engine == "assembly" or engine == "native" then
+        append(cmd, {
+            "/usr/bin/prlimit",
+            "--as=536870912:536870912",
+            "--nofile=64:64",
+            "--fsize=4194304:4194304",
+            "--",
+        })
+    end
+    append(bind, { "--ro-bind", ".zig-cache/trial-number-args", "/tools/args" })
+    append(cmd, { "/tools/args", tostring(seed), tostring(mode) })
+    if phase == "trace" then
+        append(cmd, { "/usr/bin/strace", "-c", "--" })
+    else
+        h.write(usage, string.encode(""))
+        append(bind, {
+            "--ro-bind",
+            root .. "/measure",
+            "/tools/measure",
+            "--bind",
+            usage,
+            "/tmp/usage",
+        })
+        append(cmd, { "/tools/measure", "/tmp/usage" })
+    end
+    cmd[#cmd + 1] = "/work/program"
+    if isVM then
+        if engine == "jit" then
+            cmd[#cmd + 1] = "--jit-native"
+        end
+        cmd[#cmd + 1] = "program.lua"
+    end
+    if phase == "cold" then
+        local paths = { root .. "/cold", exe }
+        if isVM then
+            paths[#paths + 1] = script
+        end
+        F.cmd(paths)
+    end
+    local r = h.run(nil, bind, cmd, nil, { cpu = "--cpu=10:10", wall = 30 })
+    local err = h.text(r.stderr)
+    assert(not h.fault(r), engine .. " " .. err:sub(1, 160))
+    if not want then
+        assert(r.code == 0 and err == "" and #r.stdout > 0, err)
+        return { out = r.stdout, err = err, code = r.code }
+    end
+    if not h.same(r.stdout, want.out)
+        or r.code ~= want.code
+        or err:sub(1, #want.err) ~= want.err then
+        local j = 1
+        while r.stdout[j] and r.stdout[j] == want.out[j] do
+            j = j + 1
+        end
+        error(
+            dir
+                .. " "
+                .. engine
+                .. " mode "
+                .. tostring(mode)
+                .. " mismatch byte "
+                .. j
+                .. " status "
+                .. tostring(r.code)
+                .. " expected "
+                .. tostring(want.code)
+                .. " stderr "
+                .. err:sub(1, 180)
+                .. " vs "
+                .. want.err:sub(1, 180)
+        )
+    end
+    if phase == "trace" then
+        local calls = assert(
+            tonumber(err:match("100%.00%s+[%d%.]+%s+%d+%s+(%d+)%s+%d*%s*total")),
+            err
+        )
+        if engine == "assembly" or engine == "native" then
+            assert(err:find("execve", 1, true))
+            -- Multiple writes are legal. The host's strace -c omits exit.
+            local writes = tonumber(err:match("%s(%d+)%s+write\n")) or 0
+            assert(calls == 2 + writes and writes > 0 and err:find("ioctl", 1, true), err)
+        end
+        return calls, tonumber(F.cmd({ "stat", "-c", "%s", exe }))
+    end
+    assert(err == want.err, err:sub(1, 180))
+    local us, kb = h.text(h.read(usage)):match("^(%d+) (%d+) 0\n$")
+    return tonumber(us) * 1000, tonumber(kb) * 1024
+end
+
+local log = assert(io.open(root .. "/samples.tsv", "w"))
+
+sandbox.compiled(spec, spec.reference, function(exe, meta, link)
+    meta.seed = seed
+    meta.model = "operator"
+    meta.logical_cpu = cpu
+    meta.provenance = "control"
+    meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+    R.publish(root .. "/callable.json", meta)
+    local rows = require("aot.blind.cli-number-v1.scripts")(
+        sandbox.denseCases(exe, cpu, seed),
+        spec
+    )
+    for i, label in ipairs(spec.modes) do
+        local dir = root .. "/" .. i
+        F.cmd({ "mkdir", dir })
+        F.publish(dir .. "/program.lua", rows[i].source)
+        F.publish(dir .. "/bases.S", rows[i].descriptor)
+        link(dir .. "/native", dir .. "/bases.S")
+        local engines = { "assembly", "tier0", "jit" }
+        local result = proc.run({
+            previous,
+            "program.lua",
+            cwd = dir,
+            check = false,
+            timeout = 15,
+        })
+        if result.ok then
+            engines[4] = "previous"
+        else
+            local err = h.text(result.stderr)
+            assert(
+                result.code == 1
+                    and #result.stdout == 0
+                    and err:match(
+                        "^program%.lua:%d+: UnsupportedOperation %(call%)\nerror: UnsupportedOperation\n$"
+                    ),
+                err
+            )
+            F.publish(dir .. "/refusal", err)
+            log:write(label, "\tprevious\trefused\t1\t0\t0\n")
+        end
+        local want = run("tier0", "oracle", i)
+        for rep = 1, 3 do
+            for j = 1, #engines do
+                local e = engines[(j + rep + i - 3) % #engines + 1]
+                for _, phase in ipairs({ "cold", "warm" }) do
+                    local ns, rss = run(e, phase, i, want)
+                    log:write(label, "\t", e, "\t", phase, "\t", rep, "\t", ns, "\t", rss, "\n")
+                end
+            end
+        end
+        for _, e in ipairs(engines) do
+            local calls, size = run(e, "trace", i, want)
+            log:write(label, "\t", e, "\ttrace\t1\t", calls, "\t", size, "\n")
+        end
+        log:flush()
+    end
+end)
+log:close()
+print("matched")

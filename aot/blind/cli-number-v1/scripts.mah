@@ -1,0 +1,30 @@
+-- Only the trusted reference judge may supply the base vector. No input
+-- bytes or expected answers are embedded in the linked caller or script.
+return function(text, spec)
+    local rows = {}
+    for line in text:gmatch("[^\n]+") do
+        assert(line:match("^[0-9 ]+$"))
+        local body, bases = {}, {}
+        for n in line:gmatch("%d+") do
+            local b = tonumber(n)
+            assert(b == 0 or b >= 2 and b <= 36)
+            bases[#bases + 1] = tostring(b)
+            body[#body + 1] = "print(tonumber(arg["
+                .. #bases
+                .. "]"
+                .. (b == 0 and "" or ", " .. b)
+                .. "))\n"
+        end
+        assert(#bases > 0 and #bases <= 256)
+        rows[#rows + 1] = {
+            source = table.concat(body),
+            descriptor = ".section .rodata\n.balign 8\n.globl bases\nbases: .quad "
+                .. #bases
+                .. "\n.byte "
+                .. table.concat(bases, ",")
+                .. '\n.section .note.GNU-stack,"",@progbits\n',
+        }
+    end
+    assert(#rows == #spec.modes)
+    return rows
+end

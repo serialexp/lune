@@ -1,0 +1,110 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("cli-number-v1")
+local sandbox = require("aot.blind.sandbox")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+assert(
+    spec.local_only
+        and spec.mask_agy
+        and spec.dense_routes
+        and spec.rejection_feedback
+        and spec.freestanding_flags
+)
+assert(
+    #spec.modes == 56
+        and spec.modes[10] == "length=131071"
+        and spec.modes[24] == "all-bases"
+        and spec.modes[36] == "count=256"
+)
+assert(not sandbox.validName(spec, "entry.zig"))
+local ok, reason = pcall(
+    require("aot.blind.invitations").invite,
+    spec,
+    "claude",
+    "/not-accessible",
+    1,
+    function()
+        error("unexpected provider")
+    end
+)
+assert(not ok and tostring(reason):find("local controls only", 1, true))
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/number.XXXXXXXX" })
+local source = F.read(spec.reference)
+
+local function verify(file)
+    sandbox.compiled(spec, file, function(exe, meta, link)
+        assert(
+            F.packet(spec)["TASK.md"]:find("GCC 13.3.0 " .. table.concat(meta.flags, " "), 1, true)
+        )
+        local row = require("aot.blind.scores").summarize(
+            spec,
+            sandbox.measure(exe, cpu, 4294967295)
+        )["1"]
+        for _, name in ipairs(spec.modes) do
+            assert(#row.raw_batch_ns[name] == 13)
+        end
+        local cases = require("aot.blind.cli-number-v1.scripts")(
+            sandbox.denseCases(exe, cpu, 1),
+            spec
+        )
+        local h = dofile("../aot-open-corpus/capability/host.lua")
+        for _, i in ipairs({ 1, 10, 11, 12, 13, 14, 18, 21, 24, 25, 46, 56 }) do
+            F.write(root .. "/bases.S", cases[i].descriptor)
+            F.write(root .. "/program.lua", cases[i].source)
+            link(root .. "/native", root .. "/bases.S")
+            local function run(path, vm)
+                local bind = {
+                    "--ro-bind",
+                    path,
+                    "/work/program",
+                    "--ro-bind",
+                    ".zig-cache/trial-number-args",
+                    "/tools/args",
+                    "--ro-bind",
+                    root .. "/program.lua",
+                    "/work/program.lua",
+                }
+                local cmd = { "/tools/args", "1", tostring(i), "/work/program" }
+                if vm then
+                    cmd[5] = "program.lua"
+                end
+                return h.run(nil, bind, cmd)
+            end
+            local vm = run("./zig-out/bin/mahina", true)
+            local native = run(root .. "/native", false)
+            assert(
+                vm.code == 0
+                    and native.code == 0
+                    and #vm.stderr == 0
+                    and #native.stderr == 0
+                    and h.same(vm.stdout, native.stdout),
+                spec.modes[i] .. " " .. h.text(vm.stderr) .. h.text(native.stderr)
+            )
+            assert(os.remove(root .. "/native"))
+        end
+    end)
+end
+
+verify(spec.reference)
+
+local function reject(old, new, why)
+    local a, b = source:find(old, 1, true)
+    assert(a)
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. new .. source:sub(b + 1))
+    local accepted, err = pcall(verify, root .. "/entry.S")
+    assert(not accepted and tostring(err):find(why, 1, true), tostring(err))
+end
+
+reject(".Lint:", ".Lint:\n    inc rax", "WrongBits")
+reject(".Lnil:", ".Lnil:\n    mov edx,1\n    ret", "WrongTag")
+reject(".Lresult:", ".Lresult:\n    xor eax,eax", "WrongBits")
+reject(".Lret:", ".Lret:\n    mov dword ptr [rsp-4],0x3f80\n    ldmxcsr [rsp-4]", "BadFpControls")
+reject("parse_number:", "parse_number:\n    mov al,[rdi+rsi]", "sandbox exit")
+reject(".text", ".text\n.zero 8192", "object budget")
+reject(".Ltens:", ".zero 12288\n.Ltens:", "object budget")
+reject(".text", ".data\n.long 1\n.text", "mutable static data")
+reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+for _, name in ipairs({ "entry.S", "bases.S", "program.lua" }) do
+    assert(os.remove(root .. "/" .. name))
+end
+assert(os.remove(root))
+print("cli-number-v1: tagged rounding, bases, guards, ABI, isolation, budgets and CLI checked")

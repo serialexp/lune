@@ -397,7 +397,10 @@ function M.compiled(spec, source, callback)
         local disassembly, sections = inspect_object(obj, spec.exports, spec.imports)
 
         local startup = spec.id == "cli-startup-v1"
-        if startup or spec.id == "cli-print-v1" or spec.id == "cli-print-v2" then
+        if startup
+            or spec.id == "cli-number-v1"
+            or spec.id == "cli-print-v1"
+            or spec.id == "cli-print-v2" then
             local code, data = 0, 0
             for size, attr in sections:gmatch(
                 "%s%x+%s+%x+%s+(%x+)%s+%x+%s+([A-Z]+)%s+%d+%s+%d+%s+%d+%s*\n"
@@ -442,6 +445,37 @@ function M.compiled(spec, source, callback)
         end
         append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
+            if spec.id == "cli-number-v1" then
+                assert(descriptor)
+                sandbox(
+                    {
+                        gcc,
+                        "-static",
+                        "-nostdlib",
+                        "-s",
+                        "-Wl,-e,cli_start,-z,noexecstack,-z,noseparate-code",
+                        "/caller.S",
+                        "/startup.S",
+                        "/print.S",
+                        "/bases.S",
+                        "/entry.o",
+                        "-o",
+                        "/product",
+                    },
+                    {
+                        ["caller.S"] = spec.packet .. "/caller.S",
+                        ["startup.S"] = spec.packet .. "/startup.S",
+                        ["print.S"] = spec.packet .. "/print.S",
+                        ["validate.S"] = "aot/blind/cli-startup-v1/reference/entry.S",
+                        ["render.S"] = "aot/blind/cli-print-v1/reference/entry.S",
+                        ["bases.S"] = descriptor,
+                        ["entry.o"] = obj,
+                    },
+                    true,
+                    output
+                )
+                return
+            end
             if startup then
                 assert(not descriptor)
                 sandbox(
