@@ -300,6 +300,22 @@ local function compileZig(src, obj, pic)
     sandbox(command, files, false, obj)
 end
 
+-- Historical codec regression: build the known control as assembly, still
+-- under the isolated toolchain. Never accept arbitrary source or flags here.
+function M.codecAssembly(output)
+    local cmd = { gcc }
+    append(cmd, flags)
+    append(cmd, { "-S", "/entry.c", "-o", "/product" })
+    sandbox(
+        cmd,
+        { ["entry.c"] = "aot/blind/control/entry.c", ["codec.h"] = "aot/blind/packet/codec.h" },
+        true,
+        output
+    )
+    local ok, err = pcall(sandbox, { gcc, "-dumpfullversion" }, {}, false)
+    assert(not ok and tostring(err):find("sandbox exit", 1, true))
+end
+
 -- Fixed public ABI. Neither paths, flags nor executable arguments come from
 -- the caller. Build the test separately so it cannot alter entry codegen.
 function M.practice(source, test, listing)
@@ -399,18 +415,47 @@ function M.compiled(spec, source, callback)
             end
         end
         append(recorded_flags, flags)
-        return callback(exe, {
-            gcc = version,
-            flags = recorded_flags,
-            entry_sha256 = entry_hash,
-            packet_sha256 = packet_hashes,
-            judge_sha256 = judge_hash,
-            object_sha256 = object_hash,
-            disassembly = disassembly,
-            sections = sections,
-            workload = spec.id,
-        })
+        local function standalone(output)
+            assert(spec.id == "dense-loop-v1")
+            sandbox(
+                {
+                    gcc,
+                    "-static",
+                    "-nostdlib",
+                    "-s",
+                    "-Wl,-z,noexecstack,-z,noseparate-code",
+                    "/process.S",
+                    "/entry.o",
+                    "-o",
+                    "/product",
+                },
+                { ["process.S"] = "aot/blind/dense-loop-v1/process.S", ["entry.o"] = obj },
+                true,
+                output
+            )
+        end
+        return callback(
+            exe,
+            {
+                gcc = version,
+                flags = recorded_flags,
+                entry_sha256 = entry_hash,
+                packet_sha256 = packet_hashes,
+                judge_sha256 = judge_hash,
+                object_sha256 = object_hash,
+                disassembly = disassembly,
+                sections = sections,
+                workload = spec.id,
+            },
+            standalone
+        )
     end)
+end
+
+-- Local-only oracle export, in the same mount and resource envelope as scoring.
+function M.denseCases(exe, cpu, seed)
+    regular_size(exe)
+    return sandbox({ "/judge", tostring(seed), "cases" }, { judge = exe }, false, nil, cpu)
 end
 
 function M.measure(exe, cpu, seed)

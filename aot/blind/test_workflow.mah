@@ -52,6 +52,23 @@ local function exercise(root)
             F.read(dir .. "/TASK.md") == packet["TASK.md"]
                 and F.read(dir .. "/" .. spec.header) == packet[spec.header]
         )
+        if spec == codec then
+            for name, data in pairs(packet) do
+                F.cmd({ "test", "!", "-L", dir .. "/" .. name })
+                for _, marker in ipairs({
+                    "mahina",
+                    "astra",
+                    "split10",
+                    "lune",
+                    "ryzen-9900x.txt",
+                }) do
+                    assert(not data:lower():find(marker, 1, true))
+                end
+            end
+            for _, bad in ipairs({ "50000 -1 5", "50000 2 0", "1 1 1" }) do
+                rejects(scores.summarize, spec, bad)
+            end
+        end
         local valid = raw(spec)
         local report = scores.summarize(spec, valid)
         local row = report["50000"]
@@ -291,19 +308,21 @@ local function exercise(root)
     assert(not packet:find("Round 2", 1, true) and not packet:find(sha, 1, true))
     rejects(invite, pi, "claude", root, "synthesis", mock, version)
     assert(calls == 6)
-    local order = {}
+    local order, builds = {}, 0
     local runner = {
         compiled = function(_, path, cb)
+            builds = builds + 1
             return cb(path, {})
         end,
-        measure = function(exe)
+        measure = function(exe, cpu, seed)
+            assert(cpu == 0 and seed == 1)
             order[#order + 1] = exe
             return raw(pi)
         end,
     }
     local cpu = 0 -- topology only, never pins or launches a candidate
     local comparison = scores.compare(pi, runner, "A", "B", cpu, 1, 2)
-    assert(table.concat(order) == "ABBA" and #comparison.pairs == 2)
+    assert(builds == 2 and table.concat(order) == "ABBA" and #comparison.pairs == 2)
     rejects(scores.compare, pi, runner, "A", "B", cpu, 1, 51)
 end
 

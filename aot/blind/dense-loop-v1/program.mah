@@ -1,0 +1,102 @@
+-- Same little-endian ABI records as process.S. No parsing of numeric strings.
+local file = assert(io.open("/work/input", "rb"))
+local bytes = file:read("a")
+file:close()
+assert(#bytes == 1152)
+local cursor = 1
+
+local function word()
+    local v = 0
+    for j = 7, 0, -1 do
+        v = (v << 8) | bytes[cursor + j]
+    end
+    cursor = cursor + 8
+    return v
+end
+
+local function value()
+    local bits, tag = word(), word()
+    if tag == 0 then
+        return bits
+    end
+    if tag == 2 then
+        return "1"
+    end
+    if tag == 3 then
+        return nil
+    end
+    if tag == 4 then
+        return false
+    end
+    if tag == 5 then
+        return {}
+    end
+    if tag == 6 then
+        return word
+    end
+    local exponent = (bits >> 52) & 2047
+    local mantissa = bits & 0xfffffffffffff
+    local sign = bits < 0 and -1.0 or 1.0
+    if exponent == 2047 then
+        return mantissa == 0 and sign * math.huge or 0 / 0
+    end
+    if exponent == 0 then
+        return sign * mantissa * 0x1p-1074
+    end
+    return sign * (1.0 + mantissa * 0x1p-52) * 2.0 ^ (exponent - 1023)
+end
+
+local function solve(n, passes, start, limit, step, probe)
+    if n < 0 or n >= 0x1000000000000000 then
+        return 5, 0, 0, 0, 0, 0, 0
+    end
+    if n > 65536 then
+        return 6, 0, 0, 0, 0, 0, 0
+    end
+    local a, b, count = {}, {}, 0
+    local fp = math.type(start) == "integer" and math.type(step) == "integer" and 0 or 1
+    for i = start, limit, step do
+        if count == n then
+            break
+        end
+        count = count + 1
+        a[count] = 3 * count + (i < 0 and 7 or 0) + (math.type(i) == "float" and 1 or 0)
+    end
+    for p = 1, passes do
+        for j = 1, count do
+            b[j] = a[j] + (a[j - 1] or 0) + p
+        end
+        a, b = b, a
+    end
+    local sum, digest = 0, 0
+    for j = 1, count do
+        sum = sum + a[j]
+        digest = digest + j * a[j]
+    end
+    local x = a[probe]
+    return 0, count, fp, sum, x and 1 or 0, x or 0, digest
+end
+
+local errors = {
+    "'for' initial value must be a number",
+    "'for' limit must be a number",
+    "'for' step must be a number",
+    "'for' step is zero",
+}
+for j = 1, 16 do
+    local n, p = word(), word()
+    local start, limit, step = value(), value(), value()
+    local probe = word()
+    local ok, status, count, fp, sum, hit, x, digest = pcall(solve, n, p, start, limit, step, probe)
+    if not ok then
+        local code
+        for i, msg in ipairs(errors) do
+            if status:find(msg, 1, true) then
+                code = i
+            end
+        end
+        assert(code, status)
+        status, count, fp, sum, hit, x, digest = code, 0, 0, 0, 0, 0, 0
+    end
+    io.write(status, " ", count, " ", fp, " ", sum, " ", hit, " ", x, " ", digest, "\n")
+end

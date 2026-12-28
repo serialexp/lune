@@ -322,7 +322,7 @@ pub fn build(b: *std.Build) void {
         });
         trial_tools.dependOn(&b.addInstallFile(lab.getEmittedBin(), "trial-lab.o").step);
         const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
-        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
+        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "dense-loop-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
             const judge_module = b.createModule(.{
                 .root_source_file = b.path("aot/blind/" ++ id ++ "/judge.zig"),
                 .target = target,

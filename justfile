@@ -241,7 +241,7 @@ trial-test: _trial-tools
     zig build trial-judge-test pi-bounds -Dcpu=x86_64_v3 --summary all
     ./zig-out/bin/mahina aot/blind/test_providers.mah
     ./zig-out/bin/mahina aot/blind/test_workflow.mah
-    ./zig-out/bin/mahina aot/blind/test_sandbox.mah
+    FAKE_TRIAL_CANARY=prior-result ./zig-out/bin/mahina aot/blind/test_sandbox.mah
     ./zig-out/bin/mahina aot/blind/test_pi.mah
     ./zig-out/bin/mahina aot/blind/test_proof.mah
     ./zig-out/bin/mahina aot/blind/test_ring.mah
@@ -252,7 +252,8 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_lab.mah
     ./zig-out/bin/mahina aot/blind/test_lab.mah deny
     ./zig-out/bin/mahina aot/blind/test_lab_revision.mah
-    python3 -B -m unittest discover -s aot/blind -v
+    ./zig-out/bin/mahina aot/blind/test_codec.mah
+    ./zig-out/bin/mahina aot/blind/test_dense.mah
 
 # Enumerate the bounded ring grammar and judge each standalone witness.
 trial-ring-bounds output: _trial-tools

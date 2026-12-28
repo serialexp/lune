@@ -1,0 +1,127 @@
+-- Preserve historical codec packet, invitation and feedback regression coverage.
+-- The real C/assembly controls, rejected entries, visibility and paired-order
+-- checks live in test_sandbox and test_workflow; event rejection in test_providers.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local spec = require("aot.blind.workloads").get("codec-v1")
+local invite = require("aot.blind.invitations").invite
+local revision = require("aot.blind.revision")
+local scores = require("aot.blind.scores")
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/codec.XXXXXXXX" })
+local events = {
+    claude = '{"type":"result","result":"source","session_id":"id"}',
+    grok = '{"type":"system","session_id":"id"}\n{"type":"result","result":"source"}',
+    agy = '{"event":"result","result":{"response":"source","conversation_id":"id"}}',
+    codex = '{"type":"thread.started","thread_id":"id"}\n{"type":"item.completed","item":{"type":"agent_message","text":"source"}}',
+}
+
+local function version()
+    return "mock"
+end
+
+local packet = F.packet(spec)
+for provider, event in pairs(events) do
+    local calls = 0
+    local function launch(cmd)
+        calls = calls + 1
+        assert(
+            cmd[1] == (provider == "codex" and "bwrap" or provider == "claude" and "/usr/bin/env" or provider)
+        )
+        assert(not table.concat(cmd, " "):find("--resume", 1, true))
+        assert(F.cmd({
+                "/usr/bin/ls",
+                "-A",
+                cmd.cwd,
+                env = { LC_ALL = "C" },
+            }) == (provider == "claude" and "TASK.md\ncodec.h" or ""))
+        local prompt = cmd.stdin or cmd[#cmd]
+        for _, s in pairs(packet) do
+            assert(prompt:find(s, 1, true))
+        end
+        assert(not prompt:find("judge.c", 1, true))
+        return { ok = true, stdout = string.encode(event) }
+    end
+    local function checked(cmd)
+        local ok, result = pcall(launch, cmd)
+        if not ok then
+            print(provider, result)
+            error(result)
+        end
+        return result
+    end
+    local dir = invite(spec, provider, root, 1, checked, version)
+    assert(
+        calls == 1
+            and F.read(dir .. "/answer.md") == "source"
+            and R.read(dir .. "/run.json").session == "id"
+    )
+    F.cmd({ "test", "!", "-e", dir .. "/entry.c" })
+end
+local old = spec.hashes["TASK.md"]
+spec.hashes["TASK.md"] = "changed"
+local called = false
+assert(
+    not pcall(
+        invite,
+        spec,
+        "grok",
+        root .. "/changed",
+        1,
+        function()
+            called = true
+        end,
+        version
+    )
+        and not called
+)
+spec.hashes["TASK.md"] = old
+
+local function timeout()
+    return { timed_out = true }
+end
+
+local ok, err = pcall(invite, spec, "grok", root .. "/timeout", 1, timeout, version)
+assert(
+    not ok
+        and not tostring(err):find("codec.h", 1, true)
+        and R.read(root .. "/timeout/grok-r1/run.json").status == "timeout"
+)
+local dir = root .. "/agy-r1"
+local digest = F.digest("original")
+spec.historical.agy = { "agy-r1", "entry.c", digest }
+F.write(dir .. "/entry.c", "original")
+local rows = {}
+for _, n in ipairs(spec.sizes) do
+    for i = 0, 2 do
+        for j = 1, 13 do
+            rows[#rows + 1] = n .. " " .. i .. " " .. n .. "\n"
+        end
+    end
+end
+local info = {
+    entry_sha256 = digest,
+    seed = 987654321,
+    disassembly = "my code",
+    scores = scores.summarize(spec, table.concat(rows)),
+    logical_cpu = 3,
+    gcc = "13.3.0",
+    judge_sha256 = "mock",
+    packet_sha256 = spec.hashes,
+    flags = { "-O3" },
+    model = "mock",
+}
+for i = 1, 5 do
+    R.publish(dir .. "/score-" .. i .. ".json", info)
+end
+local prompt = revision.prompt(spec, "agy", root)
+assert(
+    prompt:find("original", 1, true)
+        and prompt:find("my code", 1, true)
+        and not prompt:find("987654321", 1, true)
+)
+info.entry_sha256 = "other"
+F.write(dir .. "/score-5.json", R.encode(info))
+assert(not pcall(revision.prompt, spec, "agy", root))
+F.write(dir .. "/entry.c", "other")
+assert(not pcall(revision.prompt, spec, "agy", root))
+print("historical codec: four mocks, timeout, packet pin and private feedback checked")

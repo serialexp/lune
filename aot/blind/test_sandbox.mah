@@ -203,6 +203,20 @@ int decode(const uint8_t *w, size_t len, uint32_t *v, size_t n) {
     )
     absent(snapshot_root)
 
+    local generated = root .. "/entry.S"
+    sandbox.codecAssembly(generated)
+    sandbox.compiled(spec, generated, function(exe, meta)
+        assert(meta.disassembly:find("<round_trip>", 1, true))
+        local report = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, 1234))
+        for _, n in ipairs(spec.sizes) do
+            local row = report[tostring(n)]
+            assert(
+                row.callable_ns == row.median_ns.decode + row.median_ns.encode
+                    and #row.raw_batch_ns.round_trip == 13
+            )
+        end
+    end)
+
     -- Assembly preprocesses under the same compiler isolation, with no judge
     -- source or host files mounted. It passes object inspection, not the oracle.
     local assembly = root .. "/entry.S"
@@ -261,7 +275,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 2);
     int mode = atoi(argv[1]) - sched_getcpu();
     CHECK(mode == 1 || mode == 2);
-    CHECK(getenv("PATH") && getenv("LC_ALL") && !getenv("HOME"));
+    CHECK(getenv("PATH") && getenv("LC_ALL") && !getenv("HOME") && !getenv("FAKE_TRIAL_CANARY"));
     CHECK(access("/usr/bin/gcc", F_OK) && access("/home", F_OK) && access("/proc", F_OK));
     CHECK(access("/entry.c", F_OK) && access("/judge.c", F_OK) && access("/codec.h", F_OK));
     CHECK(getchar() == EOF && !fstat(1, &out) && !fstat(2, &err));

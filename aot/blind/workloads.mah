@@ -43,6 +43,44 @@ local function floatSpec(name, taskHash, headerHash)
 end
 
 local specs = {
+    ["dense-loop-v1"] = {
+        packet = root .. "dense-loop-v1",
+        header = "dense.h",
+        local_only = true, -- Gate 1 audit hold; never invite from the draft.
+        rejection_feedback = true,
+        hashes = {
+            ["TASK.md"] = "70f23813dafbc46122e14320282c955a11660cc311b0c6bc274d7afbfb4fcbde",
+            ["dense.h"] = "479dd45eb3683d099fdc8700643649d4fc26a0e89c229d92d28ffabb71a2935a",
+        },
+        judge = root .. "dense-loop-v1/judge.zig",
+        object = ".zig-cache/trial-dense-loop-v1.o",
+        exports = { "dense" },
+        sizes = { 16 },
+        unit = "call",
+        archive = "dense-loop-v1-trial-runs",
+        coverage = {
+            axes = {
+                { "n", 0, 65536 },
+                { "passes", 1, 4 },
+                { "first-kind", 0, 6 },
+                { "limit-kind", 0, 6 },
+                { "step-kind", 0, 6 },
+                { "first-rank", 0, 9 },
+                { "limit-rank", 0, 9 },
+                { "step-rank", 0, 9 },
+                { "probe-rank", 0, 9 },
+                { "extent-rank", 0, 9 },
+                { "first-finite", 0, 9 },
+                { "limit-finite", 0, 9 },
+                { "step-finite", 0, 9 },
+                { "edge", 0, 4 },
+            },
+            mixed = {
+                "fractional", "nan-step", "empty", "zero", "extent", "overflow", "special",
+                "recovery", "holdout",
+            },
+        },
+    },
     ["objects-v1"] = {
         packet = root .. "objects-v1",
         header = "objects.h",

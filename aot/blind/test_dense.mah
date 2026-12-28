@@ -1,0 +1,125 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("dense-loop-v1")
+local runner = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/dense-test.XXXXXXXX" })
+local entry = spec.packet .. "/reference/entry.S"
+local source = F.read(entry)
+assert(spec.local_only and #spec.modes == 129 and not runner.validName(spec, "entry.zig"))
+assert(runner.validName(spec, "entry.c") and runner.validName(spec, "entry.S"))
+local ok, err = pcall(require("aot.blind.invitations").invite, spec, "agy", root, 1, function()
+    error("unexpected launch")
+end)
+assert(not ok and tostring(err):find("local controls only", 1, true))
+
+local function verify(path)
+    runner.compiled(spec, path, function(exe, meta)
+        assert(not meta.disassembly:find("zmm", 1, true))
+        local text = runner.measure(exe, cpu, 4294967295)
+        local row = scores.summarize(spec, text)["16"]
+        for _, mode in ipairs(spec.modes) do
+            assert(#row.raw_batch_ns[mode] == 13)
+        end
+        local incomplete = text:gsub("16 128 %d+\n", "")
+        assert(not pcall(scores.summarize, spec, incomplete))
+        local index = 0
+        for line in runner.denseCases(exe, cpu, 1):gmatch("[^\n]+") do
+            local fields = {}
+            for token in line:gmatch("%S+") do
+                fields[#fields + 1] = tonumber(token)
+            end
+            assert(#fields == 16)
+            local k = index // 16
+            local lane = index % 16
+            if k < 10 then
+                assert(fields[1] == 65536 * k // 9 and spec.modes[k + 1] == "n=" .. fields[1])
+            end
+            if k == 11 and fields[1] > 0 then
+                assert(fields[11] == 1 and fields[12] == 1)
+            end
+            if k == 13 then
+                assert(fields[10] == 4)
+            end
+            if k == 14 then
+                assert(fields[10] == ((lane % 4 == 0 or lane % 4 == 2) and 6 or 5))
+            end
+            if k >= 19 and k < 23 then
+                assert(fields[2] == k - 18)
+            end
+            if k >= 23 and k < 44 then
+                assert(fields[4 + 2 * ((k - 23) // 7)] == (k - 23) % 7)
+            end
+            if k >= 44 and k < 84 then
+                local rank = (k - 44) % 10
+                local anchor = math.mininteger + 2049638230412172401 * rank + 6 * rank // 9
+                local axis = (k - 44) // 10
+                if axis == 3 or lane % 2 == 0 then
+                    assert(fields[3 + 2 * axis] == anchor)
+                end
+            end
+            if k >= 84 and k < 94 then
+                local rank = k - 84
+                assert(fields[1] == 2049638230412172401 * rank + 6 * rank // 9)
+            end
+            if k >= 94 and k < 124 then
+                local axis = (k - 94) // 10
+                assert(fields[4 + 2 * axis] == 1)
+                if (k - 94) % 10 == 0 then
+                    assert(fields[3 + 2 * axis] == 0xffefffffffffffff)
+                end
+                if (k - 94) % 10 == 9 then
+                    assert(fields[3 + 2 * axis] == 0x7fefffffffffffff)
+                end
+            end
+            if k == 127 then
+                assert(fields[11] == lane and fields[14] == (lane == 0 and 0 or 1))
+            end
+            if k == 128 then
+                assert(fields[10] == 1)
+            end
+            index = index + 1
+        end
+        assert(index == 16 * #spec.modes)
+    end)
+end
+
+verify(entry)
+verify(spec.packet .. "/control/entry.S")
+
+local function rejects(old, replacement, reason)
+    local first, last = source:find(old, 1, true)
+    assert(first)
+    local path = root .. "/entry.S"
+    F.write(path, source:sub(1, first - 1) .. replacement .. source:sub(last + 1))
+    local good, why = pcall(verify, path)
+    assert(not good and tostring(why):find(reason, 1, true), tostring(why))
+end
+
+rejects("    mov [rsi+24],rax", "    mov qword ptr [rsi+24],0", "WrongResult")
+rejects("    cmp rcx,65536", "    cmp rcx,65535", "WrongResult")
+rejects("    mov [rsi+40],rax", "    mov qword ptr [rsi+40],0", "WrongResult")
+rejects("    mov [rsi],rax", "    mov qword ptr [rsi],0", "WrongResult")
+rejects("    vzeroupper", "    mov qword ptr [rsi+48],0", "OutOfBounds")
+rejects("    vzeroupper", "    mov qword ptr [rdi],1", "InputModified")
+rejects("    vzeroupper", "    vmovq rdx,xmm6\n    mov qword ptr [rdx-8],0", "WrongCells")
+rejects("    vzeroupper", "    mov dword ptr [rsp-4],0x3f80\n    ldmxcsr [rsp-4]", "BadFpControls")
+rejects(".globl dense", ".globl extra\nextra: ret\n.globl dense", "unexpected extra")
+rejects(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+assert(os.remove(root .. "/entry.S"))
+-- Test the linked process with actual tier-zero errors and the native JIT.
+local process = proc.run({
+    "./zig-out/bin/mahina",
+    spec.packet .. "/process.mah",
+    root,
+    "./zig-out/bin/mahina",
+    tostring(cpu),
+    "check",
+    timeout = 120,
+    check = false,
+})
+assert(process.ok and not process.truncated, string.decode(process.stderr))
+assert(os.remove(root))
+print(
+    "dense-loop: all timed modes, crossed anchors, full span, FP/ABI, isolation and process parity checked"
+)

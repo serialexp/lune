@@ -8,6 +8,7 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
+| `dense-loop-v1` | [Gate 1 audit draft](dense-loop-v1/README.md) | 129 regions, ns/call and whole processes | `dense-loop-v1-trial-runs` |
 | `objects-v1` | [local controls only](objects-v1/TASK.md) | allocation, fields, hash and marking; 90 regions, ns/node | `objects-v1-trial-runs` |
 | `shortest-v1` | [round trip](shortest-v1/TASK.md) | 16 regions, ns/call | `shortest-v1-trial-runs` |
 | `significant-v1` | [general format](significant-v1/TASK.md) | 272 regions, ns/call | `significant-v1-trial-runs` |
@@ -136,9 +137,9 @@ text-only handoff in step 1. Do not enable general host tools.
 ## Scope and verification
 
 Linux x86-64, Ubuntu GCC 13.3.0 layout, Bubblewrap with user namespaces,
-`prlimit`, `taskset`, static libc, pinned Zig and the Mahina CLI. Python 3.12
-is used only by the retained codec regression suite in `trial-test`; the
-original Python modules are historical references for the existing study.
+`prlimit`, `taskset`, static libc, pinned Zig and the Mahina CLI. The historical codec regressions now run in
+`test_codec.mah`, `test_sandbox.mah`, `test_providers.mah` and `test_workflow.mah`;
+the original Python files are historical references only.
 The [sandbox](sandbox.mah) uses a trusted [stdio shim](redirect.zig) to retain
 file-backed output limits. The source limit is 1 MiB. Compilation, object inspection,
 link and execution use separate namespace invocations with no network or

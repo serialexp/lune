@@ -1,0 +1,215 @@
+-- Local trusted references only. The candidate object is compiled, inspected,
+-- linked and judged in blind.sandbox before entering the open process runner.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local sandbox = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+local spec = require("aot.blind.workloads").get("dense-loop-v1")
+local corpus = "../aot-open-corpus/"
+local h = dofile(corpus .. "capability/host.lua")
+
+local function abs(path)
+    return F.cmd({ "realpath", "-e", path })
+end
+
+local base, source = abs(arg[1]), abs(arg[2])
+local cpu = tonumber(arg[3])
+assert(math.type(cpu) == "integer")
+local check = arg[4] == "check"
+local root = F.cmd({ "mktemp", "-d", base .. "/local.XXXXXXXX" })
+local seed = check and 1 or arg[4] and tonumber(F.read(arg[4])) or tonumber(F.cmd({
+            "od", "-An", "-N4", "-tu4", "/dev/urandom",
+        }))
+assert(math.type(seed) == "integer" and seed > 0 and seed <= 4294967295)
+F.publish(root .. "/seed", tostring(seed) .. "\n")
+print(root)
+local program, vm, asm, input, usage = root .. "/program.mah",
+    root .. "/vm",
+    root .. "/asm",
+    root .. "/input",
+    root .. "/usage"
+F.cmd({ "cp", "--reflink=never", source, vm })
+F.cmd({ "cp", "--reflink=never", spec.packet .. "/program.mah", program })
+for _, name in ipairs({ "measure", "cold" }) do
+    F.cmd({
+        "cc",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-o",
+        root .. "/" .. name,
+        corpus .. "memory/" .. name .. ".c",
+    })
+end
+
+local function batches(dump)
+    local rows = {}
+    local bytes, lines = {}, {}
+    for record, expected in dump:gmatch("([^\n\t]+)\t([^\n]+)\n") do
+        for token in record:gmatch("%S+") do
+            local value = assert(tonumber(token))
+            assert(math.type(value) == "integer")
+            for k = 0, 7 do
+                bytes[#bytes + 1] = (value >> (8 * k)) & 255
+            end
+        end
+        lines[#lines + 1] = expected .. "\n"
+        if #lines == 16 then
+            assert(#bytes == 1152)
+            rows[#rows + 1] = { bytes = bytes, stdout = table.concat(lines) }
+            bytes, lines = {}, {}
+        end
+    end
+    assert(#rows == #spec.modes and #lines == 0)
+    return rows
+end
+
+local data = sandbox.compiled(spec, spec.packet .. "/reference/entry.S", function(exe, meta, link)
+    if not check then
+        meta.logical_cpu = cpu
+        meta.seed = seed
+        meta.model = "operator"
+        meta.provenance = "control"
+        meta.scores = scores.summarize(spec, sandbox.measure(exe, cpu, seed))
+        R.publish(root .. "/callable.json", meta)
+    end
+    link(asm)
+    return batches(sandbox.denseCases(exe, cpu, seed))
+end)
+
+local function run(engine, phase, want, label)
+    local native = engine == "assembly"
+    local exe = native and asm or vm
+    local bind = {
+        "--ro-bind",
+        exe,
+        "/work/program",
+        "--ro-bind",
+        input,
+        "/work/input",
+    }
+    local cmd = { "/usr/bin/taskset", "-c", tostring(cpu) }
+    local function add(list, values)
+        for _, v in ipairs(values) do
+            list[#list + 1] = v
+        end
+    end
+    if not native then
+        add(bind, { "--ro-bind", program, "/work/program.mah" })
+    end
+    if phase == "trace" then
+        add(cmd, { "/usr/bin/strace", "-c", "--" })
+    else
+        h.write(usage, string.encode(""))
+        add(bind, {
+            "--ro-bind",
+            root .. "/measure",
+            "/tools/measure",
+            "--bind",
+            usage,
+            "/tmp/usage",
+        })
+        add(cmd, { "/tools/measure", "/tmp/usage" })
+    end
+    cmd[#cmd + 1] = "/work/program"
+    if not native then
+        add(cmd, { "--system", "files,stdio" })
+        if engine == "jit" then
+            cmd[#cmd + 1] = "--jit-native"
+        end
+        cmd[#cmd + 1] = "/work/program.mah"
+    end
+    if phase == "cold" then
+        local paths = { root .. "/cold", exe, input }
+        if not native then
+            paths[#paths + 1] = program
+        end
+        F.cmd(paths)
+    end
+    local r = h.run(nil, bind, cmd, nil, { cpu = "--cpu=10:10", wall = 30 })
+    local err = h.text(r.stderr)
+    assert(r.ok and not h.fault(r), label .. " " .. engine .. " " .. err:sub(1, 240))
+    local got = h.text(r.stdout)
+    if want ~= got then
+        local j = 1
+        while want:sub(j, j) == got:sub(j, j) do
+            j = j + 1
+        end
+        error(label .. " " .. engine .. " output mismatch byte " .. j)
+    end
+    if phase == "trace" then
+        return assert(tonumber(err:match("100%.00%s+[%d%.]+%s+%d+%s+(%d+)%s+%d*%s*total")))
+    end
+    assert(err == "", err:sub(1, 160))
+    local us, kb = h.text(h.read(usage)):match("^(%d+) (%d+) 0\n$")
+    assert(us and kb)
+    return tonumber(us) * 1000, tonumber(kb) * 1024
+end
+
+local engines = { "assembly", "tier0", "jit" }
+local log = assert(io.open(root .. "/samples.tsv", "w"))
+for k, row in ipairs(data) do
+    local label = spec.modes[k]
+    h.write(input, row.bytes)
+    if not check
+        or k == 1
+        or k == 2
+        or k == 11
+        or k == 12
+        or k == 13
+        or k == 14
+        or k == 15
+        or k == 16
+        or k == 26
+        or k == 33
+        or k == 40
+        or k == 127
+        or k == 128
+        or k == 129 then
+        for j = 1, 3 do
+            local engine = engines[j]
+            run(engine, "check", row.stdout, label)
+        end
+        if not check then
+            for rep = 1, 3 do
+                for j = 1, 3 do
+                    local engine = engines[(rep + j - 2) % 3 + 1]
+                    for _, phase in ipairs({ "cold", "warm" }) do
+                        local ns, peak = run(engine, phase, row.stdout, label)
+                        log:write(
+                            label,
+                            "\t",
+                            engine,
+                            "\t",
+                            phase,
+                            "\t",
+                            rep,
+                            "\t",
+                            ns,
+                            "\t",
+                            peak,
+                            "\n"
+                        )
+                    end
+                end
+            end
+            for _, engine in ipairs(engines) do
+                local calls = run(engine, "trace", row.stdout, label)
+                local size = F.cmd({ "stat", "-c", "%s", engine == "assembly" and asm or vm })
+                log:write(label, "\t", engine, "\ttrace\t1\t", calls, "\t", size, "\n")
+            end
+            log:flush()
+        end
+    end
+end
+log:close()
+if check then
+    for _, name in ipairs({
+        "seed", "program.mah", "vm", "asm", "input", "usage", "measure", "cold", "samples.tsv",
+    }) do
+        assert(os.remove(root .. "/" .. name))
+    end
+    assert(os.remove(root))
+end
+print("matched")
