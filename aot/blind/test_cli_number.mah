@@ -3,7 +3,7 @@ local spec = require("aot.blind.workloads").get("cli-number-v1")
 local sandbox = require("aot.blind.sandbox")
 local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
 assert(
-    spec.local_only
+    not spec.local_only
         and spec.mask_agy
         and spec.dense_routes
         and spec.rejection_feedback
@@ -19,16 +19,21 @@ assert(not sandbox.validName(spec, "entry.zig"))
 local ok, reason = pcall(
     require("aot.blind.invitations").invite,
     spec,
-    "claude",
+    "grok",
     "/not-accessible",
     1,
     function()
         error("unexpected provider")
     end
 )
-assert(not ok and tostring(reason):find("local controls only", 1, true))
+assert(not ok and tostring(reason):find("unauthorized route", 1, true))
 local root = F.cmd({ "mktemp", "-d", ".zig-cache/number.XXXXXXXX" })
 local source = F.read(spec.reference)
+local pin = "aot/trials/records/cli-number-v1/"
+assert(source == F.read(pin .. "entry.S"))
+for name, digest in pairs(spec.hashes) do
+    assert(F.digest(F.read(pin .. name)) == digest)
+end
 
 local function verify(file)
     sandbox.compiled(spec, file, function(exe, meta, link)
