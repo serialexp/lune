@@ -2,6 +2,25 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Native operation trial queue (2026-12-28, Rule Z-0)
+
+First version means **not trialed**, even if parity gates passed or local
+controls compared tuning constants. No further compiler changes before the
+relevant full trial. Order from steering:
+
+1. Record allocation, table storage, slab bump/pop, mark/sweep and side
+   storage reuse — first versions. `objects-v1` measured isolated primitives
+   only. Per-table page mappings cause OOM under ordinary retained workloads.
+2. Hash get, set, insert, growth, backshift delete — first versions.
+3. Order storage, next, pairs, ipairs, user iterators — first versions.
+4. Calls, frames, result spans, captures and generic-for close — first versions.
+5. Tagged truthiness, joins and argv pool — first versions.
+6. Math abs, min, max, fmod and floor — first versions. Compare direct known
+   types, guards and fallback with exact mixed-type, tie and exceptional rules.
+7. Decimal, shortest, significant, number parsing and UTF-8 — compared
+   against alternatives under earlier narrow contracts only. Missing whole
+   program, size, memory and cache evidence. Dynamic strings need new trials.
+
 ## Standalone native text coverage (2026-12-28)
 
 The six `build.zig:addTextLeaves` images at 3c5cc94a are missing native
@@ -32,7 +51,8 @@ whole programs outside the warm conversion loop; do not implement it now.
 not the unused iterator window. With fewer than three names, `close_upvalues`
 can miss a captured loop variable. `local t={} for k,v in pairs({10,20}) do
 t[k]=function() return k,v end end print(t[1]())` prints nil,10 instead of
-1,10. Reported to steering; AOT refuses generic loop variable captures until fixed.
+1,10 on the old VM. Master fix 97e46b71 merged as ca00fb48. AOT still refuses
+these captures; lift only through a trial under Rule Z-0.
 
 ## Trial coverage audit (2026-12-26)
 
