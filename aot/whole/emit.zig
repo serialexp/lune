@@ -31,7 +31,8 @@ const Code = struct {
     diagnostic: bool = false,
     frame: ?*const ir.Frame = null,
     traceback: ?[]const u8 = null,
-    faults: std.ArrayList(Literal) = .empty,
+    suffix: ?[]const u8 = null,
+    faults: @import("faults.zig").Faults = .{},
 
     parse: Label,
     decimal: Label,
@@ -67,10 +68,20 @@ const Code = struct {
         return text.items;
     }
     pub fn fault(self: *Code, comptime fmt: []const u8, args: anytype) !Label {
-        const label = try self.a.label();
-        const bytes = try std.fmt.allocPrint(self.arena, "mahina: runtime error: " ++ fmt ++ "\n{s}", args ++ .{try self.trace()});
-        try self.faults.append(self.arena, .{ .label = label, .bytes = bytes });
-        return label;
+        const suffix = " at {s}:{d}";
+        if (comptime std.mem.endsWith(u8, fmt, suffix)) {
+            if (self.suffix == null) self.suffix = try std.fmt.allocPrint(self.arena, suffix ++ "\n", .{ self.path, self.line });
+            const prefix = "mahina: runtime error: " ++ fmt[0 .. fmt.len - suffix.len];
+            const bytes = switch (args.len) {
+                2 => prefix,
+                3 => try std.fmt.allocPrint(self.arena, prefix, .{args[0]}),
+                4 => try std.fmt.allocPrint(self.arena, prefix, .{ args[0], args[1] }),
+                else => @compileError("unsupported diagnostic arity"),
+            };
+            return self.faults.add(self, bytes, self.suffix.?, try self.trace());
+        }
+        const bytes = try std.fmt.allocPrint(self.arena, "mahina: runtime error: " ++ fmt ++ "\n", args);
+        return self.faults.add(self, bytes, "", try self.trace());
     }
     fn call(self: *Code, l: Label) !void {
         const leaf = l.id == self.parse.id or l.id == self.decimal.id or l.id == self.shortest.id or l.id == self.significant.id;
@@ -716,6 +727,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         for (body.blocks.items, 0..) |block, i| {
             c.frame = block.frame;
             c.traceback = null;
+            c.suffix = null;
             c.line = block.line;
             c.typed = block.typed;
             a.bind(c.labels[i]);
@@ -741,19 +753,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         }
     }
     try c.mark(.body);
-    for (c.faults.items) |fault| {
-        a.bind(fault.label);
-        try c.call(c.stream.flush);
-        const msg = try a.label();
-        try c.pool.append(gpa, .{ .label = msg, .bytes = fault.bytes, .part = .messages });
-        try a.code.appendSlice(gpa, &.{ 0x48, 0x8d, 0x35 });
-        try a.recordFixup(msg);
-        try a.movRegImm32(.rdx, @intCast(fault.bytes.len));
-        try a.movRegImm32(.rdi, 2);
-        try c.call(c.stream.raw);
-        try a.jmp(c.fail);
-    }
-    try c.mark(.faults);
+    try c.faults.emit(&c);
     a.bind(c.fail);
     if (g.bodies.len != 0) try abi.unwind(&c);
     try exit(&a, 1);
