@@ -1,0 +1,49 @@
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local invite = require("aot.blind.invitations").invite
+local runner = require("aot.blind.sandbox")
+local scores = require("aot.blind.scores")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+local root = F.cmd({ "mktemp", "-d", "/tmp/trial-text-XXXXXXXX" })
+
+local function exercise(id, reference, wrong, count)
+    local spec = require("aot.blind.workloads").get(id)
+    assert(#spec.modes == count)
+    local function mock(cmd)
+        assert(cmd[1] == "agy" and cmd[2] == "--model" and cmd[3] == "gemini-4-neon-high")
+        assert(cmd[#cmd]:find(spec.header, 1, true) and not cmd[#cmd]:find("judge.zig", 1, true))
+        return {
+            ok = true,
+            stdout = string.encode('{"event":"result","result":{"response":"answer"}}'),
+        }
+    end
+    local function version()
+        return "offline"
+    end
+    local archive = root .. "/" .. id
+    local dir = invite(spec, "agy", archive, 1, mock, version)
+    assert(R.read(dir .. "/run.json").requested_model == "gemini-4-neon-high")
+    assert(not pcall(invite, spec, "grok", archive, 1, mock, version))
+    local path = root .. "/entry.zig"
+    local function check(code)
+        F.write(path, code)
+        runner.compiled(spec, path, function(exe, meta)
+            assert(meta.disassembly:find("<" .. spec.exports[1] .. ">", 1, true))
+            for _, seed in ipairs({ 1, 4294967295 }) do
+                scores.summarize(spec, runner.measure(exe, cpu, seed))
+            end
+        end)
+    end
+    check(F.read(reference))
+    local ok, err = pcall(check, wrong)
+    assert(not ok and tostring(err):find("WrongResult", 1, true), tostring(err))
+end
+
+exercise(
+    "decimal-v1",
+    "aot/whole/decimal.zig",
+    "export fn decimal(_:i64,e:[*]u8,_:u8)[*]u8{return e;}",
+    52
+)
+F.cmd({ "rm", "-r", "--", root })
+print("Text leaves: mock Neon routing, sandboxed reference, coverage and refusal: OK")

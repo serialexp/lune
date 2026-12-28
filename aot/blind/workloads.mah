@@ -1,6 +1,42 @@
 -- Only registered IDs select paths, packet bytes, ABI and timing semantics.
 local root = "aot/blind/"
+local decimalRegions = {}
+for _, width in ipairs({ "0", "8", "mixed" }) do
+    for _, value in ipairs({ "zero", "full", "powers", "short" }) do
+        decimalRegions[#decimalRegions + 1] = value .. "/" .. width
+    end
+end
+for _, width in ipairs({ "8", "mixed" }) do
+    for i = 0, 9 do
+        decimalRegions[#decimalRegions + 1] = "anchor=" .. i .. "/" .. width
+    end
+end
 local specs = {
+    ["decimal-v1"] = {
+        packet = root .. "decimal-v1",
+        header = "decimal.h",
+        hashes = {
+            ["TASK.md"] = "ab247bdba764670bea993dc7a6cade384410eefc512775fe4f4d6607c7bfc3cd",
+            ["decimal.h"] = "24c74102febdd28a605928e63c8e17691764b0af526d36eaddb6b6996f7077af",
+        },
+        zig = true,
+        pic = true,
+        text_leaf = true,
+        rejection_feedback = true,
+        judge = root .. "decimal-v1/judge.zig",
+        object = ".zig-cache/trial-decimal-v1.o",
+        exports = { "decimal" },
+        sizes = { 256 },
+        unit = "call",
+        archive = "decimal-v1-trial-runs",
+        coverage = {
+            axes = {
+                { "anchor", 0, 9 },
+                { "width", 0, 255 },
+            },
+            mixed = decimalRegions,
+        },
+    },
     ["sieve-v1"] = {
         packet = root .. "sieve-v1",
         header = "sieve.h",

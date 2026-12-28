@@ -8,6 +8,7 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
+| `decimal-v1` | [signed decimal](decimal-v1/TASK.md) | 52 regions, ns/call | `decimal-v1-trial-runs` |
 | `sieve-v2` | [isolated Zig lab](sieve-v2/README.md) | same 14 regions, ns/call | `sieve-v2-trial-runs` |
 | `sieve-v1` | [operator reference](sieve-v1/README.md) | 14 regions, ns/call | `sieve-v1-trial-runs` |
 | `ring-v2` | [revisions](ring-v2/README.md) | 23 full-range regions, ns/call | `ring-v2-trial-runs` |
@@ -36,7 +37,7 @@ belongs exclusively to the SmallArray grammar, not arbitrary registered tasks.
 
 Each of `just trial-claude ID`, `just trial-agy ID`, `just trial-grok ID` and
 `just trial-codex ID` makes **one paid CLI request** with that provider's default
-model. No automatic retries, scoring or synthesis. The [launcher](invitations.mah)
+model, except text leaves pin Antigravity `gemini-4-neon-high` and exclude Grok. No automatic retries, scoring or synthesis. The [launcher](invitations.mah)
 uses the [provider profiles](providers.mah), checks the packet and prints the
 private run directory. A new `<provider>-r1` or `<provider>-r2` directory reserves
 one attempt, including a failed call. Never remove it to retry. Retain the exact

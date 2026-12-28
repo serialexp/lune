@@ -159,7 +159,17 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
         end
         local profile = spec.lab and require("aot.blind.lab_profile") or P
         local argv, env = profile.request(provider, work, prompt, initial)
+        local requested
+        if spec.text_leaf then
+            assert(not spec.lab and provider ~= "grok", "unauthorized route")
+            if provider == "agy" then
+                requested = "gemini-4-neon-high"
+                table.insert(argv, 2, "--model")
+                table.insert(argv, 3, requested)
+            end
+        end
         local meta = {
+            requested_model = requested,
             workload = spec.id,
             packet_sha256 = spec.hashes,
             provider = provider,
