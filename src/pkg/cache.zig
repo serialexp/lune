@@ -132,13 +132,23 @@ pub fn privateDirPerms() File.Permissions {
 }
 
 pub fn readOnlyFilePerms() File.Permissions {
-    if (builtin.os.tag == .windows) return File.Permissions.default_file.setReadOnly(true);
+    // Zig 0.17.0's `File.Permissions.setReadOnly` references removed
+    // `std.os.windows.FILE_ATTRIBUTE_READONLY`; construct the Windows
+    // `FILE.ATTRIBUTE` backing DWORD directly (`File.Permissions.toAttributes`
+    // bitcasts it into `FILE.BASIC_INFORMATION.FileAttributes`).
+    if (builtin.os.tag == .windows) {
+        return @enumFromInt(@as(std.os.windows.DWORD, @bitCast(std.os.windows.FILE.ATTRIBUTE{ .READONLY = true })));
+    }
     if (builtin.os.tag == .wasi) return .default_file;
     return File.Permissions.fromMode(0o400);
 }
 
 pub fn writableFilePerms() File.Permissions {
-    if (builtin.os.tag == .windows) return File.Permissions.default_file.setReadOnly(false);
+    // On Windows `NtSetInformationFile(.Basic)` treats `FileAttributes = 0`
+    // (`.default_file`) as "leave unchanged"; `.NORMAL` clears `READONLY`.
+    if (builtin.os.tag == .windows) {
+        return @enumFromInt(@as(std.os.windows.DWORD, @bitCast(std.os.windows.FILE.ATTRIBUTE{ .NORMAL = true })));
+    }
     if (builtin.os.tag == .wasi) return .default_file;
     return File.Permissions.fromMode(0o600);
 }
