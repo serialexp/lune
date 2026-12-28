@@ -151,6 +151,8 @@ pub const Builder = struct {
                 const x = reg(base + b);
                 const y = if (form.shape == .rr) reg(base + c) else try operand(p.constants[c]);
                 if (!regs[b].numeric() or (form.shape == .rr and !regs[c].numeric())) return unsupported;
+                if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b } });
+                if (form.shape == .rr and regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c } });
                 const ints = regs[b].kind == .int and (if (form.shape == .rr) regs[c].kind == .int else y == .int);
                 regs[a] = .{ .kind = if (op == .div) .float else if (ints) .int else .numeric };
                 try g.add(.{ .binary = .{ .dst = dst, .op = op, .x = if (form.shape == .kr) y else x, .y = if (form.shape == .kr) x else y } });
@@ -158,12 +160,20 @@ pub const Builder = struct {
                 const dest: Id = start + @as(Id, @intCast(br.target));
                 const yes = if (br.on_true) dest else next;
                 const no = if (br.on_true) next else dest;
+                if (br.cond == .compare and bc.cmpBranchOf(ins.op).?.rel != .eq) {
+                    if (!regs[b].numeric()) return unsupported;
+                    if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
+                    if (bc.cmpConstant(ins, p) == null) {
+                        if (!regs[c].numeric()) return unsupported;
+                        if (regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
+                    }
+                }
                 const condition: ir.Test = switch (br.cond) {
                     .compare => .{ .compare = .{ .op = rel(bc.cmpBranchOf(ins.op).?.rel), .x = reg(base + b), .y = if (bc.cmpConstant(ins, p)) |v| try operand(v) else reg(base + c) } },
                     .truthy => .{ .truth = dst },
                     .not_nil => .{ .present = dst },
                 };
-                if (br.cond != .compare and regs[a].kind != .boolean and regs[a].kind != .optional) {
+                if (br.cond != .compare and regs[a].kind != .boolean and regs[a].kind != .optional and regs[a].kind != .numeric) {
                     if (regs[a].kind == .unknown or regs[a].kind == .argument) return unsupported;
                     block.term = .{ .jump = if (regs[a].kind == .nil) no else yes };
                 } else block.term = .{ .branch = .{ .condition = condition, .yes = yes, .no = no } };
@@ -217,27 +227,28 @@ pub const Builder = struct {
                         if (key < 1 or key > 65535) return unsupported;
                         regs[a] = .{ .kind = .argument, .info = @intCast(key) };
                     } else {
-                        if (regs[b].kind != .table) return unsupported;
-                        try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c) } });
+                        if (regs[b].kind != .table or (!regs[c].numeric() and regs[c].kind != .nil)) return unsupported;
+                        try g.add(.{ .load = .{ .dst = dst, .table = base + b, .index = reg(base + c), .owner = regs[b].info, .integer_key = regs[c].kind == .int } });
                         regs[a] = .{ .kind = .numeric };
                     }
                 },
                 .new_table => {
                     regs[a] = .{ .kind = .table, .info = id };
-                    try g.add(.{ .array = .{ .dst = dst, .size = 0 } });
+                    try g.add(.{ .array = .{ .dst = dst, .size = 0, .header = try g.regs(2) } });
                 },
                 .set_index => {
-                    if (regs[a].kind != .table) return unsupported;
-                    try g.add(.{ .store = .{ .table = dst, .index = reg(base + b), .value = reg(base + c) } });
+                    if (regs[a].kind != .table or (!regs[b].numeric() and regs[b].kind != .nil) or (!regs[c].numeric() and regs[c].kind != .boolean)) return unsupported;
+                    try g.add(.{ .store = .{ .table = dst, .owner = regs[a].info, .key = regs[b].literal, .integer_key = regs[b].kind == .int, .index = reg(base + b), .value = reg(base + c) } });
                 },
                 .set_list => {
                     if (b == bc.all_results or regs[c].kind != .table) return unsupported;
-                    for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
+                    for (regs[a..][0..b]) |t| if (!t.numeric() and t.kind != .boolean) return unsupported;
+                    for (0..b) |i| try g.add(.{ .store = .{ .table = base + c, .owner = regs[c].info, .list = true, .index = .{ .int = ins.aux + @as(i64, @intCast(i)) }, .value = reg(dst + @as(Id, @intCast(i))) } });
                 },
                 .len => {
                     if (regs[b].kind != .table) return unsupported;
+                    try g.add(.{ .len = .{ .dst = dst, .table = base + b, .owner = regs[b].info } });
                     regs[a] = .{ .kind = .int };
-                    try g.add(.{ .len = .{ .dst = dst, .table = base + b } });
                 },
                 .jmp => block.term = .{ .jump = target(next, ins.aux) },
                 .loop, .close_upvalues => {},
@@ -245,7 +256,8 @@ pub const Builder = struct {
                     for (regs[a..][0..3]) |t| if (!t.numeric()) return unsupported;
                     const advance = ins.op == .for_loop;
                     const other = target(next, ins.aux);
-                    block.term = .{ .counted = .{ .base = dst, .advance = advance, .body = if (advance) other else next, .done = if (advance) next else other + 1 } };
+                    block.term = .{ .counted = .{ .base = dst, .initial = regs[a].literal, .step = regs[a + 2].literal, .limit = regs[a + 1].literal, .advance = advance, .body = if (advance) other else next, .done = if (advance) next else other + 1 } };
+                    regs[a].literal = null;
                     regs[a + 3] = .{ .kind = if (regs[a].kind == .int and regs[a + 2].kind == .int) .int else .numeric };
                 },
                 .closure => {

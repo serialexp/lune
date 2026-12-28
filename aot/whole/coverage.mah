@@ -32,23 +32,42 @@ local function check(path, i)
         print(path .. diagnostic:sub(#input + 1):match("^[^\n]+"))
         return
     end
-    for _, args in ipairs({
+    local inputs = {
         {},
         { "3", "7" },
         { "123", "13" },
-    }) do
+        { "-2" },
+        { "0" },
+        { "0.0" },
+        { "0x1.4p+2" },
+        { "3.75" },
+        { "-1e400" },
+    }
+    if path == "bench/loop_ring.lua" then
+        for _, trips in ipairs({
+            "0.5", "2.5", "0.1", "-3", "-0.5", "0", "0.0", "-1e400", "nan",
+        }) do
+            inputs[#inputs + 1] = { "9", trips }
+        end
+    end
+    for _, args in ipairs(inputs) do
         local function run(cmd)
             cmd.env = { PATH = "" }
             cmd.timeout = 120
+            cmd.check = false
             local r = proc.run(cmd)
-            assert(r.ok and not r.truncated)
-            return string.decode(r.stdout)
+            assert(not r.signal and not r.timed_out and not r.truncated)
+            return r
         end
-        assert(run({ exe, table.unpack(args) }) == run({
-                    "./zig-out/bin/mahina",
-                    path,
-                    table.unpack(args),
-                }), path)
+        local got = run({ exe, table.unpack(args) })
+        local want = run({ "./zig-out/bin/mahina", path, table.unpack(args) })
+        local err = string.decode(got.stderr):gsub(input:gsub("(%W)", "%%%1"), path)
+        assert(
+            got.code == want.code
+                and string.decode(got.stdout) == string.decode(want.stdout)
+                and err == string.decode(want.stderr),
+            path .. " " .. table.concat(args, " ") .. ": " .. err .. " vs " .. string.decode(want.stderr)
+        )
     end
     os.remove(exe)
     passed = passed + 1

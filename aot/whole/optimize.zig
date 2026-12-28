@@ -62,6 +62,8 @@ const State = struct {
                     f[b.dst] = .{ .int = result };
                 }
             },
+            .reserve => {},
+            .check_number => |n| if (f[n.src] != .int and f[n.src] != .linear) return unsupported,
             .array => |v| {
                 if (pure) return unsupported;
                 const t = try self.g.arena.create(Table);
@@ -76,7 +78,7 @@ const State = struct {
                 const index: usize = @intCast(key - 1);
                 t.values[index] = try self.get(v.value).num();
                 t.len = @max(t.len, index + 1);
-                self.g.ops.items[t.op].array.size = @intCast(t.len);
+                if (!self.g.ops.items[t.op].array.dynamic) self.g.ops.items[t.op].array.size = @intCast(t.len);
             },
             .load => |v| {
                 if (f[v.table] != .table) return unsupported;
@@ -140,6 +142,7 @@ const State = struct {
         for (blocks[c.body..last]) |inner| {
             if (inner.term == .counted and inner.term.counted.base < c.base + 4) return unsupported;
             for (g.ops.items[inner.first..inner.end]) |op| {
+                if (op == .check_number) continue;
                 const dst = switch (op) {
                     .copy => |v| v.dst,
                     .binary => |v| v.dst,
@@ -223,6 +226,7 @@ const State = struct {
     }
 };
 pub fn run(g: *ir.Graph) !void {
+    try @import("extent.zig").plan(g);
     const facts = try g.arena.alloc(Fact, g.count);
     @memset(facts, .unknown);
     var s = State{ .g = g, .facts = facts };

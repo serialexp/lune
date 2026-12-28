@@ -74,7 +74,7 @@ pub const ValueCode = struct {
         }
         try a.cmpRegImm32(.r8, 0);
     }
-    pub fn binary(self: ValueCode, op: ir.Binary, l: ir.Operand, r: ir.Operand, fail: x.Label) !void {
+    pub fn binary(self: ValueCode, op: ir.Binary, l: ir.Operand, r: ir.Operand, fail: ?x.Label) !void {
         const a = self.a;
         try self.load(l, .rax, .r8);
         try self.load(r, .rcx, .r9);
@@ -84,6 +84,25 @@ pub const ValueCode = struct {
             .eq, .ne, .lt, .le, .gt, .ge => true,
             else => false,
         };
+        if (op == .eq or op == .ne) {
+            const numeric = try a.label();
+            try a.cmpRegReg(.r8, .r9);
+            try a.jcc(.e, numeric);
+            try a.movRegReg(.r10, .r8);
+            try a.addRegReg(.r10, .r9);
+            try a.cmpRegImm32(.r10, 3);
+            const different = try a.label();
+            try a.jcc(.ne, different);
+            try a.cmpRegImm32(.r8, 0);
+            try a.jcc(.e, different);
+            try a.cmpRegImm32(.r9, 0);
+            try a.jcc(.ne, numeric);
+            a.bind(different);
+            try a.movRegImm32(.rax, @intFromBool(op == .ne));
+            try a.movRegImm32(.r8, 3);
+            try a.jmp(done);
+            a.bind(numeric);
+        }
         if (op != .div) {
             try a.cmpRegImm32(.r8, 2);
             try a.jcc(.e, floating);
@@ -97,7 +116,7 @@ pub const ValueCode = struct {
                     const normal = try a.label();
                     const ready = try a.label();
                     try a.cmpRegImm32(.rcx, 0);
-                    try a.jcc(.e, fail);
+                    try a.jcc(.e, fail.?);
                     try a.cmpRegImm32(.rcx, -1);
                     try a.jcc(.ne, normal);
                     try a.xorRegReg(.rdx, .rdx);

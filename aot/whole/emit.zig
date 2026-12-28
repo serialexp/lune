@@ -81,7 +81,7 @@ const Code = struct {
             a.bind(done);
         }
     }
-    fn print(self: *Code, id: ir.Id, kind: ir.Kind) !void {
+    fn print(self: *Code, id: ir.Id, kind: ir.Kind) anyerror!void {
         const a = self.a;
         if (kind == .boolean) {
             const no = try a.label();
@@ -99,13 +99,19 @@ const Code = struct {
         if (kind != .int) {
             const integer = try a.label();
             try self.v.load(.{ .reg = id }, .rdi, .r8);
-            if (kind == .optional) {
+            if (kind == .optional or kind == .numeric) {
                 const valid = try a.label();
                 try a.cmpRegImm32(.r8, 0);
                 try a.jcc(.ne, valid);
                 try self.literal("nil");
                 try a.jmp(done);
                 a.bind(valid);
+                const numeric = try a.label();
+                try a.cmpRegImm32(.r8, 3);
+                try a.jcc(.ne, numeric);
+                try self.print(id, .boolean);
+                try a.jmp(done);
+                a.bind(numeric);
             }
             try a.cmpRegImm32(.r8, 1);
             try a.jcc(.e, integer);
@@ -141,7 +147,7 @@ const Code = struct {
                 try v.save(c.dst, .rax, .r8);
             },
             .binary => |b| {
-                const fail = if (b.op == .mod) try self.fault("attempt to perform integer division or modulo by zero at {s}:{d}", .{ self.path, self.line }) else self.fail;
+                const fail = if (b.op == .mod) try self.fault("attempt to perform integer division or modulo by zero at {s}:{d}", .{ self.path, self.line }) else null;
                 try v.binary(b.op, b.x, b.y, fail);
                 try v.save(b.dst, .rax, .r8);
             },
@@ -192,6 +198,14 @@ const Code = struct {
             .text => |t| try self.literal(t),
             .argument => |i| try self.argument(i, null),
             .print => |p| try self.print(p.src, p.kind),
+            .check_number => |n| {
+                const nil = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with nil") else "nil with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a nil value at {s}:{d}", .{ self.path, self.line });
+                const boolean = if (n.comparison) try self.fault("attempt to compare {s} at {s}:{d}", .{ if (n.right) @as([]const u8, "number with boolean") else "boolean with number", self.path, self.line }) else try self.fault("attempt to perform arithmetic on a boolean value at {s}:{d}", .{ self.path, self.line });
+                try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, 0);
+                try a.jcc(.e, nil);
+                try a.cmpQwordMemImm32(.rbp, V.offset(n.src) + 8, 3);
+                try a.jcc(.e, boolean);
+            },
             .logical_not => |n| {
                 try v.truth(n.src, false);
                 try v.boolean(.e);
@@ -199,15 +213,35 @@ const Code = struct {
                 try v.tag(n.dst, 3);
             },
             .array => |t| {
-                if (t.size == 0) return error.UnprovedTableExtent;
-                try a.movRegReg(.rax, .rsp);
-                try a.subRegImm32(.rax, @intCast(t.size * 16 + 16));
-                try a.movRegReg(.rsp, .rax);
-                try a.subRegImm32(.rsp, 256);
+                try a.movRegReg(.rax, .rbp);
+                try a.addRegImm32(.rax, V.offset(t.header + 1));
                 try a.movMemImm32(.rax, 0, 0);
-                try a.movMemImm32(.rax, 8, @intCast(t.size));
+                try a.movMemImm32(.rax, 8, 0);
+                try a.movMemImm32(.rax, 16, 0);
                 try v.write(t.dst, .rax);
                 try v.tag(t.dst, 4);
+                if (t.size != 0) {
+                    try a.movRegImm32(.rsi, t.size);
+                    try @import("storage.zig").reserve(v, t.dst, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
+                }
+            },
+            .reserve => |r| {
+                try v.load(.{ .reg = r.limit }, .rsi, .r8);
+                const ready = try a.label();
+                try a.cmpRegImm32(.r8, 2);
+                try a.jcc(.ne, ready);
+                try a.movqXmmReg(x.xmm0, .rsi);
+                try a.cvttsd2siRegReg(.rsi, x.xmm0);
+                a.bind(ready);
+                // Include the possible successor of a fractional limit. A
+                // modulo-derived index may append it after the initial fill.
+                try a.xorRegReg(.rax, .rax);
+                try a.cmpRegImm32(.rsi, 0);
+                try a.cmovccRegReg(.l, .rsi, .rax);
+                if (r.successor) try a.addRegImm32(.rsi, 1);
+                const oom = try self.fault("out of memory at {s}:{d}", .{ self.path, self.line });
+                if (r.successor) try a.jcc(.o, oom);
+                try @import("storage.zig").reserve(v, r.table, oom);
             },
             .len => |l| {
                 try v.read(l.table, .rcx);
@@ -218,32 +252,74 @@ const Code = struct {
             .store => |s| {
                 try v.read(s.table, .r10);
                 try v.load(s.index, .rcx, .r9);
+                const skip = try a.label();
+                if (!s.integer_key) {
+                    try a.cmpRegImm32(.r9, 0);
+                    try a.jcc(.e, try self.fault("table index is nil at {s}:{d}", .{ self.path, self.line }));
+                    const integral = try a.label();
+                    try a.cmpRegImm32(.r9, 1);
+                    try a.jcc(.e, integral);
+                    try a.movqXmmReg(x.xmm0, .rcx);
+                    try a.cvttsd2siRegReg(.rcx, x.xmm0);
+                    try a.cvtsi2sdRegReg(x.xmm1, .rcx);
+                    try a.ucomisdRegReg(x.xmm0, x.xmm1);
+                    try a.jcc(.p, try self.fault("table index is NaN at {s}:{d}", .{ self.path, self.line }));
+                    try a.jcc(.ne, skip);
+                    a.bind(integral);
+                    try a.cmpRegImm32(.rcx, 1);
+                    try a.jcc(.l, skip);
+                }
                 try v.load(s.value, .rax, .r8);
                 try a.cmpRegImm32(.rcx, 1);
-                try a.jcc(.l, self.fail);
+                try a.jcc(.l, skip);
+                // The extent pass proves every remaining positive integral key.
                 try a.cmpRegMem(.rcx, .r10, 8);
-                try a.jcc(.g, self.fail);
+                try a.jcc(.g, try self.fault("out of memory at {s}:{d}", .{ self.path, self.line }));
                 const old = try a.label();
                 try a.cmpRegMem(.rcx, .r10, 0);
                 try a.jcc(.le, old);
                 try a.movMemReg(.r10, 0, .rcx);
                 a.bind(old);
+                try a.movRegMem(.r10, .r10, 16);
                 try a.shlRegImm8(.rcx, 4);
                 try a.addRegReg(.r10, .rcx);
                 try a.movMemReg(.r10, 0, .rax);
                 try a.movMemReg(.r10, 8, .r8);
+                a.bind(skip);
             },
             .load => |l| {
                 try v.read(l.table, .r10);
                 try v.load(l.index, .rcx, .r9);
+                const missing = try a.label();
+                const ready = try a.label();
+                if (!l.integer_key) {
+                    const integral = try a.label();
+                    try a.cmpRegImm32(.r9, 1);
+                    try a.jcc(.e, integral);
+                    try a.cmpRegImm32(.r9, 2);
+                    try a.jcc(.ne, missing);
+                    try a.movqXmmReg(x.xmm0, .rcx);
+                    try a.cvttsd2siRegReg(.rcx, x.xmm0);
+                    try a.cvtsi2sdRegReg(x.xmm1, .rcx);
+                    try a.ucomisdRegReg(x.xmm0, x.xmm1);
+                    try a.jcc(.p, missing);
+                    try a.jcc(.ne, missing);
+                    a.bind(integral);
+                }
                 try a.cmpRegImm32(.rcx, 1);
-                try a.jcc(.l, self.fail);
+                try a.jcc(.l, missing);
                 try a.cmpRegMem(.rcx, .r10, 0);
-                try a.jcc(.g, self.fail);
+                try a.jcc(.g, missing);
+                try a.movRegMem(.r10, .r10, 16);
                 try a.shlRegImm8(.rcx, 4);
                 try a.addRegReg(.r10, .rcx);
                 try a.movRegMem(.rax, .r10, 0);
                 try a.movRegMem(.r8, .r10, 8);
+                try a.jmp(ready);
+                a.bind(missing);
+                try a.xorRegReg(.rax, .rax);
+                try a.xorRegReg(.r8, .r8);
+                a.bind(ready);
                 try v.save(l.dst, .rax, .r8);
             },
         }
@@ -258,7 +334,7 @@ const Code = struct {
             .branch => |b| {
                 switch (b.condition) {
                     .compare => |c| {
-                        try v.binary(c.op, c.x, c.y, self.fail);
+                        try v.binary(c.op, c.x, c.y, null);
                         try a.cmpRegImm32(.rax, 0);
                     },
                     .truth => |id| try v.truth(id, false),
@@ -305,10 +381,10 @@ const Code = struct {
                 try v.save(r, .rax, .r8);
                 try a.cmpRegImm32(.rcx, 0);
                 try a.jcc(.l, descend);
-                try v.binary(.le, .{ .reg = r }, .{ .reg = r + 1 }, self.fail);
+                try v.binary(.le, .{ .reg = r }, .{ .reg = r + 1 }, null);
                 try a.jmp(within);
                 a.bind(descend);
-                try v.binary(.ge, .{ .reg = r }, .{ .reg = r + 1 }, self.fail);
+                try v.binary(.ge, .{ .reg = r }, .{ .reg = r + 1 }, null);
                 a.bind(within);
                 try a.cmpRegImm32(.rax, 0);
                 try a.jcc(.e, done);
