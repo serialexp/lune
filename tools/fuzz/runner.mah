@@ -15,6 +15,9 @@ local Gen = require("tools.fuzz.generate")
 
 local M = {}
 
+-- Must match `snapshot_format_version` in `src/keyframeser.zig`.
+M.SNAPSHOT_VERSION = 30
+
 local MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 local SUPPORTED_FLAGS_CACHE = {}
 
@@ -91,18 +94,18 @@ end
 
 -- Zero `vm_state.safepoint_seq` (the only tier-dependent SnapshotFile field).
 --
--- Keyframe layout (src/gen/trace_schema.zig):
---   v29/v30+: ... vm_state { safepoint_seq: u64, <33 fixed tail bytes> }
---                 host_roots (12 zero bytes for CLI)
---                 host_entry.len (1 zero byte for CLI)
---                 next_display_number: u64 (>= 1)
---                 display_numbers.len: u32 (K)
---                 display_numbers[0..K-1]: each (object_id: u32, number: u64)
---                   with strictly increasing 0 < number < next_display_number.
---   v28 (legacy / synthetic test blobs):
---             ... vm_state { safepoint_seq: u64, <33 fixed tail bytes> }
---                 host_roots (12 zero bytes) + host_entry.len (1 zero byte)
---             so safepoint_seq sits at raw[n-53 .. n-46] (1-indexed).
+-- Supports only the current SnapshotFile format (`M.SNAPSHOT_VERSION`, v30).
+-- Checks the leading u32 version field first and raises an error naming both
+-- versions for any other format.
+--
+-- v30 tail layout (src/gen/trace_schema.zig):
+--   ... vm_state { safepoint_seq: u64, <33 fixed tail bytes> }
+--       host_roots (12 zero bytes for CLI)
+--       host_entry.len (1 zero byte for CLI)
+--       next_display_number: u64 (>= 1)
+--       display_numbers.len: u32 (K)
+--       display_numbers[0..K-1]: each (object_id: u32, number: u64)
+--         with strictly increasing 0 < number < next_display_number.
 --
 -- Returns a fresh normalized byte array (does not mutate `raw`).
 function M.normalize_keyframe(raw)
@@ -110,14 +113,40 @@ function M.normalize_keyframe(raw)
         return nil
     end
     local n = #raw
-    if n < 58 then
-        return copy_list(raw)
+    if n < 4 then
+        error(
+            string.format(
+                "normalize_keyframe: keyframe too short (%d bytes) for snapshot version header (expected version %d)",
+                n,
+                M.SNAPSHOT_VERSION
+            )
+        )
     end
 
-    -- Try v29/v30+ tail first: scan K = 0, 1, ... while header + tail fit.
-    -- Because DisplayNumber.number is strictly positive (>= 1), a suffix of
-    -- DisplayNumber entries can never contain 13 consecutive zero bytes, so at
-    -- most one K can match the 13 zero bytes + strict-monotonic bounds.
+    local ver = u32_le(raw, 1)
+    if ver ~= M.SNAPSHOT_VERSION then
+        error(
+            string.format(
+                "normalize_keyframe: unsupported snapshot version %d (expected %d)",
+                ver,
+                M.SNAPSHOT_VERSION
+            )
+        )
+    end
+
+    if n < 70 then
+        error(
+            string.format(
+                "normalize_keyframe: snapshot version %d keyframe too short (%d bytes)",
+                M.SNAPSHOT_VERSION,
+                n
+            )
+        )
+    end
+
+    -- Scan K = 0, 1, ... while header + v30 tail fit. Because every
+    -- DisplayNumber.number is strictly positive (>= 1), a suffix of entries
+    -- can never contain 13 consecutive zero bytes, so at most one K matches.
     local max_k = (n - 70) // 12
     for k = 0, max_k do
         local disp_len_pos = n - k * 12 - 3
@@ -145,12 +174,13 @@ function M.normalize_keyframe(raw)
         end
     end
 
-    -- Legacy v28 / synthetic keyframe fallback.
-    if all_zero_range(raw, n - 12, n) then
-        return copy_zeroing(raw, n - 53, n - 46)
-    end
-
-    return copy_list(raw)
+    error(
+        string.format(
+            "normalize_keyframe: unrecognized snapshot version %d tail (%d bytes)",
+            M.SNAPSHOT_VERSION,
+            n
+        )
+    )
 end
 
 -- Read, normalize, and delete a keyframe file; returns normalized byte array

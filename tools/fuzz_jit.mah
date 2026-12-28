@@ -50,6 +50,7 @@ M.parse_seed_range = Configs.parse_seed_range
 M.probe_supported_flags = Runner.probe_supported_flags
 M.shared_supported_flags = Runner.shared_supported_flags
 M.clear_probe_cache = Runner.clear_probe_cache
+M.SNAPSHOT_VERSION = Runner.SNAPSHOT_VERSION
 M.normalize_keyframe = Runner.normalize_keyframe
 M.read_keyframe_normalized = Runner.read_keyframe_normalized
 M.read_keyframe_digest = Runner.read_keyframe_digest

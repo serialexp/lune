@@ -62,11 +62,11 @@ local function repeat_byte(b, count)
     return out
 end
 
--- Build a synthetic v30 SnapshotFile byte array with `payload`, `safepoint_seq`,
--- `next_display_number`, and `display_entries` (`{ { id, num }, ... }`).
-local function make_v30_keyframe(payload_bytes, safepoint_seq, next_disp, display_entries)
+-- Build a synthetic SnapshotFile byte array with `version`, `payload`,
+-- `safepoint_seq`, `next_display_number`, and `display_entries` (`{ { id, num }, ... }`).
+local function make_keyframe_blob(version, payload_bytes, safepoint_seq, next_disp, display_entries)
     local chunks = {
-        make_u32_le(30), -- SnapshotFile.version = 30
+        make_u32_le(version), -- SnapshotFile.version
         payload_bytes,
         make_u64_le(safepoint_seq), -- vm_state.safepoint_seq
         repeat_byte(0x11, 33), -- vm_state 33 fixed tail bytes
@@ -715,14 +715,17 @@ echo 1
 end)
 
 T.test(
-    "keyframe normalization works for legacy v28 and v29/v30 (K=0 and K>0) and catches payload diffs",
+    "keyframe normalization checks current version (v30) strictly and catches payload diffs",
     function()
+        local cur = fuzz_jit.SNAPSHOT_VERSION
+        T.eq(cur, 30)
+
         -- Pure unit check on synthetic v30 keyframes with K=0 and K=3 DisplayNumbers.
         local pay_a = repeat_byte(0x41, 24)
         local pay_b = repeat_byte(0x42, 24)
-        local v30_k0_s1 = make_v30_keyframe(pay_a, 11, 1, {})
-        local v30_k0_s2 = make_v30_keyframe(pay_a, 99999, 1, {})
-        local v30_k0_diff = make_v30_keyframe(pay_b, 11, 1, {})
+        local v30_k0_s1 = make_keyframe_blob(cur, pay_a, 11, 1, {})
+        local v30_k0_s2 = make_keyframe_blob(cur, pay_a, 99999, 1, {})
+        local v30_k0_diff = make_keyframe_blob(cur, pay_b, 11, 1, {})
         T.ok(
             bytes.equal(
                 fuzz_jit.normalize_keyframe(v30_k0_s1),
@@ -741,9 +744,9 @@ T.test(
             { 42, 2 },
             { 99, 5 },
         }
-        local v30_k3_s1 = make_v30_keyframe(pay_a, 123, 6, disps)
-        local v30_k3_s2 = make_v30_keyframe(pay_a, 456789, 6, disps)
-        local v30_k3_diff_disp = make_v30_keyframe(pay_a, 123, 6, {
+        local v30_k3_s1 = make_keyframe_blob(cur, pay_a, 123, 6, disps)
+        local v30_k3_s2 = make_keyframe_blob(cur, pay_a, 456789, 6, disps)
+        local v30_k3_diff_disp = make_keyframe_blob(cur, pay_a, 123, 6, {
             { 10, 1 },
             { 43, 2 },
             { 99, 5 },
@@ -761,7 +764,25 @@ T.test(
             )
         )
 
-        -- Stand-in binary check (POSIX sh + printf): v28 legacy blob, payload diff vs seq-only diff.
+        -- Any other snapshot format version (v28, v29, v32) must raise an error naming both versions.
+        for _, bad_ver in ipairs({ 28, 29, 32 }) do
+            local bad_blob = make_keyframe_blob(bad_ver, pay_a, 11, 1, {})
+            local ok, err = pcall(fuzz_jit.normalize_keyframe, bad_blob)
+            T.eq(ok, false, "expected error for snapshot version " .. tostring(bad_ver))
+            local msg = tostring(err)
+            T.ok(
+                msg:find(tostring(bad_ver), 1, true) ~= nil,
+                "error missing actual version " .. tostring(bad_ver) .. ": " .. msg
+            )
+            T.ok(
+                msg:find(tostring(cur), 1, true) ~= nil,
+                "error missing expected version " .. tostring(cur) .. ": " .. msg
+            )
+        end
+
+        -- Stand-in binary check (POSIX sh + printf): v30 blob, payload diff vs seq-only diff.
+        -- v30 header: version=30 (0x1e = \036 LE), 20-byte payload, 8-byte safepoint_seq,
+        -- 46 zero bytes (33 vm_state tail + 13 host zeros), next_display_number=1, display_numbers.len=0.
         with_tmp(function(tmp)
             local kf_diff = make_sh_binary(tmp, "kf_diff", [[
 echo ok
@@ -778,11 +799,12 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_trace" -eq 1 ] && [ "$is_jit" -eq 0 ]; then
-        printf 'BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\036\000\000\000BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
     else
-        printf 'AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\036\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
+    printf '\001\000\000\000\000\000\000\000\000\000\000\000' >> "$kf"
 fi
 ]])
             local path, _, diffs = fuzz_jit.check(
@@ -810,11 +832,12 @@ while [ $# -gt 0 ]; do
 done
 if [ -n "$kf" ]; then
     if [ "$is_jit" -eq 1 ]; then
-        printf 'AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
+        printf '\036\000\000\000AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
     else
-        printf 'AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+        printf '\036\000\000\000AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
     fi
     dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
+    printf '\001\000\000\000\000\000\000\000\000\000\000\000' >> "$kf"
 fi
 ]])
             local path2, _, diffs2 = fuzz_jit.check(
