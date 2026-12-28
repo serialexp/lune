@@ -50,6 +50,13 @@ local function exercise(id, reference, wrong, count)
         assert(F.read(fresh .. "/prompt.txt") == F.read(failedRoot .. "/codex-r1/prompt.txt"))
         assert(not pcall(invite, spec, "codex", failedRoot, 1, codex, codexVersion, true))
     end
+    local function failure()
+        return { ok = false }
+    end
+    local failedRoot = archive .. "/failed-session"
+    assert(not pcall(invite, spec, "agy", failedRoot, 1, failure, version))
+    local revised = invite(spec, "agy", failedRoot, 2, mock, version)
+    assert(F.read(revised .. "/prompt.txt"):find("first session failed", 1, true))
     local path = root .. "/entry.zig"
     local function check(code)
         F.write(path, code)

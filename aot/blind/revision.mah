@@ -23,7 +23,9 @@ local function firstRound(spec, provider, root, allowFailure)
             and R.encode(meta.packet_sha256) == R.encode(spec.hashes)
             and (meta.status == "unscored; review isolation and source"
                 or allowFailure
-                    and (meta.status == "invalid or failed response" or meta.status == "timeout")),
+                    and (meta.status == "invalid or failed response"
+                        or meta.status == "timeout"
+                        or spec.text_leaf and meta.status == "provider failed")),
         "wrong or incomplete first round"
     )
     return dir, meta.status
@@ -191,6 +193,9 @@ function M.prompt(spec, provider, root, lane)
         end
         if status == "timeout" then
             return "\nRound 2. Your first request timed out. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
+        end
+        if status == "provider failed" then
+            return "\nRound 2. The first session failed. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
         end
         if status == "invalid or failed response" then
             return "\nRound 2. Your first response failed response validation. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
