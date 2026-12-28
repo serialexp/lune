@@ -1,0 +1,191 @@
+-- SHA-256 digests over raw byte arrays (never UTF-8-decoded before hashing).
+-- Bridges the lack of a built-in hash library by calling `sha256sum` (with a
+-- `shasum -a 256` fallback on macOS) over stdin bytes.
+
+local bytes = require("tools.lib.bytes")
+
+local M = {}
+
+M.EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+local hash_cmd = nil
+
+local function pick_hash_cmd()
+    if hash_cmd then
+        return hash_cmd
+    end
+    local ok, r = pcall(proc.run, {
+        "sha256sum",
+        stdin = {},
+        stdout = "capture",
+        stderr = "capture",
+        check = false,
+    })
+    if ok and r.ok then
+        hash_cmd = { "sha256sum" }
+        return hash_cmd
+    end
+    local ok2, r2 = pcall(proc.run, {
+        "shasum",
+        "-a",
+        "256",
+        stdin = {},
+        stdout = "capture",
+        stderr = "capture",
+        check = false,
+    })
+    if ok2 and r2.ok then
+        hash_cmd = { "shasum", "-a", "256" }
+        return hash_cmd
+    end
+    error("digest: neither 'sha256sum' nor 'shasum' is available on PATH")
+end
+
+local function parse_hex_digest(out_bytes, label)
+    local text = bytes.decode_lossy(out_bytes)
+    local hex = text:match("^([0-9a-fA-F]+)")
+    if not hex or #hex ~= 64 then
+        error("digest: unexpected output from " .. label .. ": " .. text)
+    end
+    return hex:lower()
+end
+
+function M.sha256_bytes(data)
+    if data == nil or #data == 0 then
+        return M.EMPTY_SHA256
+    end
+    local base = pick_hash_cmd()
+    local cmd = {}
+    for i = 1, #base do
+        cmd[i] = base[i]
+    end
+    cmd.stdin = data
+    cmd.stdout = "capture"
+    cmd.stderr = "capture"
+    cmd.max_bytes = 4096
+    local r = proc.run(cmd)
+    return parse_hex_digest(r.stdout, base[1])
+end
+
+function M.sha256_string(s)
+    if s == nil or #s == 0 then
+        return M.EMPTY_SHA256
+    end
+    return M.sha256_bytes(string.encode(s))
+end
+
+function M.sha256_file(path)
+    local base = pick_hash_cmd()
+    local cmd = {}
+    for i = 1, #base do
+        cmd[i] = base[i]
+    end
+    cmd[#cmd + 1] = path
+    cmd.stdout = "capture"
+    cmd.stderr = "capture"
+    cmd.max_bytes = 4096
+    local r = proc.run(cmd)
+    return parse_hex_digest(r.stdout, base[1])
+end
+
+-- Run `argv` with its raw stdout streamed directly through an OS pipe into
+-- sha256sum/shasum (zero Lua byte-array allocation; handles arbitrarily large
+-- stdout such as `io_write`'s 100 MiB output without truncating).
+function M.pipe_sha256(argv, opts)
+    opts = opts or {}
+    local base = pick_hash_cmd()
+    local stage1 = {}
+    for i = 1, #argv do
+        stage1[i] = argv[i]
+    end
+    local stage2 = {}
+    for i = 1, #base do
+        stage2[i] = base[i]
+    end
+    local spec = {
+        stage1,
+        stage2,
+        stdout = "capture",
+        stderr = "capture",
+        max_bytes = opts.max_bytes or (256 * 1024),
+        check = false,
+    }
+    if opts.cwd ~= nil then
+        spec.cwd = opts.cwd
+    end
+    if opts.env ~= nil then
+        spec.env = opts.env
+    end
+    if opts.timeout ~= nil and opts.timeout > 0 then
+        spec.timeout = opts.timeout
+    end
+
+    local t0 = os.nsclock()
+    local ok, res = pcall(proc.pipe, spec)
+    local elapsed_ns = os.nsclock() - t0
+    if not ok then
+        return {
+            ok = false,
+            start_error = tostring(res),
+            stdout = {},
+            stderr = {},
+            elapsed_ns = elapsed_ns,
+        }
+    end
+    if res.timed_out then
+        return {
+            ok = false,
+            timed_out = true,
+            stdout = {},
+            stderr = {},
+            elapsed_ns = elapsed_ns,
+        }
+    end
+    local s1 = res.stages and res.stages[1]
+    local s2 = res.stages and res.stages[2]
+    local s1_err = (s1 and s1.stderr) or {}
+    if not s1 or not s2 then
+        return {
+            ok = false,
+            hash_error = "digest pipeline missing stage results",
+            stderr = s1_err,
+            elapsed_ns = elapsed_ns,
+        }
+    end
+    if s1.signal then
+        return { ok = false, signal = s1.signal, stderr = s1_err, elapsed_ns = elapsed_ns }
+    end
+    if res.truncated then
+        return {
+            ok = false,
+            code = s1.code,
+            truncated = true,
+            stderr = s1_err,
+            elapsed_ns = elapsed_ns,
+        }
+    end
+    if s2.signal or s2.code ~= 0 then
+        return {
+            ok = false,
+            code = s1.code,
+            hash_error = string.format(
+                "digest stage '%s' failed (code=%s, signal=%s)",
+                base[1],
+                tostring(s2.code),
+                tostring(s2.signal)
+            ),
+            stderr = s1_err,
+            elapsed_ns = elapsed_ns,
+        }
+    end
+    local hex = parse_hex_digest(res.stdout, base[1])
+    return {
+        ok = s1.code == 0,
+        code = s1.code,
+        digest = hex,
+        stderr = s1_err,
+        elapsed_ns = elapsed_ns,
+    }
+end
+
+return M

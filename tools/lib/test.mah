@@ -1,0 +1,94 @@
+-- Minimal zero-dependency test runner for mahina tool unit tests.
+
+local M = {}
+
+local cases = {}
+
+local function deep_eq(a, b)
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    for k, v in pairs(a) do
+        if not deep_eq(v, b[k]) then
+            return false
+        end
+    end
+    for k, _ in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+local function fmt_val(v)
+    if type(v) == "string" then
+        return string.format("%q", v)
+    end
+    if type(v) == "table" then
+        local ok, enc = pcall(json.encode, v)
+        if ok then
+            return enc
+        end
+    end
+    return tostring(v)
+end
+
+function M.test(name, fn)
+    cases[#cases + 1] = { name = name, fn = fn }
+end
+
+function M.ok(cond, msg)
+    if not cond then
+        error(msg or "expected truthy value", 2)
+    end
+end
+
+function M.eq(actual, expected, msg)
+    if not deep_eq(actual, expected) then
+        local prefix = msg and (msg .. ": ") or ""
+        error(prefix .. "expected " .. fmt_val(expected) .. ", got " .. fmt_val(actual), 2)
+    end
+end
+
+function M.err(fn, pat, msg)
+    local ok, e = pcall(fn)
+    if ok then
+        error((msg or "expected error") .. " (call succeeded)", 2)
+    end
+    if pat and not tostring(e):find(pat) then
+        error(
+            (msg or "unexpected error message")
+                .. ": pattern "
+                .. fmt_val(pat)
+                .. " not in "
+                .. fmt_val(tostring(e)),
+            2
+        )
+    end
+end
+
+function M.run(suite_name)
+    local passed = 0
+    local failed = 0
+    for _, c in ipairs(cases) do
+        local ok, err = pcall(c.fn)
+        if ok then
+            passed = passed + 1
+        else
+            failed = failed + 1
+            io.stderr:write("FAIL " .. c.name .. "\n  " .. tostring(err) .. "\n")
+        end
+    end
+    cases = {}
+    local label = suite_name and (suite_name .. ": ") or ""
+    print(string.format("%s%d passed, %d failed", label, passed, failed))
+    if failed > 0 then
+        os.exit(1)
+    end
+end
+
+return M

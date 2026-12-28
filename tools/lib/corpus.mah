@@ -1,0 +1,224 @@
+-- Single owner of the mahina benchmark corpus definition (`discover()`, `@bench`
+-- metadata parsing, `TIERS`, and shared formatting helpers). Imported by
+-- `bench/run.mah`, `tools/hashgate.mah`, `tools/jit_board.mah`,
+-- `tools/glue-census.mah`, and `tools/fuzz_jit.mah`.
+
+local fs = require("tools.lib.fs")
+
+local M = {}
+
+-- Mahina execution tiers: label -> extra CLI flags before the script.
+M.TIERS = {
+    t0 = {},
+    trace = { "--trace" },
+    jit = { "--jit-native" },
+}
+
+M.TIER_ORDER = { "t0", "trace", "jit" }
+
+-- Round half-to-even (matches Python's `round(x)`).
+local function round_half_even(x)
+    local lo = math.floor(x)
+    local frac = x - lo
+    if frac < 0.5 then
+        return lo
+    elseif frac > 0.5 then
+        return lo + 1
+    end
+    if lo % 2 == 0 then
+        return lo
+    end
+    return lo + 1
+end
+
+-- Scale the first all-digit token by `scale` (min 1). Non-numeric argv
+-- (e.g. repack's "poison" mode) is left untouched.
+function M.scale_argv(argv, scale)
+    local out = {}
+    local scaled = false
+    for i = 1, #argv do
+        local tok = argv[i]
+        if not scaled and tok:match("^%d+$") then
+            local v = math.max(1, round_half_even(tonumber(tok) * scale))
+            out[i] = tostring(v)
+            scaled = true
+        else
+            out[i] = tok
+        end
+    end
+    return out
+end
+
+-- Parse key=value pairs from the tail of a `@bench` line:
+-- matches Python's `re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|(\S+))')`.
+function M.parse_meta_line(rest)
+    local kv = {}
+    local pos = 1
+    local len = #rest
+    while pos <= len do
+        local s, e, key = rest:find("([%w_]+)%s*=%s*", pos)
+        if not s then
+            break
+        end
+        local ch = rest:sub(e + 1, e + 1)
+        if ch == '"' then
+            local qend = rest:find('"', e + 2, true)
+            if qend then
+                kv[key] = rest:sub(e + 2, qend - 1)
+                pos = qend + 1
+            else
+                local bs, be, bare = rest:find("(%S+)", e + 1)
+                if bs then
+                    kv[key] = bare
+                    pos = be + 1
+                else
+                    break
+                end
+            end
+        else
+            local bs, be, bare = rest:find("(%S+)", e + 1)
+            if bs then
+                kv[key] = bare
+                pos = be + 1
+            else
+                break
+            end
+        end
+    end
+    return kv
+end
+
+local function split_ws(s)
+    local out = {}
+    local n = 0
+    for tok in s:gmatch("%S+") do
+        n = n + 1
+        out[n] = tok
+    end
+    return out
+end
+
+local function make_bench(path, name, argv, luajit, luajit_src, exclusive)
+    return {
+        path = path,
+        name = name,
+        argv = argv,
+        luajit = luajit,
+        luajit_src = luajit_src,
+        exclusive = exclusive,
+        lj_path = function(self)
+            return self.luajit_src or self.path
+        end,
+    }
+end
+
+-- Pure parser for all `@bench` entries in one file's text.
+-- Returns `(benches, nil)` or `(nil, err_message)`.
+function M.parse_file_benches(path, text, filter_sub, scale)
+    local benches = {}
+    local idx = 1
+    local len = #text
+    local eff_scale = scale or 1.0
+    while idx <= len do
+        local nl = text:find("\n", idx, true)
+        local line
+        if nl then
+            line = text:sub(idx, nl - 1)
+            idx = nl + 1
+        else
+            line = text:sub(idx)
+            idx = len + 1
+        end
+        if line:sub(-1) == "\r" then
+            line = line:sub(1, -2)
+        end
+        -- Match a `-- @bench` directive comment line (anchored so runner scripts
+        -- under `bench/` whose prose or error messages mention `@bench` are not
+        -- mistaken for benchmark programs).
+        local rest = nil
+        local _, e = line:find("^%s*%-%-%s*@bench")
+        if e then
+            local after = line:sub(e + 1, e + 1)
+            if after == "" or not after:match("^[%w_]$") then
+                rest = line:sub(e + 1)
+            end
+        end
+        if rest ~= nil then
+            local kv = M.parse_meta_line(rest)
+            local name = kv.name
+            if name == nil or name == "" then
+                name = fs.stem(path)
+            end
+            local keep = (filter_sub == nil or filter_sub == "")
+                or (name:find(filter_sub, 1, true) ~= nil)
+            if keep then
+                local argv = split_ws(kv.args or "")
+                if eff_scale ~= 1.0 then
+                    argv = M.scale_argv(argv, eff_scale)
+                end
+                local lj_src = kv.luajit_src
+                if lj_src and lj_src ~= "" then
+                    lj_src = fs.normpath(fs.join(fs.dirname(path), lj_src))
+                else
+                    lj_src = nil
+                end
+                local luajit = kv.luajit or "skip"
+                if path:sub(-4) == ".mah" and luajit == "compatible" then
+                    return nil,
+                        path
+                            .. ": a .mah benchmark cannot declare luajit=compatible.\n"
+                            .. "  .lua = a Lua program (runs under lua/luajit and mahina)\n"
+                            .. "  .mah = a mahina program (mahina only)\n"
+                            .. "  Either rename it to .lua, or drop the parity claim."
+                end
+                local exclusive = kv.exclusive or "false"
+                if exclusive ~= "true" and exclusive ~= "false" then
+                    return nil,
+                        string.format(
+                            "%s: exclusive= must be true or false, not %q",
+                            path,
+                            exclusive
+                        )
+                end
+                benches[#benches + 1] = make_bench(
+                    path,
+                    name,
+                    argv,
+                    luajit,
+                    lj_src,
+                    exclusive == "true"
+                )
+            end
+        end
+    end
+    return benches, nil
+end
+
+function M.discover(filter_sub, scale, root)
+    local repo = root or fs.repo_root(arg and arg[0], 1)
+    local paths = fs.find_files(fs.join(repo, "bench"), { "mah", "lua" })
+    local benches = {}
+    for _, path in ipairs(paths) do
+        local text = fs.read_text(path)
+        local found, err = M.parse_file_benches(path, text, filter_sub, scale)
+        if err then
+            io.stderr:write(err .. "\n")
+            os.exit(1)
+        end
+        for _, b in ipairs(found) do
+            benches[#benches + 1] = b
+        end
+    end
+    return benches
+end
+
+function M.short(s, n)
+    local limit = n or 120
+    local trimmed = (s or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("\n", " / ")
+    if #trimmed <= limit then
+        return trimmed
+    end
+    return trimmed:sub(1, limit - 1) .. "…"
+end
+
+return M

@@ -1,0 +1,191 @@
+-- Raw byte-array helpers for mahina CLI tools.
+-- In mahina, binary I/O and `proc` output are byte arrays (tables of integers
+-- 0..255 at keys 1..n), while strings are guaranteed valid UTF-8.
+
+local M = {}
+
+local HEX_CHARS = "0123456789abcdef"
+
+function M.equal(a, b)
+    if a == b then
+        return true
+    end
+    if a == nil or b == nil then
+        return false
+    end
+    local n = #a
+    if n ~= #b then
+        return false
+    end
+    for i = 1, n do
+        if a[i] ~= b[i] then
+            return false
+        end
+    end
+    return true
+end
+
+function M.slice(arr, i, j)
+    local n = #arr
+    local lo = i or 1
+    local hi = j or n
+    if lo < 0 then
+        lo = n + lo + 1
+    end
+    if hi < 0 then
+        hi = n + hi + 1
+    end
+    if lo < 1 then
+        lo = 1
+    end
+    if hi > n then
+        hi = n
+    end
+    local out = {}
+    local k = 0
+    for idx = lo, hi do
+        k = k + 1
+        out[k] = arr[idx]
+    end
+    return out
+end
+
+function M.concat(...)
+    local out = {}
+    local k = 0
+    local n = select("#", ...)
+    for i = 1, n do
+        local chunk = select(i, ...)
+        if chunk then
+            for j = 1, #chunk do
+                k = k + 1
+                out[k] = chunk[j]
+            end
+        end
+    end
+    return out
+end
+
+function M.to_hex(arr)
+    local parts = {}
+    for i = 1, #arr do
+        local b = arr[i]
+        local hi = (b >> 4) + 1
+        local lo = (b & 0xf) + 1
+        parts[i] = HEX_CHARS:sub(hi, hi) .. HEX_CHARS:sub(lo, lo)
+    end
+    return table.concat(parts)
+end
+
+function M.from_hex(s)
+    local clean = s:gsub("%s+", "")
+    if #clean % 2 ~= 0 then
+        error("bytes.from_hex: odd number of hex digits")
+    end
+    local out = {}
+    local k = 0
+    for i = 1, #clean, 2 do
+        local v = tonumber(clean:sub(i, i + 1), 16)
+        if v == nil then
+            error("bytes.from_hex: invalid hex pair '" .. clean:sub(i, i + 1) .. "'")
+        end
+        k = k + 1
+        out[k] = v
+    end
+    return out
+end
+
+-- Decode a byte array to a valid UTF-8 string, replacing invalid UTF-8
+-- sequences with U+FFFD (matching Python's `.decode("utf-8", "replace")`).
+-- Fast path: valid UTF-8 goes straight through native `string.decode`.
+function M.decode_lossy(arr)
+    if arr == nil then
+        return ""
+    end
+    if type(arr) == "string" then
+        return arr
+    end
+    if #arr == 0 then
+        return ""
+    end
+    local ok, s = pcall(string.decode, arr)
+    if ok then
+        return s
+    end
+    local out = {}
+    local k = 0
+    local i = 1
+    local n = #arr
+    local REPL = "\u{FFFD}"
+    while i <= n do
+        local b1 = arr[i]
+        if b1 < 0x80 then
+            k = k + 1
+            out[k] = string.char(b1)
+            i = i + 1
+        elseif b1 >= 0xC2 and b1 <= 0xDF then
+            local b2 = arr[i + 1]
+            if b2 and (b2 & 0xC0) == 0x80 then
+                k = k + 1
+                out[k] = string.char(((b1 & 0x1F) << 6) | (b2 & 0x3F))
+                i = i + 2
+            else
+                k = k + 1
+                out[k] = REPL
+                i = i + 1
+            end
+        elseif b1 >= 0xE0 and b1 <= 0xEF then
+            local b2, b3 = arr[i + 1], arr[i + 2]
+            local valid2 = b2
+                and (b2 & 0xC0) == 0x80
+                and not (b1 == 0xE0 and b2 < 0xA0)
+                and not (b1 == 0xED and b2 >= 0xA0)
+            if valid2 and b3 and (b3 & 0xC0) == 0x80 then
+                k = k + 1
+                out[k] = string.char(((b1 & 0x0F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+                i = i + 3
+            else
+                k = k + 1
+                out[k] = REPL
+                if valid2 then
+                    i = i + 2
+                else
+                    i = i + 1
+                end
+            end
+        elseif b1 >= 0xF0 and b1 <= 0xF4 then
+            local b2, b3, b4 = arr[i + 1], arr[i + 2], arr[i + 3]
+            local valid2 = b2
+                and (b2 & 0xC0) == 0x80
+                and not (b1 == 0xF0 and b2 < 0x90)
+                and not (b1 == 0xF4 and b2 >= 0x90)
+            local valid3 = valid2 and b3 and (b3 & 0xC0) == 0x80
+            if valid3 and b4 and (b4 & 0xC0) == 0x80 then
+                local cp = ((b1 & 0x07) << 18)
+                    | ((b2 & 0x3F) << 12)
+                    | ((b3 & 0x3F) << 6)
+                    | (b4 & 0x3F)
+                k = k + 1
+                out[k] = string.char(cp)
+                i = i + 4
+            else
+                k = k + 1
+                out[k] = REPL
+                if valid3 then
+                    i = i + 3
+                elseif valid2 then
+                    i = i + 2
+                else
+                    i = i + 1
+                end
+            end
+        else
+            k = k + 1
+            out[k] = REPL
+            i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
+return M

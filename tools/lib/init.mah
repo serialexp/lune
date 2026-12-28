@@ -1,0 +1,11 @@
+-- Shared library for mahina's own CLI tools.
+
+return {
+    args = require("tools.lib.args"),
+    bytes = require("tools.lib.bytes"),
+    corpus = require("tools.lib.corpus"),
+    digest = require("tools.lib.digest"),
+    fs = require("tools.lib.fs"),
+    pool = require("tools.lib.pool"),
+    test = require("tools.lib.test"),
+}

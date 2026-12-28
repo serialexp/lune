@@ -113,7 +113,7 @@ jobs:
         # A board is meaningless if the programs stopped producing the right
         # answers, so gate on byte-identical output before spending time on
         # timing runs.
-        run: python3 tools/hashgate.py
+        run: ./zig-out/bin/mahina tools/hashgate.mah
 
       - name: Run the benchmark suite
         env:

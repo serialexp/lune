@@ -1,0 +1,153 @@
+-- Bounded parallel subprocess pool over `proc.spawn` + `job:poll()` + `aio.sleep`.
+-- Mahina has no `proc.wait_any` / async process primitive yet, so active jobs
+-- are polled on a short interval (draining their pipes on every poll) and
+-- backfilled as soon as any slot finishes. Tasks marked `exclusive = true` run
+-- one at a time after the parallel pool drains.
+
+local M = {}
+
+local function normalize_spec(spec)
+    local copy = {}
+    for k, v in pairs(spec) do
+        copy[k] = v
+    end
+    if copy.stdout == nil then
+        copy.stdout = "capture"
+    end
+    if copy.stderr == nil then
+        copy.stderr = "capture"
+    end
+    if copy.check == nil then
+        copy.check = false
+    end
+    return copy
+end
+
+local function make_result(raw, start_error, elapsed_ns)
+    if start_error ~= nil then
+        return {
+            ok = false,
+            code = nil,
+            signal = nil,
+            timed_out = false,
+            truncated = false,
+            start_error = tostring(start_error),
+            stdout = {},
+            stderr = {},
+            elapsed_ns = elapsed_ns,
+        }
+    end
+    return {
+        ok = raw.ok,
+        code = raw.code,
+        signal = raw.signal,
+        timed_out = raw.timed_out or false,
+        truncated = raw.truncated or false,
+        start_error = nil,
+        stdout = raw.stdout or {},
+        stderr = raw.stderr or {},
+        elapsed_ns = elapsed_ns,
+    }
+end
+
+function M.run_one(spec)
+    local req = normalize_spec(spec)
+    local t0 = os.nsclock()
+    local ok, raw = pcall(proc.run, req)
+    local elapsed = os.nsclock() - t0
+    if not ok then
+        return make_result(nil, raw, elapsed)
+    end
+    return make_result(raw, nil, elapsed)
+end
+
+function M.run(tasks, opts)
+    opts = opts or {}
+    local max_jobs = opts.jobs or 4
+    if max_jobs < 1 then
+        max_jobs = 1
+    end
+    local poll_interval = opts.poll_interval or 0.002
+    local on_done = opts.on_done
+
+    local parallel_idx = {}
+    local exclusive_idx = {}
+    for i = 1, #tasks do
+        if tasks[i].exclusive then
+            exclusive_idx[#exclusive_idx + 1] = i
+        else
+            parallel_idx[#parallel_idx + 1] = i
+        end
+    end
+
+    local results = {}
+    local active = {}
+    local next_pos = 1
+
+    local function launch_next()
+        while #active < max_jobs and next_pos <= #parallel_idx do
+            local idx = parallel_idx[next_pos]
+            next_pos = next_pos + 1
+            local task = tasks[idx]
+            local req = normalize_spec(task.spec)
+            local t0 = os.nsclock()
+            local ok, job_or_err = pcall(proc.spawn, req)
+            if not ok then
+                local res = make_result(nil, job_or_err, os.nsclock() - t0)
+                results[idx] = res
+                if on_done then
+                    on_done(idx, task, res)
+                end
+            else
+                active[#active + 1] = { idx = idx, task = task, job = job_or_err, t0 = t0 }
+            end
+        end
+    end
+
+    launch_next()
+    while #active > 0 do
+        local progressed = false
+        local i = 1
+        while i <= #active do
+            local entry = active[i]
+            local ok, polled = pcall(entry.job.poll, entry.job)
+            if not ok then
+                local res = make_result(nil, polled, os.nsclock() - entry.t0)
+                results[entry.idx] = res
+                table.remove(active, i)
+                progressed = true
+                if on_done then
+                    on_done(entry.idx, entry.task, res)
+                end
+            elseif polled ~= nil then
+                local res = make_result(polled, nil, os.nsclock() - entry.t0)
+                results[entry.idx] = res
+                table.remove(active, i)
+                progressed = true
+                if on_done then
+                    on_done(entry.idx, entry.task, res)
+                end
+            else
+                i = i + 1
+            end
+        end
+        if progressed then
+            launch_next()
+        else
+            await aio.sleep(poll_interval)
+        end
+    end
+
+    for _, idx in ipairs(exclusive_idx) do
+        local task = tasks[idx]
+        local res = M.run_one(task.spec)
+        results[idx] = res
+        if on_done then
+            on_done(idx, task, res)
+        end
+    end
+
+    return results
+end
+
+return M

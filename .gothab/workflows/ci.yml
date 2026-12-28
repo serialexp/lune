@@ -45,18 +45,20 @@ jobs:
             run: |
               python3 -m unittest discover -s tools -p test_jit_boundaries.py
               python3 tools/check-jit-boundaries.py
+              time zig build
+              ./zig-out/bin/mahina tools/test_hashgate.mah
               time zig build test -Dtest-shards="$(nproc)" -Dtest-junit="$PWD/test-results" --summary all
           - name: formatted sources
             run: |
               time zig build
-              time ./zig-out/bin/mahina fmt --check bench tests viz src
+              time ./zig-out/bin/mahina fmt --check bench tests viz src tools
           - name: unit tests (jit-debug)
             run: time zig build test -Djit-debug=true -Dtest-shards="$(nproc)" --summary all
           - name: frozen-output gate
             run: |
               time zig build -Doptimize=ReleaseFast
               time zig build --prefix zig-out-debug
-              time python3 tools/hashgate.py --also-mahina zig-out-debug/bin/mahina
+              time ./zig-out/bin/mahina tools/hashgate.mah --also-mahina zig-out-debug/bin/mahina
           - name: embedding lib and wasm
             run: |
               time zig build lib

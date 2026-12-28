@@ -1,0 +1,460 @@
+-- Unit and negative-gate tests for `tools/lib/*` and `tools/hashgate.mah`.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local args = require("tools.lib.args")
+local bytes = require("tools.lib.bytes")
+local corpus = require("tools.lib.corpus")
+local digest = require("tools.lib.digest")
+local fs = require("tools.lib.fs")
+local pool = require("tools.lib.pool")
+local T = require("tools.lib.test")
+local hashgate = require("tools.hashgate")
+
+local ROOT = fs.repo_root(arg and arg[0], 1)
+
+-- --- bytes ---
+
+T.test("bytes.equal and slice and hex", function()
+    T.ok(bytes.equal({ 1, 2, 3 }, { 1, 2, 3 }))
+    T.ok(not bytes.equal({ 1, 2, 3 }, { 1, 2, 4 }))
+    T.ok(not bytes.equal({ 1, 2 }, { 1, 2, 3 }))
+    T.eq(bytes.slice({ 10, 20, 30, 40, 50 }, 2, 4), { 20, 30, 40 })
+    T.eq(bytes.slice({ 10, 20, 30, 40, 50 }, -2, -1), { 40, 50 })
+    T.eq(bytes.to_hex({ 0, 15, 16, 255 }), "000f10ff")
+    T.eq(bytes.from_hex("00 0f 10 ff"), { 0, 15, 16, 255 })
+end)
+
+T.test("bytes.decode_lossy handles valid and invalid UTF-8", function()
+    T.eq(bytes.decode_lossy(string.encode("hello café")), "hello café")
+    T.eq(bytes.decode_lossy({ 0x41, 0xFF, 0x42 }), "A\u{FFFD}B")
+    T.eq(bytes.decode_lossy({ 0xE2, 0x82, 0x41 }), "\u{FFFD}A")
+end)
+
+-- --- digest ---
+
+T.test("digest hashes empty, text, and raw non-UTF-8/NUL bytes", function()
+    T.eq(digest.sha256_bytes({}), digest.EMPTY_SHA256)
+    T.eq(
+        digest.sha256_string("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )
+    T.eq(digest.sha256_bytes({
+            0, 255, 128, 65,
+        }), "3507b01e644277ad3cd10dadd6e33cb801151e62e3cb899a67409ef701d6079c")
+end)
+
+T.test(
+    "digest.pipe_sha256 streams large stdout, preserves non-zero rc, catches signals & ENOENT",
+    function()
+        local r = digest.pipe_sha256({ "sh", "-c", "printf 'abc'; exit 7" })
+        T.eq(r.ok, false)
+        T.eq(r.code, 7)
+        T.eq(r.digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        -- > 1 MiB raw zero bytes streamed without truncation
+        local rbig = digest.pipe_sha256({
+            "dd", "if=/dev/zero", "bs=65536", "count=20", "status=none",
+        })
+        T.eq(rbig.ok, true)
+        T.eq(rbig.code, 0)
+        -- sha256 of 20 * 65536 = 1310720 zero bytes
+        T.eq(rbig.digest, "439292e489a0a35e4a3a0fe304ea1a680337243fa53b135aa9310881e1d7e078")
+
+        local rsig = digest.pipe_sha256({ "sh", "-c", "kill -TERM $$" })
+        T.eq(rsig.signal, "SIGTERM")
+
+        local rbad = digest.pipe_sha256({ "/nonexistent/mahina-no-such-binary-999" })
+        T.ok(rbad.start_error ~= nil)
+    end
+)
+
+-- --- fs path helpers ---
+
+T.test("fs path normalization, dirname, basename, stem, relpath", function()
+    T.eq(fs.normpath("/a/b/../c/./d"), "/a/c/d")
+    T.eq(fs.normpath("a/b/../c"), "a/c")
+    T.eq(fs.dirname("/a/b/c.lua"), "/a/b")
+    T.eq(fs.dirname("foo.lua"), "")
+    T.eq(fs.basename("/a/b/c.lua"), "c.lua")
+    T.eq(fs.stem("/a/b/foo-bar.lua"), "foo-bar")
+    T.eq(fs.relpath("/repo/bench/refs/out.tsv", "/repo"), "bench/refs/out.tsv")
+    T.eq(fs.relpath("/other/x", "/repo/sub"), "../../other/x")
+end)
+
+-- --- args ---
+
+T.test("args.parse_argv handles flags, values, =values, append, nargs, positionals", function()
+    local spec = {
+        prog = "demo",
+        positionals = {
+            { name = "bin", optional = true, default = "default-bin" },
+        },
+        options = {
+            { flag = "--generate", name = "generate", kind = "flag" },
+            { flag = "--reps", name = "reps", type = "int", default = 5 },
+            { flag = "--scale", name = "scale", type = "number", default = 1.0 },
+            { flag = "--flag", name = "flag", kind = "append" },
+            { flag = "--compare", name = "compare", nargs = 2 },
+        },
+    }
+    local opts, err = args.parse_argv(spec, {
+        "--generate",
+        "--reps",
+        "7",
+        "--scale=0.5",
+        "--flag=--jit-no-committed-exits",
+        "--flag=--trace-hotguard=3",
+        "--compare",
+        "a.tsv",
+        "b.tsv",
+        "mybin",
+    })
+    T.eq(err, nil)
+    T.eq(opts.generate, true)
+    T.eq(opts.reps, 7)
+    T.eq(opts.scale, 0.5)
+    T.eq(opts.flag, { "--jit-no-committed-exits", "--trace-hotguard=3" })
+    T.eq(opts.compare, { "a.tsv", "b.tsv" })
+    T.eq(opts.bin, "mybin")
+
+    local _, bad = args.parse_argv(spec, { "--reps", "notanint" })
+    T.ok(bad and bad:find("expected integer", 1, true))
+    local _, unk = args.parse_argv(spec, { "--nope" })
+    T.ok(unk and unk:find("unrecognized option", 1, true))
+end)
+
+-- --- corpus metadata parsing & name matching ---
+
+T.test("corpus.parse_meta_line and scale_argv", function()
+    local kv = corpus.parse_meta_line(
+        ' args="poison 2000 1000" luajit=compatible name=repack exclusive=true'
+    )
+    T.eq(kv, {
+        args = "poison 2000 1000",
+        luajit = "compatible",
+        name = "repack",
+        exclusive = "true",
+    })
+    T.eq(corpus.parse_meta_line(' args="" luajit=skip'), { args = "", luajit = "skip" })
+    T.eq(corpus.scale_argv({ "poison", "2000", "1000" }, 0.1), { "poison", "200", "1000" })
+    T.eq(corpus.scale_argv({ "1" }, 0.1), { "1" })
+    T.eq(corpus.scale_argv({ "5" }, 0.5), { "2" }) -- half-to-even matches Python round(2.5) == 2
+end)
+
+T.test(
+    "corpus.parse_file_benches handles multiple @bench lines, filtering, and validation",
+    function()
+        local src = table.concat(
+            {
+                "-- comment about @benchmark should not match",
+                "-- prose mentioning -- @bench in a runner script should not match",
+                'local msg = "no @bench programs found"',
+                '-- @bench args="10 20" luajit=compatible name=case_a',
+                '-- @bench args="" luajit=skip name=case_b exclusive=true',
+                "print(1)",
+            },
+            "\n"
+        )
+        local bs, err = corpus.parse_file_benches("/repo/bench/demo.lua", src, "", 1.0)
+        T.eq(err, nil)
+        T.eq(#bs, 2)
+        T.eq(bs[1].name, "case_a")
+        T.eq(bs[1].argv, { "10", "20" })
+        T.eq(bs[1].luajit, "compatible")
+        T.eq(bs[1].exclusive, false)
+        T.eq(bs[2].name, "case_b")
+        T.eq(bs[2].argv, {})
+        T.eq(bs[2].exclusive, true)
+
+        local filtered, ferr = corpus.parse_file_benches("/repo/bench/demo.lua", src, "case_b", 1.0)
+        T.eq(ferr, nil)
+        T.eq(#filtered, 1)
+        T.eq(filtered[1].name, "case_b")
+
+        local _, mah_err = corpus.parse_file_benches(
+            "/repo/bench/x.mah",
+            "-- @bench luajit=compatible\n",
+            "",
+            1.0
+        )
+        T.ok(mah_err and mah_err:find("cannot declare luajit=compatible", 1, true))
+
+        local _, excl_err = corpus.parse_file_benches(
+            "/repo/bench/x.lua",
+            "-- @bench exclusive=maybe\n",
+            "",
+            1.0
+        )
+        T.ok(excl_err and excl_err:find("exclusive= must be true or false", 1, true))
+    end
+)
+
+T.test("corpus.discover finds all committed benchmarks matching output-hashes.tsv", function()
+    local benches = corpus.discover("", 1.0, ROOT)
+    local refs = hashgate.read_refs(fs.join(ROOT, "bench", "refs", "output-hashes.tsv"))
+    local ref_count = 0
+    for _ in pairs(refs) do
+        ref_count = ref_count + 1
+    end
+    T.eq(#benches * #corpus.TIER_ORDER, ref_count)
+end)
+
+-- --- hashgate pure ref parsing & diffing ---
+
+T.test("hashgate.parse_refs_text preserves empty argv column", function()
+    local text = "# comment\nfoo\tjit\t\t0\t" .. digest.EMPTY_SHA256 .. "\n"
+    local refs = hashgate.parse_refs_text(text)
+    local entry = refs[hashgate.ref_key("foo", "jit")]
+    T.eq(entry.name, "foo")
+    T.eq(entry.mode, "jit")
+    T.eq(entry.argv, "")
+    T.eq(entry.rc, 0)
+    T.eq(entry.digest, digest.EMPTY_SHA256)
+end)
+
+T.test("hashgate.diff_observed catches mismatch, missing, extra, and fatal runs", function()
+    local refs = {
+        [hashgate.ref_key("a", "t0")] = {
+            name = "a",
+            mode = "t0",
+            argv = "1",
+            rc = 0,
+            digest = "111",
+        },
+        [hashgate.ref_key("b", "t0")] = {
+            name = "b",
+            mode = "t0",
+            argv = "1",
+            rc = 0,
+            digest = "222",
+        },
+    }
+    local obs = {
+        [hashgate.ref_key("a", "t0")] = {
+            name = "a",
+            mode = "t0",
+            argv = "1",
+            rc = 0,
+            digest = "999",
+            fatal = nil,
+        },
+        [hashgate.ref_key("c", "t0")] = {
+            name = "c",
+            mode = "t0",
+            argv = "1",
+            rc = 0,
+            digest = "333",
+            fatal = "timed out",
+        },
+    }
+    local d = hashgate.diff_observed(obs, refs, false)
+    T.eq(d.ok, false)
+    T.eq(#d.mismatched, 1)
+    T.eq(#d.missing, 1)
+    T.eq(#d.extra, 1)
+    T.eq(#d.failed, 1)
+end)
+
+-- --- pool: parallel + exclusive + start error + timeout + signal ---
+
+T.test(
+    "pool runs parallel tasks, exclusive tail, and reports start_error / signal / timeout",
+    function()
+        local results = pool.run(
+            {
+                {
+                    spec = { "true" },
+                },
+                {
+                    spec = { "/no/such/binary/mahina_test_missing" },
+                },
+                {
+                    spec = { "sleep", "5", timeout = 0.1 },
+                },
+                {
+                    spec = { "true" },
+                    exclusive = true,
+                },
+            },
+            { jobs = 2 }
+        )
+        T.eq(results[1].ok, true)
+        T.eq(results[1].code, 0)
+        T.ok(results[2].start_error ~= nil)
+        T.eq(results[3].timed_out, true)
+        T.eq(results[4].ok, true)
+    end
+)
+
+-- --- live negative gate tests against tools/hashgate.mah ---
+
+T.test(
+    "hashgate CLI fails on changed ref, missing ref, empty corpus, failing/signaled/missing binary, and --flag + --generate",
+    function()
+        local bin = fs.join(ROOT, "zig-out", "bin", "mahina")
+        local script = fs.join(ROOT, "tools", "hashgate.mah")
+        if not fs.exists(bin) then
+            return
+        end
+        local tmp = fs.mkdtemp("mahina-hg-test")
+        local ok, err = pcall(function()
+            -- Use /bin/echo as a fast deterministic target so this unit test stays
+            -- sub-second even when zig-out/bin/mahina is a Debug build.
+            local ref_file = fs.join(tmp, "refs.tsv")
+            local gen = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                ref_file,
+                "--mahina",
+                "/bin/echo",
+                "--generate",
+            })
+            T.eq(gen.ok, true, "generate d2_20 failed: " .. bytes.decode_lossy(gen.stderr))
+
+            local pass = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                ref_file,
+                "--mahina",
+                "/bin/echo",
+            })
+            T.eq(pass.ok, true, "clean gate failed: " .. bytes.decode_lossy(pass.stdout))
+
+            -- Deliberately changed ref row -> must fail with MISMATCH.
+            local orig = fs.read_text(ref_file)
+            local bad_ref = fs.join(tmp, "bad_refs.tsv")
+            local tampered, count = orig:gsub(
+                "(d2_20\t[^\n]+)[0-9a-f][0-9a-f][0-9a-f][0-9a-f]\n",
+                "%10000\n",
+                1
+            )
+            if tampered == orig then
+                tampered, count = orig:gsub(
+                    "(d2_20\t[^\n]+)[0-9a-f][0-9a-f][0-9a-f][0-9a-f]\n",
+                    "%1ffff\n",
+                    1
+                )
+            end
+            T.ok(count >= 1 and tampered ~= orig, "failed to tamper ref line")
+            fs.write_text(bad_ref, tampered)
+            local mismatch = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                bad_ref,
+                "--mahina",
+                "/bin/echo",
+            })
+            T.eq(mismatch.ok, false, "tampered ref must fail hashgate")
+            T.ok(
+                bytes.decode_lossy(mismatch.stdout):find("MISMATCH", 1, true),
+                "expected MISMATCH in stdout"
+            )
+
+            -- Deliberately failing program (exiting non-zero) -> must fail.
+            local fail_gate = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                ref_file,
+                "--mahina",
+                "/bin/false",
+            })
+            T.eq(fail_gate.ok, false, "failing binary must fail hashgate")
+
+            -- Binary killed by signal -> must fail with FAIL / signal.
+            local sig_bin = fs.join(tmp, "die-sig.sh")
+            fs.write_text(sig_bin, "#!/bin/sh\nkill -TERM $$\n")
+            fs.make_executable(sig_bin)
+            local sig_gate = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                ref_file,
+                "--mahina",
+                sig_bin,
+            })
+            T.eq(sig_gate.ok, false, "signaled binary must fail hashgate")
+            T.ok(
+                bytes.decode_lossy(sig_gate.stdout):find("signal", 1, true),
+                "expected signal report in stdout"
+            )
+
+            -- Missing binary -> must fail.
+            local no_bin = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                ref_file,
+                "--mahina",
+                fs.join(tmp, "no-such-bin"),
+            })
+            T.eq(no_bin.ok, false, "missing binary must fail hashgate")
+
+            -- Empty corpus filter -> must fail.
+            local empty = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "__no_such_bench_xyz__",
+                "--refs",
+                ref_file,
+                "--mahina",
+                "/bin/echo",
+            })
+            T.eq(empty.ok, false, "empty corpus must fail hashgate")
+
+            -- Missing refs file -> must fail.
+            local missing = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                fs.join(tmp, "nope.tsv"),
+                "--mahina",
+                "/bin/echo",
+            })
+            T.eq(missing.ok, false, "missing refs file must fail hashgate")
+
+            -- --flag refused with --generate.
+            local bad_flag = pool.run_one({
+                bin,
+                script,
+                "--filter",
+                "d2_20",
+                "--refs",
+                ref_file,
+                "--flag=--trace",
+                "--generate",
+            })
+            T.eq(bad_flag.ok, false, "--flag with --generate must fail")
+        end)
+        fs.remove_tree(tmp)
+        if not ok then
+            error(err, 0)
+        end
+    end
+)
+
+T.run("tools/test_hashgate.mah")

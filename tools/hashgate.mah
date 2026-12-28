@@ -1,0 +1,718 @@
+-- mahina frozen-output gate — pin every benchmark's stdout to a committed digest.
+--
+--   mahina tools/hashgate.mah                  # gate: re-run and diff vs refs
+--   mahina tools/hashgate.mah --generate       # regenerate refs from current binary
+--   mahina tools/hashgate.mah --filter nbody   # subset, same name matching as bench/run.mah
+--   mahina tools/hashgate.mah --also-mahina B  # gate binary B against the same refs too
+--   mahina tools/hashgate.mah --flag=--jit-no-committed-exits
+--
+-- Refs live in `bench/refs/output-hashes.tsv`, one row per (program, mode):
+--   name <TAB> mode <TAB> argv <TAB> rc <TAB> sha256(stdout)
+--
+-- Digests are computed over raw stdout bytes (never UTF-8-decoded). Any binary
+-- start failure, signal, timeout, output truncation, empty corpus, missing ref,
+-- or mismatched digest fails the gate.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local args = require("tools.lib.args")
+local bytes = require("tools.lib.bytes")
+local corpus = require("tools.lib.corpus")
+local digest = require("tools.lib.digest")
+local fs = require("tools.lib.fs")
+local pool = require("tools.lib.pool")
+
+local M = {}
+
+local MAX_CAPTURE_BYTES = 1 * 1024 * 1024
+local PIPE_STDERR_MAX_BYTES = 256 * 1024
+
+function M.split_tabs(line)
+    local parts = {}
+    local n = 0
+    local i = 1
+    local len = #line
+    while true do
+        local s = line:find("\t", i, true)
+        if not s then
+            n = n + 1
+            parts[n] = line:sub(i, len)
+            break
+        end
+        n = n + 1
+        parts[n] = line:sub(i, s - 1)
+        i = s + 1
+    end
+    return parts
+end
+
+function M.ref_key(name, mode)
+    return name .. "\0" .. mode
+end
+
+function M.parse_refs_text(text)
+    local refs = {}
+    local order = {}
+    local idx = 1
+    local len = #text
+    local line_no = 0
+    while idx <= len do
+        line_no = line_no + 1
+        local nl = text:find("\n", idx, true)
+        local line
+        if nl then
+            line = text:sub(idx, nl - 1)
+            idx = nl + 1
+        else
+            line = text:sub(idx)
+            idx = len + 1
+        end
+        if line:sub(-1) == "\r" then
+            line = line:sub(1, -2)
+        end
+        if line ~= "" and line:sub(1, 1) ~= "#" then
+            local parts = M.split_tabs(line)
+            if #parts ~= 5 then
+                error(
+                    string.format(
+                        "refs line %d: expected 5 tab-separated columns, got %d",
+                        line_no,
+                        #parts
+                    )
+                )
+            end
+            local rc = tonumber(parts[4])
+            if not rc or math.type(rc) ~= "integer" then
+                error(string.format("refs line %d: invalid rc %q", line_no, parts[4]))
+            end
+            local key = M.ref_key(parts[1], parts[2])
+            refs[key] = {
+                name = parts[1],
+                mode = parts[2],
+                argv = parts[3],
+                rc = rc,
+                digest = parts[5],
+            }
+            order[#order + 1] = key
+        end
+    end
+    return refs, order
+end
+
+function M.read_refs(path)
+    if not fs.exists(path) then
+        return {}, {}
+    end
+    return M.parse_refs_text(fs.read_text(path))
+end
+
+function M.format_refs(rows, mahina_rel, rev)
+    local lines = {
+        "# mahina frozen benchmark output digests — see tools/hashgate.mah",
+        string.format("# generated from %s at rev %s", mahina_rel, rev),
+        "# name\tmode\targv\trc\tsha256(stdout)",
+    }
+    for _, r in ipairs(rows) do
+        lines[#lines + 1] = string.format(
+            "%s\t%s\t%s\t%d\t%s",
+            r.name,
+            r.mode,
+            r.argv,
+            r.rc,
+            r.digest
+        )
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+function M.write_refs(path, rows, mahina, root)
+    local rel = fs.relpath(mahina, root)
+    local rev = fs.git_rev(root)
+    fs.write_text(path, M.format_refs(rows, rel, rev))
+end
+
+local function sort_entries(list)
+    table.sort(list, function(a, b)
+        if a.name ~= b.name then
+            return a.name < b.name
+        end
+        return a.mode < b.mode
+    end)
+    return list
+end
+
+-- Compare observed rows against reference rows. Pure function for testing.
+function M.diff_observed(observed, refs, allow_missing)
+    local obs_list = {}
+    for _, entry in pairs(observed) do
+        obs_list[#obs_list + 1] = entry
+    end
+    sort_entries(obs_list)
+
+    local mismatched = {}
+    local extra = {}
+    local failed = {}
+    for _, got in ipairs(obs_list) do
+        if got.fatal then
+            failed[#failed + 1] = got
+        end
+        local key = M.ref_key(got.name, got.mode)
+        local want = refs[key]
+        if not want then
+            extra[#extra + 1] = got
+        elseif got.fatal
+            or got.argv ~= want.argv
+            or got.rc ~= want.rc
+            or got.digest ~= want.digest then
+            if not got.fatal then
+                mismatched[#mismatched + 1] = { want = want, got = got }
+            end
+        end
+    end
+
+    local missing = {}
+    if not allow_missing then
+        for key, want in pairs(refs) do
+            if not observed[key] then
+                missing[#missing + 1] = want
+            end
+        end
+        sort_entries(missing)
+    end
+
+    local checked = #obs_list - #extra
+    local ok = (#failed == 0) and (#mismatched == 0) and (#extra == 0) and (#missing == 0)
+    return {
+        ok = ok,
+        checked = checked,
+        failed = failed,
+        mismatched = mismatched,
+        extra = extra,
+        missing = missing,
+    }
+end
+
+local function quote_py(s)
+    -- Match Python's repr for simple ASCII argv strings: 'args'
+    return "'" .. s:gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
+end
+
+local function report_gate(diff, label)
+    for _, f in ipairs(diff.failed) do
+        print(string.format("FAIL     %s [%s] (%s) %s", f.name, f.mode, label, f.fatal))
+    end
+    for _, pair in ipairs(diff.mismatched) do
+        local want, got = pair.want, pair.got
+        print(string.format("MISMATCH %s [%s] (%s)", got.name, got.mode, label))
+        print(string.format("    ref  argv=%s rc=%d %s", quote_py(want.argv), want.rc, want.digest))
+        print(
+            string.format(
+                "    got  argv=%s rc=%s %s",
+                quote_py(got.argv),
+                tostring(got.rc),
+                got.digest or "-"
+            )
+        )
+    end
+    for _, e in ipairs(diff.extra) do
+        print(
+            string.format("NO REF   %s [%s] — new program? re-run with --generate", e.name, e.mode)
+        )
+    end
+    for _, m in ipairs(diff.missing) do
+        print(
+            string.format("MISSING  %s [%s] — program disappeared from the corpus", m.name, m.mode)
+        )
+    end
+    if not diff.ok then
+        print(
+            string.format(
+                "\nhashgate FAILED (%s): %d mismatched, %d unreferenced, %d missing, %d failed (%d checked)",
+                label,
+                #diff.mismatched,
+                #diff.extra,
+                #diff.missing,
+                #diff.failed,
+                diff.checked
+            )
+        )
+    end
+end
+
+local function build_task_spec(mahina, bench, tier_flags, extra_flags, timeout_s)
+    local spec = { mahina }
+    for _, f in ipairs(tier_flags) do
+        spec[#spec + 1] = f
+    end
+    for _, f in ipairs(extra_flags) do
+        spec[#spec + 1] = f
+    end
+    spec[#spec + 1] = bench.path
+    for _, a in ipairs(bench.argv) do
+        spec[#spec + 1] = a
+    end
+    spec.cwd = fs.dirname(bench.path)
+    spec.stdout = "capture"
+    spec.stderr = "capture"
+    spec.max_bytes = MAX_CAPTURE_BYTES
+    spec.check = false
+    if timeout_s and timeout_s > 0 then
+        spec.timeout = timeout_s
+    end
+    return spec
+end
+
+local function fatal_reason(res)
+    if res.start_error then
+        return "failed to start: " .. res.start_error
+    end
+    if res.timed_out then
+        return "timed out"
+    end
+    if res.signal then
+        return "killed by signal " .. res.signal
+    end
+    if res.truncated then
+        return "stdout/stderr truncated (> " .. tostring(MAX_CAPTURE_BYTES) .. " bytes)"
+    end
+    return nil
+end
+
+local function observe(mahina, benches, extra_flags, jobs_n, reps, timeout_s)
+    local tasks = {}
+    local job_meta = {}
+    for _, b in ipairs(benches) do
+        for _, mode in ipairs(corpus.TIER_ORDER) do
+            local flags = corpus.TIERS[mode]
+            for rep = 1, reps do
+                local idx = #tasks + 1
+                tasks[idx] = {
+                    spec = build_task_spec(mahina, b, flags, extra_flags, timeout_s),
+                    exclusive = b.exclusive,
+                }
+                job_meta[idx] = { bench = b, mode = mode, rep = rep }
+            end
+        end
+    end
+
+    local digest_ns = 0
+    local prog_ns_sum = 0
+    local pipe_wall_ns = 0
+    local pipe_fallbacks = 0
+    local per_key_runs = {}
+    local truncated_reruns = {}
+
+    local t_pool0 = os.nsclock()
+    pool.run(tasks, {
+        jobs = jobs_n,
+        on_done = function(idx, task, res)
+            prog_ns_sum = prog_ns_sum + (res.elapsed_ns or 0)
+            local meta = job_meta[idx]
+            local key = M.ref_key(meta.bench.name, meta.mode)
+            local runs = per_key_runs[key]
+            if not runs then
+                runs = {
+                    bench = meta.bench,
+                    mode = meta.mode,
+                    items = {},
+                }
+                per_key_runs[key] = runs
+            end
+            if res.truncated and not res.start_error and not res.timed_out and not res.signal then
+                truncated_reruns[#truncated_reruns + 1] = {
+                    runs = runs,
+                    rep = meta.rep,
+                    spec = task.spec,
+                }
+                return
+            end
+            local fatal = fatal_reason(res)
+            local hex = nil
+            if not fatal then
+                local td0 = os.nsclock()
+                hex = digest.sha256_bytes(res.stdout)
+                digest_ns = digest_ns + (os.nsclock() - td0)
+            end
+            runs.items[meta.rep] = {
+                rc = res.code,
+                digest = hex,
+                err = bytes.decode_lossy(res.stderr),
+                fatal = fatal,
+            }
+        end,
+    })
+    local pool_wall_ns = os.nsclock() - t_pool0
+
+    -- Stream any large-stdout jobs directly into sha256sum via proc.pipe so
+    -- arbitrarily large outputs (e.g. io_write's 100 MiB) never truncate or
+    -- materialize as Lua byte-array tables.
+    if #truncated_reruns > 0 then
+        local tp0 = os.nsclock()
+        for _, item in ipairs(truncated_reruns) do
+            pipe_fallbacks = pipe_fallbacks + 1
+            local pres = digest.pipe_sha256(item.spec, {
+                cwd = item.spec.cwd,
+                timeout = timeout_s,
+                max_bytes = PIPE_STDERR_MAX_BYTES,
+            })
+            prog_ns_sum = prog_ns_sum + (pres.elapsed_ns or 0)
+            local fatal = nil
+            if pres.start_error then
+                fatal = "failed to start: " .. pres.start_error
+            elseif pres.timed_out then
+                fatal = "timed out"
+            elseif pres.signal then
+                fatal = "killed by signal " .. pres.signal
+            elseif pres.truncated then
+                fatal = "stderr truncated (> " .. tostring(PIPE_STDERR_MAX_BYTES) .. " bytes)"
+            elseif pres.hash_error then
+                fatal = pres.hash_error
+            end
+            item.runs.items[item.rep] = {
+                rc = pres.code,
+                digest = pres.digest,
+                err = bytes.decode_lossy(pres.stderr),
+                fatal = fatal,
+            }
+        end
+        pipe_wall_ns = os.nsclock() - tp0
+    end
+
+    local observed = {}
+    local unstable = {}
+    local errored = {}
+    local fatal_any = {}
+
+    for key, group in pairs(per_key_runs) do
+        local first = group.items[1]
+        local b = group.bench
+        local mode = group.mode
+        local argv_str = table.concat(b.argv, " ")
+        local fatal = first.fatal
+        for r = 2, reps do
+            local other = group.items[r]
+            if not fatal and other.fatal then
+                fatal = other.fatal
+            elseif not fatal and (other.rc ~= first.rc or other.digest ~= first.digest) then
+                unstable[#unstable + 1] = { name = b.name, mode = mode }
+                break
+            end
+        end
+        if fatal then
+            fatal_any[#fatal_any + 1] = { name = b.name, mode = mode, reason = fatal }
+        elseif first.rc ~= 0 then
+            errored[#errored + 1] = {
+                name = b.name,
+                mode = mode,
+                rc = first.rc,
+                err = corpus.short(first.err),
+            }
+        end
+        observed[key] = {
+            name = b.name,
+            mode = mode,
+            argv = argv_str,
+            rc = first.rc,
+            digest = first.digest,
+            fatal = fatal,
+        }
+    end
+
+    sort_entries(unstable)
+    sort_entries(errored)
+    sort_entries(fatal_any)
+
+    local timings = {
+        pool_wall_ns = pool_wall_ns,
+        pipe_wall_ns = pipe_wall_ns,
+        pipe_fallbacks = pipe_fallbacks,
+        prog_ns_sum = prog_ns_sum,
+        digest_ns = digest_ns,
+        jobs = #tasks,
+    }
+    return observed, unstable, errored, fatal_any, timings
+end
+
+function M.report_coverage(observed)
+    local silent_set = {}
+    local empty_rows = 0
+    local total_rows = 0
+    for _, entry in pairs(observed) do
+        total_rows = total_rows + 1
+        if entry.digest == digest.EMPTY_SHA256 then
+            empty_rows = empty_rows + 1
+            silent_set[entry.name] = true
+        end
+    end
+    local silent = {}
+    for name, _ in pairs(silent_set) do
+        silent[#silent + 1] = name
+    end
+    if #silent == 0 then
+        return
+    end
+    table.sort(silent)
+    print(
+        string.format(
+            "  note: %d/%d digests are of EMPTY stdout — %d pure-timing program(s) pin only their exit code:",
+            empty_rows,
+            total_rows,
+            #silent
+        )
+    )
+    print("        " .. table.concat(silent, ", "))
+end
+
+function M.main(argv)
+    local t_start = os.nsclock()
+    local root = fs.repo_root(arg and arg[0], 1)
+    local default_mahina = os.getenv("MAHINA") or fs.join(root, "zig-out", "bin", "mahina")
+    local default_refs = fs.join(root, "bench", "refs", "output-hashes.tsv")
+    local default_jobs = math.max(1, fs.cpu_count() // 2)
+
+    local opts = args.parse(
+        {
+            prog = "tools/hashgate.mah",
+            description = "mahina frozen-output gate",
+            options = {
+                {
+                    flag = "--generate",
+                    name = "generate",
+                    kind = "flag",
+                    help = "regenerate the reference digests instead of gating",
+                },
+                {
+                    flag = "--filter",
+                    name = "filter",
+                    default = "",
+                    help = "only programs whose name contains this",
+                },
+                { flag = "--refs", name = "refs", default = default_refs, help = "path to output-hashes.tsv" },
+                { flag = "--mahina", name = "mahina", default = default_mahina, help = "primary mahina binary" },
+                {
+                    flag = "--also-mahina",
+                    name = "also_mahina",
+                    kind = "append",
+                    metavar = "BIN",
+                    help = "additional binary to gate against the same refs (repeatable)",
+                },
+                {
+                    flag = "--flag",
+                    name = "flag",
+                    kind = "append",
+                    metavar = "FLAG",
+                    help = "extra CLI flag for every run, gated against the same refs (repeatable; refused with --generate)",
+                },
+                {
+                    flag = "--jobs",
+                    name = "jobs",
+                    type = "int",
+                    default = default_jobs,
+                    help = "parallel program runs",
+                },
+                {
+                    flag = "--timeout",
+                    name = "timeout",
+                    type = "number",
+                    default = 300,
+                    help = "per-run timeout in seconds (0 disables)",
+                },
+                { flag = "--timing", name = "timing", kind = "flag", help = "print wall-time split to stderr" },
+            },
+        },
+        argv
+    )
+
+    if #opts.flag > 0 and opts.generate then
+        io.stderr:write("--flag gates a mode against the refs; it never generates them\n")
+        return 1
+    end
+
+    local mahina = fs.abspath(opts.mahina)
+    local also = {}
+    for i, p in ipairs(opts.also_mahina) do
+        also[i] = fs.abspath(p)
+    end
+
+    local all_bins = { mahina }
+    for _, p in ipairs(also) do
+        all_bins[#all_bins + 1] = p
+    end
+    for _, p in ipairs(all_bins) do
+        if not fs.exists(p) then
+            io.stderr:write(
+                string.format(
+                    "mahina binary not found at %s\n  build it: zig build -Doptimize=ReleaseFast\n",
+                    p
+                )
+            )
+            return 1
+        end
+    end
+
+    local t_disc0 = os.nsclock()
+    local benches = corpus.discover(opts.filter, 1.0, root)
+    local t_disc_ns = os.nsclock() - t_disc0
+    if #benches == 0 then
+        io.stderr:write("no @bench programs found\n")
+        return 1
+    end
+
+    local observed, unstable, errored, fatal_any, primary_t = observe(
+        mahina,
+        benches,
+        opts.flag,
+        opts.jobs,
+        opts.generate and 2 or 1,
+        opts.timeout
+    )
+
+    if #errored > 0 then
+        print("programs exiting non-zero (recorded, but check these are intentional):")
+        for _, e in ipairs(errored) do
+            print(string.format("  %-20s %-6s rc=%d  %s", e.name, e.mode, e.rc, e.err))
+        end
+    end
+
+    if #unstable > 0 then
+        print("\nnon-reproducible output — refusing to treat these as a reference:")
+        for _, u in ipairs(unstable) do
+            print(string.format("  %-20s %s", u.name, u.mode))
+        end
+        return 2
+    end
+
+    if opts.generate then
+        if #fatal_any > 0 then
+            for _, f in ipairs(fatal_any) do
+                print(string.format("FAIL     %s [%s] %s", f.name, f.mode, f.reason))
+            end
+            print("\nrefusing to write references while runs failed to complete cleanly")
+            return 1
+        end
+        local rows = {}
+        for _, entry in pairs(observed) do
+            rows[#rows + 1] = entry
+        end
+        sort_entries(rows)
+        M.write_refs(opts.refs, rows, mahina, root)
+        print(string.format("wrote %d digests to %s", #rows, fs.relpath(opts.refs, root)))
+        if #also == 0 then
+            return 0
+        end
+    end
+
+    local refs = M.read_refs(opts.refs)
+    local has_refs = false
+    for _ in pairs(refs) do
+        has_refs = true
+        break
+    end
+    if not has_refs then
+        io.stderr:write(
+            string.format(
+                "no references at %s — generate them first:\n  mahina tools/hashgate.mah --generate\n",
+                opts.refs
+            )
+        )
+        return 1
+    end
+
+    local ok = true
+    local allow_missing = opts.filter ~= ""
+    if not opts.generate then
+        local label = fs.relpath(mahina, root)
+        local diff = M.diff_observed(observed, refs, allow_missing)
+        if diff.ok then
+            print(
+                string.format(
+                    "hashgate ok: %d digests match (%d programs x %d modes) [%s]",
+                    diff.checked,
+                    #benches,
+                    #corpus.TIER_ORDER,
+                    label
+                )
+            )
+        else
+            report_gate(diff, label)
+            ok = false
+        end
+    end
+
+    local also_timings = {}
+    for _, path in ipairs(also) do
+        local label = fs.relpath(path, root)
+        local obs, _, errs, _, leg_t = observe(path, benches, opts.flag, opts.jobs, 1, opts.timeout)
+        also_timings[#also_timings + 1] = { label = label, t = leg_t }
+        for _, e in ipairs(errs) do
+            local want = refs[M.ref_key(e.name, e.mode)]
+            local want_rc = want and want.rc or 0
+            if want_rc ~= e.rc then
+                print(
+                    string.format(
+                        "ABORT    %s [%s] (%s) rc=%d  %s",
+                        e.name,
+                        e.mode,
+                        label,
+                        e.rc,
+                        e.err
+                    )
+                )
+            end
+        end
+        local diff = M.diff_observed(obs, refs, allow_missing)
+        if diff.ok then
+            print(string.format("hashgate ok: %d digests match [%s]", diff.checked, label))
+        else
+            report_gate(diff, label)
+            ok = false
+        end
+    end
+
+    local total_ns = os.nsclock() - t_start
+    if opts.timing then
+        local total_digest_ns = primary_t.digest_ns
+        local total_pool_wall_ns = primary_t.pool_wall_ns
+        local total_pipe_wall_ns = primary_t.pipe_wall_ns
+        local total_pipe_n = primary_t.pipe_fallbacks
+        local total_prog_sum_ns = primary_t.prog_ns_sum
+        for _, at in ipairs(also_timings) do
+            total_digest_ns = total_digest_ns + at.t.digest_ns
+            total_pool_wall_ns = total_pool_wall_ns + at.t.pool_wall_ns
+            total_pipe_wall_ns = total_pipe_wall_ns + at.t.pipe_wall_ns
+            total_pipe_n = total_pipe_n + at.t.pipe_fallbacks
+            total_prog_sum_ns = total_prog_sum_ns + at.t.prog_ns_sum
+        end
+        local other_tool_ns = total_ns - total_pool_wall_ns - total_pipe_wall_ns - t_disc_ns
+        io.stderr:write(
+            string.format(
+                "[timing] total=%.3fs  discover=%.3fs  pool_wall=%.3fs  pipe_wall=%.3fs(%d)  digest(sha256sum)=%.3fs  other_tool=%.3fs  prog_cpu_wall_sum=%.3fs\n",
+                total_ns / 1e9,
+                t_disc_ns / 1e9,
+                total_pool_wall_ns / 1e9,
+                total_pipe_wall_ns / 1e9,
+                total_pipe_n,
+                total_digest_ns / 1e9,
+                other_tool_ns / 1e9,
+                total_prog_sum_ns / 1e9
+            )
+        )
+    end
+
+    if not ok then
+        return 1
+    end
+    M.report_coverage(observed)
+    return 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "hashgate.mah" then
+    os.exit(M.main())
+end
+
+return M

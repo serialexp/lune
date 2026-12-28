@@ -1,0 +1,275 @@
+-- Declarative CLI argument parser for mahina tools.
+-- Supports boolean flags, string/int/number options (both `--opt val` and
+-- `--opt=val`), repeatable `append` options, multi-value `nargs` options,
+-- positional arguments, `--` end-of-options, and `-h`/`--help`.
+
+local M = {}
+
+local function convert(kind, raw, label)
+    if kind == nil or kind == "string" then
+        return raw, nil
+    end
+    if kind == "int" then
+        if not raw:match("^[+-]?%d+$") then
+            return nil, string.format("%s: expected integer, got %q", label, raw)
+        end
+        local n = tonumber(raw)
+        if not n or math.type(n) ~= "integer" then
+            return nil, string.format("%s: expected integer, got %q", label, raw)
+        end
+        return n, nil
+    end
+    if kind == "number" then
+        local n = tonumber(raw)
+        if not n then
+            return nil, string.format("%s: expected number, got %q", label, raw)
+        end
+        return n, nil
+    end
+    return nil, "unknown option type: " .. tostring(kind)
+end
+
+local function clone_default(v)
+    if type(v) ~= "table" then
+        return v
+    end
+    local copy = {}
+    for k, val in pairs(v) do
+        copy[k] = val
+    end
+    return copy
+end
+
+function M.format_help(spec)
+    local lines = {}
+    local prog = spec.prog or "tool"
+    local usage_parts = { "usage:", prog }
+    if spec.options and #spec.options > 0 then
+        usage_parts[#usage_parts + 1] = "[options]"
+    end
+    if spec.positionals then
+        for _, p in ipairs(spec.positionals) do
+            local mv = p.metavar or p.name:upper()
+            if p.optional then
+                usage_parts[#usage_parts + 1] = "[" .. mv .. "]"
+            else
+                usage_parts[#usage_parts + 1] = mv
+            end
+        end
+    end
+    lines[#lines + 1] = table.concat(usage_parts, " ")
+    if spec.description and spec.description ~= "" then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = spec.description
+    end
+    if spec.positionals and #spec.positionals > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "positional arguments:"
+        for _, p in ipairs(spec.positionals) do
+            local mv = p.metavar or p.name
+            lines[#lines + 1] = string.format("  %-22s %s", mv, p.help or "")
+        end
+    end
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "options:"
+    lines[#lines + 1] = string.format("  %-22s %s", "-h, --help", "show this help message and exit")
+    if spec.options then
+        for _, opt in ipairs(spec.options) do
+            local label = opt.flag
+            if opt.short then
+                label = opt.short .. ", " .. label
+            end
+            if opt.kind ~= "flag" then
+                local mv = opt.metavar or opt.name:upper()
+                if opt.nargs and opt.nargs > 1 then
+                    if type(mv) == "table" then
+                        label = label .. " " .. table.concat(mv, " ")
+                    else
+                        label = label .. " " .. string.rep(mv .. " ", opt.nargs):gsub(" $", "")
+                    end
+                else
+                    label = label .. " " .. mv
+                end
+            end
+            lines[#lines + 1] = string.format("  %-22s %s", label, opt.help or "")
+        end
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
+-- Pure argument parser: returns `(opts, nil)` on success, `(nil, err)` on
+-- error, or `({ _help = true }, nil)` when `-h`/`--help` is given.
+function M.parse_argv(spec, argv)
+    local by_flag = {}
+    local out = {}
+    if spec.options then
+        for _, opt in ipairs(spec.options) do
+            by_flag[opt.flag] = opt
+            if opt.short then
+                by_flag[opt.short] = opt
+            end
+            if opt.kind == "flag" then
+                out[opt.name] = opt.default or false
+            elseif opt.kind == "append" then
+                out[opt.name] = clone_default(opt.default or {})
+            else
+                out[opt.name] = clone_default(opt.default)
+            end
+        end
+    end
+
+    local pos_vals = {}
+    local i = 1
+    local n = #argv
+    local stop_opts = false
+    while i <= n do
+        local tok = argv[i]
+        if not stop_opts and tok == "--" then
+            stop_opts = true
+            i = i + 1
+        elseif not stop_opts and (tok == "-h" or tok == "--help") then
+            return { _help = true }, nil
+        elseif not stop_opts and tok:sub(1, 2) == "--" then
+            local eq = tok:find("=", 3, true)
+            local flag_name = eq and tok:sub(1, eq - 1) or tok
+            local inline_val = eq and tok:sub(eq + 1) or nil
+            local opt = by_flag[flag_name]
+            if not opt then
+                return nil, "unrecognized option: " .. flag_name
+            end
+            if opt.kind == "flag" then
+                if inline_val ~= nil then
+                    return nil, flag_name .. " does not take a value"
+                end
+                out[opt.name] = true
+                i = i + 1
+            elseif opt.nargs and opt.nargs > 1 then
+                if inline_val ~= nil then
+                    return nil, flag_name .. " expects " .. tostring(opt.nargs) .. " arguments"
+                end
+                if i + opt.nargs > n then
+                    return nil, flag_name .. " requires " .. tostring(opt.nargs) .. " arguments"
+                end
+                local vals = {}
+                for k = 1, opt.nargs do
+                    local v, err = convert(opt.type, argv[i + k], flag_name)
+                    if err then
+                        return nil, err
+                    end
+                    vals[k] = v
+                end
+                out[opt.name] = vals
+                i = i + 1 + opt.nargs
+            else
+                local raw = inline_val
+                if raw == nil then
+                    if i + 1 > n then
+                        return nil, flag_name .. " requires a value"
+                    end
+                    i = i + 1
+                    raw = argv[i]
+                end
+                local v, err = convert(opt.type, raw, flag_name)
+                if err then
+                    return nil, err
+                end
+                if opt.kind == "append" then
+                    local list = out[opt.name]
+                    list[#list + 1] = v
+                else
+                    out[opt.name] = v
+                end
+                i = i + 1
+            end
+        elseif not stop_opts and #tok == 2 and tok:sub(1, 1) == "-" and by_flag[tok] then
+            local opt = by_flag[tok]
+            if opt.kind == "flag" then
+                out[opt.name] = true
+                i = i + 1
+            else
+                if i + 1 > n then
+                    return nil, tok .. " requires a value"
+                end
+                i = i + 1
+                local v, err = convert(opt.type, argv[i], tok)
+                if err then
+                    return nil, err
+                end
+                if opt.kind == "append" then
+                    local list = out[opt.name]
+                    list[#list + 1] = v
+                else
+                    out[opt.name] = v
+                end
+                i = i + 1
+            end
+        elseif not stop_opts and #tok > 1 and tok:sub(1, 1) == "-" then
+            return nil, "unrecognized option: " .. tok
+        else
+            pos_vals[#pos_vals + 1] = tok
+            i = i + 1
+        end
+    end
+
+    local pos_specs = spec.positionals or {}
+    local pi = 1
+    for _, p in ipairs(pos_specs) do
+        if p.rest then
+            local rest = {}
+            while pi <= #pos_vals do
+                local v, err = convert(p.type, pos_vals[pi], p.name)
+                if err then
+                    return nil, err
+                end
+                rest[#rest + 1] = v
+                pi = pi + 1
+            end
+            if not p.optional and #rest == 0 then
+                return nil, "missing required argument: " .. (p.metavar or p.name)
+            end
+            out[p.name] = rest
+        else
+            if pi <= #pos_vals then
+                local v, err = convert(p.type, pos_vals[pi], p.name)
+                if err then
+                    return nil, err
+                end
+                out[p.name] = v
+                pi = pi + 1
+            elseif p.optional then
+                out[p.name] = clone_default(p.default)
+            else
+                return nil, "missing required argument: " .. (p.metavar or p.name)
+            end
+        end
+    end
+    if pi <= #pos_vals then
+        return nil, "unexpected positional argument: " .. pos_vals[pi]
+    end
+    return out, nil
+end
+
+function M.parse(spec, argv)
+    local list = argv
+    if list == nil then
+        list = {}
+        if arg then
+            for i = 1, #arg do
+                list[i] = arg[i]
+            end
+        end
+    end
+    local opts, err = M.parse_argv(spec, list)
+    if err then
+        io.stderr:write((spec.prog or "tool") .. ": error: " .. err .. "\n")
+        io.stderr:write(M.format_help(spec))
+        os.exit(2)
+    end
+    if opts._help then
+        io.write(M.format_help(spec))
+        os.exit(0)
+    end
+    return opts
+end
+
+return M

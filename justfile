@@ -20,7 +20,7 @@ release:
 # zig-out/bin/mahina (Debug) — otherwise a test-only run leaves the installed CLI
 # stale and you debug a binary that predates your changes (costs a few seconds,
 # saves a debugging detour).
-test: build check-jit-boundaries fmt-check check-release-lib
+test: build check-jit-boundaries fmt-check test-tools check-release-lib
     zig build test
 
 # The ReleaseFast library must build. `src/asm/offsets_x64.inc` has a block of
@@ -34,11 +34,15 @@ check-release-lib:
 # The repo's own mahina sources are in the one standard style (doc 83 §9).
 # Fix with `just fmt`.
 fmt-check: build
-    ./zig-out/bin/mahina fmt --check bench tests viz src
+    ./zig-out/bin/mahina fmt --check bench tests viz src tools
 
 # Format the repo's mahina sources in place.
 fmt: build
-    ./zig-out/bin/mahina fmt bench tests viz src
+    ./zig-out/bin/mahina fmt bench tests viz src tools
+
+# Unit tests for the mahina-written CLI tools (plain tier-0).
+test-tools: build
+    ./zig-out/bin/mahina tools/test_hashgate.mah
 
 # Enforce the implemented JIT dependency boundaries, including scanner tests.
 check-jit-boundaries:
@@ -81,7 +85,7 @@ bench *args: release
 # Regenerate deliberately (and say why in the commit): just hashgate --generate
 hashgate *args: release
     zig build --prefix zig-out-debug
-    python3 tools/hashgate.py --also-mahina zig-out-debug/bin/mahina {{args}}
+    ./zig-out/bin/mahina tools/hashgate.mah --also-mahina zig-out-debug/bin/mahina {{args}}
 
 # Args pass through: just fuzz 0-9999 --shape glue / --variants
 # Random programs that must print the same on every tier (tools/fuzz_jit.py), under

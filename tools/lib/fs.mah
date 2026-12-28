@@ -1,0 +1,443 @@
+-- Path, filesystem, and host-environment helpers for mahina CLI tools.
+
+local bytes = require("tools.lib.bytes")
+
+local M = {}
+
+local function split_slash(p)
+    local parts = {}
+    local n = 0
+    local i = 1
+    local len = #p
+    while i <= len do
+        local s = p:find("/", i, true)
+        if not s then
+            local seg = p:sub(i)
+            if seg ~= "" then
+                n = n + 1
+                parts[n] = seg
+            end
+            break
+        end
+        if s > i then
+            n = n + 1
+            parts[n] = p:sub(i, s - 1)
+        end
+        i = s + 1
+    end
+    return parts
+end
+
+function M.normpath(p)
+    if p == "" then
+        return "."
+    end
+    local is_abs = p:sub(1, 1) == "/"
+    local parts = split_slash(p)
+    local out = {}
+    local n = 0
+    for i = 1, #parts do
+        local seg = parts[i]
+        if seg == "." then
+            -- skip
+        elseif seg == ".." then
+            if n > 0 and out[n] ~= ".." then
+                out[n] = nil
+                n = n - 1
+            elseif not is_abs then
+                n = n + 1
+                out[n] = ".."
+            end
+        else
+            n = n + 1
+            out[n] = seg
+        end
+    end
+    if is_abs then
+        return "/" .. table.concat(out, "/")
+    end
+    if n == 0 then
+        return "."
+    end
+    return table.concat(out, "/")
+end
+
+function M.join(...)
+    local n = select("#", ...)
+    local acc = nil
+    for i = 1, n do
+        local part = select(i, ...)
+        if part ~= nil and part ~= "" then
+            if acc == nil or part:sub(1, 1) == "/" then
+                acc = part
+            else
+                if acc:sub(-1) == "/" then
+                    acc = acc .. part
+                else
+                    acc = acc .. "/" .. part
+                end
+            end
+        end
+    end
+    return acc or ""
+end
+
+function M.dirname(p)
+    if p == "" then
+        return ""
+    end
+    -- Match Python's os.path.dirname: strip trailing slashes unless root.
+    local trimmed = p:gsub("/+$", "")
+    if trimmed == "" then
+        return "/"
+    end
+    local last = nil
+    local i = 1
+    while true do
+        local s = trimmed:find("/", i, true)
+        if not s then
+            break
+        end
+        last = s
+        i = s + 1
+    end
+    if not last then
+        return ""
+    end
+    if last == 1 then
+        return "/"
+    end
+    return trimmed:sub(1, last - 1)
+end
+
+function M.basename(p)
+    if p == "" then
+        return ""
+    end
+    local last = nil
+    local i = 1
+    while true do
+        local s = p:find("/", i, true)
+        if not s then
+            break
+        end
+        last = s
+        i = s + 1
+    end
+    if not last then
+        return p
+    end
+    return p:sub(last + 1)
+end
+
+function M.stem(p)
+    local base = M.basename(p)
+    local dot = nil
+    local i = 2 -- leading dot is not an extension
+    while true do
+        local s = base:find(".", i, true)
+        if not s then
+            break
+        end
+        dot = s
+        i = s + 1
+    end
+    if not dot then
+        return base
+    end
+    return base:sub(1, dot - 1)
+end
+
+function M.expanduser(p)
+    if p == "~" then
+        return os.getenv("HOME") or p
+    end
+    if p:sub(1, 2) == "~/" then
+        local home = os.getenv("HOME")
+        if home then
+            return M.join(home, p:sub(3))
+        end
+    end
+    return p
+end
+
+function M.abspath(p)
+    if p:sub(1, 1) == "/" then
+        return M.normpath(p)
+    end
+    return M.normpath(M.join(os.getcwd(), p))
+end
+
+function M.relpath(p, base)
+    local ap = M.abspath(p)
+    local ab = M.abspath(base or os.getcwd())
+    local ps = split_slash(ap)
+    local bs = split_slash(ab)
+    local common = 0
+    local lim = math.min(#ps, #bs)
+    for i = 1, lim do
+        if ps[i] == bs[i] then
+            common = i
+        else
+            break
+        end
+    end
+    local out = {}
+    local n = 0
+    for _ = common + 1, #bs do
+        n = n + 1
+        out[n] = ".."
+    end
+    for i = common + 1, #ps do
+        n = n + 1
+        out[n] = ps[i]
+    end
+    if n == 0 then
+        return "."
+    end
+    return table.concat(out, "/")
+end
+
+function M.exists(p)
+    local ok, f = pcall(io.open, p, "rb")
+    if ok and f then
+        pcall(f.close, f)
+        return true
+    end
+    if type(f) == "string" and f:find("not found", 1, true) then
+        return false
+    end
+    local r = proc.run({
+        "test",
+        "-e",
+        p,
+        stdout = "null",
+        stderr = "null",
+        check = false,
+    })
+    return r.ok
+end
+
+function M.is_dir(p)
+    local r = proc.run({
+        "test",
+        "-d",
+        p,
+        stdout = "null",
+        stderr = "null",
+        check = false,
+    })
+    return r.ok
+end
+
+function M.mkdir_p(p)
+    if p == "" or p == "." then
+        return
+    end
+    proc.run({
+        "mkdir",
+        "-p",
+        p,
+        stdout = "null",
+        stderr = "capture",
+    })
+end
+
+function M.mkdtemp(prefix)
+    local tmpl = (prefix or "mahina-tmp") .. ".XXXXXX"
+    local tmpdir = os.getenv("TMPDIR") or "/tmp"
+    local r = proc.run({
+        "mktemp",
+        "-d",
+        M.join(tmpdir, tmpl),
+        stdout = "capture",
+        stderr = "capture",
+    })
+    return bytes.decode_lossy(r.stdout):gsub("%s+$", "")
+end
+
+function M.chmod(p, mode)
+    proc.run({
+        "chmod",
+        mode,
+        p,
+        stdout = "null",
+        stderr = "capture",
+    })
+end
+
+function M.make_executable(p)
+    M.chmod(p, "+x")
+end
+
+function M.remove_tree(p)
+    local norm = M.normpath(p or "")
+    if norm == "" or norm == "/" or norm == "." or norm == ".." then
+        error("fs.remove_tree: refusing unsafe path '" .. tostring(p) .. "'")
+    end
+    proc.run({
+        "rm",
+        "-rf",
+        norm,
+        stdout = "null",
+        stderr = "capture",
+    })
+end
+
+function M.read_text(p)
+    local f = io.open(p, "r")
+    local ok, data = pcall(f.read, f, "a")
+    f:close()
+    if not ok then
+        error(data, 0)
+    end
+    return data or ""
+end
+
+function M.read_bytes(p)
+    local f = io.open(p, "rb")
+    local ok, data = pcall(f.read, f, "a")
+    f:close()
+    if not ok then
+        error(data, 0)
+    end
+    return data or {}
+end
+
+function M.write_text(p, text)
+    local dir = M.dirname(p)
+    if dir ~= "" and not M.exists(dir) then
+        M.mkdir_p(dir)
+    end
+    local f = io.open(p, "w")
+    local ok, err = pcall(f.write, f, text)
+    f:close()
+    if not ok then
+        error(err, 0)
+    end
+end
+
+function M.write_bytes(p, data)
+    local dir = M.dirname(p)
+    if dir ~= "" and not M.exists(dir) then
+        M.mkdir_p(dir)
+    end
+    local f = io.open(p, "wb")
+    local ok, err = pcall(f.write, f, data)
+    f:close()
+    if not ok then
+        error(err, 0)
+    end
+end
+
+-- Recursively list files under `dir` matching any extension in `exts` (e.g.
+-- `{"mah", "lua"}`), skipping hidden entries (leading `.`), sorted
+-- lexicographically. Mirrors Python's `glob.glob(dir/**/**.ext, recursive=True)`.
+function M.find_files(dir, exts)
+    local abs_dir = M.abspath(dir)
+    if not M.is_dir(abs_dir) then
+        return {}
+    end
+    local cmd = {
+        "find",
+        abs_dir,
+        "(",
+        "-name",
+        ".*",
+        "-prune",
+        ")",
+        "-o",
+        "-type",
+        "f",
+    }
+    if exts and #exts > 0 then
+        cmd[#cmd + 1] = "("
+        for i = 1, #exts do
+            if i > 1 then
+                cmd[#cmd + 1] = "-o"
+            end
+            cmd[#cmd + 1] = "-name"
+            cmd[#cmd + 1] = "*." .. exts[i]
+        end
+        cmd[#cmd + 1] = ")"
+    end
+    cmd[#cmd + 1] = "-print"
+    cmd.stdout = "capture"
+    cmd.stderr = "capture"
+    cmd.max_bytes = 16 * 1024 * 1024
+    local r = proc.run(cmd)
+    if r.truncated then
+        error("fs.find_files: output truncated while listing " .. abs_dir)
+    end
+    local text = bytes.decode_lossy(r.stdout)
+    local out = {}
+    local n = 0
+    for line in text:gmatch("[^\n]+") do
+        n = n + 1
+        out[n] = line
+    end
+    table.sort(out)
+    return out
+end
+
+function M.repo_root(script_path, levels_up)
+    if script_path and script_path ~= "" and script_path ~= "-e" then
+        local dir = M.dirname(M.abspath(script_path))
+        local steps = levels_up or 1
+        for _ = 1, steps do
+            local parent = M.dirname(dir)
+            if parent ~= "" and parent ~= dir then
+                dir = parent
+            end
+        end
+        return dir
+    end
+    return M.abspath(os.getcwd())
+end
+
+function M.cpu_count()
+    local ok, r = pcall(proc.run, { "nproc", stdout = "capture", stderr = "null", check = false })
+    if ok and r.ok then
+        local n = tonumber(bytes.decode_lossy(r.stdout):match("%d+"))
+        if n and n >= 1 then
+            return n
+        end
+    end
+    local ok2, r2 = pcall(proc.run, {
+        "getconf",
+        "_NPROCESSORS_ONLN",
+        stdout = "capture",
+        stderr = "null",
+        check = false,
+    })
+    if ok2 and r2.ok then
+        local n = tonumber(bytes.decode_lossy(r2.stdout):match("%d+"))
+        if n and n >= 1 then
+            return n
+        end
+    end
+    return 4
+end
+
+function M.git_rev(root)
+    local ok, r = pcall(proc.run, {
+        "git",
+        "-C",
+        root or os.getcwd(),
+        "rev-parse",
+        "--short",
+        "HEAD",
+        stdout = "capture",
+        stderr = "null",
+        check = false,
+    })
+    if ok and r.ok then
+        local rev = bytes.decode_lossy(r.stdout):gsub("%s+", "")
+        if rev ~= "" then
+            return rev
+        end
+    end
+    return "nogit"
+end
+
+return M

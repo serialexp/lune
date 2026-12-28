@@ -2,6 +2,61 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## What the Python tools needed that mahina lacks
+
+Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
+
+- **SHA-256 / cryptographic digest** (`tools/hashgate.mah`, `tools/lib/digest.mah`):
+  - *Needed*: SHA-256 over arbitrary raw stdout/file bytes without UTF-8 decoding.
+  - *Mahina now*: no hashing or crypto module.
+  - *Workaround*: `proc.run({ "sha256sum", stdin = bytes })` (with `shasum -a 256` fallback), spawning a child process per non-empty digest.
+  - *Suggested API*: `crypto.sha256(bytes_or_str)` returning lowercase 64-char hex (and/or raw 32-byte array).
+- **Directory listing & recursive file discovery / glob** (`tools/lib/corpus.mah`, `tools/lib/fs.mah`):
+  - *Needed*: recursively find `bench/**/*.{mah,lua}` skipping hidden directories, sorted.
+  - *Mahina now*: `io`/`os` only open, remove, or rename known paths; no directory iteration or globbing.
+  - *Workaround*: `proc.run({ "find", dir, "(", "-name", ".*", "-prune", ")", "-o", "-type", "f", ... })`.
+  - *Suggested API*: `fs.list(dir)` (entries with kind), `fs.walk(dir)`, and `fs.glob(pattern [, root])`.
+- **Filesystem metadata, directory creation/removal, permissions, temp directories** (`tools/lib/fs.mah`, `tools/test_hashgate.mah`):
+  - *Needed*: check `exists`/`is_dir`, `mkdir -p`, create a temporary directory (`mkdtemp`), `chmod +x`, recursive `rm -rf`.
+  - *Mahina now*: `os.tmpname()` creates a single temp file, `os.remove()` deletes only a file or empty dir; no `stat`, `mkdir`, `chmod`, `mkdtemp`, or recursive delete.
+  - *Workaround*: `pcall(io.open, p, "rb")` probe for `exists`, plus `proc.run` for `test -d`, `mkdir -p`, `mktemp -d`, `chmod`, `rm -rf`.
+  - *Suggested API*: `fs.stat(path)`, `fs.mkdir(path [, { parents = true }])`, `fs.mkdtemp(prefix)`, `fs.chmod(path, mode)`, `fs.remove_all(path)`.
+- **Streaming subprocess stdout / `proc.spawn` pipelines & compact byte buffers** (`tools/hashgate.mah`, `bench/run.mah`):
+  - *Needed*: hash or compare > 64 MiB of raw subprocess stdout (e.g. `bench/stdlib/io_write.lua` emits 100 MiB) in parallel without exhausting memory or hitting `max_bytes`.
+  - *Mahina now*: `proc.spawn` runs only a single command (no pipeline stages) and `stdout = "capture"` copies bytes into a Lua byte-array table (8-byte `Value` per byte, capped by `max_bytes`); `proc.pipe` streams unlimited bytes between processes via OS pipes but is synchronous only. There is no `stdout = { file = path }` redirection either.
+  - *Workaround*: run normal jobs in parallel via `proc.spawn` with a 1 MiB capture cap, and re-run any truncated job synchronously through `proc.pipe({ prog, hash_cmd })` so stdout streams directly into `sha256sum`.
+  - *Suggested API*: allow pipeline stages in `proc.spawn`, support file redirection (`stdout = { file = path }`), and/or provide a compact 1-byte-per-element `Bytes` buffer type.
+- **Waiting for whichever of several `proc.spawn` jobs finishes first** (`tools/lib/pool.mah`, `tools/hashgate.mah`):
+  - *Needed*: bounded parallel worker pool (`ThreadPoolExecutor`) that backfills a slot as soon as any running child exits while draining its pipes.
+  - *Mahina now*: `proc.spawn` exposes only per-job `job:wait()` and non-blocking `job:poll()`; `aio` supports sleep and file I/O, not subprocesses.
+  - *Workaround*: poll every active job in a loop and `await aio.sleep(0.002)` when none finished on that pass. Note also that `job:poll()` drains at most one 64 KiB chunk per call (`src/proc_host.zig` `pump(false)`), so a 2 ms poll interval throttles large-stdout children to ~32 MiB/s (`io_write`'s 100 MiB took 6.7 s in `pool.run` vs 0.51 s for 6 runs in `proc.pipe`).
+  - *Suggested API*: `proc.wait_any(jobs [, timeout])` or `aio.proc(spec)` returning an awaitable task.
+- **CPU count** (`tools/hashgate.mah`, `tools/lib/fs.mah`):
+  - *Needed*: default parallelism (`max(1, cpu_count // 2)`).
+  - *Mahina now*: no `os.cpu_count()`.
+  - *Workaround*: `proc.run({ "nproc" })` with `getconf _NPROCESSORS_ONLN` fallback.
+  - *Suggested API*: `os.cpu_count()`.
+- **Lossy UTF-8 decoding & byte-array primitives** (`tools/lib/bytes.mah`):
+  - *Needed*: decode arbitrary child stderr to displayable text (`errors="replace"`), compare raw stdout byte arrays for equality, slice/hex-encode/decode byte arrays.
+  - *Mahina now*: `string.decode(bytes)` raises on any invalid UTF-8 byte; byte arrays are plain tables with no bulk compare/slice/hex ops.
+  - *Workaround*: `pcall(string.decode, arr)` fast path with a manual UTF-8 decoder substituting `U+FFFD`, plus Lua loops for `equal`/`slice`/`to_hex`/`from_hex`.
+  - *Suggested API*: `string.decode(bytes, "replace")` and a small `bytes` helper module (`bytes.equal`, `bytes.slice`, `bytes.to_hex`, `bytes.from_hex`).
+- **Non-pattern regex constructs (`\b`, alternation `a|b`)** (`tools/lib/corpus.mah`):
+  - *Needed*: `@bench\b(.*)$` and `(\w+)\s*=\s*(?:"([^"]*)"|(\S+))`.
+  - *Mahina now*: Lua patterns only (no word boundary `\b`, no alternation `|`, no non-capturing groups).
+  - *Workaround*: manual left-to-right scanning loops using `string.find` and character checks.
+  - *Suggested API*: optional `regex` module (or keep manual parsers for simple grammars).
+- **CLI argument parsing** (`tools/lib/args.mah`):
+  - *Needed*: `argparse`-style flags, `--opt=val` / `--opt val`, repeatable `--flag`, multi-arg `--compare A B`, positionals, typed ints/floats, `--help`.
+  - *Mahina now*: raw `arg[]` table only.
+  - *Workaround*: shared `tools/lib/args.mah` module.
+  - *Suggested API*: bundled/stdlib `cli.parse` or keep as a repo library.
+- **Script test runner** (`tools/lib/test.mah`, `tools/test_hashgate.mah`):
+  - *Needed*: run unit tests for `.mah` tools with assertions, failure reporting, and non-zero exit on failure.
+  - *Mahina now*: no built-in `mahina test` subcommand or assertion library (only `assert`).
+  - *Workaround*: shared `tools/lib/test.mah` module invoked per test file.
+  - *Suggested API*: `mahina test <paths...>` or a minimal standard test harness.
+
 ## `mahina self-update` and a new-version notice (Bart, 2026-12-28)
 
 Asked for by Bart; needs a short design doc first. Do it after doc 92's Q1 (TLS)
