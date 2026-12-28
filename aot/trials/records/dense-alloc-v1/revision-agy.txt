@@ -1,0 +1,460 @@
+2b29970716056bdb0214402a2eeadb104aa3eba961a88fc6abad1bfd5e6ebc33
+entry.c
+#include "alloc.h"
+
+#define PAGE_SIZE       4096ULL
+#define MAX_WORDS       (~0ULL >> 3)
+#define MAX_ROUND_BYTES (~0ULL - (PAGE_SIZE - 1ULL))
+
+#define POOL_WORDS      7648u   /* 61,184 bytes; keeps total static storage <= 61,440 bytes */
+#define POOL_MAX_EXT    8u      /* <= 4 live descriptors per contract; extra room for relocation */
+#define CACHE_MAX_SLOTS 4u
+#define CACHE_MAX_BYTES (16ULL << 20)
+#define THP_MIN_BYTES   (2ULL << 20)
+
+#define SYS_MMAP        9ULL
+#define SYS_MUNMAP      11ULL
+#define SYS_MREMAP      25ULL
+#define SYS_MADVISE     28ULL
+
+#define PROT_RW         3ULL    /* PROT_READ | PROT_WRITE */
+#define MAP_PRIV_ANON   0x22ULL /* MAP_PRIVATE | MAP_ANONYMOUS */
+#define MREMAP_MAYMOVE  1ULL
+#define MADV_HUGEPAGE   14ULL
+
+typedef struct {
+    uint16_t off;
+    uint16_t len;
+} PoolExt;
+
+typedef struct {
+    void    *ptr;
+    uint64_t bytes;
+} CacheEntry;
+
+typedef struct {
+    uint64_t   pool[POOL_WORDS] __attribute__((aligned(64)));
+    uint64_t   live_count;
+    uint64_t   cache_bytes;
+    CacheEntry cache[CACHE_MAX_SLOTS];
+    PoolExt    ext[POOL_MAX_EXT];
+    uint32_t   pool_n;
+    uint32_t   cache_n;
+} State;
+
+static State g;
+
+_Static_assert(sizeof(g) <= 61440u, "writable static storage exceeds safe budget");
+
+static inline uint64_t page_round(uint64_t bytes) {
+    return (bytes + (PAGE_SIZE - 1ULL)) & ~(PAGE_SIZE - 1ULL);
+}
+
+static inline uint64_t grow_map_size(uint64_t old_bytes, uint64_t min_map) {
+    if (old_bytes <= (MAX_ROUND_BYTES >> 1)) {
+        uint64_t dbl = page_round(old_bytes << 1);
+        if (dbl > min_map) return dbl;
+    }
+    return min_map;
+}
+
+static inline void copy_words(uint64_t *dst, const uint64_t *src, uint64_t n) {
+    __asm__ volatile(
+        "rep movsq"
+        : "+D"(dst), "+S"(src), "+c"(n)
+        :
+        : "memory"
+    );
+}
+
+static inline void *sys_mmap(uint64_t len) {
+    uint64_t ret;
+    register uint64_t r10 __asm__("r10") = MAP_PRIV_ANON;
+    register uint64_t r8  __asm__("r8")  = ~0ULL;
+    register uint64_t r9  __asm__("r9")  = 0ULL;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(SYS_MMAP), "D"(0ULL), "S"(len), "d"(PROT_RW), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    if (ret >= (uint64_t)-4095LL) return (void *)0;
+    return (void *)ret;
+}
+
+static inline void sys_munmap(void *addr, uint64_t len) {
+    uint64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(SYS_MUNMAP), "D"(addr), "S"(len)
+        : "rcx", "r11", "memory"
+    );
+    (void)ret;
+}
+
+static inline void *sys_mremap(void *old_addr, uint64_t old_len, uint64_t new_len, uint64_t flags) {
+    uint64_t ret;
+    register uint64_t r10 __asm__("r10") = flags;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(SYS_MREMAP), "D"(old_addr), "S"(old_len), "d"(new_len), "r"(r10)
+        : "rcx", "r11", "memory"
+    );
+    if (ret >= (uint64_t)-4095LL) return (void *)0;
+    return (void *)ret;
+}
+
+static inline void sys_madvise(void *addr, uint64_t len, uint64_t advice) {
+    uint64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(SYS_MADVISE), "D"(addr), "S"(len), "d"(advice)
+        : "rcx", "r11", "memory"
+    );
+    (void)ret;
+}
+
+static __attribute__((noinline)) void cache_flush(void) {
+    uint32_t n = g.cache_n;
+    for (uint32_t i = 0; i < n; i++) {
+        sys_munmap(g.cache[i].ptr, g.cache[i].bytes);
+    }
+    g.cache_n = 0;
+    g.cache_bytes = 0;
+}
+
+static __attribute__((noinline)) uint64_t *pool_alloc(uint32_t need, uint32_t *out_cap) {
+    uint32_t n = g.pool_n;
+    if (n >= POOL_MAX_EXT) return (uint64_t *)0;
+
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i <= n; i++) {
+        uint32_t end = (i < n) ? (uint32_t)g.ext[i].off : POOL_WORDS;
+        uint32_t gap = end - pos;
+        if (gap >= need) {
+            uint32_t cap = (need + 7u) & ~7u;
+            if (cap > gap) cap = gap;
+            for (uint32_t j = n; j > i; j--) {
+                g.ext[j] = g.ext[j - 1];
+            }
+            g.ext[i].off = (uint16_t)pos;
+            g.ext[i].len = (uint16_t)cap;
+            g.pool_n = n + 1;
+            *out_cap = cap;
+            return &g.pool[pos];
+        }
+        if (i < n) {
+            pos = (uint32_t)g.ext[i].off + (uint32_t)g.ext[i].len;
+        }
+    }
+    return (uint64_t *)0;
+}
+
+static __attribute__((noinline)) void pool_free(uint64_t *ptr) {
+    uint32_t off = (uint32_t)(ptr - g.pool);
+    uint32_t n = g.pool_n;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g.ext[i].off == off) {
+            for (uint32_t j = i + 1; j < n; j++) {
+                g.ext[j - 1] = g.ext[j];
+            }
+            g.pool_n = n - 1;
+            return;
+        }
+    }
+}
+
+static __attribute__((noinline)) int pool_try_grow(Dense *live, uint32_t new_count) {
+    uint32_t off = (uint32_t)(live->words - g.pool);
+    uint32_t n = g.pool_n;
+    uint32_t idx = 0;
+    while (idx < n && g.ext[idx].off != off) idx++;
+
+    uint32_t limit = (idx + 1 < n) ? (uint32_t)g.ext[idx + 1].off : POOL_WORDS;
+    uint32_t avail = limit - off;
+    if (new_count <= avail) {
+        uint32_t cap = (uint32_t)g.ext[idx].len << 1;
+        if (cap < new_count) cap = (new_count + 7u) & ~7u;
+        if (cap > avail) cap = avail;
+        g.ext[idx].len = (uint16_t)cap;
+        live->count = new_count;
+        live->private_words[0] = cap;
+        return 1;
+    }
+
+    uint32_t new_cap = 0;
+    uint64_t *dst = pool_alloc(new_count, &new_cap);
+    if (!dst) return 0;
+
+    copy_words(dst, live->words, live->count);
+    pool_free(live->words);
+    live->words = dst;
+    live->count = new_count;
+    live->private_words[0] = new_cap;
+    return 1;
+}
+
+static __attribute__((noinline)) void *mmap_acquire(uint64_t target_bytes, uint64_t min_bytes, uint64_t *out_bytes) {
+    if (g.cache_n > 0) {
+        int best = -1;
+        for (uint32_t i = 0; i < g.cache_n; i++) {
+            uint64_t c = g.cache[i].bytes;
+            if (c >= min_bytes && (c <= target_bytes || c - target_bytes <= target_bytes)) {
+                if (best < 0 || c < g.cache[best].bytes) best = (int)i;
+            }
+        }
+        if (best >= 0) {
+            void *p = g.cache[best].ptr;
+            uint64_t c = g.cache[best].bytes;
+            uint32_t last = --g.cache_n;
+            g.cache_bytes -= c;
+            g.cache[best] = g.cache[last];
+            *out_bytes = c;
+            return p;
+        }
+
+        uint32_t close = 0;
+        uint64_t best_diff = (g.cache[0].bytes >= target_bytes)
+            ? (g.cache[0].bytes - target_bytes)
+            : (target_bytes - g.cache[0].bytes);
+        for (uint32_t i = 1; i < g.cache_n; i++) {
+            uint64_t c = g.cache[i].bytes;
+            uint64_t d = (c >= target_bytes) ? (c - target_bytes) : (target_bytes - c);
+            if (d < best_diff) {
+                best_diff = d;
+                close = i;
+            }
+        }
+        CacheEntry e = g.cache[close];
+        uint32_t last = --g.cache_n;
+        g.cache_bytes -= e.bytes;
+        g.cache[close] = g.cache[last];
+
+        void *p = sys_mremap(e.ptr, e.bytes, target_bytes, MREMAP_MAYMOVE);
+        if (p) {
+            if (e.bytes < THP_MIN_BYTES && target_bytes >= THP_MIN_BYTES) {
+                sys_madvise(p, target_bytes, MADV_HUGEPAGE);
+            }
+            *out_bytes = target_bytes;
+            return p;
+        }
+        sys_munmap(e.ptr, e.bytes);
+        cache_flush();
+    }
+
+    void *p = sys_mmap(target_bytes);
+    if (p) {
+        if (target_bytes >= THP_MIN_BYTES) sys_madvise(p, target_bytes, MADV_HUGEPAGE);
+        *out_bytes = target_bytes;
+        return p;
+    }
+    if (target_bytes > min_bytes) {
+        p = sys_mmap(min_bytes);
+        if (p) {
+            if (min_bytes >= THP_MIN_BYTES) sys_madvise(p, min_bytes, MADV_HUGEPAGE);
+            *out_bytes = min_bytes;
+        }
+    }
+    return p;
+}
+
+uint32_t alloc_dense(Dense *empty, uint64_t count) {
+    if (count == 0) {
+        return OK;
+    }
+    if (count <= 2) {
+        empty->words = empty->private_words;
+        empty->count = count;
+        g.live_count++;
+        return OK;
+    }
+    if (count > MAX_WORDS) {
+        return OVERFLOW;
+    }
+    if (count <= POOL_WORDS) {
+        uint32_t cap = 0;
+        uint64_t *p = pool_alloc((uint32_t)count, &cap);
+        if (p) {
+            empty->words = p;
+            empty->count = count;
+            empty->private_words[0] = cap;
+            empty->private_words[1] = 0;
+            g.live_count++;
+            return OK;
+        }
+    }
+
+    uint64_t bytes = count << 3;
+    if (bytes > MAX_ROUND_BYTES) {
+        return OOM;
+    }
+    uint64_t map_bytes = page_round(bytes);
+    uint64_t got_bytes = 0;
+    void *p = mmap_acquire(map_bytes, map_bytes, &got_bytes);
+    if (!p) {
+        return OOM;
+    }
+    empty->words = (uint64_t *)p;
+    empty->count = count;
+    empty->private_words[0] = got_bytes >> 3;
+    empty->private_words[1] = got_bytes;
+    g.live_count++;
+    return OK;
+}
+
+static __attribute__((noinline)) uint32_t grow_slow(Dense *live, uint64_t new_count) {
+    if (live->count == 0) {
+        return alloc_dense(live, new_count);
+    }
+    if (new_count > MAX_WORDS) {
+        return OVERFLOW;
+    }
+
+    uint64_t old_count = live->count;
+    uint64_t *old_words = live->words;
+
+    if (old_words == live->private_words) {
+        uint64_t w0 = live->private_words[0];
+        uint64_t w1 = (old_count > 1) ? live->private_words[1] : 0;
+        if (new_count <= POOL_WORDS) {
+            uint32_t cap = 0;
+            uint64_t *p = pool_alloc((uint32_t)new_count, &cap);
+            if (p) {
+                p[0] = w0;
+                if (old_count > 1) p[1] = w1;
+                live->words = p;
+                live->count = new_count;
+                live->private_words[0] = cap;
+                live->private_words[1] = 0;
+                return OK;
+            }
+        }
+        uint64_t bytes = new_count << 3;
+        if (bytes > MAX_ROUND_BYTES) return OOM;
+        uint64_t min_map = page_round(bytes);
+        uint64_t got_bytes = 0;
+        void *p = mmap_acquire(min_map, min_map, &got_bytes);
+        if (!p) return OOM;
+        uint64_t *dst = (uint64_t *)p;
+        dst[0] = w0;
+        if (old_count > 1) dst[1] = w1;
+        live->words = dst;
+        live->count = new_count;
+        live->private_words[0] = got_bytes >> 3;
+        live->private_words[1] = got_bytes;
+        return OK;
+    }
+
+    uint64_t old_map = live->private_words[1];
+    if (old_map == 0) {
+        if (new_count <= POOL_WORDS && pool_try_grow(live, (uint32_t)new_count)) {
+            return OK;
+        }
+        uint64_t bytes = new_count << 3;
+        if (bytes > MAX_ROUND_BYTES) return OOM;
+        uint64_t min_map = page_round(bytes);
+        uint64_t target_map = grow_map_size(live->private_words[0] << 3, min_map);
+        uint64_t got_bytes = 0;
+        void *p = mmap_acquire(target_map, min_map, &got_bytes);
+        if (!p) return OOM;
+        copy_words((uint64_t *)p, old_words, old_count);
+        pool_free(old_words);
+        live->words = (uint64_t *)p;
+        live->count = new_count;
+        live->private_words[0] = got_bytes >> 3;
+        live->private_words[1] = got_bytes;
+        return OK;
+    }
+
+    uint64_t bytes = new_count << 3;
+    if (bytes > MAX_ROUND_BYTES) return OOM;
+    uint64_t min_map = page_round(bytes);
+    uint64_t target_map = grow_map_size(old_map, min_map);
+
+    void *p = sys_mremap(old_words, old_map, target_map, MREMAP_MAYMOVE);
+    if (!p && g.cache_n > 0) {
+        cache_flush();
+        p = sys_mremap(old_words, old_map, target_map, MREMAP_MAYMOVE);
+    }
+    if (!p && target_map > min_map) {
+        p = sys_mremap(old_words, old_map, min_map, MREMAP_MAYMOVE);
+        if (p) target_map = min_map;
+    }
+    if (!p) return OOM;
+
+    if (old_map < THP_MIN_BYTES && target_map >= THP_MIN_BYTES) {
+        sys_madvise(p, target_map, MADV_HUGEPAGE);
+    }
+    live->words = (uint64_t *)p;
+    live->count = new_count;
+    live->private_words[0] = target_map >> 3;
+    live->private_words[1] = target_map;
+    return OK;
+}
+
+uint32_t grow_dense(Dense *live, uint64_t new_count) {
+    if (live->count != 0) {
+        if (live->words != live->private_words) {
+            if (new_count <= live->private_words[0]) {
+                live->count = new_count;
+                return OK;
+            }
+        } else if (new_count <= 2) {
+            live->count = new_count;
+            return OK;
+        }
+    }
+    return grow_slow(live, new_count);
+}
+
+uint32_t free_dense(Dense *live) {
+    uint64_t count = live->count;
+    if (count == 0) {
+        return OK;
+    }
+
+    uint64_t *words = live->words;
+    uint64_t mapped = live->private_words[1];
+    live->words = (uint64_t *)0;
+    live->count = 0;
+    live->private_words[0] = 0;
+    live->private_words[1] = 0;
+
+    uint64_t rem = --g.live_count;
+
+    if (words == live->private_words) {
+        if (rem == 0 && g.cache_n != 0) cache_flush();
+        return OK;
+    }
+
+    if (mapped == 0) {
+        pool_free(words);
+        if (rem == 0 && g.cache_n != 0) cache_flush();
+        return OK;
+    }
+
+    if (rem == 0) {
+        sys_munmap(words, mapped);
+        if (g.cache_n != 0) cache_flush();
+        return OK;
+    }
+
+    if (mapped <= CACHE_MAX_BYTES) {
+        while (g.cache_n > 0 && (g.cache_n >= CACHE_MAX_SLOTS || g.cache_bytes + mapped > CACHE_MAX_BYTES)) {
+            uint32_t last = --g.cache_n;
+            CacheEntry old = g.cache[last];
+            g.cache_bytes -= old.bytes;
+            sys_munmap(old.ptr, old.bytes);
+        }
+        g.cache[g.cache_n].ptr = words;
+        g.cache[g.cache_n].bytes = mapped;
+        g.cache_n++;
+        g.cache_bytes += mapped;
+    } else {
+        sys_munmap(words, mapped);
+    }
+    return OK;
+}

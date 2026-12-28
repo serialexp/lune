@@ -1,0 +1,439 @@
+9752023e10a6f35b6a006226e492cbee09085d836bf9856e85e19c97b671aae0
+entry.c
+#include "alloc.h"
+
+enum {
+    PAGE = 4096,
+    HUGE = 2097152,
+    ARENA = 33554432,
+    THP_THRESHOLD = 393216,
+    SMALL = 8184,
+    DIRECT = 1
+};
+
+typedef struct {
+    Dense *head;
+    uintptr_t base;
+} Pool;
+
+static struct {
+    Pool small;
+    Pool arena;
+    uint64_t advised;
+    uint64_t pad[3];
+    uint64_t data[SMALL];
+} store __attribute__((aligned(64)));
+
+_Static_assert(sizeof(store) == 65536, "storage limit");
+
+static inline uint64_t
+sys3(uint64_t nr, uint64_t a, uint64_t b, uint64_t c)
+{
+    uint64_t result;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(nr), "D"(a), "S"(b), "d"(c)
+        : "rcx", "r11", "cc", "memory"
+    );
+    return result;
+}
+
+static inline uint64_t
+map_rw(uint64_t bytes)
+{
+    register uint64_t flags __asm__("r10") = 0x22;
+    register uint64_t fd __asm__("r8") = UINT64_MAX;
+    register uint64_t offset __asm__("r9") = 0;
+    uint64_t result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(9UL), "D"(0UL), "S"(bytes), "d"(3UL),
+          "r"(flags), "r"(fd), "r"(offset)
+        : "rcx", "r11", "cc", "memory"
+    );
+    return result;
+}
+
+static inline uint64_t
+remap_rw(uintptr_t base, uint64_t old_bytes, uint64_t new_bytes)
+{
+    register uint64_t flags __asm__("r10") = 1;
+    uint64_t result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(25UL), "D"(base), "S"(old_bytes),
+          "d"(new_bytes), "r"(flags)
+        : "rcx", "r11", "cc", "memory"
+    );
+    return result;
+}
+
+static inline int
+failed(uint64_t a)
+{
+    return a >= (uint64_t)-4095;
+}
+
+static inline void
+unmap(uintptr_t a, uint64_t bytes)
+{
+    sys3(11, a, bytes, 0);
+}
+
+static inline void
+advise(uintptr_t a, uint64_t bytes)
+{
+    sys3(28, a, bytes, 14);
+}
+
+static inline uintptr_t
+addr(const Dense *p)
+{
+    return (uintptr_t)p->words;
+}
+
+static inline Dense *
+next(const Dense *p)
+{
+    return (Dense *)(uintptr_t)p->private_words[1];
+}
+
+static inline uintptr_t
+small_base(void)
+{
+    return (uintptr_t)store.data;
+}
+
+static inline Pool *
+pool_of(const Dense *p)
+{
+    return addr(p) - small_base() < sizeof(store.data)
+        ? &store.small : &store.arena;
+}
+
+static inline void
+move_words(uintptr_t dst, uintptr_t src, uint64_t n)
+{
+    if (dst != src && n) {
+        __asm__ volatile (
+            "rep movsq"
+            : "+D"(dst), "+S"(src), "+c"(n)
+            :
+            : "memory"
+        );
+    }
+}
+
+static inline void
+drop_arena(void)
+{
+    unmap(store.arena.base, ARENA);
+    store.arena.base = 0;
+    store.advised = 0;
+}
+
+static inline void
+trim(void)
+{
+    if (!store.small.head && !store.arena.head &&
+        store.arena.base)
+        drop_arena();
+}
+
+static inline void
+unlink_block(Pool *pool, Dense *p)
+{
+    Dense *q = pool->head;
+
+    if (q == p) {
+        pool->head = next(p);
+    } else {
+        while (next(q) != p)
+            q = next(q);
+
+        q->private_words[0] += p->private_words[0];
+        q->private_words[1] = p->private_words[1];
+    }
+}
+
+static inline void
+link_block(Pool *pool, Dense *prev, Dense *p,
+           uintptr_t dst, uint64_t count, uintptr_t stop)
+{
+    Dense *following = prev ? next(prev) : pool->head;
+
+    p->words = (uint64_t *)dst;
+    p->count = count;
+    p->private_words[0] = (stop - dst) >> 3;
+    p->private_words[1] = (uintptr_t)following;
+
+    if (prev) {
+        prev->private_words[0] = (dst - addr(prev)) >> 3;
+        prev->private_words[1] = (uintptr_t)p;
+    } else {
+        pool->head = p;
+    }
+}
+
+static inline void
+set_direct(Dense *p, uintptr_t a, uint64_t count, uint64_t bytes)
+{
+    p->words = (uint64_t *)a;
+    p->count = count;
+    p->private_words[0] = bytes >> 3;
+    p->private_words[1] = DIRECT;
+}
+
+static inline uint64_t
+round_page(uint64_t bytes)
+{
+    return (bytes + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+}
+
+static inline uint64_t
+reserve_size(uint64_t exact)
+{
+    if (exact <= UINT64_MAX - (HUGE - 1))
+        return (exact + HUGE - 1) & ~(uint64_t)(HUGE - 1);
+    return exact;
+}
+
+/* A dedicated mapping can grow without copying its resident pages. */
+static __attribute__((noinline)) uint32_t
+resize_direct(Dense *p, uint64_t count)
+{
+    uint64_t exact = round_page(count << 3);
+    uint64_t size = reserve_size(exact);
+    uint64_t old_size = p->private_words[0] << 3;
+    uintptr_t a = remap_rw(addr(p), old_size, size);
+
+    if (failed(a) && size != exact) {
+        size = exact;
+        a = remap_rw(addr(p), old_size, size);
+    }
+
+    if (failed(a))
+        return OOM;
+
+    set_direct(p, a, count, size);
+    return OK;
+}
+
+/* The regular pools could not accommodate this request. */
+static __attribute__((noinline)) uint32_t
+place_direct(Dense *p, uint64_t count, Pool *old)
+{
+    uint64_t exact = round_page(count << 3);
+    uint64_t size = reserve_size(exact);
+    uintptr_t a;
+
+    if (store.arena.base && !store.arena.head)
+        drop_arena();
+
+    if (old == &store.arena && old->head == p && !next(p) &&
+        exact > ARENA) {
+        uintptr_t offset = addr(p) - old->base;
+
+        a = remap_rw(old->base, ARENA, size);
+
+        if (failed(a) && size != exact) {
+            size = exact;
+            a = remap_rw(old->base, ARENA, size);
+        }
+
+        if (!failed(a)) {
+            move_words(a, a + offset, p->count);
+            if (!store.advised)
+                advise(a, size);
+
+            store.arena.head = (Dense *)0;
+            store.arena.base = 0;
+            store.advised = 0;
+            set_direct(p, a, count, size);
+            return OK;
+        }
+    }
+
+    a = map_rw(size);
+
+    if (failed(a) && size != exact) {
+        size = exact;
+        a = map_rw(size);
+    }
+
+    if (failed(a))
+        return OOM;
+
+    if (!a) {
+        unmap(a, size);
+        return OOM;
+    }
+
+    if (size >= HUGE)
+        advise(a, size);
+
+    if (old) {
+        move_words(a, addr(p), p->count);
+        unlink_block(old, p);
+    }
+
+    set_direct(p, a, count, size);
+    trim();
+    return OK;
+}
+
+static __attribute__((noinline)) uint32_t
+place(Dense *p, uint64_t count)
+{
+    if (count > (UINT64_MAX >> 3))
+        return OVERFLOW;
+
+    uint64_t bytes = count << 3;
+
+    if (bytes > UINT64_MAX - (PAGE - 1))
+        return OOM;
+
+    if (p->private_words[1] == DIRECT)
+        return resize_direct(p, count);
+
+    Pool *old = p->count ? pool_of(p) : (Pool *)0;
+    Pool *target;
+    Dense *prev;
+    uintptr_t dst, stop, end;
+
+    if (bytes > ARENA)
+        return place_direct(p, count, old);
+
+    if (count <= SMALL) {
+        target = &store.small;
+        dst = small_base();
+        end = dst + sizeof(store.data);
+    } else {
+        goto arena;
+    }
+
+search:
+    prev = (Dense *)0;
+
+    {
+        Dense *q = target->head;
+
+        for (;;) {
+            if (q == p)
+                q = next(q);
+
+            stop = q ? addr(q) : end;
+
+            if (bytes <= stop - dst)
+                goto found;
+
+            if (!q)
+                break;
+
+            dst = addr(q) + (q->count << 3);
+            prev = q;
+            q = next(q);
+        }
+    }
+
+    if (target == &store.arena)
+        return place_direct(p, count, old);
+
+arena:
+    target = &store.arena;
+
+    if (!target->base) {
+        uintptr_t a = map_rw(ARENA);
+
+        if (failed(a))
+            return place_direct(p, count, old);
+
+        if (!a) {
+            unmap(a, ARENA);
+            return place_direct(p, count, old);
+        }
+
+        target->base = a;
+        dst = a;
+        stop = a + ARENA;
+        prev = (Dense *)0;
+        goto found;
+    }
+
+    dst = target->base;
+    end = dst + ARENA;
+    goto search;
+
+found:
+    if (target == &store.arena && !store.advised &&
+        (bytes >= THP_THRESHOLD ||
+         (old == &store.small && count > SMALL) ||
+         stop - target->base < ARENA ||
+         dst - target->base + bytes >= THP_THRESHOLD)) {
+        advise(target->base, ARENA);
+        store.advised = 1;
+    }
+
+    if (old) {
+        move_words(dst, addr(p), p->count);
+        unlink_block(old, p);
+    }
+
+    link_block(target, prev, p, dst, count, stop);
+
+    if (old && old != target)
+        trim();
+
+    return OK;
+}
+
+uint32_t
+alloc_dense(Dense *empty, uint64_t count)
+{
+    if (!count)
+        return OK;
+
+    if (count <= SMALL && !store.small.head) {
+        store.small.head = empty;
+        empty->words = store.data;
+        empty->count = count;
+        empty->private_words[0] = SMALL;
+        return OK;
+    }
+
+    return place(empty, count);
+}
+
+uint32_t
+grow_dense(Dense *live, uint64_t new_count)
+{
+    if (__builtin_expect(new_count <= live->private_words[0], 1)) {
+        live->count = new_count;
+        return OK;
+    }
+
+    return place(live, new_count);
+}
+
+uint32_t
+free_dense(Dense *live)
+{
+    if (!live->count)
+        return OK;
+
+    if (live->private_words[1] == DIRECT) {
+        unmap(addr(live), live->private_words[0] << 3);
+    } else {
+        Pool *pool = pool_of(live);
+        unlink_block(pool, live);
+        trim();
+    }
+
+    *live = (Dense){0};
+    return OK;
+}

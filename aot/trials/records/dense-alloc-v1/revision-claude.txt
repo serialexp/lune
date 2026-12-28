@@ -1,0 +1,464 @@
+e29715aad116cd7a8eac7c00550deec893e6e1dd260f3ac3b978ed336e9c7345
+entry.c
+#include "alloc.h"
+
+typedef uint64_t u64;
+
+#define INLINE static inline __attribute__((always_inline))
+#define COLD   static __attribute__((noinline))
+#define LIKELY(x)   __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+#define PAGE       4096ull
+#define HUGE       (2ull << 20)
+#define HUGE_MIN   (192ull << 10)  /* tail size that justifies a huge page */
+#define POP_LIMIT  (32ull << 20)   /* largest range prefaulted or retained */
+#define SLACK_MAX  (16ull << 20)   /* largest geometric growth reserve */
+#define ADDR_LIMIT (1ull << 47)    /* user address space */
+
+#define UNIT_WORDS 128ull          /* 1 KiB pool unit */
+#define UNITS      63ull
+#define UNIT_MASK  ((1ull << UNITS) - 1)
+#define SLOTS      4ull
+
+/*
+ * Descriptor private fields:
+ *   private_words[0]  usable capacity in words (count <= capacity)
+ *   private_words[1]  mapping length in bytes, or 0 for a pool block
+ */
+#define CAP(d)  ((d)->private_words[0])
+#define MLEN(d) ((d)->private_words[1])
+
+typedef struct {
+    u64 *p;
+    u64 len;                       /* mapped bytes */
+    u64 pop;                       /* usable (normally resident) bytes */
+} Map;
+
+static struct {
+    u64 used;                      /* one bit per occupied pool unit */
+    u64 live;                      /* number of nonzero buffers */
+    u64 ncache;                    /* recycled mappings, only while live */
+    u64 cache_bytes;               /* sum of their pop fields */
+    Map cache[SLOTS];
+    u64 pool[UNITS * UNIT_WORDS] __attribute__((aligned(64)));
+} S __attribute__((aligned(4096)));
+
+_Static_assert(sizeof S <= 65536, "static storage limit");
+
+/* ---- system calls ---- */
+
+INLINE long sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    long r;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8),
+                       "r"(r9)
+                     : "rcx", "r11", "memory", "cc");
+    return r;
+}
+
+INLINE long sys3(long n, long a, long b, long c)
+{
+    long r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(n), "D"(a), "S"(b), "d"(c)
+                     : "rcx", "r11", "memory", "cc");
+    return r;
+}
+
+INLINE int failed(long r) { return (u64)r >= (u64)-4095L; }
+
+INLINE long map_pages(u64 len)
+{
+    /* PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS */
+    return sys6(9, 0, (long)len, 3, 0x22, -1, 0);
+}
+
+INLINE void unmap_pages(u64 *p, u64 len)
+{
+    (void)sys3(11, (long)p, (long)len, 0);
+}
+
+INLINE long remap_pages(u64 *p, u64 old_len, u64 new_len)
+{
+    return sys6(25, (long)p, (long)old_len, (long)new_len, 1, 0, 0);
+}
+
+/* Both hints are optional: failure only means ordinary demand faults. */
+INLINE void hint_huge(u64 *p, u64 from, u64 to)
+{
+    (void)sys3(28, (long)p + (long)from, (long)(to - from), 14);
+}
+
+INLINE void populate(u64 *p, u64 from, u64 to)
+{
+    u64 n = to - from;
+    if (n > PAGE && n <= POP_LIMIT)
+        (void)sys3(28, (long)p + (long)from, (long)n, 23); /* POPULATE_WRITE */
+}
+
+/* ---- helpers ---- */
+
+INLINE u64 round_up(u64 x, u64 a) { return (x + a - 1) & ~(a - 1); }
+
+INLINE u64 growth_len(u64 need)
+{
+    return round_up(need + (need < SLACK_MAX ? need : SLACK_MAX), HUGE);
+}
+
+INLINE void copy_words(u64 *dst, const u64 *src, u64 words)
+{
+    u64 n = words * 8;
+    __asm__ volatile("rep movsb"
+                     : "+D"(dst), "+S"(src), "+c"(n)
+                     :
+                     : "memory");
+}
+
+INLINE u64 units_for(u64 words)
+{
+    return (words + UNIT_WORDS - 1) / UNIT_WORDS;
+}
+
+/* Claim n contiguous units (1..63); returns first unit, or -1. */
+INLINE long pool_take(u64 n)
+{
+    u64 bits = (1ull << n) - 1;
+    if (LIKELY(S.used == 0)) {
+        S.used = bits;
+        return 0;
+    }
+    u64 x = ~S.used & UNIT_MASK;
+    u64 k = n - 1, s = 1;
+    while (k) {
+        u64 t = s < k ? s : k;
+        x &= x >> t;
+        k -= t;
+        s += s;
+    }
+    if (!x)
+        return -1;
+    long pos = __builtin_ctzll(x);
+    S.used |= bits << pos;
+    return pos;
+}
+
+INLINE void pool_drop(const Dense *d)
+{
+    u64 pos = (u64)(d->words - S.pool) / UNIT_WORDS;
+    u64 n = CAP(d) / UNIT_WORDS;
+    S.used &= ~(((1ull << n) - 1) << pos);
+}
+
+/* ---- mappings ---- */
+
+COLD void drop_cache(void)
+{
+    u64 n = S.ncache;
+    S.ncache = 0;
+    S.cache_bytes = 0;
+    while (n) {
+        n--;
+        unmap_pages(S.cache[n].p, S.cache[n].len);
+    }
+}
+
+/* Recycle a mapping while other buffers live, otherwise release it. */
+COLD void release_map(u64 *p, u64 len, u64 pop)
+{
+    if (S.live && S.ncache < SLOTS && len <= 2 * POP_LIMIT &&
+        pop <= POP_LIMIT && S.cache_bytes + pop <= POP_LIMIT) {
+        Map *c = &S.cache[S.ncache++];
+        c->p = p;
+        c->len = len;
+        c->pop = pop;
+        S.cache_bytes += pop;
+        return;
+    }
+    unmap_pages(p, len);
+}
+
+/* Prefer the smallest fully usable mapping, then the most populated one. */
+INLINE int take_cached(u64 need, Map *m)
+{
+    u64 best = SLOTS, score = ~0ull;
+    for (u64 i = 0; i < S.ncache; i++) {
+        u64 pop = S.cache[i].pop;
+        if (S.cache[i].len < need || (pop > HUGE && need < pop / 8))
+            continue;
+        u64 s = pop >= need ? pop : ~pop;
+        if (s < score) {
+            score = s;
+            best = i;
+        }
+    }
+    if (best == SLOTS)
+        return 0;
+    m->p = S.cache[best].p;
+    m->len = S.cache[best].len;
+    m->pop = S.cache[best].pop;
+    S.cache_bytes -= m->pop;
+    u64 last = --S.ncache;
+    if (best != last) {
+        S.cache[best].p = S.cache[last].p;
+        S.cache[best].len = S.cache[last].len;
+        S.cache[best].pop = S.cache[last].pop;
+    }
+    if (m->pop < need) {
+        populate(m->p, m->pop, need);
+        m->pop = need;
+    }
+    return 1;
+}
+
+/*
+ * Obtain at least need bytes, preferably want. [0, hint) is advised to use
+ * huge pages; pop >= need is the capacity exposed. All are page multiples.
+ */
+COLD int map_new(u64 need, u64 want, u64 hint, u64 pop, Map *m)
+{
+    if (S.ncache && take_cached(need, m))
+        return 1;
+
+    u64 len = want;
+    long r = map_pages(len);
+    if (UNLIKELY(failed(r))) {
+        len = need;
+        if (want != need)
+            r = map_pages(len);
+        if (failed(r) && S.ncache) {
+            drop_cache();
+            r = map_pages(len);
+        }
+        if (failed(r))
+            return 0;
+    }
+
+    u64 *p = (u64 *)r;
+    if (hint > len)
+        hint = len;
+    if (pop > len)
+        pop = len;
+    if (hint)
+        hint_huge(p, 0, hint);
+    /* A huge fault fills its whole 2 MiB; without huge pages this touches
+       only what was requested. */
+    populate(p, 0, need);
+    m->p = p;
+    m->len = len;
+    m->pop = pop;
+    return 1;
+}
+
+INLINE void install(Dense *d, const Map *m, u64 count)
+{
+    d->words = m->p;
+    d->count = count;
+    CAP(d) = m->pop / 8;
+    MLEN(d) = m->len;
+}
+
+COLD uint32_t alloc_mapped(Dense *d, u64 count)
+{
+    if (count >> 61)
+        return OVERFLOW;
+    u64 bytes = count * 8;
+    if (bytes > ADDR_LIMIT)
+        return OOM;
+    u64 need = round_up(bytes, PAGE);
+    u64 huge = need & ~(HUGE - 1);
+    if (need - huge >= HUGE_MIN)
+        huge += HUGE;
+    u64 want = huge ? round_up(need, HUGE) : need;
+    Map m;
+    if (!map_new(need, want, huge, huge > need ? huge : need, &m))
+        return OOM;
+    install(d, &m, count);
+    S.live++;
+    return OK;
+}
+
+uint32_t alloc_dense(Dense *d, uint64_t count)
+{
+    if (UNLIKELY(count == 0))
+        return OK;
+    if (LIKELY(count <= UNITS * UNIT_WORDS)) {
+        u64 n = units_for(count);
+        long pos = pool_take(n);
+        if (LIKELY(pos >= 0)) {
+            d->words = S.pool + (u64)pos * UNIT_WORDS;
+            d->count = count;
+            CAP(d) = n * UNIT_WORDS;
+            MLEN(d) = 0;
+            S.live++;
+            return OK;
+        }
+    }
+    return alloc_mapped(d, count);
+}
+
+COLD uint32_t grow_pool(Dense *d, u64 count)
+{
+    if (count <= UNITS * UNIT_WORDS) {
+        u64 pos = (u64)(d->words - S.pool) / UNIT_WORDS;
+        u64 n = CAP(d) / UNIT_WORDS;
+        u64 m = units_for(count);
+        u64 end = pos + n;                         /* <= 63 */
+        u64 avail = (u64)__builtin_ctzll((S.used >> end) |
+                                         (1ull << (UNITS - end)));
+        if (m <= n + avail) {
+            S.used |= ((1ull << m) - 1) << pos;
+            CAP(d) = m * UNIT_WORDS;
+            d->count = count;
+            return OK;
+        }
+        /* Relocate inside the pool, only with geometric headroom. */
+        u64 t = 2 * m;
+        long np = t <= UNITS ? pool_take(t) : -1;
+        if (np < 0) {
+            t = m + m / 4 + 1;
+            np = t <= UNITS ? pool_take(t) : -1;
+        }
+        if (np >= 0) {
+            u64 *q = S.pool + (u64)np * UNIT_WORDS;
+            copy_words(q, d->words, d->count);
+            pool_drop(d);
+            d->words = q;
+            d->count = count;
+            CAP(d) = t * UNIT_WORDS;
+            return OK;
+        }
+    }
+
+    u64 need = round_up(count * 8, PAGE);
+    u64 want = growth_len(need);
+    Map m;
+    if (!map_new(need, want, want, round_up(need, HUGE), &m))
+        return OOM;
+    copy_words(m.p, d->words, d->count);
+    pool_drop(d);
+    install(d, &m, count);
+    return OK;
+}
+
+/* Replace d's mapping by m, preserving its contents. */
+COLD uint32_t move_mapped(Dense *d, const Map *m, u64 count)
+{
+    u64 *old = d->words;
+    u64 len = MLEN(d);
+    u64 pop = CAP(d) * 8;
+    copy_words(m->p, old, d->count);
+    install(d, m, count);
+    release_map(old, len, pop);
+    return OK;
+}
+
+COLD uint32_t grow_mapped(Dense *d, u64 count)
+{
+    u64 need = round_up(count * 8, PAGE);
+    u64 len = MLEN(d);
+    u64 pop = CAP(d) * 8;
+    Map m;
+
+    if (need > len) {
+        u64 nlen = growth_len(need);
+        /* A small mapping is cheaper to copy once into huge pages than to
+           extend with 4 KiB pages. */
+        if (len < HUGE &&
+            map_new(need, nlen, nlen, round_up(need, HUGE), &m))
+            return move_mapped(d, &m, count);
+
+        /* A partial huge-page hint may have split the VMA; make it uniform
+           so that mremap can treat it as one. */
+        if (len >= HUGE)
+            hint_huge(d->words, 0, len);
+        long r = remap_pages(d->words, len, nlen);
+        if (UNLIKELY(failed(r))) {
+            nlen = need;
+            r = remap_pages(d->words, len, nlen);
+            if (failed(r) && S.ncache) {
+                drop_cache();
+                r = remap_pages(d->words, len, nlen);
+            }
+        }
+        if (UNLIKELY(failed(r))) {
+            if (!map_new(need, need, need, need, &m))
+                return OOM;
+            return move_mapped(d, &m, count);
+        }
+        d->words = (u64 *)r;
+        MLEN(d) = nlen;
+        len = nlen;
+    }
+
+    u64 edge = round_up(pop, HUGE);
+    u64 target;
+    if (need <= edge) {
+        /* This 2 MiB block already holds small pages: advance gradually. */
+        u64 step = (pop / 8) & ~(PAGE - 1);
+        if (step < 65536)
+            step = 65536;
+        target = pop + step;
+        if (target < need)
+            target = need;
+        if (target > edge)
+            target = edge;
+    } else {
+        /* Entering untouched blocks: take them as whole huge pages. */
+        hint_huge(d->words, edge, len);
+        target = round_up(need, HUGE);
+    }
+    if (target > len)
+        target = len;
+    populate(d->words, pop, target);
+    CAP(d) = target / 8;
+    d->count = count;
+    return OK;
+}
+
+COLD uint32_t grow_slow(Dense *d, u64 count)
+{
+    if (count >> 61)
+        return OVERFLOW;
+    if (d->count == 0)
+        return alloc_dense(d, count);
+    if (count * 8 > ADDR_LIMIT)
+        return OOM;
+    return MLEN(d) ? grow_mapped(d, count) : grow_pool(d, count);
+}
+
+uint32_t grow_dense(Dense *d, uint64_t count)
+{
+    if (LIKELY(count <= CAP(d))) {
+        d->count = count;
+        return OK;
+    }
+    return grow_slow(d, count);
+}
+
+uint32_t free_dense(Dense *d)
+{
+    if (UNLIKELY(d->count == 0))
+        return OK;
+    u64 *p = d->words;
+    u64 len = MLEN(d);
+    u64 pop = CAP(d) * 8;
+    S.live--;
+    if (LIKELY(len == 0))
+        pool_drop(d);
+    d->words = 0;
+    d->count = 0;
+    CAP(d) = 0;
+    MLEN(d) = 0;
+    if (UNLIKELY(len != 0))
+        release_map(p, len, pop);
+    if (UNLIKELY(S.live == 0 && S.ncache != 0))
+        drop_cache();
+    return OK;
+}
