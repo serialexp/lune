@@ -1,0 +1,67 @@
+-- Shape registry and deterministic program generator entrypoint.
+
+local Rng = require("tools.fuzz.rng")
+local General = require("tools.fuzz.shapes.general")
+local Glue = require("tools.fuzz.shapes.glue")
+local Multret = require("tools.fuzz.shapes.multret")
+local Memory = require("tools.fuzz.shapes.memory")
+local Closures = require("tools.fuzz.shapes.closures")
+local Long = require("tools.fuzz.shapes.long")
+local Strings = require("tools.fuzz.shapes.strings")
+local Aliases = require("tools.fuzz.shapes.aliases")
+local Mutate = require("tools.fuzz.shapes.mutate")
+local Regions = require("tools.fuzz.shapes.regions")
+
+local M = {}
+
+M.SHAPE_ORDER = {
+    "general", "frames", "glue", "multret", "memory", "closures", "long", "strings", "aliases",
+    "mutate", "regions",
+}
+
+M.SHAPES = {
+    general = function(rng)
+        return General.new(rng, "ppcmeeoooLLLL")
+    end,
+    frames = function(rng)
+        return General.new(rng, "peeeoooo")
+    end,
+    glue = function(rng)
+        return Glue.new(rng)
+    end,
+    multret = function(rng)
+        return Multret.new(rng)
+    end,
+    memory = function(rng)
+        return Memory.new(rng)
+    end,
+    closures = function(rng)
+        return Closures.new(rng)
+    end,
+    long = function(rng)
+        return Long.new(rng)
+    end,
+    strings = function(rng)
+        return Strings.new(rng)
+    end,
+    aliases = function(rng)
+        return Aliases.new(rng)
+    end,
+    mutate = function(rng)
+        return Mutate.new(rng)
+    end,
+    regions = function(rng)
+        return Regions.new(rng)
+    end,
+}
+
+-- The program for (shape, seed). The same pair always gives the same text.
+function M.generate(shape, seed)
+    local ctor = M.SHAPES[shape]
+    if ctor == nil then
+        error("unknown shape: " .. tostring(shape))
+    end
+    return ctor(Rng.new(shape .. "/" .. tostring(seed))):source()
+end
+
+return M

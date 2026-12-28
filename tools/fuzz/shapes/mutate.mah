@@ -1,0 +1,325 @@
+-- Mutate shape: loops that warm up and mutate an assumed property late,
+-- often through an alias (direct, local_alias, table_field, upvalue, handler, callee).
+
+local Program = require("tools.fuzz.program")
+local MutateTables = require("tools.fuzz.shapes.mutate_tables")
+local MutateRuntime = require("tools.fuzz.shapes.mutate_runtime")
+local MutateMulti = require("tools.fuzz.shapes.mutate_multi")
+
+local Mutate = Program.subclass({})
+
+Mutate.PROPS = {
+    "value_type", "table_lane", "grid_state", "frozen", "metatable", "hash_key", "table_len",
+    "closure_id", "coroutine", "string_table", "pcall_error", "compound", "dual_mutate",
+    "inlined_nest",
+}
+
+Mutate.ALIASES = { "direct", "local_alias", "table_field", "upvalue", "handler", "callee" }
+
+-- Attach sub-module builders onto the Mutate class.
+for k, v in pairs(MutateTables) do
+    Mutate[k] = v
+end
+for k, v in pairs(MutateRuntime) do
+    Mutate[k] = v
+end
+for k, v in pairs(MutateMulti) do
+    Mutate[k] = v
+end
+
+function Mutate.new(rng)
+    return setmetatable(Program.new(rng), Mutate)
+end
+
+function Mutate:pick_switch(inlined_call)
+    local regime = self.r:choice({ "pre", "at_record", "post_near", "post_late", "periodic" })
+    local sw, n
+    if regime == "pre" then
+        sw = self.r:choice({ 1, 2, 3, 5, 10, 20 })
+        n = inlined_call and self.r:choice({ 160, 190, 220 }) or self.r:choice({ 120, 150, 180 })
+    elseif regime == "at_record" then
+        sw = self.r:choice(
+            inlined_call and { 55, 56, 57, 58, 59, 60, 113, 116 } or { 55, 56, 57, 58, 59, 60 }
+        )
+        n = inlined_call and self.r:choice({ 180, 210, 240 }) or self.r:choice({ 130, 160, 190 })
+    elseif regime == "post_near" then
+        sw = self.r:choice(inlined_call and { 72, 95, 128, 145 } or { 65, 72, 81, 95 })
+        n = inlined_call and self.r:choice({ 200, 230, 260 }) or self.r:choice({ 140, 170, 200 })
+    elseif regime == "post_late" then
+        sw = self.r:choice(inlined_call and { 140, 165, 190, 210 } or { 115, 140, 165 })
+        n = inlined_call and self.r:choice({ 240, 260, 280 }) or self.r:choice({ 180, 210, 230 })
+    else
+        sw = self.r:choice(inlined_call and { 65, 125, 145 } or { 60, 75, 90 })
+        n = inlined_call and self.r:choice({ 210, 250 }) or self.r:choice({ 160, 200 })
+    end
+    return regime, sw, n
+end
+
+function Mutate:emit_obs_helper()
+    self:block("local function obs_tbl(t)", function()
+        self:add(
+            'if type(t) ~= "table" then return type(t), (type(t) == "string" and #t or 0), 0, 0 end'
+        )
+        self:add("local ok_l, len = pcall(function() return #t end)")
+        self:add("local ic, pc, pi = 0, 0, 0")
+        self:block(
+            "local ok_i = pcall(function()",
+            function()
+                self:block("for idx, v in ipairs(t) do", function()
+                    self:add(
+                        'local n = type(v) == "number" and math.floor(v * 8) or (type(v) == "string" and #v or (v == true and 1 or 0))'
+                    )
+                    self:add("ic = (ic + idx * (n + 1)) % 1000003")
+                end)
+            end,
+            "end)"
+        )
+        self:block(
+            "local ok_p = pcall(function()",
+            function()
+                self:block("for k, v in pairs(t) do", function()
+                    self:add("pi = pi + 1")
+                    self:add(
+                        'local kn = type(k) == "number" and math.floor(k) or (type(k) == "string" and #k or 7)'
+                    )
+                    self:add(
+                        'local vn = type(v) == "number" and math.floor(v * 8) or (type(v) == "string" and #v or (v == true and 1 or 0))'
+                    )
+                    self:add("pc = (pc * 31 + pi * 17 + kn * 7 + vn) % 1000003")
+                end)
+            end,
+            "end)"
+        )
+        self:add("return ok_l and len or -1, ok_i and ic or -1, ok_p and pc or -1, pi")
+    end)
+end
+
+-- Pre-built 1/2 selector array so alias mutations can be branchless.
+function Mutate:emit_selector(n, sw, regime, persist)
+    local ns = tostring(n)
+    local sws = tostring(sw)
+    self:add("local sel = {}")
+    self:add("for i = 1, " .. ns .. " do sel[i] = 1 end")
+    if persist then
+        self:add("for i = " .. sws .. ", " .. ns .. " do sel[i] = 2 end")
+    elseif regime == "periodic" then
+        local step = tostring(self.r:choice({ 7, 11, 13 }))
+        self:add("for i = " .. sws .. ", " .. ns .. ", " .. step .. " do sel[i] = 2 end")
+    else
+        self:add("sel[" .. sws .. "] = 2")
+        if self:chance(0.35) and sw + 1 <= n then
+            self:add("sel[" .. tostring(sw + 1) .. "] = 2")
+        end
+    end
+end
+
+-- Emit helper for routing a mutation on `u` through `alias_kind`.
+-- opts: { guard_two = bool|nil, suffix = string|nil, pre_mut_fn = fn|nil }
+function Mutate:emit_alias_setup(alias_kind, box_name, mut_body_fn, opts)
+    opts = opts or {}
+    local guard_two = opts.guard_two
+    if guard_two == nil then
+        guard_two = self:chance(0.5)
+    end
+    local suffix = opts.suffix or ""
+    local pre_mut_fn = opts.pre_mut_fn
+
+    local function emit_maybe_guarded(idx_var, u_var)
+        if pre_mut_fn ~= nil then
+            pre_mut_fn(u_var)
+        end
+        if guard_two then
+            self:block("if " .. idx_var .. " == 2 then", function()
+                mut_body_fn(u_var)
+            end)
+        else
+            mut_body_fn(u_var)
+        end
+    end
+
+    if alias_kind == "upvalue" then
+        local fn = "uv_mut" .. suffix
+        self:block("local function " .. fn .. "(idx)", function()
+            self:add("local u = " .. box_name .. "[idx]")
+            emit_maybe_guarded("idx", "u")
+        end)
+        return function(idx_expr)
+            self:add(fn .. "(" .. idx_expr .. ")")
+        end
+    end
+
+    if alias_kind == "handler" then
+        local ev = self.r:choice({ "__add", "__index", "__call", "__newindex" })
+        local tr = "trig" .. suffix
+        self:block(
+            "local " .. tr .. " = setmetatable({}, {",
+            function()
+                local sig = ev == "__newindex" and (ev .. " = function(_, idx, _nv)")
+                    or (ev .. " = function(_, idx)")
+                self:block(
+                    sig,
+                    function()
+                        self:add("local u = " .. box_name .. "[idx]")
+                        emit_maybe_guarded("idx", "u")
+                        if ev ~= "__newindex" then
+                            self:add("return idx")
+                        end
+                    end,
+                    "end,"
+                )
+            end,
+            "})"
+        )
+        if ev == "__add" then
+            return function(idx_expr)
+                self:add("local _ = " .. tr .. " + (" .. idx_expr .. ")")
+            end
+        end
+        if ev == "__index" then
+            return function(idx_expr)
+                self:add("local _ = " .. tr .. "[" .. idx_expr .. "]")
+            end
+        end
+        if ev == "__newindex" then
+            return function(idx_expr)
+                self:add(tr .. "[" .. idx_expr .. "] = 1")
+            end
+        end
+        return function(idx_expr)
+            self:add(tr .. "(" .. idx_expr .. ")")
+        end
+    end
+
+    if alias_kind == "callee" then
+        local fn = "mut_callee" .. suffix
+        self:block("local function " .. fn .. "(u, idx)", function()
+            emit_maybe_guarded("idx", "u")
+            self:add("return idx")
+        end)
+        return function(idx_expr)
+            self:add(fn .. "(" .. box_name .. "[" .. idx_expr .. "], " .. idx_expr .. ")")
+        end
+    end
+
+    if alias_kind == "local_alias" then
+        return function(idx_expr)
+            self:add("local _idx" .. suffix .. " = " .. idx_expr)
+            self:add("local alias_u" .. suffix .. " = " .. box_name .. "[_idx" .. suffix .. "]")
+            emit_maybe_guarded("_idx" .. suffix, "alias_u" .. suffix)
+        end
+    end
+
+    if alias_kind == "table_field" then
+        return function(idx_expr)
+            self:add("local _idx" .. suffix .. " = " .. idx_expr)
+            self:add("local au" .. suffix .. " = " .. box_name .. "[_idx" .. suffix .. "]")
+            emit_maybe_guarded("_idx" .. suffix, "au" .. suffix)
+        end
+    end
+
+    return function(idx_expr)
+        self:add("local _idx" .. suffix .. " = " .. idx_expr)
+        self:add("local u" .. suffix .. " = " .. box_name .. "[_idx" .. suffix .. "]")
+        emit_maybe_guarded("_idx" .. suffix, "u" .. suffix)
+    end
+end
+
+function Mutate:emit_side_branch(var_i, acc_var, enabled)
+    if not enabled then
+        return
+    end
+    local d = tostring(self.r:choice({ 3, 5, 7 }))
+    self:add(
+        "if "
+            .. var_i
+            .. " % "
+            .. d
+            .. " == 0 then "
+            .. acc_var
+            .. " = ("
+            .. acc_var
+            .. " + 3) % 1000003 else "
+            .. acc_var
+            .. " = ("
+            .. acc_var
+            .. " + 1) % 1000003 end"
+    )
+end
+
+-- Emit a single mutation operation on target table `u`.
+function Mutate:emit_named_mut(mut_op, u)
+    if mut_op == "widen_arr" then
+        self:add(u .. '[2] = "wide"')
+    elseif mut_op == "widen_float" then
+        self:add(u .. "[2] = 2.5")
+    elseif mut_op == "store_alias_arr" then
+        self:add(u .. "[1] = 999")
+    elseif mut_op == "hstore_alias" then
+        self:add(u .. ".y = 99")
+    elseif mut_op == "freeze_arr" then
+        self:add("if not table.isfrozen(" .. u .. ") then table.freeze(" .. u .. ") end")
+    elseif mut_op == "setmt_arr" then
+        self:add("setmetatable(" .. u .. ", cmt)")
+    elseif mut_op == "remove_mt" then
+        self:add("setmetatable(" .. u .. ", nil)")
+    elseif mut_op == "shrink_arr" then
+        self:add("if #" .. u .. " > 2 then table.remove(" .. u .. ") end")
+    elseif mut_op == "del_hash" then
+        self:add(u .. ".y = nil")
+    elseif mut_op == "rehash" then
+        self:add("for rk = 1, 16 do " .. u .. '["k" .. rk] = rk * 3 end')
+    elseif mut_op == "throw_flag" then
+        self:add(u .. ".flag = true")
+    elseif mut_op == "swap_cb" then
+        self:add(u .. ".f = f2")
+    elseif mut_op == "grid_deflate" then
+        self:add("local gr = " .. u .. '[1]; gr[2] = "defl"')
+    else
+        self:add(u .. '.s = string.encode("abcdefgh")')
+    end
+end
+
+function Mutate:build()
+    local prop = self.r:choice(Mutate.PROPS)
+    local alias_kind = self.r:choice(Mutate.ALIASES)
+    local ctrl = self.r:choice({ "flat", "nested", "inlined", "side_branch" })
+    local inlined_call = alias_kind == "upvalue"
+        or alias_kind == "handler"
+        or alias_kind == "callee"
+        or ctrl == "inlined"
+    local regime, sw, n = self:pick_switch(inlined_call)
+
+    self:emit_obs_helper()
+
+    if prop == "value_type" then
+        self:build_value_type(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "table_lane" then
+        self:build_table_lane(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "grid_state" then
+        self:build_grid_state(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "frozen" then
+        self:build_frozen(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "metatable" then
+        self:build_metatable(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "hash_key" then
+        self:build_hash_key(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "table_len" then
+        self:build_table_len(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "closure_id" then
+        self:build_closure_id(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "coroutine" then
+        self:build_coroutine(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "string_table" then
+        self:build_string_table(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "pcall_error" then
+        self:build_pcall_error(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "dual_mutate" then
+        self:build_dual_mutate(alias_kind, ctrl, regime, sw, n)
+    elseif prop == "inlined_nest" then
+        self:build_inlined_nest(alias_kind, ctrl, regime, sw, n)
+    else
+        self:build_compound(alias_kind, ctrl, regime, sw, n)
+    end
+end
+
+return Mutate

@@ -1,0 +1,1036 @@
+-- Mutate sub-builders: hash_key, table_len, closure_id, coroutine, string_table, pcall_error.
+
+local M = {}
+
+function M:build_hash_key(alias_kind, ctrl, regime, sw, n)
+    local ns = tostring(n)
+    local sws = tostring(sw)
+    local sub = self.r:choice({
+        "varkey_store",
+        "delete_readd",
+        "rehash_burst",
+        "chained_field",
+        "next_mutate",
+        "pairs_mutate",
+        "hash_sal",
+    })
+
+    if sub == "hash_sal" then
+        local h_kind = self.r:choice({ "alias_tbl_same_key", "same_tbl_var_key", "alias_rawset" })
+        self:add("local t = { x = 1, y = 2, z = 3 }")
+        self:add("local dummy = { x = 1, y = 2, z = 3 }")
+        self:add("local box = { dummy, t }")
+        self:emit_selector(n, sw, regime, false)
+        self:add("local acc = 0")
+        if h_kind == "same_tbl_var_key" then
+            self:add('local kbox = { "y", "x" }')
+            self:block("for i = 1, " .. ns .. " do", function()
+                self:emit_side_branch("i", "acc", ctrl == "side_branch")
+                self:add("local k2 = kbox[sel[i]]")
+                self:add("t.x = i")
+                self:add("t[k2] = 999")
+                self:add("acc = (acc + t.x + t.y) % 1000003")
+            end)
+        elseif h_kind == "alias_tbl_same_key" then
+            local invoke = self:emit_alias_setup(
+                alias_kind,
+                "box",
+                function(u)
+                    self:add(u .. ".x = 999")
+                end,
+                { guard_two = false }
+            )
+            self:block("for i = 1, " .. ns .. " do", function()
+                self:emit_side_branch("i", "acc", ctrl == "side_branch")
+                self:add("local s_idx = sel[i]")
+                self:add("t.x = i")
+                invoke("s_idx")
+                self:add("acc = (acc + t.x + dummy.x) % 1000003")
+            end)
+        else
+            local invoke = self:emit_alias_setup(
+                alias_kind,
+                "box",
+                function(u)
+                    self:add("rawset(" .. u .. ', "x", 999)')
+                end,
+                { guard_two = false }
+            )
+            self:block("for i = 1, " .. ns .. " do", function()
+                self:emit_side_branch("i", "acc", ctrl == "side_branch")
+                self:add("t.x = i")
+                invoke("sel[i]")
+                self:add('acc = (acc + t.x + rawget(t, "x")) % 1000003')
+            end)
+        end
+        self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self:add("print(acc, t.x, t.y, l1, i1, p1, c1, tostring({}))")
+        return
+    end
+
+    if sub == "pairs_mutate" then
+        self:add("local t = { a = 1, b = 2, c = 3, d = 4 }")
+        self:add("local dummy = { a = 1, b = 2, c = 3, d = 4 }")
+        self:add("local box = { dummy, t }")
+        self:emit_selector(n, sw, regime, false)
+        local pm_op = self.r:choice({
+            "delete",
+            "rehash",
+            "setmt",
+            "val_widen_str",
+            "val_widen_tbl",
+        })
+        self:add(
+            "local pmt = { __pairs = function(tbl) local done = false; return function() if done then return nil end done = true; return 'pm', 99 end end }"
+        )
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            if pm_op == "delete" then
+                self:add(u .. ".b = nil")
+            elseif pm_op == "rehash" then
+                self:add("for j = 1, 16 do " .. u .. '["pk" .. j] = j end')
+            elseif pm_op == "val_widen_str" then
+                self:add(u .. '.c = "wide_val"')
+            elseif pm_op == "val_widen_tbl" then
+                self:add(u .. ".c = { 7, 8 }")
+            else
+                self:add("setmetatable(" .. u .. ", pmt)")
+            end
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:block("for k, v in pairs(t) do", function()
+                self:add(
+                    "local vn = type(v) == 'number' and v or (type(v) == 'string' and #v or 11)"
+                )
+                self:add("acc = (acc + #k * 13 + vn) % 1000003")
+            end)
+            invoke("sel[i]")
+        end)
+        self:add("local oid = tostring({})")
+        self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self:add("print(acc, oid, l1, i1, p1, c1, tostring(t), tostring({}))")
+        return
+    end
+
+    if sub == "chained_field" then
+        self:add("local inner1 = { c = 5, d = 11 }")
+        self:add("local inner2 = { c = 99, d = 23 }")
+        self:add("local outer = { b = inner1 }")
+        self:add("local dummy = { b = inner1 }")
+        self:add("local box = { dummy, outer }")
+        self:emit_selector(n, sw, regime, false)
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".b = inner2")
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local pre = outer.b.c")
+            invoke("sel[i]")
+            self:add("local post = outer.b.c")
+            self:add("outer.b.d = i")
+            self:add("acc = (acc + pre + post + outer.b.d) % 1000003")
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(outer.b)")
+        self:add("print(acc, inner1.d, inner2.d, l1, i1, p1, c1, tostring({}))")
+        return
+    end
+
+    if sub == "next_mutate" then
+        self:add("local t = { a = 1, b = 2, c = 3, d = 4 }")
+        self:add("local dummy = { a = 1, b = 2, c = 3, d = 4 }")
+        self:add("local box = { dummy, t }")
+        self:emit_selector(n, sw, regime, false)
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".b = nil; " .. u .. ".e = 55")
+        end)
+        self:add("local function call_next(tbl, k) return next(tbl, k) end")
+        self:add("local acc, err_cnt = 0, 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local k1, v1 = next(t, nil)")
+            invoke("sel[i]")
+            self:add("local ok, k2, v2 = pcall(call_next, t, k1)")
+            self:add(
+                "if ok then acc = (acc + (v1 or 0) + (v2 or 0)) % 1000003 else err_cnt = err_cnt + 1 end"
+            )
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self:add("print(acc, err_cnt, l1, i1, p1, c1, tostring(t), tostring({}))")
+        return
+    end
+
+    self:add("local t = { x = 1, y = 2, z = 3, w = 4 }")
+    self:add("local dummy = { x = 1, y = 2, z = 3, w = 4 }")
+    self:add("local box = { dummy, t }")
+    self:emit_selector(n, sw, regime, false)
+
+    if sub == "varkey_store" then
+        local k_init = self.r:choice({ '"y"', '"y"', '"x"' })
+        self:add("local k = " .. k_init)
+        self:add('local kbox = { "x", "y" }')
+        self:add("local acc = 0")
+        if ctrl == "inlined" then
+            self:add(
+                "local function step_h(tbl, key, i) tbl.y = i; return (tbl[key] or 0) + (tbl.x or 0) end"
+            )
+        end
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            if k_init ~= '"y"' then
+                self:add("if i == " .. sws .. " then k = kbox[2] end")
+            end
+            if ctrl == "inlined" then
+                self:add("acc = (acc + step_h(t, k, i)) % 1000003")
+            else
+                self:add("t.y = i")
+                self:add("acc = (acc + (t[k] or 0) + (t.x or 0)) % 1000003")
+            end
+            if self:chance(0.4) and alias_kind ~= "direct" then
+                self:add("if i == " .. sws .. " then box[2].x = i * 2 end")
+            end
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self:add("print(acc, t.y, t[k], l1, i1, p1, c1, tostring(t), tostring({}))")
+        return
+    end
+
+    if sub == "delete_readd" then
+        local readd_at = math.min(n, sw + self.r:choice({ 5, 12, 20 }))
+        self:add("local sel_re = {}")
+        self:add("for i = 1, " .. ns .. " do sel_re[i] = 1 end")
+        self:add("sel_re[" .. tostring(readd_at) .. "] = 2")
+        local invoke_del = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".y = nil")
+        end)
+        self:add('local k = "y"')
+        self:add("local acc = 0")
+        if ctrl == "inlined" then
+            self:add("local function read_hk(tbl, key) return (tbl.y or 13) + (tbl[key] or 29) end")
+        end
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            if ctrl == "nested" then
+                self:block("for j = 1, 4 do", function()
+                    self:add("acc = (acc + (t.y or 13) + (t[k] or 29) + j) % 1000003")
+                end)
+            elseif ctrl == "inlined" then
+                self:add("acc = (acc + read_hk(t, k)) % 1000003")
+            else
+                self:add("local v = t.y")
+                self:add("local vk = t[k]")
+                self:add("acc = (acc + (v or 13) + (vk or 29)) % 1000003")
+            end
+            invoke_del("sel[i]")
+            self:add("acc = (acc + (t.y or 31) + (t[k] or 37)) % 1000003")
+            self:add("if sel_re[i] == 2 then box[2].y = i * 3 end")
+            self:add("acc = (acc + (t.y or 41)) % 1000003")
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self:add("print(acc, tostring(t.y), l1, i1, p1, c1, tostring(t), tostring({}))")
+        return
+    end
+
+    local burst = tostring(self.r:choice({ 12, 24 }))
+    local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+        self:add("for j = 1, " .. burst .. " do " .. u .. '["rk" .. j] = j * 3 end')
+        self:add(u .. ".y = 777")
+    end)
+    self:add('local k = "y"')
+    self:add("local acc = 0")
+    self:block("for i = 1, " .. ns .. " do", function()
+        self:emit_side_branch("i", "acc", ctrl == "side_branch")
+        self:add("acc = (acc + (t.y or 0) + (t[k] or 0) + (t.z or 0)) % 1000003")
+        invoke("sel[i]")
+        self:add("acc = (acc + (t.y or 0) + (t[k] or 0)) % 1000003")
+        self:add("t.z = (t.z + 1) % 997")
+    end)
+    self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+    self:add("print(acc, t.y, t.z, l1, i1, p1, c1, tostring(t), tostring({}))")
+end
+
+function M:build_table_len(alias_kind, ctrl, regime, sw, n)
+    local ns = tostring(n)
+    local init_len = tostring(self.r:choice({ 6, 10, 14 }))
+    local op = self.r:choice({
+        "shrink_remove",
+        "shrink_nil",
+        "hole",
+        "insert_front",
+        "move_shift",
+        "ipairs_mutate",
+    })
+
+    if op == "ipairs_mutate" then
+        local sub_m = self.r:choice({ "shrink", "hole", "widen_str", "setmt", "freeze" })
+        self:add("local t, dummy = {}, {}")
+        self:add("for k = 1, " .. init_len .. " do t[k] = k * 3; dummy[k] = k end")
+        self:add("local box = { dummy, t }")
+        self:emit_selector(n, sw, regime, false)
+        self:add(
+            "local imt = { __ipairs = function(tbl) local function it(a, i) i = i + 1; if i <= 2 then return i, 777 end end return it, tbl, 0 end }"
+        )
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            if sub_m == "shrink" then
+                self:add("if #" .. u .. " > 2 then table.remove(" .. u .. ") end")
+            elseif sub_m == "hole" then
+                self:add(u .. "[3] = nil")
+            elseif sub_m == "widen_str" then
+                self:add(u .. '[2] = "str"')
+            elseif sub_m == "setmt" then
+                self:add("setmetatable(" .. u .. ", imt)")
+            else
+                self:add("if not table.isfrozen(" .. u .. ") then table.freeze(" .. u .. ") end")
+            end
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:block("for idx, v in ipairs(t) do", function()
+                self:add(
+                    'if type(v) == "number" then acc = (acc + idx * v) % 1000003 else acc = (acc + idx * #v) % 1000003 end'
+                )
+            end)
+            invoke("sel[i]")
+        end)
+        self:add("local oid = tostring({})")
+        self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+        self:add("print(acc, #t, oid, l1, i1, p1, c1, tostring(t), tostring({}))")
+        return
+    end
+
+    self:add("local t, dummy = {}, {}")
+    self:add("for k = 1, " .. init_len .. " do t[k] = k * 3; dummy[k] = k end")
+    self:add("local box = { dummy, t }")
+    self:emit_selector(n, sw, regime, false)
+
+    local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+        if op == "shrink_remove" then
+            self:add("if #" .. u .. " > 2 then table.remove(" .. u .. ") end")
+        elseif op == "shrink_nil" then
+            self:add("if #" .. u .. " > 2 then " .. u .. "[#" .. u .. "] = nil end")
+        elseif op == "hole" then
+            self:add("if #" .. u .. " >= 4 then " .. u .. "[2] = nil end")
+        elseif op == "insert_front" then
+            self:add("table.insert(" .. u .. ", 1, 99)")
+        else
+            self:add(
+                "if #"
+                    .. u
+                    .. " >= 4 then table.move("
+                    .. u
+                    .. ", 2, #"
+                    .. u
+                    .. ", 1); "
+                    .. u
+                    .. "[#"
+                    .. u
+                    .. "] = nil end"
+            )
+        end
+    end)
+
+    self:add("local acc = 0")
+    if ctrl == "inlined" then
+        self:add(
+            "local function probe_len(tbl) local l = #tbl return l * 7 + (tbl[1] or 0) + (tbl[l] or 0) end"
+        )
+    end
+    self:block("for i = 1, " .. ns .. " do", function()
+        self:emit_side_branch("i", "acc", ctrl == "side_branch")
+        if ctrl == "nested" then
+            self:block("for j = 1, 4 do", function()
+                self:add("local len = #t")
+                self:add("acc = (acc + len * 7 + (t[j] or 0) + (t[len] or 0)) % 1000003")
+            end)
+        elseif ctrl == "inlined" then
+            self:add("acc = (acc + probe_len(t)) % 1000003")
+        else
+            self:add("local len = #t")
+            self:add("acc = (acc + len * 7 + (t[1] or 0) + (t[len] or 0)) % 1000003")
+        end
+        invoke("sel[i]")
+        self:add("if #t >= 1 then t[1] = ((t[1] or 0) + 1) % 997 end")
+    end)
+    self:add("local l1, i1, p1, c1 = obs_tbl(t)")
+    self:add("print(acc, #t, l1, i1, p1, c1, tostring(t), tostring({}))")
+end
+
+function M:build_closure_id(alias_kind, ctrl, regime, sw, n)
+    local ns = tostring(n)
+    local sws = tostring(sw)
+    local sub = self.r:choice({
+        "ro_swap",
+        "slot_alias",
+        "mutable_cell",
+        "nested_chain",
+        "return_rebind",
+        "alias_field_swap",
+        "builtin_swap",
+        "upval_alias_write",
+        "multret_drift",
+    })
+
+    if sub == "multret_drift" then
+        local new_ret = self.r:choice({ "return i", "return", "return i, i + 1, i + 2" })
+        self:add("local function f2(i) return i, i * 2 + 1 end")
+        self:add("local function fn_alt(i) " .. new_ret .. " end")
+        self:add("local function sum3(a, b, c) return (a or 0) + (b or 5) + (c or 11) end")
+        self:add("local cb = { f = f2 }")
+        self:add("local dummy = { f = f2 }")
+        self:add("local box = { dummy, cb }")
+        self:emit_selector(n, sw, regime, false)
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".f = fn_alt")
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local a, b, c = cb.f(i)")
+            self:add("local s = sum3(1, cb.f(i))")
+            self:add("local pk = { 9, cb.f(i) }")
+            self:add(
+                "acc = (acc + (a or 3) + (b or 7) + (c or 13) + s + #pk + (pk[2] or 0)) % 1000003"
+            )
+            invoke("sel[i]")
+        end)
+        self:add("print(acc, tostring({}))")
+        return
+    end
+
+    if sub == "builtin_swap" then
+        self:add("local function lua_fn(x) return math.floor(x) + 17 end")
+        local pair = self.r:choice({
+            { "math.floor", "math.ceil" },
+            { "math.abs", "lua_fn" },
+            { "lua_fn", "math.floor" },
+        })
+        self:add("local f, g = " .. pair[1] .. ", " .. pair[2])
+        self:add("local cb = { f = f }")
+        self:add("local dummy = { f = f }")
+        self:add("local box = { dummy, cb }")
+        self:emit_selector(n, sw, regime, false)
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".f = g")
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local x = i * 0.5 - 10.25")
+            self:add("local fn = cb.f")
+            self:add("acc = (acc + math.floor(fn(x) * 4)) % 1000003")
+            invoke("sel[i]")
+        end)
+        self:add("print(acc, tostring({}))")
+        return
+    end
+
+    if sub == "upval_alias_write" then
+        self:block("local function mk_pair(init)", function()
+            self:add("local v = init")
+            self:add("return function() return v end, function(x) v = x end")
+        end)
+        self:add("local rd, wr = mk_pair(5)")
+        self:add("local dummy_rd, dummy_wr = mk_pair(5)")
+        self:add("local box = { { wr = dummy_wr }, { wr = wr } }")
+        self:emit_selector(n, sw, regime, false)
+        local invoke = self:emit_alias_setup(
+            alias_kind,
+            "box",
+            function(u)
+                self:add(u .. ".wr(77)")
+            end,
+            { guard_two = false }
+        )
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("wr(i)")
+            invoke("sel[i]")
+            self:add("local post = rd()")
+            self:add("acc = (acc + post + dummy_rd()) % 1000003")
+        end)
+        self:add("print(acc, rd(), dummy_rd(), tostring({}))")
+        return
+    end
+
+    if sub == "alias_field_swap" then
+        self:add(
+            "local function mk_cb(k) local c = k return function(x) c = c + 1; return x + c end end"
+        )
+        self:add("local f1, f2 = mk_cb(1), mk_cb(50)")
+        self:add("local cb = { f = f1 }")
+        self:add("local dummy = { f = f1 }")
+        self:add("local box = { dummy, cb }")
+        self:emit_selector(n, sw, regime, false)
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".f = f2")
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            if ctrl == "nested" then
+                self:block("for j = 1, 3 do", function()
+                    self:add("acc = (acc + cb.f(i + j)) % 1000003")
+                end)
+            else
+                self:add("local fn = cb.f")
+                self:add("acc = (acc + fn(i)) % 1000003")
+            end
+            invoke("sel[i]")
+        end)
+        self:add("print(acc, cb.f(0), f1(0), f2(0), tostring({}))")
+        return
+    end
+
+    if sub == "ro_swap" then
+        self:add("local function mk_add(k) return function(x) return x + k end end")
+        self:add("local f, g, inv = mk_add(1), mk_add(100), mk_add(7)")
+        self:add("local acc = 0")
+        local swap_always = self:chance(0.6)
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("acc = (acc + f(i) + inv(1)) % 1000003")
+            if swap_always then
+                self:add("f, g = g, f")
+            else
+                self:add("if i >= " .. sws .. " then f, g = g, f end")
+            end
+        end)
+        self:add("print(acc, f(0), g(0), tostring({}))")
+        return
+    end
+
+    if sub == "slot_alias" then
+        self:block("local function run_sa(other)", function()
+            self:add("local a = 10")
+            self:add("local function rd() return a end")
+            self:add("if other == nil then return run_sa(rd) end")
+            self:add("local f, g = rd, other")
+            self:add("local s = 0")
+            local swap_always = self:chance(0.6)
+            self:block("for i = 1, " .. ns .. " do", function()
+                self:emit_side_branch("i", "s", ctrl == "side_branch")
+                self:add("s = (s + f()) % 1000003")
+                self:add("a = i")
+                if swap_always then
+                    self:add("f, g = g, f")
+                else
+                    self:add("if i >= " .. sws .. " then f, g = g, f end")
+                end
+            end)
+            self:add("return s")
+        end)
+        self:add("print(run_sa(nil), tostring({}))")
+        return
+    end
+
+    if sub == "mutable_cell" then
+        self:add(
+            "local function mk_ctr(c0) local c = c0 return function() c = c + 1; return c end end"
+        )
+        self:add("local f, g = mk_ctr(0), mk_ctr(10)")
+        self:add("local acc = 0")
+        local swap_always = self:chance(0.6)
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("acc = (acc + f()) % 1000003")
+            if swap_always then
+                self:add("f, g = g, f")
+            else
+                self:add("if i >= " .. sws .. " then f, g = g, f end")
+            end
+        end)
+        self:add("print(acc, f(), g(), tostring({}))")
+        return
+    end
+
+    if sub == "nested_chain" then
+        self:add(
+            "local function mk_nest(k) local function inn(x) return x + k end return function(x) return inn(x) end end"
+        )
+        self:add("local f, g = mk_nest(3), mk_nest(50)")
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("acc = (acc + f(i)) % 1000003")
+            self:add("f, g = g, f")
+        end)
+        self:add("print(acc, f(0), g(0), tostring({}))")
+        return
+    end
+
+    self:add(
+        "local function mk_step(k) local nxt; local function fn(x) return x + k, nxt end return fn, function(p) nxt = p end end"
+    )
+    self:add("local fa, sa = mk_step(2)")
+    self:add("local fb, sb = mk_step(37)")
+    self:add("sa(fb); sb(fa)")
+    self:add("local acc = 0")
+    self:block("for i = 1, " .. ns .. " do", function()
+        self:emit_side_branch("i", "acc", ctrl == "side_branch")
+        self:add("local v; v, fa = fa(i)")
+        self:add("acc = (acc + v) % 1000003")
+    end)
+    self:add("print(acc, tostring({}))")
+end
+
+function M:build_coroutine(alias_kind, ctrl, regime, sw, n)
+    local ns = tostring(n)
+    local sub = self.r:choice({ "swap_co", "close_foreign_uv" })
+    if sub == "swap_co" then
+        self:block("local function mk_co(k)", function()
+            self:block(
+                "return coroutine.create(function()",
+                function()
+                    self:add("local s = k")
+                    self:block("for step = 1, " .. tostring(n + 10) .. " do", function()
+                        self:add("s = (s + step + k) % 1000003")
+                        self:add("coroutine.yield(s)")
+                    end)
+                end,
+                "end)"
+            )
+        end)
+        self:add("local c1, c2 = mk_co(3), mk_co(41)")
+        self:add("local box = { c1, c2 }")
+        self:emit_selector(n, sw, regime, true)
+        self:add("local acc, err_cnt = 0, 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local co = box[sel[i]]")
+            self:add("local ok, v = coroutine.resume(co)")
+            self:add("if ok and v then acc = (acc + v) % 1000003 else err_cnt = err_cnt + 1 end")
+        end)
+        self:add("print(acc, err_cnt, coroutine.status(c1), coroutine.status(c2), tostring({}))")
+        return
+    end
+
+    self:block("local function mk_uv_co(init)", function()
+        self:add("local reader, writer")
+        self:block(
+            "local co = coroutine.create(function()",
+            function()
+                self:add("local x = init")
+                self:add("reader = function() return x end")
+                self:add("writer = function(d) x = x + d; return x end")
+                self:add("coroutine.yield(x)")
+                self:add("x = x + 100")
+                self:add("return x")
+            end,
+            "end)"
+        )
+        self:add("coroutine.resume(co)")
+        self:add("return co, reader, writer")
+    end)
+    self:add("local co, rd, wr = mk_uv_co(5)")
+    self:add("local dummy_co = coroutine.create(function() coroutine.yield(1) end)")
+    self:add("coroutine.resume(dummy_co)")
+    self:add("local box = { dummy_co, co }")
+    self:emit_selector(n, sw, regime, false)
+    local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+        self:add(
+            "if coroutine.status(" .. u .. ") == 'suspended' then coroutine.resume(" .. u .. ") end"
+        )
+    end)
+    self:add("local acc = 0")
+    self:block("for i = 1, " .. ns .. " do", function()
+        self:emit_side_branch("i", "acc", ctrl == "side_branch")
+        self:add("acc = (acc + rd() + wr(1)) % 1000003")
+        invoke("sel[i]")
+    end)
+    self:add("print(acc, rd(), coroutine.status(co), tostring({}))")
+end
+
+function M:build_string_table(alias_kind, ctrl, regime, sw, n)
+    local ns = tostring(n)
+    local w1 = self.r:choice({ "hi", "abc", "hello" })
+    local w2 = self.r:choice({ "abcdefgh", "mahina01", "xyz12345" })
+    local st_kind = self.r:choice({
+        "carry",
+        "carry",
+        "carry",
+        "carry",
+        "sdecode_mut",
+        "tconcat_mut",
+        "sgsub_repl_mut",
+        "gmatch_mut",
+        "scodes_mut",
+        "sjoin_mt_mut",
+    })
+
+    if st_kind == "gmatch_mut" then
+        self:add('local s = string.rep("ab12 cd34 ", ' .. ns .. ")")
+        self:add('local it, st = string.gmatch(s, "(%a+)(%d+)")')
+        self:add('local it_d, st_d = string.gmatch(s, "(%a+)(%d+)")')
+        self:add("local box = { st_d, st }")
+        self:emit_selector(n, sw, regime, false)
+        local gm_mut = self.r:choice({
+            "reset_pos", "swap_subj", "swap_pat", "freeze_st", "setmt_st",
+        })
+        self:add('local s2 = string.rep("xy99 ", 200)')
+        self:add("local gmt = { __index = function() return 1 end }")
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            if gm_mut == "reset_pos" then
+                self:add(u .. "[3] = 0")
+            elseif gm_mut == "swap_subj" then
+                self:add(u .. "[1] = s2")
+            elseif gm_mut == "swap_pat" then
+                self:add(u .. '[2] = "(%a+)"')
+            elseif gm_mut == "freeze_st" then
+                self:add("if not table.isfrozen(" .. u .. ") then table.freeze(" .. u .. ") end")
+            else
+                self:add("setmetatable(" .. u .. ", gmt)")
+            end
+        end)
+        self:add("local function step_gm(f, state) return f(state) end")
+        self:add("local acc, err_cnt = 0, 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local ok, a, b = pcall(step_gm, it, st)")
+            self:add(
+                "if ok and a then acc = (acc + #a + (string.codepoint(a, 1) or 0) + (b and #b or 0)) % 1000003 elseif not ok then err_cnt = err_cnt + 1 end"
+            )
+            invoke("sel[i]")
+        end)
+        self:add("print(acc, err_cnt, st[3], table.isfrozen(st), tostring({}))")
+        return
+    end
+
+    if st_kind == "scodes_mut" then
+        self:add('local holder = { s = "abcdefghij" }')
+        self:add('local dummy = { s = "abcdefghij" }')
+        self:add("local box = { dummy, holder }")
+        self:emit_selector(n, sw, regime, false)
+        local new_s = self.r:choice({
+            '"a\\u{00e9}\\u{4e2d}\\u{1f600}"',
+            '""',
+            '"0123456789abcdef"',
+        })
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".s = " .. new_s)
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. tostring(math.min(n, 90)) .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:block("for pos, cp in string.codes(holder.s) do", function()
+                self:add("acc = (acc + pos * 7 + cp) % 1000003")
+            end)
+            invoke("sel[i]")
+        end)
+        self:add("print(acc, #holder.s, tostring({}))")
+        return
+    end
+
+    if st_kind == "sjoin_mt_mut" then
+        self:add("local box = { { v = 7 }, { v = 7 } }")
+        self:emit_selector(n, sw, regime, false)
+        self:add('local tmt = { __tostring = function() return "TMPL" end }')
+        local new_v = self.r:choice({
+            '"hello"',
+            "3.5",
+            "false",
+            "nil",
+            "setmetatable({}, tmt)",
+        })
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".v = " .. new_v)
+        end)
+        self:add("local acc = 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local x = box[2].v")
+            self:add("local s = `${i}:${x}:end`")
+            self:add("acc = (acc + #s + (string.codepoint(s, 1) or 0)) % 1000003")
+            invoke("sel[i]")
+        end)
+        self:add("print(acc, type(box[2].v), tostring({}))")
+        return
+    end
+
+    if st_kind == "sgsub_repl_mut" then
+        self:add('local repl = { a = "AA", b = "BB", c = "CC" }')
+        self:add('local dummy = { a = "AA", b = "BB", c = "CC" }')
+        self:add("local box = { dummy, repl }")
+        self:emit_selector(n, sw, regime, false)
+        local mut_choice = self.r:choice({
+            "val_num", "val_tbl", "val_false", "del_key", "setmt", "freeze", "swap_to_str",
+        })
+        self:add('local gmt = { __index = function(_, k) return "MT_" .. k end }')
+        self:add("local holder = { r = repl }")
+        local invoke
+        if mut_choice == "swap_to_str" then
+            invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+                self:add("if " .. u .. ' == repl then holder.r = "XX" end')
+            end)
+        else
+            invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+                if mut_choice == "val_num" then
+                    self:add(u .. ".a = 42")
+                elseif mut_choice == "val_tbl" then
+                    self:add(u .. ".a = { 1 }")
+                elseif mut_choice == "val_false" then
+                    self:add(u .. ".a = false")
+                elseif mut_choice == "del_key" then
+                    self:add(u .. ".a = nil")
+                elseif mut_choice == "setmt" then
+                    self:add("setmetatable(" .. u .. ", gmt)")
+                else
+                    self:add(
+                        "if not table.isfrozen(" .. u .. ") then table.freeze(" .. u .. ") end"
+                    )
+                end
+            end)
+        end
+        self:add('local function call_sgsub(r) return string.gsub("a-b-c-d", "%a", r) end')
+        self:add("local acc, err_cnt = 0, 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local ok, s, cnt = pcall(call_sgsub, holder.r)")
+            self:add(
+                "if ok then acc = (acc + #s + cnt * 7 + (string.codepoint(s, 1) or 0)) % 1000003 else err_cnt = err_cnt + 1 end"
+            )
+            invoke("sel[i]")
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(repl)")
+        self:add("print(acc, err_cnt, l1, i1, p1, c1, tostring({}))")
+        return
+    end
+
+    if st_kind == "sdecode_mut" then
+        self:add('local buf = string.encode("abcdef")')
+        self:add('local dummy = string.encode("abcdef")')
+        self:add("local box = { dummy, buf }")
+        self:emit_selector(n, sw, regime, false)
+        local mut_choice = self.r:choice({ "change_byte", "widen_str", "shrink", "freeze" })
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            if mut_choice == "change_byte" then
+                self:add(u .. "[1] = 90")
+            elseif mut_choice == "widen_str" then
+                self:add(u .. '[2] = "bad"')
+            elseif mut_choice == "shrink" then
+                self:add("if #" .. u .. " > 2 then table.remove(" .. u .. ") end")
+            else
+                self:add("if not table.isfrozen(" .. u .. ") then table.freeze(" .. u .. ") end")
+            end
+        end)
+        self:add("local function call_sdec(b) return string.decode(b) end")
+        self:add("local acc, err_cnt = 0, 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local ok, s = pcall(call_sdec, buf)")
+            self:add(
+                "if ok then acc = (acc + #s + (string.codepoint(s, 1) or 0)) % 1000003 else err_cnt = err_cnt + 1 end"
+            )
+            invoke("sel[i]")
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(buf)")
+        self:add("print(acc, err_cnt, l1, i1, p1, c1, tostring({}))")
+        return
+    end
+
+    if st_kind == "tconcat_mut" then
+        self:add('local parts = { "aa", "bb", "cc", "dd" }')
+        self:add('local dummy = { "aa", "bb", "cc", "dd" }')
+        self:add("local box = { dummy, parts }")
+        self:emit_selector(n, sw, regime, false)
+        local mut_choice = self.r:choice({ "put_num", "put_tbl", "setmt_tostr", "shrink" })
+        self:add('local ts_mt = { __tostring = function() return "MT" end }')
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            if mut_choice == "put_num" then
+                self:add(u .. "[2] = 123")
+            elseif mut_choice == "put_tbl" then
+                self:add(u .. "[2] = { 1 }")
+            elseif mut_choice == "setmt_tostr" then
+                self:add(u .. "[2] = setmetatable({}, ts_mt)")
+            else
+                self:add("if #" .. u .. " > 1 then table.remove(" .. u .. ") end")
+            end
+        end)
+        if self:chance(0.5) then
+            self:add('local function call_tcat(t) return table.concat(t, ",", 1, #t) end')
+        else
+            self:add('local function call_tcat(t) return table.concat(t, ",") end')
+        end
+        self:add("local acc, err_cnt = 0, 0")
+        self:block("for i = 1, " .. ns .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            self:add("local ok, s = pcall(call_tcat, parts)")
+            self:add(
+                "if ok then acc = (acc + #s + (string.codepoint(s, 1) or 0)) % 1000003 else err_cnt = err_cnt + 1 end"
+            )
+            invoke("sel[i]")
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(parts)")
+        self:add("print(acc, err_cnt, l1, i1, p1, c1, tostring({}))")
+        return
+    end
+
+    if ctrl == "nested" or self:chance(0.65) then
+        local inner = self.r:choice({ 2, 3, 4, 6 })
+        local outer = self.r:choice({ 120, 160, 200 })
+        local mode = self.r:choice({ "encode_only", "encode_only", "encode_decode", "alias_swap" })
+        self:block("local function step_st(init_x)", function()
+            self:add("local cur, acc = init_x, 0")
+            self:block("for i = 1, " .. tostring(inner) .. " do", function()
+                self:add("acc = acc + #cur")
+                if mode == "encode_only" then
+                    self:add('cur = string.encode("' .. w2 .. '")')
+                elseif mode == "encode_decode" then
+                    self:add(
+                        'if type(cur) == "string" then cur = string.encode(cur) else cur = string.decode(cur) end'
+                    )
+                else
+                    self:add('local enc = string.encode("' .. w2 .. '")')
+                    self:add('local box = { "' .. w2 .. '", enc }')
+                    self:add("cur = box[(i % 2) + 1]")
+                end
+            end)
+            self:add("return acc, cur")
+        end)
+        self:add("local tot, last_c = 0, nil")
+        self:block("for k = 1, " .. tostring(outer) .. " do", function()
+            self:add('local a, c = step_st("' .. w1 .. '")')
+            self:add("tot = tot + a; last_c = c")
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(last_c)")
+        self:add("print(tot, type(last_c), l1, i1, p1, c1, tostring({}))")
+        return
+    end
+
+    self:emit_selector(n, sw, regime, true)
+    self:add('local box = { "' .. w1 .. '", string.encode("' .. w2 .. '") }')
+    self:add('local cur = "' .. w1 .. '"')
+    self:add("local acc = 0")
+    self:block("for i = 1, " .. ns .. " do", function()
+        self:emit_side_branch("i", "acc", ctrl == "side_branch")
+        self:add("acc = (acc + #cur) % 1000003")
+        self:add(
+            'if type(cur) == "string" then acc = (acc + #string.sub(cur, 1, 2)) % 1000003 else acc = (acc + (cur[1] or 0)) % 1000003 end'
+        )
+        self:add("cur = box[sel[i]]")
+    end)
+    self:add("local l1, i1, p1, c1 = obs_tbl(cur)")
+    self:add("print(acc, type(cur), l1, i1, p1, c1, tostring({}))")
+end
+
+function M:build_pcall_error(alias_kind, ctrl, regime, sw, n)
+    local ns = tostring(n)
+    local err_kind = self.r:choice({
+        "explicit",
+        "metamethod",
+        "frozen_write",
+        "bad_arith",
+        "nested_inner_throw",
+    })
+
+    if err_kind == "nested_inner_throw" then
+        self:emit_selector(n, sw, regime, false)
+        self:add("local st = { boom = false, cnt = 0 }")
+        self:add("local dummy = { boom = false, cnt = 0 }")
+        self:add("local box = { dummy, st }")
+        local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".boom = true")
+        end)
+        self:block("local function inner_work(outer)", function()
+            self:add("local s = 0")
+            self:block("for j = 1, 70 do", function()
+                self:add('if st.boom and j == 62 then error("inner_boom") end')
+                self:add("s = (s + j) % 1000003")
+                self:add("st.cnt = st.cnt + 1")
+            end)
+            self:add("return s")
+        end)
+        self:add("local acc, ok_c, err_c = 0, 0, 0")
+        local outer_lim = math.min(n, 100)
+        local clear_at = math.min(outer_lim, sw + 6)
+        self:block("for i = 1, " .. tostring(outer_lim) .. " do", function()
+            self:emit_side_branch("i", "acc", ctrl == "side_branch")
+            invoke("sel[i]")
+            self:add("if i == " .. tostring(clear_at) .. " then st.boom = false end")
+            self:add("local ok, v = pcall(inner_work, i)")
+            self:add(
+                "if ok then ok_c = ok_c + 1; acc = (acc + v) % 1000003 else err_c = err_c + 1 end"
+            )
+        end)
+        self:add("local l1, i1, p1, c1 = obs_tbl(st)")
+        self:add("print(acc, ok_c, err_c, st.cnt, l1, i1, p1, c1, tostring({}))")
+        return
+    end
+
+    local use_xpcall = self:chance(0.4)
+    self:emit_selector(n, sw, regime, false)
+    self:add("local state = { flag = false, v = 1, n = 0 }")
+    self:add("local dummy = { flag = false, v = 1, n = 0 }")
+    self:add("local box = { dummy, state }")
+    self:add("local eh_st = { n = 0 }")
+    self:add(
+        "local function eh(e) eh_st.n = eh_st.n + 1; state.n = state.n + 1; return type(e) end"
+    )
+
+    local invoke
+    if err_kind == "frozen_write" then
+        invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add("if not table.isfrozen(" .. u .. ") then table.freeze(" .. u .. ") end")
+        end)
+        self:block("local function work(st, i)", function()
+            self:add("st.v = st.v + 1")
+            self:add("return st.v + i")
+        end)
+    elseif err_kind == "metamethod" then
+        self:add(
+            "local mm = { __add = function(a, b) if state.flag then error('mm_boom') end return a.v + b end }"
+        )
+        self:add("local mo = setmetatable({ v = 5 }, mm)")
+        invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".flag = true")
+        end)
+        self:block("local function work(st, i)", function()
+            self:add("local r = mo + i")
+            self:add("st.n = st.n + 1")
+            self:add("return r")
+        end)
+    elseif err_kind == "bad_arith" then
+        invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. '.v = "not_a_num"')
+        end)
+        self:block("local function work(st, i)", function()
+            self:add("return st.v + i")
+        end)
+    else
+        invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+            self:add(u .. ".flag = true")
+        end)
+        self:block("local function inner_err(st, i)", function()
+            self:add('if st.flag then error("boom") end')
+            self:add("return st.v + i")
+        end)
+        self:block("local function work(st, i)", function()
+            self:add("return inner_err(st, i)")
+        end)
+    end
+
+    self:add("local acc, ok_cnt, err_cnt = 0, 0, 0")
+    local clear_after = self:chance(0.5) and (err_kind == "explicit" or err_kind == "metamethod")
+    local clear_at = math.min(n, sw + 4)
+    self:block("for i = 1, " .. ns .. " do", function()
+        self:emit_side_branch("i", "acc", ctrl == "side_branch")
+        invoke("sel[i]")
+        if clear_after then
+            self:add("if i == " .. tostring(clear_at) .. " then state.flag = false end")
+        end
+        if use_xpcall then
+            self:add("local ok, res = xpcall(work, eh, state, i)")
+        else
+            self:add("local ok, res = pcall(work, state, i)")
+        end
+        self:add(
+            "if ok then ok_cnt = ok_cnt + 1; acc = (acc + res) % 1000003 else err_cnt = err_cnt + 1 end"
+        )
+    end)
+    self:add("local l1, i1, p1, c1 = obs_tbl(state)")
+    self:add("print(acc, ok_cnt, err_cnt, eh_st.n, l1, i1, p1, c1, tostring(state), tostring({}))")
+end
+
+return M

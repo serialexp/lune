@@ -1,0 +1,630 @@
+-- Mutate sub-builders: dual_mutate, inlined_nest, compound.
+
+local M = {}
+
+local function filter_out(list, drop)
+    local out = {}
+    for i = 1, #list do
+        if list[i] ~= drop then
+            out[#out + 1] = list[i]
+        end
+    end
+    return out
+end
+
+local function is_arr_mut(m)
+    return m == "widen_arr"
+        or m == "widen_float"
+        or m == "store_alias_arr"
+        or m == "freeze_arr"
+        or m == "setmt_arr"
+        or m == "shrink_arr"
+end
+
+local function is_hash_mut(m)
+    return m == "del_hash" or m == "rehash" or m == "throw_flag" or m == "hstore_alias"
+end
+
+function M:build_dual_mutate(alias_kind, ctrl, regime, sw, n)
+    local pool = {
+        "widen_arr",
+        "widen_float",
+        "store_alias_arr",
+        "hstore_alias",
+        "freeze_arr",
+        "setmt_arr",
+        "shrink_arr",
+        "del_hash",
+        "rehash",
+        "throw_flag",
+        "swap_cb",
+        "swap_str_tbl",
+        "grid_deflate",
+        "upval_alias_type",
+        "global_alias_type",
+    }
+    local m1 = self.r:choice(pool)
+    local m2 = self.r:choice(filter_out(pool, m1))
+    local a1 = self.r:choice({
+        "handler",
+        "handler",
+        "callee",
+        "callee",
+        "upvalue",
+        alias_kind,
+    })
+    local a2 = self.r:choice({ "handler", "handler", "callee", "callee", "upvalue", "local_alias" })
+    local dn = self.r:choice({ 220, 250, 280 })
+    local sw1 = self.r:choice({ 10, 56, 58, 75, 114, 130, 155 })
+    local gap = self.r:choice({ 0, 1, 2, 5, 25, 45, 70 })
+    local sw2 = math.min(dn - 4, sw1 + gap)
+    local dns = tostring(dn)
+
+    self:add("local sel1, sel2 = {}, {}")
+    self:add("for i = 1, " .. dns .. " do sel1[i] = 1; sel2[i] = 1 end")
+    self:add("sel1[" .. tostring(sw1) .. "] = 2")
+    self:add("sel2[" .. tostring(sw2) .. "] = 2")
+    if regime == "periodic" then
+        self:add("for i = " .. tostring(sw1) .. ", " .. dns .. ", 17 do sel1[i] = 2 end")
+        self:add("for i = " .. tostring(sw2) .. ", " .. dns .. ", 19 do sel2[i] = 2 end")
+    end
+
+    self:add("local arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+    self:add("local d_arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+    self:add("local h = { x = 3, y = 7, z = 11, flag = false }")
+    self:add("local d_h = { x = 3, y = 7, z = 11, flag = false }")
+    self:add(
+        "local function mk_fn(k) local st = { c = k } return function(v) st.c = (st.c + 1) % 997; return v + st.c end end"
+    )
+    self:add("local f1, f2 = mk_fn(1), mk_fn(40)")
+    self:add('local cb = { f = f1, s = "hello" }')
+    self:add('local d_cb = { f = f1, s = "hello" }')
+    self:add("local g, d_g = {}, {}")
+    self:add(
+        "for r = 1, 8 do g[r] = { 1000 + r, 2000 + r, 3000 + r }; d_g[r] = { 1000 + r, 2000 + r, 3000 + r } end"
+    )
+    self:add("local hst = { hits = 0 }")
+    self:add(
+        "local cmt = { __index = function() hst.hits = hst.hits + 1; return 77 end, __len = function() return 42 end }"
+    )
+    self:add("_G.__mf_glob = 10")
+    self:add("local d_glob = { __mf_glob = 10 }")
+    self:block("local function mk_uv_pair()", function()
+        self:add("local uv = 5")
+        self:add(
+            "local function step_uv(k) if type(uv) == 'number' then uv = (uv + k) % 997; return uv else return #uv + k end end"
+        )
+        self:add("local function mut_uv(nv) uv = nv end")
+        self:add("return step_uv, mut_uv")
+    end)
+    self:add("local uv_step, uv_mut_real = mk_uv_pair()")
+    self:add("local _, uv_mut_dummy = mk_uv_pair()")
+    self:add("local uv_box = { { fn = uv_mut_dummy }, { fn = uv_mut_real } }")
+
+    local function box_for(m, bname)
+        if is_arr_mut(m) then
+            self:add("local " .. bname .. " = { d_arr, arr }")
+            return "arr"
+        end
+        if is_hash_mut(m) then
+            self:add("local " .. bname .. " = { d_h, h }")
+            return "h"
+        end
+        if m == "grid_deflate" then
+            self:add("local " .. bname .. " = { d_g, g }")
+            return "g"
+        end
+        if m == "upval_alias_type" then
+            self:add("local " .. bname .. " = uv_box")
+            return "uv"
+        end
+        if m == "global_alias_type" then
+            self:add("local " .. bname .. " = { d_glob, _G }")
+            return "glob"
+        end
+        self:add("local " .. bname .. " = { d_cb, cb }")
+        return "cb"
+    end
+
+    local t1 = box_for(m1, "box1")
+    local t2 = box_for(m2, "box2")
+
+    local function emit_dual_mut(m, u)
+        if m == "upval_alias_type" then
+            self:add(u .. '.fn("uv_str")')
+        elseif m == "global_alias_type" then
+            self:add(u .. '.__mf_glob = "glob_str"')
+        else
+            self:emit_named_mut(m, u)
+        end
+    end
+
+    local function pre_for(tname, m)
+        if m == "store_alias_arr" or m == "hstore_alias" or m == "freeze_arr" then
+            return nil
+        end
+        if tname == "arr" then
+            return function(u)
+                self:add(u .. "[5] = 4321")
+            end
+        end
+        if tname == "h" then
+            return function(u)
+                self:add(u .. ".z = 29")
+            end
+        end
+        return nil
+    end
+
+    local inv1 = self:emit_alias_setup(
+        a1,
+        "box1",
+        function(u)
+            emit_dual_mut(m1, u)
+        end,
+        {
+            guard_two = m1 ~= "store_alias_arr" and m1 ~= "hstore_alias",
+            suffix = "_1",
+            pre_mut_fn = pre_for(t1, m1),
+        }
+    )
+    local inv2 = self:emit_alias_setup(
+        a2,
+        "box2",
+        function(u)
+            emit_dual_mut(m2, u)
+        end,
+        {
+            guard_two = m2 ~= "store_alias_arr" and m2 ~= "hstore_alias",
+            suffix = "_2",
+            pre_mut_fn = pre_for(t2, m2),
+        }
+    )
+
+    local need_pcall = m1 == "freeze_arr"
+        or m2 == "freeze_arr"
+        or m1 == "throw_flag"
+        or m2 == "throw_flag"
+    local uses_str = m1 == "swap_str_tbl" or m2 == "swap_str_tbl"
+    local uses_uv = m1 == "upval_alias_type" or m2 == "upval_alias_type"
+    local uses_glob = m1 == "global_alias_type" or m2 == "global_alias_type"
+
+    self:block("local function body_step(i)", function()
+        if m1 == "throw_flag" or m2 == "throw_flag" then
+            self:add("if h.flag then error('dual_boom') end")
+        end
+        self:add("arr[1] = 1000 + (i % 97)")
+        self:add("h.x = (h.x + 1) % 997")
+        inv1("sel1[i]")
+        self:add("local a1v = arr[1]")
+        self:add("local a2v = arr[2]")
+        self:add(
+            'local an = a1v + (type(a2v) == "number" and math.floor(a2v * 4) or (type(a2v) == "string" and #a2v or 5))'
+        )
+        self:add("local hv = (h.x or 0) + (h.y or 13) + (h.z or 0)")
+        self:add("local fn = cb.f")
+        self:add("local fv = fn(i % 7)")
+        inv2("sel2[i]")
+        self:add("local a1v_post = arr[1]")
+        self:add("local hv_post = (h.y or 17)")
+        self:add("local gv = g[1][2]")
+        self:add('local gn = type(gv) == "number" and gv or #gv')
+        local extra = ""
+        if uses_str then
+            self:add("local sv = cb.s")
+            self:add("local sn = #sv")
+            extra = extra .. " + sn"
+        end
+        if uses_uv then
+            self:add("local uv_r = uv_step(i % 5)")
+            extra = extra .. " + uv_r"
+        end
+        if uses_glob then
+            self:add(
+                'local gl_v = _G.__mf_glob; local gl_n = type(gl_v) == "number" and gl_v or #gl_v'
+            )
+            self:add(
+                'if type(_G.__mf_glob) == "number" then _G.__mf_glob = (_G.__mf_glob + 1) % 997 end'
+            )
+            extra = extra .. " + gl_n"
+        end
+        self:add("return (an + a1v_post + hv + hv_post + fv + gn" .. extra .. ") % 1000003")
+    end)
+
+    self:add("local acc, err_cnt = 0, 0")
+    self:add("local s1, s2, s3, s4, s5, s6 = 1, 2, 3, 4, 5, 6")
+    self:block("for i = 1, " .. dns .. " do", function()
+        self:emit_side_branch("i", "acc", ctrl == "side_branch")
+        if need_pcall then
+            self:add("local ok, r = pcall(body_step, i)")
+            self:add(
+                "if ok then acc = (acc + r) % 1000003; s1 = (s1 + r) % 997 else err_cnt = err_cnt + 1; s2 = (s2 + 7) % 997 end"
+            )
+        else
+            self:add("arr[1] = 1000 + (i % 97)")
+            self:add("h.x = (h.x + 1) % 997")
+            self:add("s1 = (s1 + i) % 997")
+            inv1("sel1[i]")
+            self:add("local a1v = arr[1]")
+            self:add("local a2v = arr[2]")
+            self:add(
+                'local an = a1v + (type(a2v) == "number" and math.floor(a2v * 4) or (type(a2v) == "string" and #a2v or 5))'
+            )
+            self:add("s2 = (s2 + an) % 997")
+            self:add("local hv = (h.x or 0) + (h.y or 13) + (h.z or 0)")
+            self:add("s3 = (s3 + hv) % 997")
+            self:add("local fn = cb.f")
+            self:add("local fv = fn(i % 7)")
+            self:add("s4 = (s4 + fv) % 997")
+            inv2("sel2[i]")
+            self:add("local a1v_post = arr[1]")
+            self:add("local hv_post = (h.y or 17)")
+            self:add("local gv = g[1][2]")
+            self:add('local gn = type(gv) == "number" and gv or #gv')
+            self:add("s5 = (s5 + a1v_post + hv_post) % 997")
+            self:add("s6 = (s6 + gn) % 997")
+            local extra = ""
+            if uses_str then
+                self:add("local sv = cb.s")
+                extra = extra .. " + #sv"
+            end
+            if uses_uv then
+                self:add("local uv_r = uv_step(i % 5)")
+                extra = extra .. " + uv_r"
+            end
+            if uses_glob then
+                self:add(
+                    'local gl_v = _G.__mf_glob; local gl_n = type(gl_v) == "number" and gl_v or #gl_v'
+                )
+                self:add(
+                    'if type(_G.__mf_glob) == "number" then _G.__mf_glob = (_G.__mf_glob + 1) % 997 end'
+                )
+                extra = extra .. " + gl_n"
+            end
+            self:add(
+                "acc = (acc + an + a1v_post + hv + hv_post + fv + gn" .. extra .. ") % 1000003"
+            )
+        end
+    end)
+    self:add("local oid = tostring({})")
+    self:add("local l1, i1, p1, c1 = obs_tbl(arr)")
+    self:add("local l2, i2, p2, c2 = obs_tbl(h)")
+    self:add("local l3, i3, p3, c3 = obs_tbl(g)")
+    self:add(
+        "print(acc, err_cnt, hst.hits, s1, s2, s3, s4, s5, s6, tostring(_G.__mf_glob), oid, l1, i1, p1, c1, l2, i2, p2, c2, l3, i3, tostring({}))"
+    )
+end
+
+function M:build_inlined_nest(alias_kind, ctrl, regime, sw, n)
+    local nest_mode = self.r:choice({
+        "inner_inlined_mut",
+        "inner_and_outer_dual",
+        "inner_carried_callee",
+    })
+    local outer_n = self.r:choice({ 55, 70, 90 })
+    local inner_n = self.r:choice({ 16, 24, 48 })
+    local total_steps = outer_n * inner_n
+    local sw_step = self.r:choice({
+        math.min(total_steps - 2, math.max(2, inner_n * 2 + 5)),
+        math.min(total_steps - 2, math.max(2, 57)),
+        math.min(total_steps - 2, math.max(2, total_steps // 2 + 7)),
+        math.min(total_steps - 2, math.max(2, (total_steps * 3) // 4 + 3)),
+    })
+    local a_in = self.r:choice({
+        "handler",
+        "handler",
+        "callee",
+        "callee",
+        "upvalue",
+        alias_kind,
+    })
+
+    if nest_mode == "inner_carried_callee" then
+        self:add("local isel = {}")
+        self:add("for k = 1, " .. tostring(total_steps) .. " do isel[k] = 1 end")
+        self:add("isel[" .. tostring(sw_step) .. "] = 2")
+        self:add(
+            "local function mk_c(base) local st = { n = base } return function(x) st.n = (st.n + x) % 997; return st.n end end"
+        )
+        self:add("local f1, f2 = mk_c(3), mk_c(71)")
+        self:add("local cbox = { { f = f1, tag = 1 }, { f = f1, tag = 2 } }")
+        local inv = self:emit_alias_setup(
+            a_in,
+            "cbox",
+            function(u)
+                self:add(u .. ".f = f2")
+            end,
+            { guard_two = true }
+        )
+        self:add("local f, g = f1, f2")
+        self:add("local acc, step = 0, 0")
+        self:block("for i = 1, " .. tostring(outer_n) .. " do", function()
+            self:add("local outer_fn = cbox[2].f")
+            self:add("acc = (acc + outer_fn(i)) % 1000003")
+            self:block("for j = 1, " .. tostring(inner_n) .. " do", function()
+                self:add("step = step + 1")
+                self:add("local s = isel[step]")
+                self:add("acc = (acc + f(j) + cbox[2].f(j)) % 1000003")
+                inv("s")
+                self:add("if s == 2 then f, g = g, f end")
+            end)
+            self:add("acc = (acc + f(i) + cbox[2].f(1)) % 1000003")
+        end)
+        self:add("print(acc, f(1), g(1), cbox[2].f(1), tostring({}))")
+        return
+    end
+
+    local pool = {
+        "widen_arr",
+        "widen_float",
+        "store_alias_arr",
+        "hstore_alias",
+        "setmt_arr",
+        "shrink_arr",
+        "del_hash",
+        "rehash",
+        "swap_cb",
+        "freeze_arr",
+        "grid_deflate",
+    }
+    local m_in = self.r:choice(pool)
+    local m_out = nest_mode == "inner_and_outer_dual" and self.r:choice(filter_out(pool, m_in))
+        or nil
+    local sw_out = self.r:choice({ 10, 45, 57, math.min(outer_n - 2, 65) })
+
+    self:add("local isel = {}")
+    self:add("for k = 1, " .. tostring(total_steps) .. " do isel[k] = 1 end")
+    self:add("isel[" .. tostring(sw_step) .. "] = 2")
+    if m_out ~= nil then
+        self:add("local osel = {}")
+        self:add("for k = 1, " .. tostring(outer_n) .. " do osel[k] = 1 end")
+        self:add("osel[" .. tostring(sw_out) .. "] = 2")
+    end
+
+    self:add("local arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+    self:add("local d_arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+    self:add("local h = { x = 3, y = 7, z = 11, flag = false }")
+    self:add("local d_h = { x = 3, y = 7, z = 11, flag = false }")
+    self:add(
+        "local function mk_fn(k) local st = { c = k } return function(v) st.c = (st.c + 1) % 997; return v + st.c end end"
+    )
+    self:add("local f1, f2 = mk_fn(1), mk_fn(40)")
+    self:add('local cb = { f = f1, s = "hello" }')
+    self:add('local d_cb = { f = f1, s = "hello" }')
+    self:add("local g, d_g = {}, {}")
+    self:add(
+        "for r = 1, 8 do g[r] = { 1000 + r, 2000 + r, 3000 + r }; d_g[r] = { 1000 + r, 2000 + r, 3000 + r } end"
+    )
+    self:add("local hst = { hits = 0 }")
+    self:add(
+        "local cmt = { __index = function() hst.hits = hst.hits + 1; return 77 end, __len = function() return 42 end }"
+    )
+
+    local function box_for(m, bname)
+        if is_arr_mut(m) then
+            self:add("local " .. bname .. " = { d_arr, arr }")
+            return "arr"
+        end
+        if is_hash_mut(m) then
+            self:add("local " .. bname .. " = { d_h, h }")
+            return "h"
+        end
+        if m == "grid_deflate" then
+            self:add("local " .. bname .. " = { d_g, g }")
+            return "g"
+        end
+        self:add("local " .. bname .. " = { d_cb, cb }")
+        return "cb"
+    end
+
+    local t_in = box_for(m_in, "box_in")
+    local pre_in = nil
+    if m_in ~= "store_alias_arr" and m_in ~= "hstore_alias" and m_in ~= "freeze_arr" then
+        if t_in == "arr" then
+            pre_in = function(u)
+                self:add(u .. "[5] = 4321")
+            end
+        elseif t_in == "h" then
+            pre_in = function(u)
+                self:add(u .. ".z = 29")
+            end
+        end
+    end
+
+    local inv_in = self:emit_alias_setup(
+        a_in,
+        "box_in",
+        function(u)
+            self:emit_named_mut(m_in, u)
+        end,
+        {
+            guard_two = m_in ~= "store_alias_arr" and m_in ~= "hstore_alias",
+            suffix = "_in",
+            pre_mut_fn = pre_in,
+        }
+    )
+
+    local inv_out = nil
+    if m_out ~= nil then
+        local a_out = self.r:choice({ "handler", "callee", "upvalue", "local_alias" })
+        box_for(m_out, "box_out")
+        inv_out = self:emit_alias_setup(
+            a_out,
+            "box_out",
+            function(u)
+                self:emit_named_mut(m_out, u)
+            end,
+            { guard_two = m_out ~= "store_alias_arr" and m_out ~= "hstore_alias", suffix = "_out" }
+        )
+    end
+
+    local need_pcall = m_in == "freeze_arr" or m_out == "freeze_arr"
+    if need_pcall then
+        self:block("local function inner_write(i, j, s)", function()
+            self:add("arr[1] = 1000 + ((i + j) % 97)")
+            inv_in("s")
+            self:add("return arr[1]")
+        end)
+        if inv_out ~= nil then
+            self:block("local function outer_mut(s)", function()
+                inv_out("s")
+                self:add("return 1")
+            end)
+        end
+    end
+
+    self:add("local acc, err_cnt, step = 0, 0, 0")
+    self:block("for i = 1, " .. tostring(outer_n) .. " do", function()
+        self:add("local pre_a2 = arr[2]")
+        self:add("local pre_hy = h.y or 13")
+        self:add(
+            'acc = (acc + (type(pre_a2) == "number" and math.floor(pre_a2) or #pre_a2) + pre_hy) % 1000003'
+        )
+        self:block("for j = 1, " .. tostring(inner_n) .. " do", function()
+            self:add("step = step + 1")
+            if need_pcall then
+                self:add("local ok, wv = pcall(inner_write, i, j, isel[step])")
+                self:add("if ok then acc = (acc + wv) % 1000003 else err_cnt = err_cnt + 1 end")
+            else
+                self:add("arr[1] = 1000 + ((i + j) % 97)")
+                inv_in("isel[step]")
+            end
+            self:add("local a1v = arr[1]")
+            self:add("local a2v = arr[2]")
+            self:add(
+                'local an = a1v + (type(a2v) == "number" and math.floor(a2v * 4) or (type(a2v) == "string" and #a2v or 5))'
+            )
+            self:add("local hv = (h.x or 0) + (h.y or 13) + (h.z or 0)")
+            self:add("local fv = cb.f(j % 7)")
+            self:add("local gv = g[1][2]")
+            self:add('local gn = type(gv) == "number" and gv or #gv')
+            self:add("acc = (acc + an + hv + fv + gn) % 1000003")
+        end)
+        if inv_out ~= nil then
+            if need_pcall then
+                self:add("local ok_o = pcall(outer_mut, osel[i])")
+                self:add("if not ok_o then err_cnt = err_cnt + 1 end")
+            else
+                inv_out("osel[i]")
+            end
+        end
+        self:add("local post_a2 = arr[2]")
+        self:add("local post_hy = h.y or 19")
+        self:add(
+            'acc = (acc + (type(post_a2) == "number" and math.floor(post_a2) or #post_a2) + post_hy + cb.f(i % 5)) % 1000003'
+        )
+    end)
+    self:add("local oid = tostring({})")
+    self:add("local l1, i1, p1, c1 = obs_tbl(arr)")
+    self:add("local l2, i2, p2, c2 = obs_tbl(h)")
+    self:add("local l3, i3, p3, c3 = obs_tbl(g)")
+    self:add(
+        "print(acc, err_cnt, hst.hits, oid, l1, i1, p1, c1, l2, i2, p2, c2, l3, i3, tostring({}))"
+    )
+end
+
+function M:build_compound(alias_kind, ctrl, regime, sw, n)
+    local nested_silent = self:chance(0.65)
+    local mutate_in_inner = nested_silent and self:chance(0.5)
+    local outer_n = nested_silent and self.r:choice({ 80, 100, 120 }) or self.r:choice({ 220, 300 })
+    local inner_n = nested_silent and self.r:choice({ 12, 32, 64 }) or 1
+    local sw_c = math.min(outer_n, math.max(2, sw <= outer_n and sw or (outer_n // 2 + 12)))
+    local mut_op = self.r:choice({
+        "widen_arr", "freeze_arr", "setmt_arr", "del_hash", "rehash", "swap_cb", "shrink_arr",
+        "swap_str_tbl", "throw_flag",
+    })
+
+    if mutate_in_inner then
+        local total = outer_n * inner_n
+        local sw_in = math.min(total - 1, math.max(2, (sw_c - 1) * inner_n + (inner_n // 2)))
+        self:add("local isel = {}")
+        self:add("for k = 1, " .. tostring(total) .. " do isel[k] = 1 end")
+        self:add("isel[" .. tostring(sw_in) .. "] = 2")
+    else
+        self:emit_selector(outer_n, sw_c, regime, false)
+    end
+
+    self:add("local arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+    self:add("local d_arr = { 1000, 2000, 3000, 4000, 5000, 6000 }")
+    self:add("local h = { x = 3, y = 7, z = 11, flag = false }")
+    self:add("local d_h = { x = 3, y = 7, z = 11, flag = false }")
+    self:add(
+        "local function mk_fn(k) local st = { c = k } return function(v) st.c = (st.c + 1) % 997; return v + st.c end end"
+    )
+    self:add("local f1, f2 = mk_fn(1), mk_fn(40)")
+    self:add('local cb = { f = f1, s = "hello" }')
+    self:add('local d_cb = { f = f1, s = "hello" }')
+    self:add("local cmt = { __index = function() return 77 end, __len = function() return 42 end }")
+
+    if is_arr_mut(mut_op) then
+        self:add("local box = { d_arr, arr }")
+    elseif is_hash_mut(mut_op) then
+        self:add("local box = { d_h, h }")
+    else
+        self:add("local box = { d_cb, cb }")
+    end
+
+    local invoke = self:emit_alias_setup(alias_kind, "box", function(u)
+        self:emit_named_mut(mut_op, u)
+    end)
+    local avoid_len = alias_kind == "handler" or alias_kind == "callee" or alias_kind == "upvalue"
+
+    self:block("local function step_work(i, j)", function()
+        self:add("if h.flag then error('compound_boom') end")
+        self:add("local idx = ((i + j) % 4) + 1")
+        self:add("local av = arr[idx]")
+        self:add('local an = type(av) == "number" and av or (type(av) == "string" and #av or 5)')
+        self:add("local hv = (h.x or 0) + (h.y or 13)")
+        self:add("local fn = cb.f")
+        self:add("local fv = fn(idx)")
+        self:add("local sv = cb.s")
+        self:add("local sn = #sv")
+        if mut_op == "freeze_arr" then
+            self:add("arr[1] = 1000 + ((i + j) % 97)")
+        end
+        if avoid_len then
+            self:add(
+                "if (i + j) % 2 == 0 then return an + hv + fv + sn else return an * 2 + hv + sn end"
+            )
+        else
+            self:add(
+                "if (i + j) % 2 == 0 then return an + hv + fv + sn + #arr else return an * 2 + hv + sn end"
+            )
+        end
+    end)
+
+    self:add("local acc, err_cnt, step = 0, 0, 0")
+    local need_pcall = mut_op == "freeze_arr" or mut_op == "throw_flag"
+    self:block("for i = 1, " .. tostring(outer_n) .. " do", function()
+        if nested_silent then
+            self:block("for j = 1, " .. tostring(inner_n) .. " do", function()
+                self:add("step = step + 1")
+                if need_pcall then
+                    self:add("local ok, r = pcall(step_work, i, j)")
+                    self:add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+                else
+                    self:add("acc = (acc + step_work(i, j)) % 1000003")
+                end
+                if mutate_in_inner then
+                    invoke("isel[step]")
+                end
+            end)
+        else
+            if need_pcall then
+                self:add("local ok, r = pcall(step_work, i, 1)")
+                self:add("if ok then acc = (acc + r) % 1000003 else err_cnt = err_cnt + 1 end")
+            else
+                self:add("acc = (acc + step_work(i, 1)) % 1000003")
+            end
+        end
+        if not mutate_in_inner then
+            invoke("sel[i]")
+        end
+    end)
+    self:add("local oid = tostring({})")
+    self:add("local l1, i1, p1, c1 = obs_tbl(arr)")
+    self:add("local l2, i2, p2, c2 = obs_tbl(h)")
+    self:add("print(acc, err_cnt, oid, l1, i1, p1, c1, l2, i2, p2, c2, tostring({}))")
+end
+
+return M
