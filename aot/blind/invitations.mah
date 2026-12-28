@@ -197,6 +197,9 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
                 table.insert(argv, 3, requested)
             end
         end
+        if provider == "agy" and not spec.lab then
+            argv = P.isolateAgy(spec, work, argv)
+        end
         local meta = {
             requested_model = requested,
             workload = spec.id,

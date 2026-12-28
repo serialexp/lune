@@ -22,6 +22,39 @@ function p.prompt(provider, body)
     return body
 end
 
+-- Apply only after model selection, so --model belongs to agy, not bwrap.
+-- Old cohorts retain their recorded argv. No auth file is copied or read.
+function p.isolateAgy(spec, work, argv)
+    assert(argv[1] == "agy")
+    if not spec.mask_agy then
+        return argv
+    end
+    local home = assert(os.getenv("HOME")):gsub("/+$", "")
+    assert(home:sub(1, 1) == "/" and work:sub(1, 1) == "/")
+    return {
+        "bwrap",
+        "--bind",
+        "/",
+        "/",
+        "--ro-bind",
+        "/dev/null",
+        home .. "/.gemini/GEMINI.md",
+        "--ro-bind",
+        "/dev/null",
+        home .. "/.claude/CLAUDE.md",
+        "--tmpfs",
+        home .. "/Projects",
+        "--tmpfs",
+        home .. "/.gemini/config/skills",
+        "--tmpfs",
+        home .. "/.gemini/config/projects",
+        "--chdir",
+        work,
+        "--",
+        table.unpack(argv),
+    }
+end
+
 -- Agy and Grok take the final prompt on argv; Claude and Codex read it from stdin.
 function p.request(provider, work, prompt)
     assert(p.valid(provider), "unknown provider")

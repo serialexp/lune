@@ -56,6 +56,33 @@ local agyArgv = request("agy", prefix .. body, {
     prefix .. body,
 })
 assert(json.decode(agyArgv[4], "strict").toolPermission == "strict")
+local dense = require("aot.blind.workloads").get("dense-loop-v1")
+assert(p.isolateAgy(dense, work, agyArgv) == agyArgv)
+local neon = { "agy", "--model", "gemini-4-neon-high", table.unpack(agyArgv, 2) }
+local wrapped = p.isolateAgy({ mask_agy = true }, work, neon)
+sameArray(wrapped, {
+    "bwrap",
+    "--bind",
+    "/",
+    "/",
+    "--ro-bind",
+    "/dev/null",
+    home .. "/.gemini/GEMINI.md",
+    "--ro-bind",
+    "/dev/null",
+    home .. "/.claude/CLAUDE.md",
+    "--tmpfs",
+    home .. "/Projects",
+    "--tmpfs",
+    home .. "/.gemini/config/skills",
+    "--tmpfs",
+    home .. "/.gemini/config/projects",
+    "--chdir",
+    work,
+    "--",
+    table.unpack(neon),
+})
+assert(not pcall(p.isolateAgy, { mask_agy = true }, "relative", neon))
 request("grok", prefix .. body, {
     "grok",
     "--no-memory",
