@@ -13,7 +13,8 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   backedges. Terminal errors and ordered writes are part of the graph.
 - **Globals.** Script scalar cells are initialized before entry and shared
   across inlined calls. A unique, dominating function definition can be
-  called directly. The CLI's own bindings cannot yet be reassigned. Static
+  called directly. Installed library descriptors support rebinding; the
+  other CLI bindings cannot yet be reassigned. Static
   string values use interned, length-prefixed image data. When arguments
   escape direct output or parsing, startup interns validated argv bytes
   with image literals in one process-lifetime mapping. Missing arguments
@@ -44,10 +45,17 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   temporary homes. The compiler accepts at most 1 MiB of source and uses
   signed 32-bit displacements. Generic `for` calls use the same ABI; the
   hidden control survives the body and only nil terminates. A fourth
-  closing result must be statically nil. Generic loop variable captures
+  closing result is checked for nil or false. Generic loop variable captures
   are refused pending the tier-zero close fix. Other non-counted loop
   header captures, writes of call results straight into captured cells and
   first-class host functions are not generally supported.
+- **Installed functions.** `library.zig` emits just the selected entries,
+  with one permanently marked descriptor per native identity. A direct
+  call and a call via an alias, table or rebound global receive the same
+  counted argument span; failures return to the caller for the source
+  location and traceback. `ipairs` and its iterator support both paths.
+  A known iterator over a table probes the current index directly and stops
+  at the first nil, with no cursor, snapshot or ordering metadata.
 - **Managed values.** Fixed list constructors up to 251 items use emitted
   size-class allocation, tagged root maps and iterative mark/sweep. The
   compiler's `--stress-gc` collects before each managed allocation;

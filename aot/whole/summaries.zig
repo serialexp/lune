@@ -44,6 +44,7 @@ pub fn solve(bodies: []ir.Body) !void {
         }
         for (body.graph.ops.items) |op| switch (op) {
             .invoke => |c| {
+                if (c.library != null) continue;
                 const target = &nodes[c.target orelse all];
                 try edges.append(arena, .{ .caller = @intCast(i), .next = target.first });
                 target.first = @intCast(edges.items.len - 1);
@@ -92,9 +93,9 @@ pub fn solve(bodies: []ir.Body) !void {
         body.graph.needs_span = needs_span;
         for (body.graph.ops.items) |*op| if (op.* == .invoke) {
             const c = &op.invoke;
-            const s = nodes[c.target orelse all].facts;
+            const s = if (c.library != null) Summary{} else nodes[c.target orelse all].facts;
             c.collects = s.collects;
-            c.result = s.result;
+            c.result = if (c.target == null and body.graph.libraries != 0) .mixed else s.result;
             if (i == 0 and c.target != null and c.args.count != ir.open and body.registers + bodies[c.target.?].registers <= 65536) c.checked = false;
         };
     }

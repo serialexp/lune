@@ -11,6 +11,7 @@ const Literal = struct { label: Label, bytes: []const u8, part: Part = .data };
 const Heap = @import("heap.zig").Heap;
 const abi = @import("abi.zig");
 const Code = struct {
+    library: @import("library.zig").Code = .{},
     entries: []Label = &.{},
     direct: []Label = &.{},
     heap: ?Heap = null,
@@ -55,7 +56,7 @@ const Code = struct {
         if (std.mem.eql(u8, name, @import("../../src/bytecode.zig").anonymous_name)) return std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '", .{ self.path, self.line });
         return std.fmt.allocPrint(self.arena, "    {s}:{d}: in function '{s}'\n", .{ self.path, self.line, name });
     }
-    fn trace(self: *Code) ![]const u8 {
+    pub fn trace(self: *Code) ![]const u8 {
         if (self.frame == null and self.graph.body == 0) return "";
         if (self.traceback) |s| return s;
         var text: std.ArrayList(u8) = .empty;
@@ -311,6 +312,15 @@ const Code = struct {
         }
         switch (ins) {
             .nop => {},
+            .library => |f| {
+                try self.library.address(a, f.function, .rax);
+                try v.write(f.dst, .rax);
+                try v.tag(f.dst, 7);
+            },
+            .check_close => |src| {
+                try v.truth(src, false);
+                try a.jcc(.ne, try self.fault("{s}:{d}: variable '(for state)' got a non-closable value", .{ self.path, self.line }));
+            },
             .invoke, .give, .spread, .vararg, .global_read, .global_write, .print_tail, .store_tail => try abi.emit(self, ins),
             .environment, .get_slot, .put_slot => try @import("environment.zig").emit(self, ins),
             .check_global => |cell| {
@@ -714,7 +724,8 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     defer a.deinit();
     try @import("startup.zig").emit(&a);
     const homes = try @import("allocation.zig").Homes.init(g);
-    const size: i32 = @intCast(g.globals * 16 + @import("stream.zig").space);
+    const library_size = @import("library.zig").space(g.libraries);
+    const size: i32 = @as(i32, @intCast(g.globals * 16 + @import("stream.zig").space)) + library_size;
     const heap_space: i32 = if (g.general) Heap.space else for (g.ops.items) |op| {
         if (op == .environment or (op == .array and op.array.managed)) break Heap.space;
     } else 0;
@@ -725,6 +736,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     if (g.general and heap_space == 0) return error.UnsupportedOperation;
     if (g.general) c.tables = try @import("tables.zig").Code.init(&a);
     if (heap_space != 0) c.heap = try Heap.init(&a, g, -size - heap_space);
+    try c.library.start(&a, g, -size + @import("stream.zig").space);
     c.entries = try g.arena.alloc(Label, g.bodies.len);
     c.direct = try g.arena.alloc(Label, g.bodies.len);
     for (c.entries) |*entry| entry.* = try a.label();
@@ -774,6 +786,7 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
         }
     }
     try c.mark(.body);
+    try c.library.finish(&c);
     try c.faults.emit(&c);
     a.bind(c.fail);
     if (g.bodies.len != 0) try abi.unwind(&c);

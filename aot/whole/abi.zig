@@ -181,6 +181,14 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     const a = ctx.a;
     const g = ctx.graph;
     try ctx.mark(.body);
+    if (c.library) |f| {
+        if (c.table_step and f == .inext) return @import("iteration.zig").direct(ctx, c);
+        try regs.materialize(ctx.v, c.args);
+        try span(a, g, c.args);
+        try @import("stream.zig").call(a, ctx.library.entries[@backingInt(f)].?);
+        try ctx.library.check(ctx);
+        return adjust(ctx, c);
+    }
     const caller = g.bodies[g.body];
     if (c.target == null) {
         const valid = try a.label();
@@ -193,6 +201,19 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
         }
         try a.jmp(try ctx.fault("attempt to call a number value{s} at {s}:{d}", .{ c.info, ctx.path, ctx.line }));
         a.bind(valid);
+    }
+    const joined = if (c.target == null and g.libraries != 0) try a.label() else null;
+    if (joined) |done| {
+        const script = try a.label();
+        try ctx.v.read(c.dst, .r8);
+        try a.cmpQwordMemImm32(.r8, 8, -1);
+        try a.jcc(.ne, script);
+        try regs.materialize(ctx.v, c.args);
+        try span(a, g, c.args);
+        try a.callMem(.r8, 0);
+        try ctx.library.check(ctx);
+        try a.jmp(done);
+        a.bind(script);
     }
     try ctx.mark(.dispatch);
     if (c.collects) try ctx.heap.?.storeMap(ctx.v);
@@ -253,6 +274,13 @@ fn invoke(ctx: anytype, c: ir.Invoke) !void {
     if (c.target) |id| {
         try @import("stream.zig").call(a, if (fixed) ctx.direct[id] else ctx.entries[id]);
     } else try a.callMem(.r8, if (fixed) @import("environment.zig").fixed_entry else 0);
+    if (joined) |done| a.bind(done);
+    try adjust(ctx, c);
+}
+fn adjust(ctx: anytype, c: ir.Invoke) !void {
+    const a = ctx.a;
+    const g = ctx.graph;
+    const fixed = c.args.count != ir.open;
     try ctx.mark(.call);
     if (c.want == ir.open) {
         try publish(a, g);

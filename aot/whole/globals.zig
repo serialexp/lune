@@ -9,16 +9,28 @@ const ir = @import("ir.zig");
 pub const reserved = [_][]const u8{
     "print", "warn", "math", "table", "next", "pairs", "ipairs", "type", "tostring", "tonumber", "select", "rawequal", "rawget", "rawset", "rawlen", "setmetatable", "getmetatable", "os", "string", "pcall", "xpcall", "error", "assert", "debug", "load", "loadfile", "dofile", "require", "package", "io", "coroutine", "json", "arg", "_VERSION", "_G", "proc", "aio",
 };
+pub fn library(name: []const u8) ?ir.Library {
+    if (std.mem.eql(u8, name, "ipairs")) return .ipairs;
+    return null;
+}
 const Binding = struct { id: ir.Id, writes: usize = 0, direct: ?ir.Type = null, scalar: bool = false };
 pub const Globals = struct {
     names: std.StringHashMapUnmanaged(Binding) = .empty,
     pub fn collect(self: *Globals, g: *ir.Graph, p: *const bc.Proto, depth: usize) !void {
         for (p.code) |ins| if (ins.op == .set_global or ins.op == .def_global) {
             const name = String.fromHeader(p.constants[ins.b].asHeap()).bytes();
-            for (reserved) |known| if (std.mem.eql(u8, name, known)) return error.UnsupportedBuiltinAssignment;
+            const native = library(name);
+            if (native == null) for (reserved) |known| {
+                if (std.mem.eql(u8, name, known)) return error.UnsupportedBuiltinAssignment;
+            };
             const entry = try self.names.getOrPut(g.arena, name);
             if (!entry.found_existing) {
                 entry.value_ptr.* = .{ .id = g.globals };
+                if (native) |f| {
+                    g.initial[@backingInt(f)] = g.globals;
+                    g.libraries |= @as(u64, 1) << @backingInt(f);
+                    g.functions = true;
+                }
                 g.globals += 1;
             }
             entry.value_ptr.writes += 1;
@@ -40,7 +52,7 @@ pub const Globals = struct {
         }
         if (t.kind == .table) g.general = true;
         switch (t.kind) {
-            .string, .argument, .closure, .table, .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .global_write = .{ .id = cell.id, .src = src } }),
+            .string, .argument, .closure, .library, .table, .int, .float, .numeric, .optional, .boolean, .mixed, .nil => try g.add(.{ .global_write = .{ .id = cell.id, .src = src } }),
             else => return error.UnsupportedGlobalValue,
         }
     }

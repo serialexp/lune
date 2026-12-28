@@ -74,6 +74,15 @@ pub fn invoke(builder: *lift.Builder, callee: Type, params: []const Type, slots:
     const info = if (direct) "" else if (origin) |o| try std.fmt.allocPrint(g.arena, " ({s} '{s}')", .{ @tagName(o.kind), o.name }) else "";
     g.functions = true;
     g.general = true;
-    try g.add(.{ .invoke = .{ .dst = dst, .args = .{ .first = dst + 1, .count = if (tail) ir.open else @intCast(params.len), .fixed = @intCast(params.len) }, .want = want, .target = if (direct) callee.info else null, .info = info, .call_name = if (origin) |o| o.name else anonymous } });
-    if (want != ir.open) @memset(slots[0..want], .{ .kind = .mixed });
+    const library: ?ir.Library = if (callee.kind == .library) @fromBackingInt(@intCast(callee.info)) else null;
+    try g.add(.{ .invoke = .{ .library = library, .dst = dst, .args = .{ .first = dst + 1, .count = if (tail) ir.open else @intCast(params.len), .fixed = @intCast(params.len) }, .want = want, .target = if (direct) callee.info else null, .info = info, .call_name = if (origin) |o| o.name else anonymous } });
+    if (want == ir.open) return;
+    const state = if (params.len == 0) Type{ .kind = .mixed } else params[0];
+    @memset(slots[0..want], .{ .kind = .mixed });
+    if (library == .ipairs) {
+        if (want > 0) slots[0] = ir.Library.inext.value();
+        if (want > 1) slots[1] = state;
+        if (want > 2) slots[2] = .{ .kind = .int, .literal = 0 };
+        if (want > 3) @memset(slots[3..want], .{ .kind = .nil });
+    }
 }

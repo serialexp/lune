@@ -4,7 +4,18 @@
 const std = @import("std");
 
 pub const Id = u32;
-pub const Kind = enum { nil, boolean, mixed, int, float, numeric, optional, string, formatted, table, argument, builtin, closure, unknown };
+pub const Kind = enum { nil, boolean, mixed, int, float, numeric, optional, string, formatted, table, argument, builtin, library, closure, unknown };
+pub const Library = enum {
+    ipairs,
+    inext,
+
+    pub fn name(f: Library) []const u8 {
+        return if (f == .inext) "@ipairs_iter" else @tagName(f);
+    }
+    pub fn value(f: Library) Type {
+        return .{ .kind = .library, .info = @backingInt(f) };
+    }
+};
 pub const Builtin = enum { arg, tonumber, print, io, write, math, floor, string, format, assertion, raise };
 pub const Type = struct {
     kind: Kind,
@@ -15,7 +26,7 @@ pub const Type = struct {
     }
     pub fn tagged(t: Type) bool {
         return switch (t.kind) {
-            .nil, .boolean, .mixed, .int, .float, .numeric, .optional, .string, .argument, .table, .closure => true,
+            .nil, .boolean, .mixed, .int, .float, .numeric, .optional, .string, .argument, .table, .closure, .library => true,
             else => false,
         };
     }
@@ -40,7 +51,7 @@ pub fn bitwise(op: Binary) bool {
 }
 pub const open = @import("../../src/bytecode.zig").all_results;
 pub const Span = struct { first: Id, count: u16, fixed: Id, kind: Kind = .unknown };
-pub const Invoke = struct { inputs: [2]Kind = @splat(.unknown), dst: Id, args: Span, want: u16, target: ?Id, info: []const u8, call_name: []const u8, result: Kind = .unknown, collects: bool = true, checked: bool = true };
+pub const Invoke = struct { library: ?Library = null, table_step: bool = false, inputs: [2]Kind = @splat(.unknown), dst: Id, args: Span, want: u16, target: ?Id, info: []const u8, call_name: []const u8, result: Kind = .unknown, collects: bool = true, checked: bool = true };
 pub const Summary = struct {
     result: Kind = .unknown,
     arity: ?u16 = null,
@@ -65,6 +76,8 @@ pub const Inst = union(enum) {
     environment: struct { dst: Id, slots: u32, target: ?Id = null },
     get_slot: struct { dst: Id, env: Id, origin: ?Id = null, index: u32 = 0, capture: bool = false },
     put_slot: struct { src: Id, env: Id, origin: ?Id = null, index: u32 = 0, capture: bool = false },
+    library: struct { dst: Id, function: Library },
+    check_close: Id,
     invoke: Invoke,
     give: Span,
     spread: Id,
@@ -116,6 +129,8 @@ pub const Graph = struct {
     proof_line: u32 = 1,
     general: bool = false,
     functions: bool = false,
+    libraries: u64 = 0,
+    initial: [@typeInfo(Library).@"enum".field_names.len]?Id = @splat(null),
     bodies: []Body = &.{},
     globals: Id = 0,
     body: Id = 0,

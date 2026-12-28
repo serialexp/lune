@@ -14,7 +14,7 @@ pub const Faults = struct {
     pieces: std.ArrayList(Piece) = .empty,
     sites: std.ArrayList(Site) = .empty,
 
-    fn intern(f: *Faults, ctx: anytype, bytes: []const u8, trace: bool) !Label {
+    pub fn intern(f: *Faults, ctx: anytype, bytes: []const u8, trace: bool) !Label {
         const entry = try f.labels.getOrPut(ctx.arena, bytes);
         if (!entry.found_existing) {
             entry.value_ptr.* = try ctx.a.label();
@@ -32,7 +32,7 @@ pub const Faults = struct {
         return entry.value_ptr.*;
     }
     pub fn emit(f: Faults, ctx: anytype) !void {
-        if (f.sites.items.len == 0) return;
+        if (f.pieces.items.len == 0) return;
         const a = ctx.a;
         const handler = try a.label();
         for (f.sites.items) |s| {
@@ -45,16 +45,7 @@ pub const Faults = struct {
         a.bind(handler);
         try a.pop(.rbx);
         try call(a, ctx.stream.flush);
-        inline for (0..3) |_| {
-            try a.movRegMem32(.rsi, .rbx, 0);
-            try a.movsxdRegReg(.rsi, .rsi);
-            try a.addRegImm32(.rbx, 4);
-            try a.addRegReg(.rsi, .rbx);
-            try a.movRegMem32(.rdx, .rsi, 0);
-            try a.addRegImm32(.rsi, 4);
-            try a.movRegImm32(.rdi, 2);
-            try call(a, ctx.stream.raw);
-        }
+        inline for (0..3) |_| try pieceAtCursor(ctx);
         try a.jmp(ctx.fail);
         try ctx.mark(.faults);
         for (f.pieces.items) |piece| {
@@ -67,3 +58,15 @@ pub const Faults = struct {
         }
     }
 };
+
+pub fn pieceAtCursor(ctx: anytype) !void {
+    const a = ctx.a;
+    try a.movRegMem32(.rsi, .rbx, 0);
+    try a.movsxdRegReg(.rsi, .rsi);
+    try a.addRegImm32(.rbx, 4);
+    try a.addRegReg(.rsi, .rbx);
+    try a.movRegMem32(.rdx, .rsi, 0);
+    try a.addRegImm32(.rsi, 4);
+    try a.movRegImm32(.rdi, 2);
+    try call(a, ctx.stream.raw);
+}

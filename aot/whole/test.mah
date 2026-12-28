@@ -473,11 +473,18 @@ print(g())]=], "" },
     end
     for name in pairs(_G) do
         F.write(file, name .. "=nil")
-        assert(invoke({ compiler, file }, true):find("UnsupportedBuiltinAssignment", 1, true), name)
+        if name == "ipairs" then
+            invoke({ compiler, file })
+            os.remove(root .. "/unsupported")
+        else
+            assert(
+                invoke({ compiler, file }, true):find("UnsupportedBuiltinAssignment", 1, true),
+                name
+            )
+        end
     end
     for _, source in ipairs({
         "local t={x='hello'} print(t.x.len)",
-        "local function f() end for k in f,nil,nil,{} do print(k) end",
         "local function f() end for k in f do local g=function() return k end print(g()) end",
         "local x=tonumber(arg[1]) or 2 print(x^x)",
         "local x=tonumber(arg[1]) or 2 print(x^17)",

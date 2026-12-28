@@ -70,6 +70,7 @@ fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
         .logical_not => |p| row[p.dst] = boolean,
         .load => |p| row[p.dst] = any,
         .array => |p| row[p.dst] = table,
+        .library => |p| row[p.dst] = closure,
         .environment => |p| row[p.dst] = if (p.target == null) cell else closure,
         .get_slot => |p| row[p.dst] = any,
         .get_field => |v| row[v.dst] = any,

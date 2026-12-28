@@ -50,6 +50,25 @@ print(field({x=4}),wide(1,2,3),open(1,2))]])
             ""
         )
     end
+    check("closing-error", [[local function f() end for k in f,nil,nil,{} do print(k) end]], "")
+    check("ipairs", [==[local t={10,false,30,nil,50}
+    local x=0 for i,v,w in ipairs(t) do print(i,v,w,w==nil) x=x+i if i==2 then t[4]=40 t[5]=nil end end print(x)
+    local f,s,c=ipairs(t) print(f,s==t,c,f(s,c)) print(f(s,1.0)) print(f(s,4))
+    print(ipairs,ipairs({}))]==], "")
+    check("ipairs-alias", [==[local p=ipairs local list={p}
+    local function pass(f,...) return f(...) end
+    local t={false,2,3} for i,v in list[1](t) do print(i,v) end
+    for i,v in pass(p,t) do print(i,v) if i==1 then t[2]=nil end end
+    local f,s,c=pass(p,t) print(f(s,c)) print(f(s,1)) print(f(s,2)) print(p==ipairs)]==], "")
+    check("ipairs-rebind", [==[local old=ipairs local t={1,2}
+    ipairs=function(x) return old(x) end for i,v in ipairs(t) do print(i,v) end
+    ipairs=nil print(ipairs,old(t))]==], "")
+    check("ipairs-grow", [==[local t={1} local sum=0 for i,v in ipairs(t) do
+        sum=sum+v if i<10000 then t[i+1]=i+1 end end print(sum)
+    local f=ipairs(t) t[-9223372036854775807-1]=99 print(f(t,9223372036854775807))]==], "")
+    check("ipairs-error", [[local function f(p) return p(false) end f(ipairs)]], "")
+    check("ipairs-missing", [[ipairs()]], "")
+    check("inext-error", [[local f=ipairs({}) f(nil)]], "")
     check("iterator", [==[local function step(t,k)
         if k==nil then return false,t[1] end
         if k==false then return 2,t[2] end

@@ -86,7 +86,7 @@ pub const Builder = struct {
         switch (t.kind) {
             .nil, .int, .float, .boolean, .numeric, .optional, .mixed, .string, .argument => {},
             .table => self.graph.general = true,
-            .closure => {
+            .closure, .library => {
                 self.graph.general = true;
                 self.graph.functions = true;
             },
@@ -156,12 +156,16 @@ pub const Builder = struct {
                 @memset(args, .{ .kind = .mixed });
                 _ = try b.frame(child, args, cl.captures, null, 0);
                 b.graph.fields = b.fields.items;
+                g.libraries |= b.graph.libraries;
                 self.closures = b.closures;
                 break :blk &b.graph;
             };
             try bodies.append(a, .{ .graph = body, .name = child.name, .params = child.num_params, .registers = child.num_registers, .variadic = child.is_vararg });
         }
-        for (bodies.items) |body| body.graph.bodies = bodies.items;
+        for (bodies.items) |body| {
+            body.graph.bodies = bodies.items;
+            body.graph.libraries = g.libraries;
+        }
     }
     fn comparisonOperand(self: *Builder, v: Value) !Op {
         if (!v.isHeap()) return operand(v);
@@ -172,7 +176,7 @@ pub const Builder = struct {
     fn output(self: *Builder, t: Type, id: Id) !void {
         const g = &self.graph;
         switch (t.kind) {
-            .closure, .table => {
+            .closure, .library, .table => {
                 try self.slot(t);
                 try g.add(.{ .print = .{ .src = id, .kind = .mixed } });
             },
@@ -284,6 +288,7 @@ pub const Builder = struct {
                         // The numeric loop publishes numeric control and
                         // induction values on both entry and backedges.
                         self.cells += 1;
+                        if (op.op == .tfor_loop and i >= op.a and i < @as(usize, op.a) + 2) continue;
                         if (self.cells <= 1_000_000 and op.op == .for_loop and i >= op.a and i < @as(usize, op.a) + 4) continue;
                         if (self.cells > 1_000_000 or liveness.mayWrite(op, @intCast(pos), p.code.len, @intCast(i))) {
                             if (t.kind == .table) g.general = true;
@@ -440,7 +445,14 @@ pub const Builder = struct {
                 },
                 .get_global => {
                     const name = try text(p.constants[b]);
-                    regs[a] = try self.globals.read(g, name, dst) orelse try global(name);
+                    if (try self.globals.read(g, name, dst)) |t| {
+                        regs[a] = t;
+                    } else if (@import("globals.zig").library(name)) |f| {
+                        g.functions = true;
+                        g.libraries |= @as(u64, 1) << @backingInt(f);
+                        try g.add(.{ .library = .{ .dst = dst, .function = f } });
+                        regs[a] = f.value();
+                    } else regs[a] = try global(name);
                 },
                 .set_global, .def_global => try self.globals.write(g, try text(p.constants[b]), dst, regs[a], ins.op == .def_global, g.body == 0 and depth == 0 and id >= skip_until),
                 .get_field => {
@@ -524,9 +536,11 @@ pub const Builder = struct {
                     regs[a] = .{ .kind = .int };
                 },
                 .jmp, .tfor_prep => {
-                    // No other tbc producer is admitted. A statically nil
-                    // fourth result needs neither registration nor a close.
-                    if (ins.op == .tfor_prep and regs[a + 4].kind != .nil) return unsupported;
+                    // Without metatables only nil and false are closable.
+                    if (ins.op == .tfor_prep and regs[a + 4].kind != .nil) {
+                        if (!regs[a + 4].tagged()) return unsupported;
+                        try g.add(.{ .check_close = dst + 4 });
+                    }
                     block.term = .{ .jump = target(next, ins.aux) };
                 },
                 .close => {},
@@ -617,7 +631,7 @@ pub const Builder = struct {
                         if (params.len != 1 or params[0].kind != .argument) return unsupported;
                         try g.add(.{ .parse = .{ .dst = dst, .index = @intCast(params[0].info) } });
                         regs[a] = .{ .kind = .optional };
-                    } else if (callee.kind == .closure or callee.kind == .mixed) {
+                    } else if (callee.kind == .closure or callee.kind == .library or callee.kind == .mixed) {
                         const calls = @import("calls.zig");
                         if (!tail and calls.canInline(self, callee, c, depth)) {
                             const count = try calls.expand(self, callee, params, regs[a..], dst, c, id, block, depth);

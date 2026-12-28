@@ -45,7 +45,7 @@ const Stripe = struct {
             },
             .invoke => |c| {
                 if (c.want != ir.open) for (0..c.want) |i| s.def(c.dst + @as(Id, @intCast(i)));
-                s.use(c.dst);
+                if (c.library == null) s.use(c.dst);
                 for (0..c.args.fixed) |i| s.use(c.args.first + @as(Id, @intCast(i)));
             },
             .give => |r| for (0..r.fixed) |i| s.use(r.first + @as(Id, @intCast(i))),
@@ -62,7 +62,8 @@ const Stripe = struct {
             },
             .format => |v| if (v.tail == null) s.use(v.src),
             .clear_tail => {},
-            .assertion => |id| s.use(id),
+            .assertion, .check_close => |id| s.use(id),
+            .library => |f| s.def(f.dst),
             .check_global, .spread, .print_tail => {},
             .check_number => |v| s.use(v.src),
             .check_table => |v| s.use(v.src),

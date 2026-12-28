@@ -36,6 +36,14 @@ pub fn display(ctx: anytype, id: ir.Id, done: @import("../../src/x64.zig").Label
     const decimal = try a.label();
     try a.cmpRegImm32(.r8, 6);
     try a.jcc(.e, table);
+    if (ctx.graph.libraries != 0) {
+        const script = try a.label();
+        try a.cmpQwordMemImm32(.rdi, 8, -1);
+        try a.jcc(.ne, script);
+        try ctx.literal("native: 0x");
+        try a.jmp(common);
+        a.bind(script);
+    }
     try ctx.literal("function: 0x");
     try a.jmp(common);
     a.bind(table);
