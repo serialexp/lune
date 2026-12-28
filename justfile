@@ -375,6 +375,10 @@ aot-compile script: aot-direct-build
 aot-whole-check: build aot-direct-build
     ./zig-out/bin/mahina aot/whole/coverage.mah
 
+# Release whole-process medians; report in a new file, no timing assertions.
+aot-whole-bench report cpu="3": release aot-direct-build
+    taskset -c {{quote(cpu)}} ./zig-out/bin/mahina aot/whole/measure.mah {{quote(report)}} {{quote(cpu)}}
+
 aot-select output model="dependency": aot-direct-build
     .zig-cache/aot-witnesses audit {{quote(model)}} {{quote(output)}}
 

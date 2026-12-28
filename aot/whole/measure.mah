@@ -1,0 +1,101 @@
+-- Release whole-process comparison. Include startup and output in every lane.
+-- Measure the compiler separately, always on a new sibling destination.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local sources = require("aot.cost.recheck_cases").sources
+local output = assert(arg[1], "fresh report path required")
+local cpu = arg[2] or "3"
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/whole-time.XXXXXXXX" })
+local report = {
+    cpu = cpu,
+    revision = F.cmd({ "git", "rev-parse", "HEAD" }),
+    rows = {},
+}
+local paths = {}
+for path in pairs(sources) do
+    paths[#paths + 1] = path
+end
+table.sort(paths)
+
+local function run(cmd)
+    cmd.timeout = 120
+    cmd.env = { PATH = "" }
+    local start = os.nsclock()
+    local result = proc.run(cmd)
+    local elapsed = os.nsclock() - start
+    assert(result.ok and not result.truncated and #result.stderr == 0)
+    return elapsed, string.decode(result.stdout)
+end
+
+local function median(a)
+    local b = { table.unpack(a) }
+    table.sort(b)
+    return b[(#b + 1) // 2] / 1000000
+end
+
+for i, path in ipairs(paths) do
+    local bytes = F.read(path)
+    assert(F.digest(bytes) == sources[path])
+    local row = {
+        source = path,
+        compile = {},
+        native = {},
+        tier0 = {},
+        jit = {},
+    }
+    local exe = root .. "/script-" .. i
+    local input = exe .. ".lua"
+    F.write(input, bytes)
+    for j = 0, 9 do
+        if j > 0 then
+            os.remove(exe)
+        end
+        local t = run({ ".zig-cache/aot-compile", input })
+        if j > 0 then
+            row.compile[j] = t
+        end
+    end
+    os.remove(input)
+    row.image = F.cmd({ "sha256sum", "--", exe }):sub(1, 64)
+    local cli = "./zig-out/bin/mahina"
+    local lanes = {
+        {
+            "native",
+            { exe },
+        },
+        {
+            "tier0",
+            { cli, path },
+        },
+        {
+            "jit",
+            { cli, "--trace", "--jit-native", path },
+        },
+    }
+    local expected
+    for j = 0, 9 do
+        for k = 0, 2 do
+            local lane = lanes[(j + k) % 3 + 1]
+            local t, answer = run(lane[2])
+            expected = expected or answer
+            assert(expected == answer, path)
+            if j > 0 then
+                row[lane[1]][j] = t
+            end
+        end
+    end
+    os.remove(exe)
+    report.rows[i] = row
+    print(
+        string.format(
+            "%s compile %.3f ms standalone %.3f ms tier0 %.3f ms jit %.3f ms",
+            path,
+            median(row.compile),
+            median(row.native),
+            median(row.tier0),
+            median(row.jit)
+        )
+    )
+end
+os.remove(root)
+R.publish(output, report)
