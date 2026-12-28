@@ -76,14 +76,10 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
 
 pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8, options: *Options) !void {
     if (comptime !@import("../../src/nativegen_mcode.zig").is_x64_linux) return error.UnsupportedTarget;
-    // Read once without placing a large source buffer on the compiler stack.
-    const buf = try gpa.alloc(u8, 1024 * 1024 + 1);
-    defer gpa.free(buf);
-    const data = try std.Io.Dir.cwd().readFile(io, path, buf);
-    if (data.len == buf.len) return error.SourceTooLarge;
-    buf[data.len] = 0;
+    const source = try @import("source_file.zig").read(io, gpa, path);
+    defer gpa.free(source.allocation);
     var failure = Failure{};
-    const code = compile(gpa, buf[0..data.len :0], path, options, &failure) catch |err| {
+    const code = compile(gpa, source.bytes, path, options, &failure) catch |err| {
         var msg: [4608]u8 = undefined;
         try std.Io.File.stderr().writeStreamingAll(io, try std.mem.print(&msg, "{s}:{d}: {s} ({s})\n", .{ path, failure.line, @errorName(err), failure.operation }));
         return err;

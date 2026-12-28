@@ -269,18 +269,23 @@ pub fn build(b: *std.Build) void {
         // Cache the offline tools independently of both the VM and the input
         // program. Repeated source compilations should not rebuild the tools.
         const tools = b.step("aot-tools", "Build the offline source and native bridges");
-        inline for (.{ .{ "aot-compile", "aot_whole.zig" }, .{ "aot-witnesses", "aot_compile.zig" }, .{ "aot-direct", "aot_direct.zig" } }) |tool| {
+        const parity = b.step("aot-parity", "Build both standalone compiler modes for image parity");
+        parity.dependOn(tools);
+        const primary: std.lang.Optimize = .safe;
+        inline for (.{ .{ "aot-compile", "aot_whole.zig" }, .{ "aot-compile-peer", "aot_whole.zig" }, .{ "aot-witnesses", "aot_compile.zig" }, .{ "aot-direct", "aot_direct.zig" } }) |tool| {
+            const peer = comptime std.mem.eql(u8, tool[0], "aot-compile-peer");
+            const standalone = comptime std.mem.eql(u8, tool[1], "aot_whole.zig");
             const bridge = b.addExecutable(.{
                 .name = tool[0],
                 .root_module = b.createModule(.{
                     .root_source_file = b.path(tool[1]),
                     .target = target,
-                    .optimize = .safe,
-                    .link_libc = !std.mem.eql(u8, tool[0], "aot-compile"),
+                    .optimize = if (peer) (if (primary == .safe) .fast else .safe) else if (standalone) primary else .safe,
+                    .link_libc = !standalone,
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });
-            if (comptime std.mem.eql(u8, tool[0], "aot-compile")) addTextLeaves(b, bridge.root_module);
+            if (standalone) addTextLeaves(b, bridge.root_module);
             if (comptime std.mem.eql(u8, tool[0], "aot-witnesses")) {
                 addRingTemplate(b, bridge.root_module);
                 addRankTemplate(b, bridge.root_module);
@@ -288,7 +293,7 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.path("aot/blind/ring/common.zig"),
                 }));
             }
-            tools.dependOn(&b.addInstallFile(bridge.getEmittedBin(), tool[0]).step);
+            (if (peer) parity else tools).dependOn(&b.addInstallFile(bridge.getEmittedBin(), tool[0]).step);
         }
         // Only trusted helpers enter the build graph. Entrants are compiled
         // and linked separately by the isolated operator workflow.

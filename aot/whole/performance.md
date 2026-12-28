@@ -372,3 +372,30 @@ two_shapes 1.227 → 1.205 / 10.354 → 10.074, recursive-fib 1.103 → .964 /
 the others retain tagged inputs because the callee is unresolved. Saving
 payload registers is not the same as excluding tag traffic through a whole
 recursive component. `--disable=registers` retains the previous convention.
+### Compiler page faults and mode parity
+
+CPU 3, `call-abi/{compile-open,read}.mah`, sandboxed `perf stat` on the 36
+open real/authored sources accepted by 828ce4ec. No generated programs run.
+Same path and five rotated process medians per source, summed; separate
+`/usr/bin/time` peak RSS launches. Byte-identical before/after changing the
+reader and across modes, not across unrelated compiler revisions.
+
+Compiler | instructions:u M | task-clock ms | minor faults | median / max RSS KiB
+---|---:|---:|---:|---:
+828ce4ec | 37.409 | 24.530 | 7560 | 1948 / 2140
+27ded832 Safe | 40.336 | 37.601 | 16412 | 2816 / 3024
+bounded read Safe | 38.591 | 23.055 | 7203 | 1756 / 2140
+bounded read Fast | 25.155 | 21.977 | 7081 | 1828 / 2020
+
+Earlier block: 828ce4ec → d45707be → first register slice before traceback
+fix: 37.408 → 39.838 → 40.328 M instructions, 26.167 → 38.706 → 37.514 ms.
+The unconditional 1 MiB allocation touched ~250 extra pages per process,
+even for `print(1)` (359 → 105 faults; 271569 → 223889 instructions).
+Reading to EOF with a bounded size hint removes 60% of the net instruction
+increase. Residual +3.16% is not a uniform startup tax: three scripts with
+nested functions (sum-square-difference, packed_meter_bcd, calendar-count)
+account for +446k of the +1.18M in the first measured rotation, while
+sandpile_relaxation has no nested functions and costs +112k. Do not assign
+all remaining work to calls. The old bridge pinned Safe at a421b3fd;
+4f9c289e inherited it. Keep checked casts, bounds and arithmetic during
+compiler development. Fast is a parity and timing peer, not the default.

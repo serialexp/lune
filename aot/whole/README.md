@@ -85,6 +85,11 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
   can differ on subnormal results. Dynamic exponents are refused.
 
 `just aot-source-test` includes unrelated programs and refusal checks.
+Both gates build the Safe primary compiler and a Fast peer. Each compiles
+at the same source path; compare published bytes, diagnostics and reports
+before running the primary image. `just aot-whole-bench` alternates both
+compilers and reports their publication medians separately. The single
+`primary` setting in `build.zig` selects the normal compiler.
 `just aot-whole-check` independently tests the five unchanged fixtures,
 removing the source and clearing PATH before running each image. It compares
 stdout, stderr (normalizing the renamed path only) and exit status against

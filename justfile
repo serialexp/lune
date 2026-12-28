@@ -387,11 +387,11 @@ aot-compile script: aot-direct-build
     .zig-cache/aot-compile {{quote(script)}}
 
 # Strict end-to-end gate, independent of the historical kernel witnesses.
-aot-whole-check: build aot-direct-build
+aot-whole-check: build aot-parity-build
     ./zig-out/bin/mahina aot/whole/coverage.mah
 
 # Release whole-process medians; report in a new file, no timing assertions.
-aot-whole-bench report cpu="3": release aot-direct-build
+aot-whole-bench report cpu="3": release aot-parity-build
     taskset -c {{quote(cpu)}} ./zig-out/bin/mahina aot/whole/measure.mah {{quote(report)}} {{quote(cpu)}}
 
 # Compare publication cost and exact images against a saved compiler.
@@ -413,7 +413,10 @@ aot-direct-check output: aot-direct-build
 aot-direct-bench output cpu="3": aot-direct-build
     /usr/bin/python3 -B aot/cost/direct_bench.py {{quote(output)}} {{quote(cpu)}}
 
-aot-source-test: build aot-direct-build
+aot-parity-build:
+    zig build aot-parity --prefix .zig-cache
+
+aot-source-test: build aot-parity-build
     ./zig-out/bin/mahina aot/cost/test_source.mah
 
 aot-source source rounds output model="both": aot-direct-build

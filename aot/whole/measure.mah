@@ -53,6 +53,7 @@ for i, path in ipairs(paths) do
     local row = {
         source = path,
         compile = {},
+        compile_peer = {},
         native = {},
         tier0 = {},
         jit = {},
@@ -61,16 +62,24 @@ for i, path in ipairs(paths) do
     local input = exe .. ".lua"
     F.write(input, bytes)
     for j = 0, 9 do
-        if j > 0 then
-            os.remove(exe)
-        end
-        local t = run({ ".zig-cache/aot-compile", input })
-        if j > 0 then
-            row.compile[j] = t
+        for k = 0, 1 do
+            if j > 0 or k > 0 then
+                os.remove(exe)
+            end
+            local peer = (j + k) % 2 == 1
+            local t = run({
+                peer and ".zig-cache/aot-compile-peer" or ".zig-cache/aot-compile",
+                input,
+            })
+            local hash = F.cmd({ "sha256sum", "--", exe }):sub(1, 64)
+            row.image = row.image or hash
+            assert(row.image == hash, "compiler mode image mismatch: " .. path)
+            if j > 0 then
+                row[peer and "compile_peer" or "compile"][j] = t
+            end
         end
     end
     os.remove(input)
-    row.image = F.cmd({ "sha256sum", "--", exe }):sub(1, 64)
     local cli = "./zig-out/bin/mahina"
     local lanes = {
         {
@@ -119,9 +128,10 @@ for i, path in ipairs(paths) do
     )
     print(
         string.format(
-            "%s compile %.3f ms standalone %.3f ms tier0 %.3f ms jit %.3f ms",
+            "%s compile primary %.3f ms peer %.3f ms standalone %.3f ms tier0 %.3f ms jit %.3f ms",
             path,
             median(row.compile),
+            median(row.compile_peer),
             median(row.native),
             median(row.tier0),
             median(row.jit)

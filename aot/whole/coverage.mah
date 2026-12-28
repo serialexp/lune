@@ -16,7 +16,7 @@ local function check(path, i)
     local exe = root .. "/script-" .. i
     local input = exe .. ".lua"
     F.write(input, bytes)
-    local result = proc.run({
+    local result = require("aot.whole.parity")({
         ".zig-cache/aot-compile",
         input,
         env = { PATH = "" },

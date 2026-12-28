@@ -1,0 +1,36 @@
+-- Compare complete published images at the exact same source path. Leave
+-- the primary compiler's output in place for execution and collision tests.
+local F = require("aot.blind.files")
+return function(cmd)
+    local r = proc.run(cmd)
+    if cmd[1] ~= ".zig-cache/aot-compile" then
+        return r
+    end
+    local source = cmd[#cmd]
+    local image = source:sub(1, -5)
+    local saved = image .. ".primary"
+    local published = r.ok and cmd[2] ~= "--call-census"
+    if published then
+        F.cmd({ "mv", "--", image, saved })
+    end
+    cmd[1] = ".zig-cache/aot-compile-peer"
+    local peer = proc.run(cmd)
+    assert(
+        not peer.signal and not peer.timed_out and not peer.truncated and peer.code == r.code,
+        source
+    )
+    assert(string.decode(peer.stdout) == string.decode(r.stdout), source)
+    assert(string.decode(peer.stderr) == string.decode(r.stderr), source)
+    if published then
+        assert(proc.run({
+                "cmp",
+                "--",
+                image,
+                saved,
+                check = false,
+            }).ok, "image mismatch: " .. source)
+        os.remove(image)
+        F.cmd({ "mv", "--", saved, image })
+    end
+    return r
+end
