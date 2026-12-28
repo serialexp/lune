@@ -3,7 +3,7 @@
 The embedding analogue of the language suite one directory up: instead of
 guest programs timed across mahina's tiers, one **host program per engine**
 drives byte-identical guest code through each engine's embedding API and
-reports the amortized cost of one boundary crossing. Like `bench/run.py` it
+reports the amortized cost of one boundary crossing. Like `bench/run.mah` it
 is half parity check (every op prints a checksum; all engines and all reps
 must agree or the runner exits non-zero) and half scoreboard (best-of-N
 ns/op + mahina/LuaJIT + mahina/Lua 5.4 ratios).
@@ -13,10 +13,10 @@ Informational, never a gate (global Rule #22).
 ## Running
 
 ```sh
-just embed-bench                     # from the repo root, or:
-python3 bench/embed/run.py           # all three engines, best-of-5
-python3 bench/embed/run.py --reps 9
-python3 bench/embed/run.py --no-lua54 --no-luajit
+just embed-bench                                 # from the repo root, or:
+./zig-out/bin/mahina bench/embed/run.mah         # all three engines, best-of-5
+./zig-out/bin/mahina bench/embed/run.mah --reps 9
+./zig-out/bin/mahina bench/embed/run.mah --no-lua54 --no-luajit
 ```
 
 The runner builds everything it needs into `bench/embed/.cache/` (gitignored):
@@ -55,11 +55,11 @@ The `call` row above is one shape, `id(1)`. `hostcall_probe.c` measures
 `mh_call` per **call shape** (0/1/4/8/9 arguments, 0/1/4 results, heap
 values, varargs, a 40-register window, result-park overflow; the list is
 in the file header). It is the doc 60 §5.3 ledger instrument, run under
-`perf stat`. It is not part of `run.py`. Build it against the same
+`perf stat`. It is not part of `run.mah`. Build it against the same
 ReleaseFast prefix:
 
 ```sh
-python3 bench/embed/run.py --reps 1 --no-lua54 --no-luajit   # builds .cache/mahina-prefix
+./zig-out/bin/mahina bench/embed/run.mah --reps 1 --no-lua54 --no-luajit   # builds .cache/mahina-prefix
 P=bench/embed/.cache/mahina-prefix
 cc -O2 bench/embed/hostcall_probe.c -I$P/include $P/lib/libmahina.a -lm -o /tmp/hostcall_probe
 MH_NOJIT=1 perf stat -e instructions:u,cycles:u /tmp/hostcall_probe a1 2000000
@@ -76,7 +76,7 @@ per run (the §1 callback loop, 0/4/8 arguments, 4/8/16 carried locals,
 1/4 globals read, doc 63 §8's `wide` shape, hosts that call back, write a
 table, fail under `pcall`, start calling back only after a warm-up, or run
 one long guest loop after 999 quiet calls; the list is in the file
-header). `tracecall.py` builds it against the same ReleaseFast prefix,
+header). `tracecall.mah` builds it against the same ReleaseFast prefix,
 counts instructions with `perf stat` at 0 and N iterations with the JIT on
 and off, prints instructions per iteration (`nest`: the one disturbing
 call's total, measured against its `nestq` control with both runs ending
@@ -85,8 +85,8 @@ the two modes' checksums differ. N must be a multiple of 100 and at least
 2000:
 
 ```sh
-python3 bench/embed/tracecall.py               # every shape
-python3 bench/embed/tracecall.py --iters 200000 min wide
+./zig-out/bin/mahina bench/embed/tracecall.mah               # every shape
+./zig-out/bin/mahina bench/embed/tracecall.mah --iters 200000 min wide
 ```
 
 The numbers are doc 63's baseline and budget (§8.1). Informational, never

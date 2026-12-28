@@ -1,0 +1,277 @@
+-- Guest->host call cost per loop shape (doc 63 Phase 0).
+--
+-- Builds tracecall_probe.c against a ReleaseFast libmahina (the same cache
+-- prefix bench/embed/run.mah uses), then for every shape counts user-space
+-- instructions with `perf stat` at 0 and N iterations, with the JIT on and off
+-- (MH_NOJIT). Reports instructions per iteration, (count(N) - count(0)) / N.
+-- `nest` makes one disturbing call (a long guest loop) at iteration 1000 and is
+-- otherwise `nestq`; it is reported as the total cost of that one call,
+-- count(nest, 1000) - count(nestq, 1000): both runs end right after it, so
+-- nothing the call changes about the rest of the loop is counted. N must be a
+-- multiple of 100 (`two` runs N // 100 rounds of 100 calls) and at least 2000.
+--
+-- Exits non-zero if the JIT-on and JIT-off checksums differ.
+--
+-- Usage:
+--     mahina bench/embed/tracecall.mah               # every shape, N = 1000000
+--     mahina bench/embed/tracecall.mah --iters 200000 min wide
+--
+-- Informational, never a gate (global Rule #22). Instruction counts, not wall
+-- time, so one run per point is enough on a quiet machine.
+
+local _src = (arg and arg[0]) or ""
+if _src:match("embed[/\\]tracecall%.mah$") or _src == "tracecall.mah" then
+    local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+    if _dir then
+        local _up1 = _dir:match("^(.*)[/\\][^/\\]+$")
+        local _root = (_up1 and _up1:match("^(.*)[/\\][^/\\]+$")) or "."
+        package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
+    end
+end
+
+local args = require("tools.lib.args")
+local bytes = require("tools.lib.bytes")
+local fs = require("tools.lib.fs")
+
+local M = {}
+
+M.SHAPES = {
+    "min", "minl", "gid", "a0", "a4", "a8", "w4", "w8", "w16", "s1", "s4", "wide", "cb", "tw",
+    "two", "fail", "nestq", "nest",
+}
+
+local SHAPE_SET = {}
+for _, s in ipairs(M.SHAPES) do
+    SHAPE_SET[s] = true
+end
+
+-- The iteration on which `nest` makes its disturbing call (tracecall_probe.c).
+M.NEST_AT = 1000
+
+local function run_cmd(cmd, cwd)
+    io.stderr:write("  $ " .. table.concat(cmd, " ") .. "\n")
+    local req = {}
+    for i = 1, #cmd do
+        req[i] = cmd[i]
+    end
+    req.cwd = cwd
+    req.stdout = "inherit"
+    req.stderr = "inherit"
+    req.check = true
+    proc.run(req)
+end
+
+local function build_probe(cc, repo, here, cache)
+    fs.mkdir_p(cache)
+    local prefix = fs.join(cache, "mahina-prefix")
+    run_cmd(
+        {
+            "zig",
+            "build",
+            "lib",
+            "-Doptimize=ReleaseFast",
+            "--prefix",
+            prefix,
+        },
+        repo
+    )
+    local exe = fs.join(cache, "tracecall_probe")
+    run_cmd({
+        cc,
+        "-O2",
+        fs.join(here, "tracecall_probe.c"),
+        "-I",
+        fs.join(prefix, "include"),
+        fs.join(prefix, "lib", "libmahina.a"),
+        "-lm",
+        "-lpthread",
+        "-o",
+        exe,
+    })
+    return exe
+end
+
+function M.parse_perf_instructions(stderr_text)
+    for line in stderr_text:gmatch("[^\r\n]+") do
+        local parts = {}
+        local i = 1
+        while true do
+            local s = line:find(",", i, true)
+            if not s then
+                parts[#parts + 1] = line:sub(i)
+                break
+            end
+            parts[#parts + 1] = line:sub(i, s - 1)
+            i = s + 1
+        end
+        if #parts > 2 and parts[3]:sub(1, 12) == "instructions" then
+            local v = tonumber(parts[1])
+            if v then
+                return v
+            end
+        end
+    end
+    return nil
+end
+
+-- (user instructions, checksum line) for one run.
+-- Uses `/usr/bin/env` to unset or set MH_NOJIT because `proc.run`'s `env`
+-- table accepts string values only and cannot unset an inherited variable.
+local function count_shape(exe, shape, iters, jit)
+    local cmd
+    if jit then
+        cmd = {
+            "env",
+            "-u",
+            "MH_NOJIT",
+            "perf",
+            "stat",
+            "-x,",
+            "-e",
+            "instructions:u",
+            exe,
+            shape,
+            tostring(iters),
+        }
+    else
+        cmd = {
+            "env",
+            "MH_NOJIT=1",
+            "perf",
+            "stat",
+            "-x,",
+            "-e",
+            "instructions:u",
+            exe,
+            shape,
+            tostring(iters),
+        }
+    end
+    cmd.stdout = "capture"
+    cmd.stderr = "capture"
+    cmd.max_bytes = 1024 * 1024
+    cmd.check = true
+    local r = proc.run(cmd)
+    local err_text = bytes.decode_lossy(r.stderr)
+    local instr = M.parse_perf_instructions(err_text)
+    if instr == nil then
+        io.stderr:write(string.format("no instruction count for %s: %s\n", shape, err_text))
+        os.exit(1)
+    end
+    local out_text = bytes.decode_lossy(r.stdout):gsub("^%s+", ""):gsub("%s+$", "")
+    return instr, out_text
+end
+
+function M.validate_args(iters, shapes)
+    if iters < 2000 or iters % 100 ~= 0 then
+        return "--iters must be a multiple of 100 and at least 2000"
+    end
+    local unknown = {}
+    for _, s in ipairs(shapes) do
+        if not SHAPE_SET[s] then
+            unknown[#unknown + 1] = s
+        end
+    end
+    if #unknown > 0 then
+        return "unknown shapes: " .. table.concat(unknown, " ")
+    end
+    return nil
+end
+
+function M.main(argv)
+    local repo = fs.repo_root(arg and arg[0], 2)
+    local here = fs.join(repo, "bench", "embed")
+    local cache = fs.join(here, ".cache")
+
+    local opts = args.parse(
+        {
+            prog = "bench/embed/tracecall.mah",
+            description = "Guest->host call cost per loop shape (doc 63 Phase 0).",
+            options = {
+                { flag = "--cc", name = "cc", default = os.getenv("CC") or "cc", help = "C compiler" },
+                {
+                    flag = "--iters",
+                    name = "iters",
+                    type = "int",
+                    default = 1000000,
+                    help = "iterations (multiple of 100, >= 2000)",
+                },
+            },
+            positionals = {
+                { name = "shapes", optional = true, rest = true, help = "shape names (default: all)" },
+            },
+        },
+        argv
+    )
+
+    local shapes = (#opts.shapes > 0) and opts.shapes or M.SHAPES
+    local err = M.validate_args(opts.iters, shapes)
+    if err then
+        io.stderr:write(err .. "\n")
+        return 1
+    end
+
+    local exe = build_probe(opts.cc, repo, here, cache)
+    local n = opts.iters
+
+    print(
+        string.format(
+            "%-8s %12s %12s   (instructions per iteration, N = %d)",
+            "shape",
+            "jit off",
+            "jit on",
+            n
+        )
+    )
+    local bad = false
+    for _, shape in ipairs(shapes) do
+        local row = {}
+        local sums = {}
+        for _, jit in ipairs({ false, true }) do
+            if shape == "nest" then
+                -- The one disturbing call, total. Both runs stop right after
+                -- it (the 1000th call), so nothing that follows it -- the
+                -- outer loop's later tiering -- lands in the difference.
+                local full, out = count_shape(exe, "nest", M.NEST_AT, jit)
+                local calm, _ = count_shape(exe, "nestq", M.NEST_AT, jit)
+                row[jit] = full - calm
+                sums[jit] = out
+            else
+                local base, _ = count_shape(exe, shape, 0, jit)
+                local full, out = count_shape(exe, shape, n, jit)
+                row[jit] = (full - base) / n
+                sums[jit] = out
+            end
+        end
+        if sums[false] ~= sums[true] then
+            print(
+                string.format(
+                    "CHECKSUM MISMATCH %s: jit off %q, jit on %q",
+                    shape,
+                    sums[false],
+                    sums[true]
+                )
+            )
+            bad = true
+        end
+        if shape == "nest" then
+            print(
+                string.format(
+                    "%-8s %12d %12d   (the one disturbing call, total)",
+                    shape,
+                    math.floor(row[false]),
+                    math.floor(row[true])
+                )
+            )
+        else
+            print(string.format("%-8s %12.1f %12.1f", shape, row[false], row[true]))
+        end
+    end
+    return bad and 1 or 0
+end
+
+if arg and arg[0] and (arg[0]:match("embed[/\\]tracecall%.mah$") or arg[0] == "tracecall.mah") then
+    os.exit(M.main())
+end
+
+return M

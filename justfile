@@ -164,8 +164,8 @@ embed-test: test
 # The embedding boundary benchmark (doc 59 E5). Deliberate, not a gate:
 # identical C host programs drive the same guest code through mahina's C ABI,
 # LuaJIT and Lua 5.4, with checksum parity + ns/op ratios (bench/embed/README).
-embed-bench *args:
-    python3 bench/embed/run.py {{args}}
+embed-bench *args: build
+    ./zig-out/bin/mahina bench/embed/run.mah {{args}}
 
 # The Rust safe-crate view of the same boundary: the cargo example measures
 # the mahina crate (C ABI + auto-ref safe layer). Compare against the mahina

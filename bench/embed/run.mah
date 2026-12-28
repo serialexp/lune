@@ -1,0 +1,399 @@
+-- mahina embedding-boundary benchmark runner (doc 59 E5).
+--
+-- The embedding analogue of bench/run.mah: instead of guest programs across
+-- mahina's tiers, it runs one HOST program per engine — the same C benchmark
+-- driving the same guest code through each engine's embedding API — and reports
+-- two things at once:
+--
+--   * correctness — every op prints a checksum; all engines (and all reps) must
+--     agree, exactly like bench/run.mah's parity columns; and
+--   * boundary cost — best-of-N ns/op per crossing (host->guest call,
+--     guest->host callback, table get/set, iteration, ref churn, compile,
+--     eval), plus the mahina/LuaJIT and mahina/Lua 5.4 ratios.
+--
+-- Hosts (sources in this directory, built into .cache/):
+--   bench_mahina.c  -> include/mahina.h + libmahina.a (zig build lib, ReleaseFast)
+--   bench_lua.c     -> the Lua C API; compiled twice, against LuaJIT
+--                      (~/Projects/LuaJIT/src, override $LUAJIT_SRC/--luajit-src)
+--                      and Lua 5.4 (official tarball, downloaded + built into
+--                      .cache/ on first use)
+--
+-- Usage:
+--     mahina bench/embed/run.mah             # all three engines, best-of-5
+--     mahina bench/embed/run.mah --reps 9
+--     mahina bench/embed/run.mah --no-lua54  # skip the Lua 5.4 column
+--     mahina bench/embed/run.mah --no-luajit
+--
+-- Informational, never a gate (global Rule #22) — but it DOES exit non-zero on
+-- a checksum mismatch or a failed host, so parity drift is loud.
+
+local _src = (arg and arg[0]) or ""
+if _src:match("embed[/\\]run%.mah$") or _src == "run.mah" then
+    local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+    if _dir then
+        local _up1 = _dir:match("^(.*)[/\\][^/\\]+$")
+        local _root = (_up1 and _up1:match("^(.*)[/\\][^/\\]+$")) or "."
+        package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah"
+    end
+end
+
+local args = require("tools.lib.args")
+local bytes = require("tools.lib.bytes")
+local fs = require("tools.lib.fs")
+
+local M = {}
+
+M.LUA_VERSION = "5.4.8"
+M.LUA_URL = "https://www.lua.org/ftp/lua-" .. M.LUA_VERSION .. ".tar.gz"
+
+M.OPS = {
+    { "call", "host->guest call" },
+    { "callback", "guest->host callback" },
+    { "table_get", "table get (string key)" },
+    { "table_set", "table set (string key)" },
+    { "iterate", "table iteration (10k hash)" },
+    { "ref", "ref create+free" },
+    { "compile", "compile small chunk" },
+    { "eval", "eval 'return 1 + 2'" },
+}
+
+local function run_cmd(cmd, cwd)
+    io.stderr:write("  $ " .. table.concat(cmd, " ") .. "\n")
+    local req = {}
+    for i = 1, #cmd do
+        req[i] = cmd[i]
+    end
+    req.cwd = cwd
+    req.stdout = "inherit"
+    req.stderr = "inherit"
+    req.check = true
+    proc.run(req)
+end
+
+-- zig build lib (ReleaseFast, own prefix so zig-out/ is untouched) + cc.
+local function build_mahina_host(cc, repo, here, cache)
+    local prefix = fs.join(cache, "mahina-prefix")
+    run_cmd(
+        {
+            "zig",
+            "build",
+            "lib",
+            "-Doptimize=ReleaseFast",
+            "--prefix",
+            prefix,
+        },
+        repo
+    )
+    local exe = fs.join(cache, "bench_mahina")
+    run_cmd({
+        cc,
+        "-O2",
+        fs.join(here, "bench_mahina.c"),
+        "-I",
+        fs.join(prefix, "include"),
+        fs.join(prefix, "lib", "libmahina.a"),
+        "-lm",
+        "-lpthread",
+        "-o",
+        exe,
+    })
+    return exe
+end
+
+local function build_luajit_host(cc, luajit_src, here, cache)
+    local lib = fs.join(luajit_src, "libluajit.a")
+    if not fs.exists(lib) then
+        io.stderr:write(
+            string.format(
+                "error: %s not found — build LuaJIT first (make -C %s) or point --luajit-src/$LUAJIT_SRC elsewhere\n",
+                lib,
+                fs.dirname(luajit_src)
+            )
+        )
+        os.exit(1)
+    end
+    local exe = fs.join(cache, "bench_luajit")
+    run_cmd({
+        cc,
+        "-O2",
+        fs.join(here, "bench_lua.c"),
+        "-I",
+        luajit_src,
+        lib,
+        "-lm",
+        "-ldl",
+        "-o",
+        exe,
+    })
+    return exe
+end
+
+-- Fetch + build the official Lua tarball into .cache/ on first use (no system
+-- liblua5.4-dev needed; the runtime .so alone has no headers).
+-- Mahina has no built-in HTTP client, so fetching bridges via `curl`.
+local function build_lua54_host(cc, here, cache)
+    local src = fs.join(cache, "lua-" .. M.LUA_VERSION, "src")
+    local lib = fs.join(src, "liblua.a")
+    if not fs.exists(lib) then
+        local tarball = fs.join(cache, "lua-" .. M.LUA_VERSION .. ".tar.gz")
+        if not fs.exists(tarball) then
+            io.stderr:write("  fetching " .. M.LUA_URL .. "\n")
+            run_cmd({
+                "curl",
+                "-fsSL",
+                "-o",
+                tarball,
+                M.LUA_URL,
+            })
+        end
+        run_cmd({ "tar", "xf", tarball }, cache)
+        -- Only the static lib ('a' target) — the lua binary would want readline.
+        run_cmd({
+            "make",
+            "-C",
+            src,
+            "a",
+            "CC=" .. cc,
+            "SYSCFLAGS=-DLUA_USE_LINUX",
+        })
+    end
+    local exe = fs.join(cache, "bench_lua54")
+    run_cmd({
+        cc,
+        "-O2",
+        fs.join(here, "bench_lua.c"),
+        "-I",
+        src,
+        lib,
+        "-lm",
+        "-ldl",
+        "-o",
+        exe,
+    })
+    return exe
+end
+
+-- Parse one host run's stdout lines (`bench <op> <ns> <checksum>` and `maxrss_kb <kb>`).
+function M.parse_host_output(text)
+    local ops = {}
+    local maxrss = nil
+    for line in text:gmatch("[^\r\n]+") do
+        local parts = {}
+        for tok in line:gmatch("%S+") do
+            parts[#parts + 1] = tok
+        end
+        if parts[1] == "bench" and #parts >= 4 then
+            ops[parts[2]] = { ns = tonumber(parts[3]), ck = tonumber(parts[4]) }
+        elseif parts[1] == "maxrss_kb" and parts[2] then
+            maxrss = tonumber(parts[2])
+        end
+    end
+    return ops, maxrss
+end
+
+-- Best-of-N ns/op per op; checksums must agree across reps.
+local function run_host(exe, reps)
+    local best = {}
+    local checksums = {}
+    local maxrss = nil
+    for _ = 1, reps do
+        local r = proc.run({
+            exe,
+            stdout = "capture",
+            stderr = "capture",
+            max_bytes = 1024 * 1024,
+            check = false,
+        })
+        local out_text = bytes.decode_lossy(r.stdout)
+        local err_text = bytes.decode_lossy(r.stderr)
+        if not r.ok then
+            io.stderr:write(string.format("error: %s failed:\n%s%s\n", exe, out_text, err_text))
+            os.exit(1)
+        end
+        local ops, rss = M.parse_host_output(out_text)
+        if rss ~= nil then
+            maxrss = rss
+        end
+        for op, entry in pairs(ops) do
+            if checksums[op] ~= nil and checksums[op] ~= entry.ck then
+                io.stderr:write(
+                    string.format("error: %s op %s: checksum varies across reps\n", exe, op)
+                )
+                os.exit(1)
+            end
+            checksums[op] = entry.ck
+            if best[op] == nil or entry.ns < best[op] then
+                best[op] = entry.ns
+            end
+        end
+    end
+    return { best = best, checksums = checksums, maxrss = maxrss }
+end
+
+function M.fmt_ns(ns)
+    if ns == nil then
+        return "-"
+    end
+    if ns >= 10000 then
+        return string.format("%.1fus", ns / 1000.0)
+    end
+    return string.format("%.0fns", ns)
+end
+
+function M.fmt_ratio(a, b)
+    if a == nil or b == nil or b == 0 then
+        return "-"
+    end
+    return string.format("%.1fx", a / b)
+end
+
+local function fmt_rss(kb)
+    if kb == nil then
+        return "-"
+    end
+    return string.format("%.0fMB", kb / 1024.0)
+end
+
+function M.main(argv)
+    local repo = fs.repo_root(arg and arg[0], 2)
+    local here = fs.join(repo, "bench", "embed")
+    local cache = fs.join(here, ".cache")
+
+    local opts = args.parse(
+        {
+            prog = "bench/embed/run.mah",
+            description = "mahina embedding-boundary benchmark runner (doc 59 E5).",
+            options = {
+                {
+                    flag = "--reps",
+                    name = "reps",
+                    type = "int",
+                    default = 5,
+                    help = "best-of-N (default 5)",
+                },
+                { flag = "--cc", name = "cc", default = os.getenv("CC") or "cc", help = "C compiler" },
+                {
+                    flag = "--luajit-src",
+                    name = "luajit_src",
+                    default = os.getenv("LUAJIT_SRC") or fs.expanduser("~/Projects/LuaJIT/src"),
+                    help = "path to LuaJIT src directory",
+                },
+                { flag = "--no-luajit", name = "no_luajit", kind = "flag", help = "skip LuaJIT column" },
+                { flag = "--no-lua54", name = "no_lua54", kind = "flag", help = "skip Lua 5.4 column" },
+            },
+        },
+        argv
+    )
+
+    fs.mkdir_p(cache)
+
+    local engines = {}
+    io.stderr:write("building hosts...\n")
+    local mh_exe = build_mahina_host(opts.cc, repo, here, cache)
+    local lj_exe = (not opts.no_luajit)
+        and build_luajit_host(opts.cc, fs.expanduser(opts.luajit_src), here, cache)
+        or nil
+    local l54_exe = nil
+    if not opts.no_lua54 then
+        local ok, res = pcall(build_lua54_host, opts.cc, here, cache)
+        if ok then
+            l54_exe = res
+        else
+            -- network/toolchain missing — degrade, loudly
+            io.stderr:write(
+                string.format(
+                    "warning: Lua 5.4 host unavailable (%s); skipping column\n",
+                    tostring(res)
+                )
+            )
+        end
+    end
+
+    io.stderr:write(string.format("running (best of %d)...\n", opts.reps))
+    engines["mahina"] = run_host(mh_exe, opts.reps)
+    if lj_exe then
+        engines["luajit"] = run_host(lj_exe, opts.reps)
+    end
+    if l54_exe then
+        engines["lua5.4"] = run_host(l54_exe, opts.reps)
+    end
+
+    -- Parity: every engine must print the same checksum per op.
+    local cols = { "mahina", "luajit", "lua5.4" }
+    local mismatch = false
+    for _, op_pair in ipairs(M.OPS) do
+        local op = op_pair[1]
+        local first_ck = nil
+        local differs = false
+        local parts = {}
+        for _, col in ipairs(cols) do
+            local eng = engines[col]
+            if eng and eng.checksums[op] ~= nil then
+                local ck = eng.checksums[op]
+                parts[#parts + 1] = string.format("%s=%s", col, tostring(ck))
+                if first_ck == nil then
+                    first_ck = ck
+                elseif ck ~= first_ck then
+                    differs = true
+                end
+            end
+        end
+        if differs then
+            io.stderr:write(
+                string.format("CHECKSUM MISMATCH on %s: %s\n", op, table.concat(parts, ", "))
+            )
+            mismatch = true
+        end
+    end
+
+    local name_w = 0
+    for _, op_pair in ipairs(M.OPS) do
+        if #op_pair[2] > name_w then
+            name_w = #op_pair[2]
+        end
+    end
+    name_w = name_w + 2
+
+    local row_fmt = "%-" .. tostring(name_w) .. "s %9s %9s %9s %7s %8s"
+    local rss_fmt_str = "%-" .. tostring(name_w) .. "s %9s %9s %9s"
+    print("")
+    print(string.format(row_fmt, "op", "mahina", "luajit", "lua5.4", "mh/lj", "mh/5.4"))
+    for _, op_pair in ipairs(M.OPS) do
+        local op, label = op_pair[1], op_pair[2]
+        local v_mh = engines["mahina"] and engines["mahina"].best[op] or nil
+        local v_lj = engines["luajit"] and engines["luajit"].best[op] or nil
+        local v_54 = engines["lua5.4"] and engines["lua5.4"].best[op] or nil
+        print(
+            string.format(
+                row_fmt,
+                label,
+                M.fmt_ns(v_mh),
+                M.fmt_ns(v_lj),
+                M.fmt_ns(v_54),
+                M.fmt_ratio(v_mh, v_lj),
+                M.fmt_ratio(v_mh, v_54)
+            )
+        )
+    end
+    print(
+        string.format(
+            rss_fmt_str,
+            "peak RSS",
+            fmt_rss(engines["mahina"] and engines["mahina"].maxrss or nil),
+            fmt_rss(engines["luajit"] and engines["luajit"].maxrss or nil),
+            fmt_rss(engines["lua5.4"] and engines["lua5.4"].maxrss or nil)
+        )
+    )
+    print("")
+    print("ns/op = best-of-N amortized cost of one boundary crossing; lower is better.")
+    print("mahina's compile row retains chunks for the VM lifetime by design (load()")
+    print("ownership, doc 59 §3.2) — that is most of its peak-RSS gap.")
+
+    return mismatch and 1 or 0
+end
+
+if arg and arg[0] and (arg[0]:match("embed[/\\]run%.mah$") or arg[0] == "run.mah") then
+    os.exit(M.main())
+end
+
+return M

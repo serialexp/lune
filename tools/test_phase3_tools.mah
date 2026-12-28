@@ -11,6 +11,8 @@ local fs = require("tools.lib.fs")
 local T = require("tools.lib.test")
 local junit = require("tools.junit-merge")
 local gen_ucd = require("tools.gen_unicode_case")
+local embed_run = require("bench.embed.run")
+local tracecall = require("bench.embed.tracecall")
 
 local ROOT = fs.repo_root(arg and arg[0], 1)
 
@@ -90,5 +92,31 @@ T.test(
         )
     end
 )
+
+T.test("bench/embed/run parses host output and formats ns/ratios", function()
+    local ops, rss = embed_run.parse_host_output(
+        table.concat(
+            { "bench call 28.4 123456", "bench compile 12345.6 789", "maxrss_kb 65536" },
+            "\n"
+        )
+    )
+    T.eq(ops.call, { ns = 28.4, ck = 123456 })
+    T.eq(ops.compile, { ns = 12345.6, ck = 789 })
+    T.eq(rss, 65536)
+    T.eq(embed_run.fmt_ns(nil), "-")
+    T.eq(embed_run.fmt_ns(28.4), "28ns")
+    T.eq(embed_run.fmt_ns(12345.6), "12.3us")
+    T.eq(embed_run.fmt_ratio(28, 14), "2.0x")
+    T.eq(embed_run.fmt_ratio(28, 0), "-")
+end)
+
+T.test("bench/embed/tracecall parses perf output and validates args", function()
+    local instr = tracecall.parse_perf_instructions("1234567,,instructions:u,1000,100.00,,\n")
+    T.eq(instr, 1234567)
+    T.eq(tracecall.validate_args(2000, { "min", "wide" }), nil)
+    T.ok(tracecall.validate_args(1000, { "min" }) ~= nil)
+    T.ok(tracecall.validate_args(2050, { "min" }) ~= nil)
+    T.ok(tracecall.validate_args(2000, { "bogus" }) ~= nil)
+end)
 
 T.run("tools/test_phase3_tools.mah")

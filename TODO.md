@@ -36,6 +36,16 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: Lua-style string patterns only (no `|`, no `(?:...)`, no `\b`).
   - *Workaround*: hand-written character/token parsers and multi-branch `string.match` loops.
   - *Suggested API*: optional `regex` module (RE2/linear-time engine) for CLI scripts and log parsers.
+- **HTTP client** (`bench/embed/run.mah`):
+  - *Needed*: download the Lua 5.4 source tarball (`https://www.lua.org/ftp/lua-5.4.8.tar.gz`) into `bench/embed/.cache/` on first use (`urllib.request.urlretrieve`).
+  - *Mahina now*: no HTTP or network client in the stdlib (only `mahina viz`'s internal server in `src/viz_server.zig`).
+  - *Workaround*: `proc.run({ "curl", "-fsSL", "-o", tarball, url })`.
+  - *Suggested API*: `http.get(url [, opts])` / `http.download(url, path)` in the CLI-binding tier.
+- **Unsetting an inherited environment variable & reading `os.environ`** (`bench/embed/tracecall.mah`):
+  - *Needed*: remove `MH_NOJIT` from a child's inherited environment when the caller may have exported it (`env.pop("MH_NOJIT", None)`).
+  - *Mahina now*: `proc.run`'s `env` table accepts string values only (cannot unset an inherited variable) and `os` exposes only `os.getenv(name)` (no `os.environ()`).
+  - *Workaround*: prefix the command with `{ "env", "-u", "MH_NOJIT", ... }` / `{ "env", "MH_NOJIT=1", ... }`.
+  - *Suggested API*: allow `env = { VAR = false }` in `proc.run`/`proc.spawn`/`proc.pipe` to unset a variable, and add `os.environ()`.
 - **Waiting for whichever of several `proc.spawn` jobs finishes first** (`tools/lib/pool.mah`, `tools/hashgate.mah`):
   - *Needed*: bounded parallel worker pool (`ThreadPoolExecutor`) that backfills a slot as soon as any running child exits while draining its pipes.
   - *Mahina now*: `proc.spawn` exposes only per-job `job:wait()` and non-blocking `job:poll()`; `aio` supports sleep and file I/O, not subprocesses.
