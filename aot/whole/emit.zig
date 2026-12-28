@@ -112,7 +112,7 @@ const Code = struct {
         if (kind != .int) {
             const integer = try a.label();
             try self.v.load(.{ .reg = id }, .rdi, .r8);
-            if (kind == .optional or kind == .numeric) {
+            if (kind == .optional or kind == .numeric or kind == .mixed) {
                 const valid = try a.label();
                 try a.cmpRegImm32(.r8, 0);
                 try a.jcc(.ne, valid);

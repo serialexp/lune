@@ -4,7 +4,7 @@
 const std = @import("std");
 
 pub const Id = u32;
-pub const Kind = enum { nil, boolean, int, float, numeric, optional, string, formatted, table, argument, builtin, closure, unknown };
+pub const Kind = enum { nil, boolean, mixed, int, float, numeric, optional, string, formatted, table, argument, builtin, closure, unknown };
 pub const Builtin = enum { arg, tonumber, print, io, write, math, floor, string, format, assertion, raise };
 pub const Type = struct {
     kind: Kind,
@@ -17,6 +17,7 @@ pub const Type = struct {
         if (x.kind == y.kind and x.info == y.info) return .{ .kind = x.kind, .info = x.info, .literal = if (x.literal == y.literal) x.literal else null };
         if (x.numeric() and y.numeric()) return .{ .kind = .numeric };
         if ((x.numeric() or x.kind == .optional or x.kind == .nil) and (y.numeric() or y.kind == .optional or y.kind == .nil)) return .{ .kind = .optional };
+        if ((x.numeric() or x.kind == .optional or x.kind == .nil or x.kind == .boolean or x.kind == .mixed) and (y.numeric() or y.kind == .optional or y.kind == .nil or y.kind == .boolean or y.kind == .mixed)) return .{ .kind = .mixed };
         return .{ .kind = .unknown };
     }
 };

@@ -48,7 +48,25 @@ fn rel(r: bc.CmpRel) ir.Binary {
 fn target(next: Id, delta: i32) Id {
     return @intCast(@as(i64, next) + delta);
 }
-const Return = struct { to: Id, dst: Id, kind: ?Type = null };
+const Return = struct {
+    to: Id,
+    dst: Id,
+    want: u16,
+    slots: []Type,
+    count: ?usize = null,
+    fn send(r: *Return, g: *ir.Graph, first: Id, values: []const Type) !void {
+        const n = if (r.want == bc.all_results) values.len else r.want;
+        if (n > r.slots.len or (r.count != null and r.count.? != n)) return error.UnsupportedResultCount;
+        for (r.slots[0..n], 0..) |*slot, i| {
+            const t = if (i < values.len) values[i] else Type{ .kind = .nil };
+            slot.* = if (r.count == null) t else slot.join(t);
+            if (slot.kind == .unknown) return unsupported;
+            const k: Id = @intCast(i);
+            try g.add(.{ .copy = .{ .dst = r.dst + k, .src = if (i < values.len) reg(first + k) else .nil, .kind = t.kind } });
+        }
+        r.count = n;
+    }
+};
 const Closure = struct { proto: *const bc.Proto, captures: []const Type };
 pub const Builder = struct {
     graph: ir.Graph,
@@ -67,7 +85,7 @@ pub const Builder = struct {
             .argument => try g.add(.{ .argument = @intCast(t.info) }),
             .string => try g.add(.{ .text = self.strings.items[t.info] }),
             .nil => try g.add(.{ .text = "nil" }),
-            .int, .numeric, .float, .boolean, .optional => try g.add(.{ .print = .{ .src = id, .kind = t.kind } }),
+            .int, .numeric, .float, .boolean, .optional, .mixed => try g.add(.{ .print = .{ .src = id, .kind = t.kind } }),
             else => return unsupported,
         }
     }
@@ -114,9 +132,15 @@ pub const Builder = struct {
     fn frame(self: *Builder, p: *const bc.Proto, args: []const Type, captures: []const Type, ret: ?*Return, depth: usize) anyerror!Id {
         if (depth > 20 or p.is_vararg or p.num_params != args.len) return unsupported;
         const g = &self.graph;
-        const base = try g.regs(p.num_registers);
+        // Open calls may return beyond the bytecode's fixed register count.
+        // Reserve a bounded tail only for frames which use this convention.
+        var size: usize = p.num_registers;
+        for (p.code) |ins| if (ins.op == .call and ins.c == bc.all_results) {
+            size = @max(size, @as(usize, ins.a) + 64);
+        };
+        const base = try g.regs(size);
         const start = try g.reserve(p.code.len);
-        const regs = try g.arena.alloc(Type, p.num_registers);
+        const regs = try g.arena.alloc(Type, size);
         @memset(regs, .{ .kind = .unknown });
         @memcpy(regs[0..args.len], args);
         const incoming = try g.arena.alloc(?[]Type, p.code.len);
@@ -182,7 +206,7 @@ pub const Builder = struct {
                     .truthy => .{ .truth = dst },
                     .not_nil => .{ .present = dst },
                 };
-                if (br.cond != .compare and regs[a].kind != .boolean and regs[a].kind != .optional and regs[a].kind != .numeric) {
+                if (br.cond != .compare and regs[a].kind != .mixed and regs[a].kind != .boolean and regs[a].kind != .optional and regs[a].kind != .numeric) {
                     if (regs[a].kind == .unknown or regs[a].kind == .argument) return unsupported;
                     block.term = .{ .jump = if (regs[a].kind == .nil) no else yes };
                 } else block.term = .{ .branch = .{ .condition = condition, .yes = yes, .no = no } };
@@ -215,6 +239,20 @@ pub const Builder = struct {
                 .move => {
                     regs[a] = regs[b];
                     try g.add(.{ .copy = .{ .dst = dst, .src = reg(base + b), .kind = regs[b].kind } });
+                },
+                .lt, .le, .gt, .ge => {
+                    if (!regs[b].numeric() or !regs[c].numeric()) return unsupported;
+                    if (regs[b].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + b, .comparison = true } });
+                    if (regs[c].kind == .numeric) try g.add(.{ .check_number = .{ .src = base + c, .comparison = true, .right = true } });
+                    const op: ir.Binary = switch (ins.op) {
+                        .lt => .lt,
+                        .le => .le,
+                        .gt => .gt,
+                        .ge => .ge,
+                        else => unreachable,
+                    };
+                    try g.add(.{ .binary = .{ .dst = dst, .x = reg(base + b), .y = reg(base + c), .op = op } });
+                    regs[a] = .{ .kind = .boolean };
                 },
                 .neg, .bnot => {
                     if (!regs[b].numeric()) return unsupported;
@@ -341,21 +379,21 @@ pub const Builder = struct {
                         const childbase = g.count;
                         for (params, 0..) |_, i| try g.add(.{ .copy = .{ .dst = childbase + @as(Id, @intCast(i)), .src = reg(dst + 1 + @as(Id, @intCast(i))) } });
                         block.end = g.ops.items.len;
-                        var continuation = Return{ .to = next, .dst = dst };
+                        var continuation = Return{ .to = next, .dst = dst, .want = c, .slots = regs[a..] };
                         const entry = try self.frame(cl.proto, params, cl.captures, &continuation, depth + 1);
-                        regs[a] = continuation.kind orelse return unsupported;
+                        const count = continuation.count orelse return unsupported;
                         block.term = .{ .jump = entry };
                         g.blocks.items[id] = block;
-                        if (c == bc.all_results) top = @as(usize, a) + 1 else if (c > 1) return unsupported;
+                        if (c == bc.all_results) top = @as(usize, a) + count;
                         continue;
                     } else return unsupported;
                     if (c == bc.all_results) top = @as(usize, a) + 1 else if (c > 1) return unsupported;
                 },
                 .ret, .halt => {
                     if (ret) |r| {
-                        if (b != 1 and !(b == bc.all_results and top == @as(usize, a) + 1)) return unsupported;
-                        r.kind = if (r.kind) |t| t.join(regs[a]) else regs[a];
-                        try g.add(.{ .copy = .{ .dst = r.dst, .src = reg(dst) } });
+                        const end = if (b == bc.all_results) top orelse return unsupported else @as(usize, a) + b;
+                        if (end < a or end > regs.len) return unsupported;
+                        try r.send(g, dst, regs[a..end]);
                         block.term = .{ .jump = r.to };
                     } else block.term = .exit;
                     live = false;
