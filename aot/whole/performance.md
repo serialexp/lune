@@ -218,3 +218,33 @@ Maximum load | quadratic-residue histogram | strided sparse join | rolling windo
 Choose half load. It stays near the lowest median on all three without
 3/8's extra doubling. Window 4/8 versus 5/8 is inconclusive, as is the
 exact sparse ranking. These controls are not a general speed claim.
+## Object scaling at 828ce4ec (2026-12-28)
+
+Local controls only, CPU 3, files `scale.mah` and `scale.txt` alongside
+`load.mah`. Peak process RSS in KiB (`/usr/bin/time -f %M`, median of three,
+250,000 iterations, outputs checked):
+
+Control | ReleaseFast tier zero | standalone
+---|---:|---:
+Sparse join | 35,240 | 24,528
+Histogram | 6,440 | 6,096
+Rolling window | 2,600 | 2,960
+Retained self-cycles | 105,152 | 78,992
+
+The rolling window uses **more** resident memory. RSS includes program pages
+and transient coexistence of old and new buckets, not just live object bytes.
+
+Each fresh source below repeats a scoped local function constructing and
+reading a one-field table, feeding its result into the next call. CLI task-clock
+ms including publication, one warmup then five checked runs:
+
+Functions | bytes | median | min–max
+---:|---:|---:|---:
+12 | 819 | 0.627 | 0.459–0.640
+48 | 3,159 | 0.910 | 0.873–0.929
+120 | 7,839 | 2.060 | 2.050–2.286
+240 | 15,639 | 2.953 | 2.661–2.972
+384 | 24,999 | 5.084 | 4.824–7.152
+
+These are direct calls, not escaping closures. The optional forward analysis
+can abstain as graphs grow; these are not per-function slopes.
