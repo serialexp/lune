@@ -21,6 +21,7 @@ Last updated: 2026-12-28
 
 - [ ] **Call performance.** Attribute bytes and cycles, share cold paths and specialize fixed indirect and proved numeric calls. Measure unrelated scripts, compilation and execution together (steering, 2026-12-28).
 - [ ] **Traversal.** Generate canonical next/pairs and ipairs; retain the runtime-string-key traversal refusal.
+- [ ] **Order elision.** If insertion order is adopted, omit bookkeeping for unobserved sites and statically ordered descriptors.
 - [ ] **Errors and metatables.** Add protected call edges and metamethod dispatch.
 - [ ] **Text.** Add dynamic strings, conversions, comparisons, patterns and string/table library operations.
 - [ ] **Input.** Generate file operations, reads, line iterators and close paths.
@@ -74,6 +75,26 @@ root input and partial results, never interior cursors alone. Generate
 ordered effects and explicit close; reject unsupported host and metatable
 operations at compilation, including collection controls, weak tables and
 finalizers. The current VM has no weak references or finalizers (`src/gc.zig`).
+
+## Conditional order bookkeeping
+
+Bart, 2026-12-28: hash traversal order is not settled. If insertion order
+is adopted, a table proved never to reach order observation must have **no
+order storage or order writes**, including reserved-but-unused fields. Derive
+observers from the installed builtin implementations, including `next`,
+`pairs`, JSON encoding and any other traversal with the same order. With no
+reachable observer omit all order machinery. Otherwise propagate observable
+allocation sites through aliases, fields, captures, arguments, returns and
+unknown calls. If flow cannot exclude a site or exhausts its analysis budget,
+record order there; never refuse a program on this account. Bound and measure
+analysis work and compilation time on large and adversarial graphs.
+
+When a fixed descriptor determines order, keep it in static data with no
+per-instance bookkeeping. Distinguish different insertion sequences for the
+same field set. On deletion and reinsertion, transition before the descriptor
+stops describing the order. Check both cases, including mutation during
+traversal. Until the decision, do not implement insertion order or remove the
+runtime-string-key traversal refusal.
 
 ## Identity is not a pointer
 
