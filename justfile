@@ -90,14 +90,14 @@ hashgate *args: release
     ./zig-out/bin/mahina tools/hashgate.mah --also-mahina zig-out-debug/bin/mahina {{args}}
 
 # Args pass through: just fuzz 0-9999 --shape glue / --variants
-# Random programs that must print the same on every tier (tools/fuzz_jit.py), under
+# Random programs that must print the same on every tier (tools/fuzz_jit.mah), under
 # ReleaseFast, Debug, and ReleaseSafe CLIs. Deliberate, not part of `just test`;
 # run it after a change to the recorder or an executor.
 fuzz *args: release
     zig build --prefix zig-out-debug
     zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
-    python3 -m unittest discover -s tools -p test_fuzz_jit.py
-    python3 tools/fuzz_jit.py --also-mahina zig-out-debug/bin/mahina --also-mahina zig-out-safe/bin/mahina {{args}}
+    ./zig-out/bin/mahina tools/test_fuzz_jit.mah
+    ./zig-out/bin/mahina tools/fuzz_jit.mah --also-mahina zig-out-debug/bin/mahina --also-mahina zig-out-safe/bin/mahina {{args}}
 
 # Args pass through: just glue-census --filter loop_ring / --tsv out.tsv
 # Doc 87 Phase 0: what tier 0 does between one loop's trace and the next, for

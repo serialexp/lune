@@ -688,7 +688,7 @@ function M.check_batch(items, binaries, out, opts)
 end
 
 -- Run one program everywhere.
--- Returns `(path, want, t0_elapsed, details)` matching `tools/fuzz_jit.py`.
+-- Returns `(path, want, t0_elapsed, details)` for one `(shape, seed)` program.
 function M.check_detailed(shape, seed, binaries, out, opts)
     local o = {}
     if opts then

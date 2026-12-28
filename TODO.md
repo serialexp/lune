@@ -66,6 +66,16 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: no built-in `mahina test` subcommand or assertion library (only `assert`).
   - *Workaround*: shared `tools/lib/test.mah` module invoked per test file.
   - *Suggested API*: `mahina test <paths...>` or a minimal standard test harness.
+- **Seedable, independent PRNG instances** (`tools/fuzz_jit.mah`, `tools/fuzz/rng.mah`):
+  - *Needed*: multiple independent seeded PRNG objects (`random.Random(seed_str)`) so `(shape, seed)`, variant selection, and random config generation stay deterministic regardless of global state or seed order, plus `choice`/`shuffle`/`sample`/weighted-choice helpers.
+  - *Mahina now*: `math.random` / `math.randomseed` is a single VM-wide generator with integer seeds only and no collection helpers.
+  - *Workaround*: pure-mahina 64-bit SplitMix64 PRNG object seeded via FNV-1a from strings in `tools/fuzz/rng.mah`.
+  - *Suggested API*: `math.rng(seed)` (or `random.new(seed)`) returning an independent PRNG handle with `:int(lo, hi)`, `:float()`, `:choice(t)`, `:shuffle(t)`.
+- **Fixed-width little-endian integer unpacking on byte arrays** (`tools/fuzz/runner.mah`):
+  - *Needed*: read `u32`/`u64` fields (`SnapshotFile.version`, `next_display_number`, `display_numbers.len`, `DisplayNumber.number`) from raw binary keyframe files to validate format version and zero `vm_state.safepoint_seq`.
+  - *Mahina now*: no `string.unpack` or binary integer readers on byte arrays (mahina strings are strictly UTF-8, and byte arrays are plain tables of `0..255`).
+  - *Workaround*: manual bit-shift helpers (`u32_le`, `u64_le`) over byte arrays in `tools/fuzz/runner.mah`.
+  - *Suggested API*: `bytes.read_u32_le(buf, offset)` / `bytes.read_u64_le(buf, offset)` (and matching writers) on a compact `Bytes` buffer type.
 
 ## `mahina self-update` and a new-version notice (Bart, 2026-12-28)
 
