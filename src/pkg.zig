@@ -8,6 +8,7 @@ pub const manifest = @import("pkg/manifest.zig");
 pub const manifest_edit = @import("pkg/manifest_edit.zig");
 pub const lockfile = @import("pkg/lockfile.zig");
 pub const project = @import("pkg/project.zig");
+pub const select = @import("pkg/select.zig");
 
 test {
     _ = toml_lex;
@@ -16,4 +17,6 @@ test {
     _ = manifest_edit;
     _ = lockfile;
     _ = project;
+    _ = select;
+    _ = @import("pkg/select_test.zig");
 }

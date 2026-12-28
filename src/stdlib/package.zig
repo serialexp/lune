@@ -330,22 +330,12 @@ fn searchPathN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usiz
 // require(name)
 // ---------------------------------------------------------------------------
 
-/// `require(name)` — Lua-shaped. Returns `package.loaded[name]` if already loaded;
-/// otherwise iterates `package.searchers` in order. The first searcher returning a
-/// callable loader wins: the loader is called as `loader(name, data)` and its
-/// result (or `true` if it returned nothing) is cached in `package.loaded[name]`
-/// and returned, followed by the loader data (Lua 5.4's second result: the file
-/// path, or `":preload:"`). A cache hit returns the one value. A falsy
-/// `package.loaded[name]` counts as not loaded, as `lua_toboolean` does. Searchers returning a string contribute to the not-found message;
-/// no loader → a raised `module '<name>' not found:…` error.
-///
-/// The searchers and the loader are called from `requireLoop`. The built-in
-/// searchers are natives, so a `require` that needs nothing else runs inline
-/// here; at the first searcher or loader that is a Lua function (a module's
-/// chunk always is) it becomes an activation (doc 68 §7.3): it hands its
-/// state to `error.ActivateNative`'s handler, and the calls are ordinary
-/// frames a coroutine can yield in. A `require` cycle bottoms out in the
-/// frame limit (see TODO).
+fn isBuiltinEnabled(vm: *const Vm, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "proc")) return vm.system_groups.proc;
+    if (std.mem.eql(u8, name, "aio")) return vm.aio_enabled and (vm.system_groups.clock or vm.system_groups.files);
+    return true;
+}
+
 fn findPreloadLoader(vm: *Vm, name_val: Value) interp.Error!?Value {
     const preload = try packageField(vm, "preload");
     if (preload.isHeap() and preload.heapType() == .table) {
@@ -676,6 +666,22 @@ fn runSearchOrLoad(
     }
 }
 
+/// `require(name)` — Lua-shaped. Returns `package.loaded[name]` if already loaded;
+/// otherwise iterates `package.searchers` in order. The first searcher returning a
+/// callable loader wins: the loader is called as `loader(name, data)` and its
+/// result (or `true` if it returned nothing) is cached in `package.loaded[name]`
+/// and returned, followed by the loader data (Lua 5.4's second result: the file
+/// path, or `":preload:"`). A cache hit returns the one value. A falsy
+/// `package.loaded[name]` counts as not loaded, as `lua_toboolean` does. Searchers returning a string contribute to the not-found message;
+/// no loader → a raised `module '<name>' not found:…` error.
+///
+/// The searchers and the loader are called from `requireLoop`. The built-in
+/// searchers are natives, so a `require` that needs nothing else runs inline
+/// here; at the first searcher or loader that is a Lua function (a module's
+/// chunk always is) it becomes an activation (doc 68 §7.3): it hands its
+/// state to `error.ActivateNative`'s handler, and the calls are ordinary
+/// frames a coroutine can yield in. A `require` cycle bottoms out in the
+/// frame limit (see TODO).
 fn requireCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
     std.debug.assert(out.len >= 1);
     // `name_val` is an argument → it lives in the caller's register window, which
@@ -709,14 +715,22 @@ fn requireCore(vm: *Vm, args: []const Value, out: []Value) anyerror!usize {
                 return runResolvedLoader(vm, owner, name_val, name, name_val, loader_rooted, data_val, out);
             }
             // Built-ins always go first (doc 92 §5.2): a local file or
-            // dependency of the same name can never shadow a built-in, even
-            // when its system group is disabled (`proc`, `aio`).
-            var msg_buf: [192]u8 = undefined;
-            const msg = std.fmt.bufPrint(
-                &msg_buf,
-                "module '{s}' not found:\n\tbuilt-in module '{s}' is not enabled",
-                .{ name, name },
-            ) catch "module not found:\n\tbuilt-in module is not enabled";
+            // dependency of the same name can never shadow a built-in, whether
+            // its system group is disabled or the script cleared it from
+            // `package.loaded`. Decide from installed groups, never globals.
+            var msg_buf: [256]u8 = undefined;
+            const msg = if (isBuiltinEnabled(vm, name))
+                std.fmt.bufPrint(
+                    &msg_buf,
+                    "module '{s}' not found:\n\tbuilt-in module '{s}' was cleared from package.loaded (supply a replacement via package.preload['{s}'])",
+                    .{ name, name, name },
+                ) catch "module not found:\n\tbuilt-in module was cleared from package.loaded"
+            else
+                std.fmt.bufPrint(
+                    &msg_buf,
+                    "module '{s}' not found:\n\tbuilt-in module '{s}' is not enabled",
+                    .{ name, name },
+                ) catch "module not found:\n\tbuilt-in module is not enabled";
             return vm.raiseLocatedError(msg, 0);
         },
         .dependency => |dep| {

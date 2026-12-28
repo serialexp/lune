@@ -1,6 +1,6 @@
 # 92 — Packages (`mahina add`, `install`, `publish`) — Design
 
-Status: in progress (Phases 0–2 done; Phases 3–6 outstanding)
+Status: in progress (Phases 0–3 done; Phases 4–6 outstanding)
 Owner: Bart
 Last updated: 2026-12-28
 
@@ -33,9 +33,13 @@ land; move whole phases to Done once everything inside them is checked.
   cross-file exports through dependencies and inside packages; dedicated
   `uninstalled-dependency`, `lockfile-out-of-date`, `ambiguous-require`, and
   `invalid-require-path` diagnostics (§5.6).
+- [x] **Phase 3 — version selection** as a pure function over package indexes
+  (`src/pkg/select.zig`), implementing 4-step Minimal Version Selection
+  (walk, choose, prune, check), order-independent canonical output and error
+  chains, post-selection `mahina` check, brute-force property tests, and
+  1,000-package / 10,000-version complexity tests (§6).
 
 ### Outstanding
-- [ ] **Phase 3 — version selection** as a pure function over indexes (§6).
 - [ ] **Phase 4 — cache, download, `install`, `add`, `remove`, `update`,
   `show`** against a local test registry (§7, §8).
 - [ ] **Phase 5 — `publish`** and the first real package, needing the gothab
@@ -464,10 +468,34 @@ several orders.
 
 - A withdrawn (yanked) version that is already in the lockfile stays valid.
 - A pre-release is only taken when a request names it exactly.
-- If no version satisfies a request, the error names who asked.
+- If no version satisfies a request (or a package is missing), the edge adds no
+  version during the walk and fails only if it survives pruning, naming the
+  chain through the chosen versions. A losing version's stale or withdrawn
+  dependency therefore does not block selection. Provider errors, malformed
+  indexes, and invalid or missing path dependencies still fail immediately.
 
 A package's dependencies come from the registry it came from, except `std`,
 so a project's `[registries]` can't redirect what a dependency meant.
+
+*As built (Phase 3):*
+- Implemented as a pure, zero-I/O, `wasm32-freestanding`-clean module in
+  `src/pkg/select.zig` (`select` / `selectOwned` over an `IndexProvider`
+  callback, plus `lockedFromLockfile`, `SelectedGraph.toLockfileEntries`, and
+  post-selection `checkMahinaVersion` covering the project's own manifest,
+  every chosen registry package, and every reachable path dependency).
+- Each reached `(origin, namespace/name)` index is fetched at most once
+  (`Stats.index_fetches <= P`), verified/sorted by SemVer, and indexed into a
+  compact `eligible_releases` slice so every release request is an `O(log V)`
+  binary search even when thousands of versions are yanked or pre-releases.
+  Unvisited versions' dependency lists are never read.
+- Walk and Prune run as canonically sorted level-by-level BFS so both the
+  selected graph and every error message and requirement chain are independent
+  of input slice order (project deps, path deps, package deps, and index
+  version order). Overall complexity is `O(V_tot + N log N + E log V_max +
+  E log D_max)` time and `O(V_tot + N + E)` memory, verified with countable
+  `Stats` proxies on 1,000-package (20,000-version) cyclic/diamond graphs and
+  adversarial 10,000-version indexes (`src/pkg/select_test.zig`), alongside
+  brute-force reference property tests over 320 random graphs.
 
 ## 7. The cache
 

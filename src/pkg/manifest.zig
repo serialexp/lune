@@ -699,15 +699,19 @@ pub fn parse(a: std.mem.Allocator, source: []const u8, mode: Mode) std.mem.Alloc
 
 /// Parse `source` in `mode` and also return exact byte spans for `[dependencies]`.
 pub fn parseWithLayout(a: std.mem.Allocator, source: []const u8, mode: Mode) std.mem.Allocator.Error!ParsedWithLayout {
+    return parseWithLayoutScratch(a, a, source, mode);
+}
+
+fn parseWithLayoutScratch(out_a: std.mem.Allocator, scratch: std.mem.Allocator, source: []const u8, mode: Mode) std.mem.Allocator.Error!ParsedWithLayout {
     if (findInvalidUtf8(source)) |loc| {
         return .{ .failed = .{
             .line = loc.line,
             .column = loc.column,
-            .message = try std.fmt.allocPrint(a, "invalid UTF-8", .{}),
+            .message = try std.fmt.allocPrint(out_a, "invalid UTF-8", .{}),
         } };
     }
-    var l: Lexer = .{ .a = a, .src = source };
-    return parseInto(&l, mode) catch |e| switch (e) {
+    var l: Lexer = .{ .a = out_a, .src = source };
+    return parseInto(&l, scratch, mode) catch |e| switch (e) {
         error.Malformed => .{ .failed = l.failure },
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -717,7 +721,10 @@ pub fn parseWithLayout(a: std.mem.Allocator, source: []const u8, mode: Mode) std
 pub fn parseOwned(gpa: std.mem.Allocator, source: []const u8, mode: Mode) std.mem.Allocator.Error!OwnedParsed {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const res = try parse(arena.allocator(), source, mode);
+    const res: Parsed = switch (try parseWithLayoutScratch(arena.allocator(), gpa, source, mode)) {
+        .ok => |r| .{ .ok = r.manifest },
+        .failed => |f| .{ .failed = f },
+    };
     return .{ .arena = arena, .result = res };
 }
 
@@ -725,17 +732,21 @@ pub fn parseOwned(gpa: std.mem.Allocator, source: []const u8, mode: Mode) std.me
 pub fn parseOwnedWithLayout(gpa: std.mem.Allocator, source: []const u8, mode: Mode) std.mem.Allocator.Error!OwnedParsedWithLayout {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const res = try parseWithLayout(arena.allocator(), source, mode);
+    const res = try parseWithLayoutScratch(arena.allocator(), gpa, source, mode);
     return .{ .arena = arena, .result = res };
 }
 
-fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
+fn parseInto(l: *Lexer, scratch: std.mem.Allocator, mode: Mode) Error!ParsedWithLayout {
     var m: Manifest = .{};
     var globals: std.ArrayList(Global) = .empty;
+    defer globals.deinit(scratch);
     var deps: std.ArrayList(Dependency) = .empty;
+    defer deps.deinit(scratch);
     var dep_spans: std.ArrayList(DepSpan) = .empty;
+    defer dep_spans.deinit(scratch);
     var deps_layout: DepsLayout = .{};
     var registries: std.ArrayList(Registry) = .empty;
+    defer registries.deinit(scratch);
     var native_located: ?[]const LocatedString = null;
     defer if (native_located) |nl| l.a.free(nl);
     var pkg_info: PackageInfo = .{};
@@ -746,9 +757,9 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
     // within the current table section. Clearing `seen` on each header avoids
     // allocating compound keys and keeps peak scratch O(keys in largest table).
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(l.a);
+    defer seen.deinit(scratch);
     var dep_keys: std.StringHashMapUnmanaged(void) = .empty;
-    defer dep_keys.deinit(l.a);
+    defer dep_keys.deinit(scratch);
 
     var seen_tables: [@typeInfo(Table).@"enum".field_names.len]bool = @splat(false);
     seen_tables[@intFromEnum(Table.root)] = true;
@@ -788,7 +799,7 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
                 if (l.peek() != '=') return l.fail("expected '=' after '{s}'", .{key});
                 l.i += 1;
                 l.skipBlanks();
-                if ((try seen.getOrPut(l.a, key)).found_existing) {
+                if ((try seen.getOrPut(scratch, key)).found_existing) {
                     return l.failAt(key_line, key_at, "'{s}' is set twice", .{key});
                 }
                 const val_line = l.line;
@@ -824,7 +835,7 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
                     .globals => {
                         const description = try l.string();
                         if (mode == .project) {
-                            try globals.append(l.a, .{ .name = try l.a.dupe(u8, key), .description = description });
+                            try globals.append(scratch, .{ .name = try l.a.dupe(u8, key), .description = description });
                         }
                     },
                     .diagnostics => {
@@ -883,8 +894,8 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
                             };
                         }
                         const key_owned = try l.a.dupe(u8, key);
-                        try deps.append(l.a, .{ .key = key_owned, .spec = spec });
-                        try dep_keys.put(l.a, key_owned, {});
+                        try deps.append(scratch, .{ .key = key_owned, .spec = spec });
+                        try dep_keys.put(scratch, key_owned, {});
                         dep_span_pending = .{ .key = key_owned, .val_start = sp.start, .val_end = sp.end };
                     },
                     .registries => {
@@ -896,12 +907,15 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
                             if (std.mem.eql(u8, key, "std")) {
                                 return l.failAt(key_line, key_at, "'std' always comes from {s} and cannot be set in [registries]", .{default_registry_origin});
                             }
-                            switch (try validateRegistryOrigin(l.a, raw)) {
+                            switch (try validateRegistryOrigin(scratch, raw)) {
                                 .ok => {},
-                                .non_canonical => |canon| return l.failAt(val_line, val_at, "registry origin '{s}' must be canonical; use '{s}'", .{ raw, canon }),
+                                .non_canonical => |canon| {
+                                    defer scratch.free(canon);
+                                    return l.failAt(val_line, val_at, "registry origin '{s}' must be canonical; use '{s}'", .{ raw, canon });
+                                },
                                 .invalid => return l.failAt(val_line, val_at, "invalid registry origin '{s}' (expected https://host[:port] or http://host[:port])", .{raw}),
                             }
-                            try registries.append(l.a, .{ .namespace = try l.a.dupe(u8, key), .origin = raw });
+                            try registries.append(scratch, .{ .namespace = try l.a.dupe(u8, key), .origin = raw });
                         }
                     },
                     .native => {
@@ -916,7 +930,7 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
                 }
                 const had_eol = try l.endOfLine();
                 if (dep_span_pending) |dsp| {
-                    try dep_spans.append(l.a, .{
+                    try dep_spans.append(scratch, .{
                         .key = dsp.key,
                         .line_start = entry_line_start,
                         .line_end = l.i,
@@ -954,13 +968,13 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
     if (mode == .project) {
         if (native_located) |items| {
             var seen_native: std.StringHashMapUnmanaged(void) = .empty;
-            defer seen_native.deinit(l.a);
+            defer seen_native.deinit(scratch);
             const names = try l.a.alloc([]const u8, items.len);
             for (items, names) |it, *slot| {
                 if (!isValidIdent(it.value)) {
                     return l.failAt(it.line, it.column, "invalid package key '{s}' in [native].packages", .{it.value});
                 }
-                if ((try seen_native.getOrPut(l.a, it.value)).found_existing) {
+                if ((try seen_native.getOrPut(scratch, it.value)).found_existing) {
                     return l.failAt(it.line, it.column, "duplicate package '{s}' in [native].packages", .{it.value});
                 }
                 if (!dep_keys.contains(it.value)) {
@@ -973,10 +987,10 @@ fn parseInto(l: *Lexer, mode: Mode) Error!ParsedWithLayout {
     }
 
     if (has_package_table) m.package = pkg_info;
-    m.globals = try globals.toOwnedSlice(l.a);
-    m.dependencies = try deps.toOwnedSlice(l.a);
-    m.registries = try registries.toOwnedSlice(l.a);
-    deps_layout.entries = try dep_spans.toOwnedSlice(l.a);
+    m.globals = try l.a.dupe(Global, globals.items);
+    m.dependencies = try l.a.dupe(Dependency, deps.items);
+    m.registries = try l.a.dupe(Registry, registries.items);
+    deps_layout.entries = try l.a.dupe(DepSpan, dep_spans.items);
     return .{ .ok = .{ .manifest = m, .deps_layout = deps_layout } };
 }
 
@@ -1470,4 +1484,61 @@ test "manifest: installed_package mode judges only [package] and [dependencies]"
         \\[bogus]
         \\
     , .installed_package);
+}
+
+test "manifest: checkAllAllocationFailures across project, installed, and error paths" {
+    const gpa = testing.allocator;
+
+    const full_src =
+        \\version = 1
+        \\[package]
+        \\name = "serialexp/demo"
+        \\version = "1.2.3-rc.1"
+        \\mahina = "0.2"
+        \\description = "OOM test"
+        \\license = "MIT"
+        \\[dependencies]
+        \\time = "std/time@1.0"
+        \\csv = "acme/csv@2.1"
+        \\util = "path:../util"
+        \\[registries]
+        \\acme = "https://git.acme.dev"
+        \\[native]
+        \\packages = ["csv"]
+        \\[globals]
+        \\APP = "global app table"
+        \\[diagnostics]
+        \\suppress = ["unused-local"]
+        \\
+    ;
+
+    const runValid = struct {
+        fn run(a: std.mem.Allocator, src: []const u8, mode: Mode) !void {
+            var owned = try parseOwned(a, src, mode);
+            defer owned.deinit();
+            try testing.expect(owned.result == .ok);
+        }
+    }.run;
+
+    const runErr = struct {
+        fn run(a: std.mem.Allocator, src: []const u8, mode: Mode) !void {
+            var owned = try parseOwned(a, src, mode);
+            defer owned.deinit();
+            try testing.expect(owned.result == .failed);
+        }
+    }.run;
+
+    try testing.checkAllAllocationFailures(gpa, runValid, .{ full_src, Mode.project });
+    try testing.checkAllAllocationFailures(gpa, runValid, .{
+        "version = 1\n[package]\nname = \"a/b\"\nversion = \"1.0.0\"\nmahina = \"0.2\"\n[dependencies]\ntime = \"std/time@1.0\"\n",
+        Mode.installed_package,
+    });
+    try testing.checkAllAllocationFailures(gpa, runErr, .{
+        "version = 1\n[registries]\nacme = \"https://Git.Acme.dev\"\n",
+        Mode.project,
+    });
+    try testing.checkAllAllocationFailures(gpa, runErr, .{
+        "version = 1\n[native]\npackages = [\"missing\"]\n",
+        Mode.project,
+    });
 }

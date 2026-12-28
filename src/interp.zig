@@ -1500,6 +1500,10 @@ pub const Vm = struct {
     /// host owns it. Null in a replay, which takes the completions from
     /// the log.
     aio: ?system.AsyncHost = null,
+    /// True once `enableAio` has been called on this VM (even with a null
+    /// replay host), so `require("aio")` can tell an enabled-then-cleared
+    /// built-in from an uninstalled one without inspecting mutable globals.
+    aio_enabled: bool = false,
     /// The `aio` operations in flight, by id: each one's record
     /// (`stdlib/aio.zig`). Made on the first operation. A VM-level root.
     aio_ops: ?*table.Table = null,
@@ -2838,6 +2842,7 @@ pub const Vm = struct {
     /// once, after `enableSystem`.
     pub fn enableAio(self: *Vm, host: ?system.AsyncHost) Error!void {
         self.aio = host;
+        self.aio_enabled = true;
         for (base_natives, &base_templates) |bn, *template| {
             if (bn.aio and bn.groups.overlaps(self.system_groups)) try self.defineNative(bn, template);
         }

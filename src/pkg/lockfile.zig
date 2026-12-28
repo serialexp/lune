@@ -404,15 +404,19 @@ const PendingPackage = struct {
 
 /// Parse `source` into `a` (typically an `ArenaAllocator`).
 pub fn parse(a: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error!Parsed {
+    return parseWithScratch(a, a, source);
+}
+
+fn parseWithScratch(out_a: std.mem.Allocator, scratch: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error!Parsed {
     if (toml_lex.findInvalidUtf8(source)) |loc| {
         return .{ .failed = .{
             .line = loc.line,
             .column = loc.column,
-            .message = try std.fmt.allocPrint(a, "invalid UTF-8", .{}),
+            .message = try std.fmt.allocPrint(out_a, "invalid UTF-8", .{}),
         } };
     }
-    var l: Lexer = .{ .a = a, .src = source };
-    return parseInto(&l) catch |e| switch (e) {
+    var l: Lexer = .{ .a = out_a, .src = source };
+    return parseInto(&l, scratch) catch |e| switch (e) {
         error.Malformed => .{ .failed = l.failure },
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -422,12 +426,13 @@ pub fn parse(a: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error!P
 pub fn parseOwned(gpa: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error!OwnedParsed {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const res = try parse(arena.allocator(), source);
+    const res = try parseWithScratch(arena.allocator(), gpa, source);
     return .{ .arena = arena, .result = res };
 }
 
 fn finishPackage(
     p: *Lexer,
+    scratch: std.mem.Allocator,
     pkg: *PendingPackage,
     entries: *std.ArrayList(Entry),
     seen_reg: *std.StringHashMapUnmanaged(void),
@@ -453,7 +458,7 @@ fn finishPackage(
         if (std.mem.eql(u8, id.namespace, "std") and !std.mem.eql(u8, reg, manifest.default_registry_origin)) {
             return p.failAt(pkg.registry_loc.line, pkg.registry_loc.column, "'std' packages must come from {s}", .{manifest.default_registry_origin});
         }
-        if ((try seen_reg.getOrPut(p.a, pkg.name_raw.?)).found_existing) {
+        if ((try seen_reg.getOrPut(scratch, pkg.name_raw.?)).found_existing) {
             return p.failAt(pkg.name_loc.line, pkg.name_loc.column, "duplicate package '{s}' in lockfile", .{pkg.name_raw.?});
         }
         try entries.append(p.a, .{ .registry = .{
@@ -466,7 +471,7 @@ fn finishPackage(
         } });
     } else {
         const rel = pkg.path.?;
-        if ((try seen_path.getOrPut(p.a, rel)).found_existing) {
+        if ((try seen_path.getOrPut(scratch, rel)).found_existing) {
             return p.failAt(pkg.path_loc.line, pkg.path_loc.column, "duplicate path entry '{s}' in lockfile", .{rel});
         }
         try entries.append(p.a, .{ .path = .{
@@ -476,21 +481,21 @@ fn finishPackage(
     }
 }
 
-fn parseInto(p: *Lexer) Error!Parsed {
+fn parseInto(p: *Lexer, scratch: std.mem.Allocator) Error!Parsed {
     var section: Section = .root;
     var seen_version = false;
     var inputs_hash: ?Sha256Hex = null;
 
     var entries: std.ArrayList(Entry) = .empty;
     var dep_refs: std.ArrayList(DepRef) = .empty;
-    defer dep_refs.deinit(p.a);
+    defer dep_refs.deinit(scratch);
 
     var seen_keys: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_keys.deinit(p.a);
+    defer seen_keys.deinit(scratch);
     var seen_reg: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_reg.deinit(p.a);
+    defer seen_reg.deinit(scratch);
     var seen_path: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_path.deinit(p.a);
+    defer seen_path.deinit(scratch);
 
     var cur_pkg: ?PendingPackage = null;
     defer if (cur_pkg) |*cp| cp.deps.deinit(p.a);
@@ -519,7 +524,7 @@ fn parseInto(p: *Lexer) Error!Parsed {
                     _ = try p.endOfLine();
 
                     if (cur_pkg) |*cp| {
-                        try finishPackage(p, cp, &entries, &seen_reg, &seen_path);
+                        try finishPackage(p, scratch, cp, &entries, &seen_reg, &seen_path);
                     }
                     cur_pkg = .{ .header_line = hdr_line, .header_col = hdr_col };
                     section = .package;
@@ -564,7 +569,7 @@ fn parseInto(p: *Lexer) Error!Parsed {
                 if (p.peek() != '=') return p.fail("expected '=' after '{s}'", .{key});
                 p.i += 1;
                 p.skipBlanks();
-                if ((try seen_keys.getOrPut(p.a, key)).found_existing) {
+                if ((try seen_keys.getOrPut(scratch, key)).found_existing) {
                     return p.failAt(key_line, key_col, "'{s}' is set twice", .{key});
                 }
                 const val_line = p.line;
@@ -680,7 +685,7 @@ fn parseInto(p: *Lexer) Error!Parsed {
                             .key = try p.a.dupe(u8, key),
                             .target = target,
                         });
-                        try dep_refs.append(p.a, .{ .target = target, .line = val_line, .column = val_col });
+                        try dep_refs.append(scratch, .{ .target = target, .line = val_line, .column = val_col });
                     },
                 }
                 _ = try p.endOfLine();
@@ -689,7 +694,7 @@ fn parseInto(p: *Lexer) Error!Parsed {
     }
 
     if (cur_pkg) |*cp| {
-        try finishPackage(p, cp, &entries, &seen_reg, &seen_path);
+        try finishPackage(p, scratch, cp, &entries, &seen_reg, &seen_path);
         cur_pkg = null;
     }
 
@@ -702,12 +707,12 @@ fn parseInto(p: *Lexer) Error!Parsed {
 
     // Referential integrity: every dependency target must exist in this lockfile.
     var name_buf: std.ArrayList(u8) = .empty;
-    defer name_buf.deinit(p.a);
+    defer name_buf.deinit(scratch);
     for (dep_refs.items) |ref| {
         switch (ref.target) {
             .registry => |id| {
                 name_buf.clearRetainingCapacity();
-                try name_buf.print(p.a, "{s}/{s}", .{ id.namespace, id.name });
+                try name_buf.print(scratch, "{s}/{s}", .{ id.namespace, id.name });
                 if (!seen_reg.contains(name_buf.items)) {
                     return p.failAt(ref.line, ref.column, "dependency target '{s}' is not present in lockfile", .{name_buf.items});
                 }
@@ -1063,4 +1068,76 @@ test "lockfile: 1,000 packages parse and write with cost linear in file size (§
     try testing.expect(large.bytes_len > small.bytes_len * 8);
     try testing.expect(large.parse_bytes <= small.parse_bytes * 16);
     try testing.expect(large.write_bytes <= small.write_bytes * 16);
+}
+
+test "lockfile: checkAllAllocationFailures across parse, error, write, and inputs hash" {
+    const gpa = testing.allocator;
+
+    const valid_lf =
+        \\# Generated by mahina. Do not edit.
+        \\version = 1
+        \\inputs = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        \\
+        \\[[package]]
+        \\name = "serialexp/csv"
+        \\version = "2.1.4"
+        \\registry = "https://gothab.io"
+        \\sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        \\mahina = "0.2.0"
+        \\[package.deps]
+        \\time = "std/time"
+        \\
+        \\[[package]]
+        \\name = "std/time"
+        \\version = "1.0.0"
+        \\registry = "https://gothab.io"
+        \\sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        \\mahina = "0.2.0"
+        \\
+        \\[[package]]
+        \\path = "../util"
+        \\[package.deps]
+        \\csv = "serialexp/csv"
+        \\
+    ;
+
+    const runParseWrite = struct {
+        fn run(a: std.mem.Allocator, src: []const u8) !void {
+            var owned = try parseOwned(a, src);
+            defer owned.deinit();
+            try testing.expect(owned.result == .ok);
+            const written = try write(a, owned.result.ok);
+            defer a.free(written);
+        }
+    }.run;
+
+    const runParseErr = struct {
+        fn run(a: std.mem.Allocator, src: []const u8) !void {
+            var owned = try parseOwned(a, src);
+            defer owned.deinit();
+            try testing.expect(owned.result == .failed);
+        }
+    }.run;
+
+    const runHash = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const deps = [_]manifest.Dependency{
+                .{ .key = "csv", .spec = .{ .registry = .{ .id = .{ .namespace = "serialexp", .name = "csv" }, .version = .{ .major = 2, .minor = 1, .patch = 0 } } } },
+                .{ .key = "u", .spec = .{ .path = "../util" } },
+            };
+            const regs = [_]manifest.Registry{.{ .namespace = "acme", .origin = "https://git.acme.dev" }};
+            const sub = [_]manifest.Dependency{
+                .{ .key = "time", .spec = .{ .registry = .{ .id = .{ .namespace = "std", .name = "time" }, .version = .{ .major = 1, .minor = 0, .patch = 0 } } } },
+            };
+            _ = try computeInputsHash(a, .{ .dependencies = &deps, .registries = &regs }, &.{
+                .{ .path = "../util", .inputs = .{ .dependencies = &sub } },
+            });
+        }
+    }.run;
+
+    try testing.checkAllAllocationFailures(gpa, runParseWrite, .{valid_lf});
+    try testing.checkAllAllocationFailures(gpa, runParseErr, .{
+        "version = 1\ninputs = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n[[package]]\npath = \"../util\"\n[package.deps]\nx = \"std/missing\"\n",
+    });
+    try testing.checkAllAllocationFailures(gpa, runHash, .{});
 }

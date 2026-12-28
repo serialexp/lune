@@ -221,7 +221,7 @@ What follows from that:
   before looking in `package.loaded`, in four steps: (1) names ending in
   `.mah` or `.lua` are direct file paths relative to the caller's root (dots
   are not mapped; `..`, absolute paths, and `:` are errors, including without
-  a `mahina.toml`); (2) built-ins (`_G`, `package`, `coroutine`, `string`, `table`, `math`, `os`, `io`, `json`, `debug`, `proc`, `aio`; `proc` and `aio` are seeded when enabled and never fall through to local files when disabled) and `package.preload`; (3) the caller's
+  a `mahina.toml`); (2) built-ins (`_G`, `package`, `coroutine`, `string`, `table`, `math`, `os`, `io`, `json`, `debug`, `proc`, `aio`; built-ins never fall through to `package.searchers`, dependencies, or local files — neither when a system group like `proc`/`aio` is disabled nor when the script clears an enabled built-in from `package.loaded`, though `package.preload[name]` can still supply a replacement, whereas Lua would fall through to `package.searchers`) and `package.preload`; (3) the caller's
   declared package dependencies (short names; no fall-through on miss);
   (4) `package.searchers` for the project (default `package.path`:
   `./?.mah;./?/init.mah;./?.lua;./?/init.lua`), or the package's own root

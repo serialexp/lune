@@ -244,6 +244,7 @@ pub fn loadForDir(gpa: std.mem.Allocator, io: Io, start_dir: []const u8, opts: L
             return .{ .err = msg };
         },
         .err => |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
             const msg = try std.fmt.allocPrint(gpa, "cannot read '{s}': {s}", .{ lock_path, @errorName(e) });
             return .{ .err = msg };
         },
@@ -316,14 +317,15 @@ pub fn loadForDir(gpa: std.mem.Allocator, io: Io, start_dir: []const u8, opts: L
                 switch (parsed.result) {
                     .ok => dep_owned = parsed,
                     .failed => |e| {
+                        defer parsed.deinit();
                         const msg = try std.fmt.allocPrint(gpa, "{s}:{d}:{d}: {s}", .{ dep_toml, e.line, e.column, e.message });
-                        parsed.deinit();
                         return .{ .err = msg };
                     },
                 }
             },
             .not_found => {},
             .err => |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
                 const msg = try std.fmt.allocPrint(gpa, "cannot read '{s}': {s}", .{ dep_toml, @errorName(e) });
                 return .{ .err = msg };
             },
@@ -334,6 +336,7 @@ pub fn loadForDir(gpa: std.mem.Allocator, io: Io, start_dir: []const u8, opts: L
                 switch (sub_dep.spec) {
                     .path => |sub_p| {
                         const rebased = manifest.rebaseRelativePath(gpa, rel, sub_p) catch |e| {
+                            if (e == error.OutOfMemory) return error.OutOfMemory;
                             const msg = try std.fmt.allocPrint(gpa, "{s}: invalid path dependency '{s}': {s}", .{ dep_toml, sub_p, @errorName(e) });
                             return .{ .err = msg };
                         };
@@ -382,6 +385,7 @@ pub fn loadForDir(gpa: std.mem.Allocator, io: Io, start_dir: []const u8, opts: L
         .dependencies = proj_manifest.dependencies,
         .registries = proj_manifest.registries,
     }, path_inputs) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
         const msg = try std.fmt.allocPrint(gpa, "failed to compute lockfile inputs hash: {s}", .{@errorName(e)});
         return .{ .err = msg };
     };
@@ -469,6 +473,7 @@ pub fn loadForDir(gpa: std.mem.Allocator, io: Io, start_dir: []const u8, opts: L
         .owners = owners,
     };
     pkg_map.validate(gpa, map) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
         const msg = try std.fmt.allocPrint(gpa, "invalid package graph from '{s}': {s}", .{ lock_path, @errorName(e) });
         return .{ .err = msg };
     };
@@ -866,4 +871,88 @@ test "project: L5 no leak of dep_owned on .err returns for invalid or self-point
             else => return error.TestUnexpectedResult,
         }
     }
+}
+
+test "project: checkAllAllocationFailures across loadForDir valid and error paths" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "cache/packages/gothab.io/serialexp/csv/1.0.0");
+    try tmp.dir.createDirPath(io, "deps/util");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "cache/packages/gothab.io/serialexp/csv/1.0.0/init.mah",
+        .data = "return 1\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "deps/util/mahina.toml",
+        .data = "version = 1\n[dependencies]\ncsv = \"serialexp/csv@1.0\"\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "deps/util/init.mah",
+        .data = "return 2\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "mahina.toml",
+        .data =
+            \\version = 1
+            \\[dependencies]
+            \\csv = "serialexp/csv@1.0"
+            \\util = "path:deps/util"
+            \\
+        ,
+    });
+
+    const root_deps = [_]manifest.Dependency{
+        .{ .key = "csv", .spec = .{ .registry = .{ .id = .{ .namespace = "serialexp", .name = "csv" }, .version = .{ .major = 1, .minor = 0, .patch = 0 } } } },
+        .{ .key = "util", .spec = .{ .path = "deps/util" } },
+    };
+    const sub_deps = [_]manifest.Dependency{
+        .{ .key = "csv", .spec = .{ .registry = .{ .id = .{ .namespace = "serialexp", .name = "csv" }, .version = .{ .major = 1, .minor = 0, .patch = 0 } } } },
+    };
+    const h = try lockfile.computeInputsHash(gpa, .{ .dependencies = &root_deps }, &.{
+        .{ .path = "deps/util", .inputs = .{ .dependencies = &sub_deps } },
+    });
+    const lf_bytes = try lockfile.write(gpa, .{
+        .inputs = h,
+        .entries = &.{
+            .{ .registry = .{
+                .id = .{ .namespace = "serialexp", .name = "csv" },
+                .version = .{ .major = 1, .minor = 0, .patch = 0 },
+                .registry = manifest.default_registry_origin,
+                .sha256 = @splat('a'),
+                .mahina = .{ .major = 0, .minor = 2, .patch = 0 },
+            } },
+            .{ .path = .{
+                .path = "deps/util",
+                .deps = &.{.{ .key = "csv", .target = .{ .registry = .{ .namespace = "serialexp", .name = "csv" } } }},
+            } },
+        },
+    });
+    defer gpa.free(lf_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mahina-packages.lock", .data = lf_bytes });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_abs);
+
+    const runValid = struct {
+        fn run(a: std.mem.Allocator, io_arg: std.Io, root: []const u8) !void {
+            var r = try loadForDir(a, io_arg, root, .{ .stop_dir = root });
+            defer r.deinit(a);
+            try std.testing.expect(r == .loaded);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(gpa, runValid, .{ io, root_abs });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "mahina-packages.lock", .data = "version = 99\n" });
+    const runErr = struct {
+        fn run(a: std.mem.Allocator, io_arg: std.Io, root: []const u8) !void {
+            var r = try loadForDir(a, io_arg, root, .{ .stop_dir = root });
+            defer r.deinit(a);
+            try std.testing.expect(r == .err);
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(gpa, runErr, .{ io, root_abs });
 }

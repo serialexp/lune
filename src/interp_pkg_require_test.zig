@@ -1654,3 +1654,72 @@ test "pkg_require: mixed abs/rel package.path deduplicates against cwd, tracks o
         try testing.expectEqualStrings("false\ttrue\n", sink.buffered());
     }
 }
+test "pkg_require: clearing an enabled built-in from package.loaded reports cleared (not disabled), even if global is nil, and preload can replace it" {
+    const gpa = testing.allocator;
+
+    const trap_files = [_]@typeInfo(@FieldType(FakeFs, "entries")).pointer.child{
+        .{ .path = "./json.mah", .content = "return 'SHADOW_JSON'" },
+        .{ .path = "./proc.mah", .content = "return 'SHADOW_PROC'" },
+        .{ .path = "./aio.mah", .content = "return 'SHADOW_AIO'" },
+    };
+
+    // 1. Enabled built-ins cleared from package.loaded (and _G) -> "cleared from package.loaded"
+    //    (never "not enabled", never falls through to ./json.mah / ./proc.mah / ./aio.mah),
+    //    and package.preload[name] can still supply a replacement.
+    {
+        var ffs = FakeFs{ .entries = &trap_files };
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        try vm.enableSystem(.all);
+        try vm.enableAio(null);
+        vm.system = ffs.system();
+        var sink_buf: [1024]u8 = undefined;
+        var sink = io.Writer.fixed(&sink_buf);
+        vm.out = &sink;
+
+        try util.compileRun(gpa, &vm,
+            \\package.loaded.json = nil; json = nil
+            \\package.loaded.proc = nil; proc = nil
+            \\package.loaded.aio = nil; aio = nil
+            \\local ok_j, err_j = pcall(require, "json")
+            \\local ok_p, err_p = pcall(require, "proc")
+            \\local ok_a, err_a = pcall(require, "aio")
+            \\print(ok_j, string.find(err_j, "cleared from package.loaded", 1, true) ~= nil, string.find(err_j, "package.preload", 1, true) ~= nil, string.find(err_j, "not enabled", 1, true) == nil)
+            \\print(ok_p, string.find(err_p, "cleared from package.loaded", 1, true) ~= nil, string.find(err_p, "not enabled", 1, true) == nil)
+            \\print(ok_a, string.find(err_a, "cleared from package.loaded", 1, true) ~= nil, string.find(err_a, "not enabled", 1, true) == nil)
+            \\package.preload.json = function() return "PRELOAD_JSON" end
+            \\print(require("json"))
+        );
+        try testing.expectEqualStrings(
+            "false\ttrue\ttrue\ttrue\nfalse\ttrue\ttrue\nfalse\ttrue\ttrue\nPRELOAD_JSON\t:preload:\n",
+            sink.buffered(),
+        );
+        try testing.expectEqual(@as(usize, 0), ffs.read_calls);
+    }
+
+    // 2. Disabled groups (proc off, aio off or enableAio never called) -> "not enabled"
+    //    (never "cleared from package.loaded").
+    {
+        var ffs = FakeFs{ .entries = &trap_files };
+        var vm = try Vm.init(gpa);
+        defer vm.deinit();
+        // Enable clock (not proc) and do NOT call enableAio.
+        try vm.enableSystem(.{ .clock = true });
+        vm.system = ffs.system();
+        var sink_buf: [512]u8 = undefined;
+        var sink = io.Writer.fixed(&sink_buf);
+        vm.out = &sink;
+
+        try util.compileRun(gpa, &vm,
+            \\local ok_p, err_p = pcall(require, "proc")
+            \\local ok_a, err_a = pcall(require, "aio")
+            \\print(ok_p, string.find(err_p, "not enabled", 1, true) ~= nil, string.find(err_p, "cleared", 1, true) == nil)
+            \\print(ok_a, string.find(err_a, "not enabled", 1, true) ~= nil, string.find(err_a, "cleared", 1, true) == nil)
+        );
+        try testing.expectEqualStrings(
+            "false\ttrue\ttrue\nfalse\ttrue\ttrue\n",
+            sink.buffered(),
+        );
+        try testing.expectEqual(@as(usize, 0), ffs.read_calls);
+    }
+}
