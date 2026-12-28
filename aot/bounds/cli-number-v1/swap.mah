@@ -1,0 +1,60 @@
+-- Operator-only controls. No edits to any submitted file; all generated
+-- entries go through the normal isolated compile/inspect/link/measure path.
+local F = require("aot.blind.files")
+local record = F.read("aot/trials/records/cli-number-v1/synthesis.txt")
+local sha, src = record:match("^(%x+)\nentry%.c\n(.*)$")
+assert(
+    sha == "bd483ca55ecc6dd7f8597e2d0c28bc5d76de1e16aff612ba89a869ac15e6d458" and F.digest(src) == sha
+)
+local mode, path = arg[1], arg[2]
+assert(#arg == 2 and path:match("/entry%.c$"))
+
+local function swap(first, last, body)
+    local i = assert(src:find(first, 1, true))
+    local j = assert(src:find(last, i + #first, true))
+    src = src:sub(1, i - 1) .. body .. src:sub(j)
+end
+
+if mode == "scalar" then
+    -- Disable only the four-vector decimal tail loop, leaving one-vector
+    -- scanning and overlapping end handling unchanged.
+    swap(
+        "    if (base == 10) {\n        __m256i zero",
+        "    for (;;) {\n        unsigned r = 32",
+        ""
+    )
+else
+    assert(mode == "compact" or mode == "witness")
+    local dense = mode == "witness"
+    local table = F.cmd({
+        "zig",
+        "run",
+        "aot/bounds/cli-number-v1/search.zig",
+        "--",
+        dense and "dense" or "compact",
+    })
+    swap("/*\n * Normalized lower bounds", "INLINE U mul_high_lower", table .. "\n\n")
+    local direct = [[    int lm = __builtin_clzll(m);
+    U x = mul_high_lower((U)(m << lm) << 64, coarse[q + 342]);
+    int e = 64 - lm + q + ((152170 * q) >> 16);
+    int exact = 0;
+
+]]
+    local factored = [[    unsigned index = (unsigned)(q + 342) / 28;
+    unsigned r = (unsigned)(q + 342) - index * 28;
+    u64 f = five[r];
+    int lm = __builtin_clzll(m);
+    int lf = __builtin_clzll(f);
+    U x = (U)(m << lm) * (f << lf);
+    x = mul_high_lower(x, coarse[index]);
+    int e = 128 - lm - lf + q + coarse_exp[index];
+    int exact = 0;
+
+]]
+    swap(
+        "    /*\n     * Split q",
+        "    unsigned shift = (unsigned)__builtin_clzll(HI(x));",
+        dense and direct or factored
+    )
+end
+F.publish(path, src)

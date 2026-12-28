@@ -1,10 +1,9 @@
-# CLI number v1 — Gate 1 local control, not frozen
+# CLI number v1 — frozen native trial, no compiler admission
 
-Only TASK.md and number.h form the public question. No requests, compiler
-admission or change to the historical number-v1 packet. The first unmet gate
-is the steering audit before freeze. Local invitations are disabled. Plan one
-first attempt and one private revision per Claude default, Codex default and
-masked Antigravity gemini-4-neon-high; one separate Claude synthesis later.
+Only TASK.md and number.h form the public question. Gate 1 audited at
+56828702, freeze 54f2e259. All seven requests consumed; no retries. See
+[the bounds and matched controls](../../trials/records/cli-number-v1/bounds.md).
+The historical number-v1 packet is separate. Stop before Gate 5.
 
 ## Why the VM pin differs
 
@@ -72,7 +71,10 @@ taskset -c 3 ./zig-out/bin/mahina aot/blind/test_cli_number.mah
 ./zig-out/bin/mahina aot/blind/cli-number-v1/report.mah <new-run> <new-run>/regions.tsv
 ```
 
-Omit the seed file for a fresh draw. Private archive `../cli-number-v1-trial-runs/`:
+Omit the seed file for a fresh draw. For audited native replay only, append
+the source path and its score-1.json to the process command after the seed
+file, then append `native` to the report command. Only the trusted reference
+supplies base descriptors. Private archive `../cli-number-v1-trial-runs/`:
 initial local.jXLchMz8 matched but lost nine JIT comparisons at 400–900
 fractional digits. Building all 800 digits cost 2,745,212 ns/batch at 900.
 The bounded first pass reduced this to 108,013 ns in local.oq7r0DCl. Final
