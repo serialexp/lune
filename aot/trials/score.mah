@@ -77,11 +77,12 @@ function M.check(suite, text, programs, losses, report)
                     local a, b = candidate[m + 2], row[m + 2]
                     if a > b then
                         local key = table.concat({ suite, id, engine, metric }, "\t")
+                        local detail = key .. ": " .. b .. " -> " .. a
+                        if engine == "jit" and (metric == "warm_ns" or metric == "cold_ns") then
+                            error("JIT PROCESS FAILURE " .. detail)
+                        end
                         losses[key] = true
-                        local defect = engine == "jit" and metric:match("_ns$")
-                        report(
-                            (defect and "JIT DEFECT " or "REGRESSION ") .. key .. ": " .. b .. " -> " .. a
-                        )
+                        report("REGRESSION " .. detail)
                     end
                 end
             end

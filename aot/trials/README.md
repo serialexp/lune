@@ -51,7 +51,7 @@ reason suite program_id comparator metric explanation
 
 Repeat `first` and `revision` once per route (including failures), `covers`
 for every changed or newly certified item,
-`reason` for every regression. No empty stages. The baseline must be an
+`reason` for every nonblocking regression. No empty stages. The baseline must be an
 ancestor of the freeze. `claude` and `codex` request `default` and report
 `claude-*` and `gpt-*` respectively. `agy` requests and reports
 `gemini-4-neon-high`. Missing model metadata is `unreported` for Codex,
@@ -80,10 +80,14 @@ for every program: when none exists its entire row is `program_id native absent`
 Use positive integer medians in ns, bytes, nonnegative integer syscall counts,
 sample counts >= 3, and nonnegative max-minus-min spreads in ns. IDs use
 lowercase ASCII letters, digits, hyphens and underscores. Use distinct IDs
-across suites; at least two unrelated programs. No pooled results. Each
-strict increase over each comparator requires a `reason` (suite is `public`,
-`private` or `unrelated`; metric is the exact column name). Time losses to
-`jit` are defects. Print all regressions even when explained.
+across suites; at least two unrelated programs. No pooled results.
+
+On **any** public, private or unrelated program, candidate `warm_ns` or
+`cold_ns` strictly above native `jit` is a blocking **JIT PROCESS FAILURE**
+(doc 93). Neither a matching `reason` nor wins elsewhere can waive it. Ties
+pass. All other strict increases, including `compile_ns`, memory, size and
+syscalls versus `jit`, are reported and require a `reason` per comparator
+(suite is `public`, `private` or `unrelated`; metric is the exact column name).
 
 Only the independent evaluator (@snowy-wombat) produces `private.tsv`, with
 opaque IDs. They commit `attest/<cohort>/private.sha256` to the public

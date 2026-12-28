@@ -31,7 +31,7 @@ local function state()
     }
 end
 
-local function fixture()
+local function fixture(jitProgram, jitMetric)
     local files, rows, log = {}, {}, {}
     -- A deterministic content-addressed test store; real SHA-256 is exercised
     -- for the inventory and checker itself by the gate.
@@ -90,12 +90,20 @@ local function fixture()
     local function scores(id)
         local lines = {}
         for _, engine in ipairs({ "candidate", "previous", "tier0", "jit", "native" }) do
+            local values = { "9", "9", "9", "9", "0", "9" }
+            if engine == "previous" then
+                values[1] = "7"
+            end
+            if engine == "jit" and id == jitProgram then
+                local columns = { warm_ns = 1, cold_ns = 2, peak_bytes = 3, compile_ns = 6 }
+                values[columns[jitMetric]] = "8"
+            end
             lines[#lines + 1] = id
                 .. "\t"
                 .. engine
                 .. "\t"
-                .. (engine == "jit" and "7" or "9")
-                .. "\t9\t9\t9\t0\t9\t5\t1\t5\t1\t5\t1\n"
+                .. table.concat(values, "\t")
+                .. "\t5\t1\t5\t1\t5\t1\n"
         end
         return table.concat(lines)
     end
@@ -117,7 +125,10 @@ local function fixture()
         { "unrelated", "other" },
         { "unrelated", "another" },
     }) do
-        row("reason", s[1], s[2], "jit", "warm_ns", "additional branch")
+        row("reason", s[1], s[2], "previous", "warm_ns", "additional branch")
+        if s[2] == jitProgram then
+            row("reason", s[1], s[2], "jit", jitMetric, "additional branch")
+        end
     end
     local env = {
         read = function(p)
@@ -153,7 +164,25 @@ local env, rows, files, ledger, log = fixture()
 local st = state()
 L.compare(debt, inventory)
 L.transition(env, st, ledger(), true)
-assert(#log == 6 and log[3]:find("JIT DEFECT"))
+assert(#log == 6 and log[3]:find("REGRESSION"))
+-- The fixture seals the loss and its matching reason together, including the
+-- private attestation. Only warm/cold execution losses are unconditional.
+for suite, id in pairs({ public = "open", private = "opaque", unrelated = "another" }) do
+    for _, metric in ipairs({ "warm_ns", "cold_ns" }) do
+        local e, _, _, make = fixture(id, metric)
+        reject("JIT PROCESS FAILURE " .. suite .. "\t" .. id .. "\tjit\t" .. metric, function()
+            L.transition(e, state(), make(), true)
+        end)
+    end
+end
+for _, metric in ipairs({ "peak_bytes", "compile_ns" }) do
+    local e, r, _, make = fixture("another", metric)
+    L.transition(e, state(), make(), true)
+    table.remove(r)
+    reject("missing regression reason", function()
+        L.transition(e, state(), make(), true)
+    end)
+end
 reject("new or changed untrialed", function()
     L.transition(env, st, debt, true)
 end)
@@ -237,7 +266,13 @@ for i = 3, 14 do
     end)
 end
 reject("missing jit", function()
-    S.check("private", (files[dir .. "private.tsv"]:gsub("opaque\tjit[^\n]+\n", "")), {}, {}, print)
+    S.check(
+        "private",
+        (files[dir .. "private.tsv"]:gsub("opaque\tjit[^\n]+\n", "")),
+        {},
+        {},
+        env.report
+    )
 end)
 assert(H.digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 reject("trial check failed", function()
