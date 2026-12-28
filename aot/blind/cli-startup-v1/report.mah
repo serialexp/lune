@@ -4,9 +4,24 @@ local spec = require("aot.blind.workloads").get("cli-startup-v1")
 local root = assert(arg[1])
 local meta = R.read(root .. "/callable.json")
 assert(meta.workload == spec.id and R.encode(meta.packet_sha256) == R.encode(spec.hashes))
-assert(meta.entry_sha256 == F.digest(F.read(spec.reference)))
+local native = arg[3] == "native"
+assert(#arg == 2 or #arg == 3 and native)
+if not native then
+    assert(meta.entry_sha256 == F.digest(F.read(spec.reference)))
+end
+local jit = {}
+if native then
+    local pin = F.read("aot/trials/records/cli-startup-v1/regions.tsv")
+    assert(F.digest(pin) == "a675299408bef9de89c3eda7b394dabbd6179de8cce384b7c9e236a89fcbc4b6")
+    for line in pin:gmatch("[^\n]+") do
+        local name, w, c = line:match("^([^\t]+)\tjit\t(%d+)\t(%d+)\t")
+        if name then
+            jit[name] = { warm = tonumber(w), cold = tonumber(c) }
+        end
+    end
+end
 local scores = require("aot.blind.scores").reduce(spec, meta.scores)["1"]
-local engines = { "assembly", "tier0", "jit", "previous" }
+local engines = native and { "native" } or { "assembly", "tier0", "jit", "previous" }
 local rows = {}
 for _, name in ipairs(spec.modes) do
     rows[name] = {}
@@ -47,7 +62,7 @@ for _, name in ipairs(spec.modes) do
         table.sort(w)
         table.sort(c)
         local tail = "-\t-\t-"
-        if e == "assembly" then
+        if e == "assembly" or e == "native" then
             tail = table.concat(
                 { scores.median_ns[name], scores.range_ns[name][1], scores.range_ns[name][2] },
                 "\t"
@@ -73,7 +88,8 @@ for _, name in ipairs(spec.modes) do
             .. "\n"
     end
     for _, phase in ipairs({ "warm", "cold" }) do
-        if data.assembly[phase][2] > data.jit[phase][2] then
+        local baseline = native and jit[name][phase] or data.jit[phase][2]
+        if (data.assembly or data.native)[phase][2] > baseline then
             print("JIT PROCESS FAILURE", name, phase)
             failed = failed + 1
         end

@@ -5,7 +5,8 @@ local spec = require("aot.blind.workloads").get("cli-startup-v1")
 local corpus = "../aot-open-corpus/"
 local h = dofile(corpus .. "capability/host.lua")
 local root = F.cmd({ "mktemp", "-d", F.cmd({ "realpath", "-e", arg[1] }) .. "/local.XXXXXXXX" })
-assert(#arg == 3 or #arg == 4)
+assert(#arg == 3 or #arg == 4 or #arg == 6)
+local entry = arg[5]
 local cpu = assert(tonumber(arg[3]))
 local seed = arg[4] and tonumber(F.read(arg[4])) or tonumber(F.cmd({
             "od", "-An", "-N4", "-tu4", "/dev/urandom",
@@ -42,13 +43,15 @@ local function run(engine, phase, mode, want)
     local dir = root
     local script = dir .. "/program.lua"
     local isVM = engine == "tier0" or engine == "jit"
-    local exe = isVM and vm or engine == "assembly" and dir .. "/native" or dir .. "/program"
+    local exe = isVM and vm
+        or (engine == "assembly" or engine == "native") and dir .. "/native"
+        or dir .. "/program"
     local bind = { "--ro-bind", exe, "/work/program" }
     if isVM then
         append(bind, { "--ro-bind", script, "/work/program.lua" })
     end
     local cmd = { "/usr/bin/taskset", "-c", tostring(cpu) }
-    if engine == "assembly" then
+    if engine == "assembly" or engine == "native" then
         append(cmd, {
             "/usr/bin/prlimit",
             "--as=536870912:536870912",
@@ -118,9 +121,11 @@ local function run(engine, phase, mode, want)
             tonumber(err:match("100%.00%s+[%d%.]+%s+%d+%s+(%d+)%s+%d*%s*total")),
             err
         )
-        if engine == "assembly" then
-            assert(calls == 1 + want.code and err:find("execve", 1, true))
-            assert(want.code == 0 or err:find("write", 1, true))
+        if engine == "assembly" or engine == "native" then
+            assert(err:find("execve", 1, true))
+            -- Multiple writes are legal. The host's strace -c omits exit.
+            local writes = tonumber(err:match("%s(%d+)%s+write\n")) or 0
+            assert(calls == 1 + writes and ((writes == 0) == (want.code == 0)), err)
         end
         return calls, tonumber(F.cmd({ "stat", "-c", "%s", exe }))
     end
@@ -134,14 +139,35 @@ local log = assert(io.open(root .. "/samples.tsv", "w"))
 F.publish(root .. "/program.lua", "")
 assert(F.cmd({ "stat", "-c", "%s", root .. "/program.lua" }) == "0")
 F.cmd({ previous, "program.lua", cwd = root })
-local engines = { "assembly", "tier0", "jit", "previous" }
-sandbox.compiled(spec, spec.reference, function(exe, meta, link)
-    meta.seed = seed
-    meta.model = "operator"
-    meta.logical_cpu = cpu
-    meta.provenance = "control"
-    meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
-    R.publish(root .. "/callable.json", meta)
+local engines = entry and { "native" } or { "assembly", "tier0", "jit", "previous" }
+sandbox.compiled(spec, entry or spec.reference, function(exe, meta, link)
+    if entry then
+        local prior = R.read(arg[6])
+        assert(prior.workload == spec.id and prior.logical_cpu == cpu and prior.seed == seed)
+        for _, key in ipairs({
+            "entry_sha256",
+            "object_sha256",
+            "judge_sha256",
+            "gcc",
+            "disassembly",
+            "sections",
+        }) do
+            assert(meta[key] == prior[key], key)
+        end
+        assert(
+            R.encode(meta.packet_sha256) == R.encode(prior.packet_sha256)
+                and R.encode(meta.flags) == R.encode(prior.flags)
+        )
+        require("aot.blind.scores").reduce(spec, prior.scores)
+        R.publish(root .. "/callable.json", prior)
+    else
+        meta.seed = seed
+        meta.model = "operator"
+        meta.logical_cpu = cpu
+        meta.provenance = "control"
+        meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+        R.publish(root .. "/callable.json", meta)
+    end
     link(root .. "/native")
     for i, label in ipairs(spec.modes) do
         local valid = i <= 15 or i == 40 or (i >= 44 and i <= 54)

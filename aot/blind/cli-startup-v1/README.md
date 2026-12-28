@@ -1,7 +1,7 @@
-# CLI startup v1 — local Gate 1 only
+# CLI startup v1 — frozen native trial
 
-Only `TASK.md` and `startup.h` form the proposed packet. No invitations,
-freeze or admission. `cli-print-v2` stopped before transfer because the
+Only `TASK.md` and `startup.h` form the public packet. Gate 1 audited
+at `cadaa388`. No compiler admission. `cli-print-v2` stopped before transfer because the
 existing whole-script test (`aot/whole/test.mah`, invalid unused final
 argument via xargs) requires validation **before any output**, even if the
 source ignores its arguments. The old startup uses an untrialed UTF-8 leaf.
@@ -45,8 +45,10 @@ Same generated script arguments for all engines. A zero-byte script has no
 file pages; `cold.c` verifies eviction on the executable only. Three rotated
 cold/warm process pairs per engine, peak RSS × 1024, stripped file bytes via
 stat and separate strace -c totals (includes execve, omits nonreturning exit).
-No measurement is taken from provider code here. The process runner is for
-the local control only. Baseline checksums and revision are verified before
+No measurement is taken from provider code here. For an audited submission, append its entry and
+score-1.json paths after the seed file; pass `native` after the report path.
+This rechecks the exact isolated build against its callable pin and compares
+each process region to the frozen JIT medians. Baseline checksums and revision are verified before
 compiling the empty script with the archived Safe compiler.
 
 ## Reproduce
@@ -82,7 +84,12 @@ These are control measurements, not a global win or proof of optimality.
 | Valid holdout |3707|116/157|401/1117|113/166|
 | Invalid holdout |2996|166/182|704/1458|114/171|
 
-The unsealed external preview contains all per-region measurements including
+The frozen `regions.tsv` contains all per-region measurements including
 spreads. Private raw run `../cli-startup-v1-trial-runs/local.6O5CF7ju/`
 supersedes `local.hAcYnDu8` after adding guarded preflight. Same seed and
 identical standalone control; the earlier run also had zero JIT losses.
+Replay `local.FGD5nz7X` reproduced the same native ELF, previous ELF, empty
+source and private seed; all 64 regions matched and had zero JIT losses.
+One first and one fresh private revision per Claude default, Codex default,
+masked embedded Antigravity `gemini-4-neon-high`. No retry or other route.
+One separate Claude default synthesis only after the first and revision seals.
