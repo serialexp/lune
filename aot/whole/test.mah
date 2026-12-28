@@ -148,6 +148,14 @@ while i<n do x=x+y/(3.0*i+2.0) y=y*(-1.0) i=i+1 end print(x,y,i)]], { n })
     end
     program("conditional-while", [[local n=tonumber(arg[1]) or 7 local k=0 local s=0.0
 while k<n do if k==4 then break end s=s+0.25 k=k+1 end print(s,k)]], { "9" })
+    local alternating = [[local function integrate(limit)
+local pos,weight,total=0,2.0,0.0
+while pos<limit do total=total+weight/(4.0*pos+1.0) weight=weight*(-1.0) pos=pos+1 end
+return total end
+print(integrate(tonumber(arg[1]) or 19))]]
+    program("quotient", alternating, { "337" })
+    program("quotient-fraction", alternating, { "35.25" })
+    program("quotient-near", alternating:gsub("return total", "return total+weight"), { "337" })
     program("empty", "", {})
     program("call", [[local function sum(t) local s=0 for i=1,#t do s=s+t[i] end return s end
 local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})

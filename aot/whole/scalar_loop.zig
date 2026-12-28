@@ -158,6 +158,7 @@ pub fn emit(g: *const ir.Graph, v: V, id: usize, labels: []const x.Label) !void 
         if (b.term != .jump or (j + 1 != branch.no and b.term.jump != j + 1)) return;
         plan.analyze(g.ops.items[b.first..b.end]) catch return;
     }
+    try @import("quotient.zig").emit(g, v, id, branch.no, c.x.reg, c.y.reg, labels);
     const a = v.a;
     const fallback = try a.label();
     const loop = try a.label();

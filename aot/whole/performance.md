@@ -41,3 +41,13 @@ from 133 instructions/term to 20 (38.72 ms); hoisting constants and using
 immediate updates gives 15 instructions/term (38.21 ms). The scalar divide
 and ordered accumulation remain, so this alone does not separate us from
 the JIT. Input class guards also preserve the fractional bound path.
+
+The alternating quotient pass symbolically evaluates a whole straight turn,
+requires dead phase and index on exit, and guards index zero, accumulator
++0, positive phase and the integer certificate domain before any mutation.
+It uses the existing pure grid certificate and machine emitter, not source
+extraction. For 50M terms `perf stat` recorded 53,125,810 instructions,
+50,033,517 cycles and 9.93 ms including startup, versus 750,000,392
+instructions and 38.21 ms for the scalar region. The vector loop starts at
+0x9c0 in `whole-profile/pi-grid`. The scalar scale remains in the enclosing
+CFG instead of being folded into the certificate.

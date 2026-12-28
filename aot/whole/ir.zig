@@ -52,7 +52,7 @@ pub const Term = union(enum) {
     branch: struct { condition: Test, yes: Id, no: Id },
     counted: struct { base: Id, advance: bool, integral: bool, body: Id, done: Id, initial: ?i64, step: ?i64, limit: ?i64 },
 };
-pub const Block = struct { first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
+pub const Block = struct { live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
 pub const Graph = struct {
     arena: std.mem.Allocator,
     blocks: std.ArrayList(Block) = .empty,

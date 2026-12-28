@@ -45,7 +45,8 @@ fn patch(a: *Asm, end: usize, target: usize) !void {
     a.code.items[end - 1] = @bitCast(@as(i8, @intCast(distance)));
 }
 
-fn emit(a: *Asm, p: *const grid.Plan) !void {
+/// Emit an already-certified image into a fresh, zero-based assembler.
+pub fn emit(a: *Asm, p: *const grid.Plan) !void {
     const f = p.fold;
     var den: [8]x.Label = undefined;
     for (&den) |*l| l.* = try a.label();

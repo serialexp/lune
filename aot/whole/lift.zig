@@ -134,7 +134,7 @@ pub const Builder = struct {
             self.at.* = .{ .proto = p, .pc = pc };
             const id = start + @as(Id, @intCast(pc));
             const next = id + 1;
-            var block = ir.Block{ .first = g.ops.items.len, .line = p.spans[pc].line, .term = .{ .jump = next } };
+            var block = ir.Block{ .base = base, .live = if (p.reg_live.available()) p.reg_live.row(@intCast(pc)) else &.{}, .first = g.ops.items.len, .line = p.spans[pc].line, .term = .{ .jump = next } };
             const a = ins.a;
             const b = ins.b;
             const c = ins.c;
