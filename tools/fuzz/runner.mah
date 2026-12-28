@@ -1,0 +1,737 @@
+-- Execution, flag probing, keyframe normalization, and comparison engine for
+-- `tools/fuzz_jit.mah`.
+--
+-- Runs generated (or existing) Lua/mahina programs across tier 0, `--trace`,
+-- `--jit-native`, optional variants, and optional random flag configurations
+-- on one or more mahina binaries using `tools.lib.pool`.
+
+local bytes = require("tools.lib.bytes")
+local corpus = require("tools.lib.corpus")
+local digest = require("tools.lib.digest")
+local fs = require("tools.lib.fs")
+local pool = require("tools.lib.pool")
+local Configs = require("tools.fuzz.configs")
+local Gen = require("tools.fuzz.generate")
+
+local M = {}
+
+local MAX_CAPTURE_BYTES = 16 * 1024 * 1024
+local SUPPORTED_FLAGS_CACHE = {}
+
+local function copy_list(src)
+    local out = {}
+    for i = 1, #src do
+        out[i] = src[i]
+    end
+    return out
+end
+
+local function concat_lists(a, b)
+    local out = {}
+    local n = 0
+    if a then
+        for i = 1, #a do
+            n = n + 1
+            out[n] = a[i]
+        end
+    end
+    if b then
+        for i = 1, #b do
+            n = n + 1
+            out[n] = b[i]
+        end
+    end
+    return out
+end
+
+local function copy_set(s)
+    local out = {}
+    for k, v in pairs(s) do
+        out[k] = v
+    end
+    return out
+end
+
+local function u32_le(raw, pos)
+    return raw[pos] | (raw[pos + 1] << 8) | (raw[pos + 2] << 16) | (raw[pos + 3] << 24)
+end
+
+local function u64_le(raw, pos)
+    return raw[pos]
+        | (raw[pos + 1] << 8)
+        | (raw[pos + 2] << 16)
+        | (raw[pos + 3] << 24)
+        | (raw[pos + 4] << 32)
+        | (raw[pos + 5] << 40)
+        | (raw[pos + 6] << 48)
+        | (raw[pos + 7] << 56)
+end
+
+local function all_zero_range(raw, lo, hi)
+    for i = lo, hi do
+        if raw[i] ~= 0 then
+            return false
+        end
+    end
+    return true
+end
+
+local function copy_zeroing(raw, zero_lo, zero_hi)
+    local n = #raw
+    local out = {}
+    for i = 1, n do
+        if i >= zero_lo and i <= zero_hi then
+            out[i] = 0
+        else
+            out[i] = raw[i]
+        end
+    end
+    return out
+end
+
+-- Zero `vm_state.safepoint_seq` (the only tier-dependent SnapshotFile field).
+--
+-- Keyframe layout (src/gen/trace_schema.zig):
+--   v29/v30+: ... vm_state { safepoint_seq: u64, <33 fixed tail bytes> }
+--                 host_roots (12 zero bytes for CLI)
+--                 host_entry.len (1 zero byte for CLI)
+--                 next_display_number: u64 (>= 1)
+--                 display_numbers.len: u32 (K)
+--                 display_numbers[0..K-1]: each (object_id: u32, number: u64)
+--                   with strictly increasing 0 < number < next_display_number.
+--   v28 (legacy / synthetic test blobs):
+--             ... vm_state { safepoint_seq: u64, <33 fixed tail bytes> }
+--                 host_roots (12 zero bytes) + host_entry.len (1 zero byte)
+--             so safepoint_seq sits at raw[n-53 .. n-46] (1-indexed).
+--
+-- Returns a fresh normalized byte array (does not mutate `raw`).
+function M.normalize_keyframe(raw)
+    if raw == nil then
+        return nil
+    end
+    local n = #raw
+    if n < 58 then
+        return copy_list(raw)
+    end
+
+    -- Try v29/v30+ tail first: scan K = 0, 1, ... while header + tail fit.
+    -- Because DisplayNumber.number is strictly positive (>= 1), a suffix of
+    -- DisplayNumber entries can never contain 13 consecutive zero bytes, so at
+    -- most one K can match the 13 zero bytes + strict-monotonic bounds.
+    local max_k = (n - 70) // 12
+    for k = 0, max_k do
+        local disp_len_pos = n - k * 12 - 3
+        if u32_le(raw, disp_len_pos) == k then
+            local next_disp_pos = disp_len_pos - 8
+            local next_disp = u64_le(raw, next_disp_pos)
+            local zeros_start = next_disp_pos - 13
+            if next_disp ~= 0 and all_zero_range(raw, zeros_start, next_disp_pos - 1) then
+                local valid = true
+                local prev = 0
+                local base = n - k * 12 + 1
+                for j = 0, k - 1 do
+                    local num = u64_le(raw, base + j * 12 + 4)
+                    if not (math.ult(prev, num) and math.ult(num, next_disp)) then
+                        valid = false
+                        break
+                    end
+                    prev = num
+                end
+                if valid then
+                    local seq_start = zeros_start - 41
+                    return copy_zeroing(raw, seq_start, seq_start + 7)
+                end
+            end
+        end
+    end
+
+    -- Legacy v28 / synthetic keyframe fallback.
+    if all_zero_range(raw, n - 12, n) then
+        return copy_zeroing(raw, n - 53, n - 46)
+    end
+
+    return copy_list(raw)
+end
+
+-- Read, normalize, and delete a keyframe file; returns normalized byte array
+-- or nil if no keyframe file was written.
+function M.read_keyframe_normalized(kf_path)
+    if not kf_path or not fs.exists(kf_path) then
+        return nil
+    end
+    local ok, raw = pcall(fs.read_bytes, kf_path)
+    pcall(os.remove, kf_path)
+    if not ok or raw == nil then
+        return nil
+    end
+    return M.normalize_keyframe(raw)
+end
+
+-- Read, normalize, SHA-256 hash, and delete a keyframe file; nil if absent.
+function M.read_keyframe_digest(kf_path)
+    local norm = M.read_keyframe_normalized(kf_path)
+    if norm == nil then
+        return nil
+    end
+    return digest.sha256_bytes(norm)
+end
+
+-- Probe which optional region-churn trace CLI flags `binary` accepts.
+-- Memoized per absolute binary path.
+function M.probe_supported_flags(binary)
+    local key = fs.abspath(binary)
+    local cached = SUPPORTED_FLAGS_CACHE[key]
+    if cached ~= nil then
+        return copy_set(cached)
+    end
+    local tasks = {}
+    for i = 1, #Configs.OPTIONAL_TRACE_FLAGS do
+        local flag = Configs.OPTIONAL_TRACE_FLAGS[i]
+        tasks[i] = {
+            flag = flag,
+            spec = {
+                binary,
+                flag,
+                "2",
+                "-e",
+                "",
+                timeout = 5,
+                max_bytes = 65536,
+            },
+        }
+    end
+    local results = pool.run(tasks, { jobs = #tasks })
+    local found = {}
+    for i = 1, #tasks do
+        local r = results[i]
+        if r and r.start_error == nil and not r.timed_out and r.signal == nil and r.code == 0 then
+            found[tasks[i].flag] = true
+        end
+    end
+    SUPPORTED_FLAGS_CACHE[key] = found
+    return copy_set(found)
+end
+
+-- Intersection of optional CLI flags accepted by every binary in `binaries`.
+function M.shared_supported_flags(binaries)
+    if not binaries or #binaries == 0 then
+        return {}
+    end
+    local acc = nil
+    for i = 1, #binaries do
+        local s = M.probe_supported_flags(binaries[i])
+        if acc == nil then
+            acc = s
+        else
+            local next_acc = {}
+            for k, _ in pairs(acc) do
+                if s[k] then
+                    next_acc[k] = true
+                end
+            end
+            acc = next_acc
+        end
+    end
+    return acc or {}
+end
+
+function M.clear_probe_cache()
+    SUPPORTED_FLAGS_CACHE = {}
+end
+
+-- Convert a `tools.lib.pool` result into a normalized fuzzer result record
+-- `{ rc = ..., stdout = byte_array, stderr = byte_array }`.
+function M.to_run_result(raw)
+    if raw.start_error ~= nil then
+        return {
+            rc = "start_error",
+            stdout = {},
+            stderr = string.encode(raw.start_error),
+        }
+    end
+    if raw.timed_out then
+        return {
+            rc = "timeout",
+            stdout = {},
+            stderr = {},
+        }
+    end
+    if raw.truncated then
+        return { rc = "truncated", stdout = raw.stdout or {}, stderr = raw.stderr or {} }
+    end
+    if raw.signal ~= nil then
+        return {
+            rc = "signal:" .. tostring(raw.signal),
+            stdout = raw.stdout or {},
+            stderr = raw.stderr or {},
+        }
+    end
+    return { rc = raw.code, stdout = raw.stdout or {}, stderr = raw.stderr or {} }
+end
+
+local function build_exec_spec(binary, flags, path, timeout, kf_path)
+    local cmd = { binary }
+    local n = 1
+    if flags then
+        for i = 1, #flags do
+            n = n + 1
+            cmd[n] = flags[i]
+        end
+    end
+    if kf_path then
+        n = n + 1
+        cmd[n] = "--emit-keyframe"
+        n = n + 1
+        cmd[n] = kf_path
+    end
+    n = n + 1
+    cmd[n] = path
+    cmd.timeout = timeout
+    cmd.max_bytes = MAX_CAPTURE_BYTES
+    return cmd
+end
+
+-- Run one program, returning `(result, elapsed_sec)`.
+function M.run_program_timed(mahina, flags, path, timeout)
+    local raw = pool.run_one(build_exec_spec(mahina, flags, path, timeout, nil))
+    return M.to_run_result(raw), raw.elapsed_ns / 1e9
+end
+
+-- Run one program, returning `result`.
+function M.run_program(mahina, flags, path, timeout)
+    local res, _ = M.run_program_timed(mahina, flags, path, timeout)
+    return res
+end
+
+-- Run one mode, optionally capturing and normalizing its final keyframe.
+-- Returns `(result, normalized_kf_bytes_or_nil, elapsed_sec)`.
+function M.run_with_keyframe(mahina, flags, path, timeout, kf_path)
+    local raw = pool.run_one(build_exec_spec(mahina, flags, path, timeout, kf_path))
+    local res = M.to_run_result(raw)
+    local kf = nil
+    if res.rc == 0 then
+        kf = M.read_keyframe_normalized(kf_path)
+    elseif kf_path and fs.exists(kf_path) then
+        pcall(os.remove, kf_path)
+    end
+    return res, kf, raw.elapsed_ns / 1e9
+end
+
+-- Sensible per-mode hang limit once tier 0 has already finished in `t0_elapsed`.
+function M.compute_hang_timeout(t0_elapsed, timeout, hang_timeout, hang_mult)
+    if hang_timeout == false then
+        return timeout
+    end
+    local ht = hang_timeout or 6.0
+    local hm = hang_mult or 25.0
+    return math.min(timeout, math.max(ht, t0_elapsed * hm))
+end
+
+-- Build the ordered list of `{ name = ..., flags = ... }` modes for one seed.
+function M.build_modes(shape, seed, opts)
+    local include_base = opts.include_base_tiers
+    if include_base == nil then
+        include_base = true
+    end
+    local modes = {}
+    if include_base then
+        for i = 1, #corpus.TIER_ORDER do
+            local name = corpus.TIER_ORDER[i]
+            modes[#modes + 1] = { name = name, flags = copy_list(corpus.TIERS[name]) }
+        end
+    else
+        modes[#modes + 1] = { name = "t0", flags = copy_list(corpus.TIERS.t0) }
+    end
+    if opts.with_variants then
+        local vs = Configs.variants(shape, seed, corpus.TIERS)
+        for i = 1, #vs do
+            modes[#modes + 1] = vs[i]
+        end
+    end
+    local num_configs = opts.num_configs or 0
+    if num_configs > 0 then
+        local cfgs = Configs.random_configs(
+            shape,
+            seed,
+            num_configs,
+            opts.supported_flags,
+            corpus.TIERS
+        )
+        for i = 1, #cfgs do
+            modes[#modes + 1] = cfgs[i]
+        end
+    end
+    return modes
+end
+
+-- Compare one mode's result against tier 0's `want` / `want_kf`.
+-- Returns `(same, normalized_got)`.
+function M.compare_mode_result(
+    want,
+    want_kf,
+    got,
+    got_kf,
+    t0_elapsed,
+    mode_timeout,
+    check_keyframes
+)
+    local cur = got
+    if cur.rc == "timeout" and want.rc ~= "timeout" then
+        cur = {
+            rc = "hang",
+            stdout = {},
+            stderr = string.encode(
+                string.format(
+                    "hung: exceeded %.1fs (t0 finished in %.2fs)",
+                    mode_timeout,
+                    t0_elapsed
+                )
+            ),
+        }
+    end
+    -- A program that raises must raise the same error everywhere. The stderr
+    -- of one that succeeds may carry diagnostics.
+    local same
+    if want.rc ~= 0 then
+        same = (cur.rc == want.rc)
+            and bytes.equal(cur.stdout, want.stdout)
+            and bytes.equal(cur.stderr, want.stderr)
+    else
+        same = (cur.rc == 0) and bytes.equal(cur.stdout, want.stdout)
+    end
+    if same and want.rc == 0 and check_keyframes then
+        if not bytes.equal(want_kf, got_kf) then
+            local want_hex = want_kf and digest.sha256_bytes(want_kf) or "None"
+            local got_hex = got_kf and digest.sha256_bytes(got_kf) or "None"
+            same = false
+            cur = {
+                rc = cur.rc,
+                stdout = cur.stdout,
+                stderr = string.encode("keyframe differs: t0=" .. want_hex .. " got=" .. got_hex),
+            }
+        end
+    end
+    return same, cur
+end
+
+-- Run a batch of `{ shape = ..., seed = ... }` items across `binaries` in two
+-- parallel waves per call (Wave 1: primary tier-0; Wave 2: all remaining
+-- `(binary, mode)` pairs with per-seed hang timeout).
+--
+-- Returns `(outcomes, stats)` where each outcome is:
+--   `{ shape, seed, path, want, t0_elapsed, details }`
+-- and each entry of `details` is:
+--   `{ binary = ..., mode = ..., run_flags = ..., got = ... }`.
+function M.check_batch(items, binaries, out, opts)
+    opts = opts or {}
+    local timeout = opts.timeout or 120
+    local limit_flags = opts.limit_flags or {}
+    local check_keyframes = opts.check_keyframes
+    if check_keyframes == nil then
+        check_keyframes = true
+    end
+    local hang_timeout = opts.hang_timeout
+    if hang_timeout == nil then
+        hang_timeout = 6.0
+    end
+    local hang_mult = opts.hang_mult or 25.0
+    local jobs = opts.jobs or 1
+    local source_file = opts.source_file
+
+    local stats = {
+        gen_ns = 0,
+        kf_ns = 0,
+        pool_wall_ns = 0,
+        prog_elapsed_ns = 0,
+        runs = 0,
+    }
+
+    local states = {}
+    local wave1_tasks = {}
+
+    local t_gen0 = os.nsclock()
+    for i = 1, #items do
+        local item = items[i]
+        local shape = item.shape
+        local seed = item.seed
+        local path
+        if source_file ~= nil then
+            path = source_file
+        else
+            path = fs.join(out, string.format("%s-%d.lua", shape, seed))
+            fs.write_text(path, Gen.generate(shape, seed))
+        end
+        local modes = M.build_modes(shape, seed, opts)
+        local kf_base = check_keyframes and fs.join(out, string.format(".%s-%d", shape, seed))
+            or nil
+        local kf_t0 = kf_base and (kf_base .. "-0-t0.kf") or nil
+        states[i] = {
+            shape = shape,
+            seed = seed,
+            path = path,
+            modes = modes,
+            kf_base = kf_base,
+            want = nil,
+            want_kf = nil,
+            t0_elapsed = 0.0,
+            mode_timeout = timeout,
+            details = {},
+        }
+        wave1_tasks[i] = {
+            item_idx = i,
+            kf_path = kf_t0,
+            spec = build_exec_spec(binaries[1], modes[1].flags, path, timeout, kf_t0),
+        }
+    end
+    stats.gen_ns = stats.gen_ns + (os.nsclock() - t_gen0)
+
+    -- Wave 1: run tier 0 on binaries[1] for every item in the batch.
+    local t_w1 = os.nsclock()
+    pool.run(wave1_tasks, {
+        jobs = jobs,
+        on_done = function(_, task, raw)
+            local st = states[task.item_idx]
+            stats.runs = stats.runs + 1
+            stats.prog_elapsed_ns = stats.prog_elapsed_ns + raw.elapsed_ns
+            local res = M.to_run_result(raw)
+            local t_kf0 = os.nsclock()
+            local kf = nil
+            if res.rc == 0 then
+                kf = M.read_keyframe_normalized(task.kf_path)
+            elseif task.kf_path and fs.exists(task.kf_path) then
+                pcall(os.remove, task.kf_path)
+            end
+            stats.kf_ns = stats.kf_ns + (os.nsclock() - t_kf0)
+            st.want = res
+            st.want_kf = kf
+            st.t0_elapsed = raw.elapsed_ns / 1e9
+            if res.rc == "timeout" then
+                st.mode_timeout = timeout
+            else
+                st.mode_timeout = M.compute_hang_timeout(
+                    st.t0_elapsed,
+                    timeout,
+                    hang_timeout,
+                    hang_mult
+                )
+            end
+        end,
+    })
+    stats.pool_wall_ns = stats.pool_wall_ns + (os.nsclock() - t_w1)
+
+    -- Wave 2: run every remaining (binary, mode) across the batch in parallel.
+    -- Keep result slot ordering deterministic (binary order, then mode order).
+    local wave2_tasks = {}
+    for i = 1, #states do
+        local st = states[i]
+        local slot = 0
+        st.detail_slots = {}
+        for bin_idx = 1, #binaries do
+            local binary = binaries[bin_idx]
+            for m_idx = 1, #st.modes do
+                local m = st.modes[m_idx]
+                if not (bin_idx == 1 and m.name == "t0") then
+                    slot = slot + 1
+                    local run_flags = (m.name == "t0") and m.flags
+                        or concat_lists(m.flags, limit_flags)
+                    local kf_path = st.kf_base
+                        and string.format("%s-%d-%s.kf", st.kf_base, bin_idx - 1, m.name)
+                        or nil
+                    local t_lim = (m.name == "t0") and timeout or st.mode_timeout
+                    wave2_tasks[#wave2_tasks + 1] = {
+                        item_idx = i,
+                        slot = slot,
+                        binary = binary,
+                        mode = m.name,
+                        run_flags = run_flags,
+                        kf_path = kf_path,
+                        t_lim = t_lim,
+                        spec = build_exec_spec(binary, run_flags, st.path, t_lim, kf_path),
+                    }
+                end
+            end
+        end
+        st.slot_count = slot
+    end
+
+    if #wave2_tasks > 0 then
+        local t_w2 = os.nsclock()
+        pool.run(wave2_tasks, {
+            jobs = jobs,
+            on_done = function(_, task, raw)
+                local st = states[task.item_idx]
+                stats.runs = stats.runs + 1
+                stats.prog_elapsed_ns = stats.prog_elapsed_ns + raw.elapsed_ns
+                local got = M.to_run_result(raw)
+                local t_kf0 = os.nsclock()
+                local got_kf = nil
+                if got.rc == 0 then
+                    got_kf = M.read_keyframe_normalized(task.kf_path)
+                elseif task.kf_path and fs.exists(task.kf_path) then
+                    pcall(os.remove, task.kf_path)
+                end
+                local same, final_got = M.compare_mode_result(
+                    st.want,
+                    st.want_kf,
+                    got,
+                    got_kf,
+                    st.t0_elapsed,
+                    task.t_lim,
+                    check_keyframes
+                )
+                stats.kf_ns = stats.kf_ns + (os.nsclock() - t_kf0)
+                if not same then
+                    st.detail_slots[task.slot] = {
+                        binary = task.binary,
+                        mode = task.mode,
+                        run_flags = task.run_flags,
+                        got = final_got,
+                    }
+                end
+            end,
+        })
+        stats.pool_wall_ns = stats.pool_wall_ns + (os.nsclock() - t_w2)
+    end
+
+    -- Collect deterministic detail lists and delete agreeing generated scripts.
+    local outcomes = {}
+    for i = 1, #states do
+        local st = states[i]
+        local details = {}
+        for s = 1, st.slot_count do
+            local d = st.detail_slots[s]
+            if d ~= nil then
+                details[#details + 1] = d
+            end
+        end
+        if source_file == nil and #details == 0 and st.want.rc ~= "timeout" then
+            pcall(os.remove, st.path)
+        end
+        outcomes[i] = {
+            shape = st.shape,
+            seed = st.seed,
+            path = st.path,
+            want = st.want,
+            t0_elapsed = st.t0_elapsed,
+            details = details,
+        }
+    end
+
+    return outcomes, stats
+end
+
+-- Run one program everywhere.
+-- Returns `(path, want, t0_elapsed, details)` matching `tools/fuzz_jit.py`.
+function M.check_detailed(shape, seed, binaries, out, opts)
+    local o = {}
+    if opts then
+        for k, v in pairs(opts) do
+            o[k] = v
+        end
+    end
+    o.jobs = o.jobs or 1
+    local outcomes = M.check_batch(
+        {
+            { shape = shape, seed = seed },
+        },
+        binaries,
+        out,
+        o
+    )
+    local r = outcomes[1]
+    return r.path, r.want, r.t0_elapsed, r.details
+end
+
+-- Run one program everywhere. Returns `(path, want, differences)` where each
+-- entry of `differences` is `{ binary = ..., mode = ..., got = ... }`.
+function M.check(shape, seed, binaries, out, opts)
+    local path, want, _, details = M.check_detailed(shape, seed, binaries, out, opts)
+    local differences = {}
+    for i = 1, #details do
+        local d = details[i]
+        differences[i] = { binary = d.binary, mode = d.mode, got = d.got }
+    end
+    return path, want, differences
+end
+
+local function trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function format_bytes_preview(arr, max_len)
+    if not arr or #arr == 0 then
+        return "b''"
+    end
+    local lim = math.min(#arr, max_len or 200)
+    local out = { "b'" }
+    local n = 1
+    for i = 1, lim do
+        local b = arr[i]
+        if b == 92 then
+            n = n + 1
+            out[n] = "\\\\"
+        elseif b == 39 then
+            n = n + 1
+            out[n] = "\\'"
+        elseif b == 10 then
+            n = n + 1
+            out[n] = "\\n"
+        elseif b == 13 then
+            n = n + 1
+            out[n] = "\\r"
+        elseif b == 9 then
+            n = n + 1
+            out[n] = "\\t"
+        elseif b >= 32 and b <= 126 then
+            n = n + 1
+            out[n] = string.char(b)
+        else
+            n = n + 1
+            out[n] = string.format("\\x%02x", b)
+        end
+    end
+    n = n + 1
+    out[n] = "'"
+    return table.concat(out)
+end
+
+local function starts_with_bytes(arr, prefix)
+    if not arr or #arr < #prefix then
+        return false
+    end
+    for i = 1, #prefix do
+        if arr[i] ~= string.byte(prefix, i) then
+            return false
+        end
+    end
+    return true
+end
+
+function M.describe(result)
+    local rc = result.rc
+    local stdout = result.stdout or {}
+    local stderr = result.stderr or {}
+    if rc == "hang" then
+        local msg = #stderr > 0 and trim(bytes.decode_lossy(stderr)) or "hung"
+        return "HANG (" .. msg .. ")"
+    end
+    local text = "exit " .. tostring(rc) .. ", stdout " .. format_bytes_preview(stdout, 200)
+    if #stderr > 0 and (rc ~= 0 or starts_with_bytes(stderr, "keyframe differs:")) then
+        local decoded = bytes.decode_lossy(stderr)
+        if #decoded > 600 then
+            decoded = decoded:sub(1, 600)
+        end
+        decoded = trim(decoded):gsub("\n", "\n        ")
+        text = text .. "\n        " .. decoded
+    end
+    return text
+end
+
+function M.format_flags(flags)
+    if not flags or #flags == 0 then
+        return "(tier 0)"
+    end
+    return table.concat(flags, " ")
+end
+
+return M

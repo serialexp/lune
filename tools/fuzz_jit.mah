@@ -1,0 +1,460 @@
+-- Program fuzzer: generated programs must print the same on every tier.
+--
+-- Each (shape, seed) names one program. It runs on tier 0 (the bytecode
+-- interpreter), `--trace` (tier 1a) and `--jit-native` (tier 1b), and the
+-- exit code, output, and normalized final keyframe of the traced runs must
+-- match tier 0's. A program that differs is named by its shape and seed and
+-- kept on disk.
+--
+--   mahina tools/fuzz_jit.mah 0-999                      # every shape, 1000 seeds each
+--   mahina tools/fuzz_jit.mah 0-9999 --shape glue        # one shape (repeatable)
+--   mahina tools/fuzz_jit.mah 1234 --shape glue --show   # print a program, run nothing
+--   mahina tools/fuzz_jit.mah 0-999 --also-mahina BIN    # a second binary (a Debug build)
+--   mahina tools/fuzz_jit.mah 0-999 --variants           # more tiering settings per seed
+--
+-- Run the fuzzer itself in plain tier 0 (`mahina tools/fuzz_jit.mah ...`) so
+-- a JIT bug cannot hide itself.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local args_mod = require("tools.lib.args")
+local corpus = require("tools.lib.corpus")
+local fs = require("tools.lib.fs")
+local Configs = require("tools.fuzz.configs")
+local Gen = require("tools.fuzz.generate")
+local Runner = require("tools.fuzz.runner")
+
+local M = {}
+
+local ROOT = fs.repo_root(_src, 1)
+M.ROOT = ROOT
+M.DEFAULT_MAHINA = fs.join(ROOT, "zig-out", "bin", "mahina")
+M.DEFAULT_OUT = fs.join(ROOT, "zig-out", "fuzz")
+
+-- Re-export library surfaces so tests and callers can import `tools.fuzz_jit`.
+M.SHAPE_ORDER = Gen.SHAPE_ORDER
+M.SHAPES = Gen.SHAPES
+M.generate = Gen.generate
+M.OPTIONAL_TRACE_FLAGS = Configs.OPTIONAL_TRACE_FLAGS
+M.variants = Configs.variants
+M.random_configs = Configs.random_configs
+M.limit_flags_from_args = Configs.limit_flags_from_args
+M.parse_seed_range = Configs.parse_seed_range
+M.probe_supported_flags = Runner.probe_supported_flags
+M.shared_supported_flags = Runner.shared_supported_flags
+M.clear_probe_cache = Runner.clear_probe_cache
+M.normalize_keyframe = Runner.normalize_keyframe
+M.read_keyframe_normalized = Runner.read_keyframe_normalized
+M.read_keyframe_digest = Runner.read_keyframe_digest
+M.run_program_timed = Runner.run_program_timed
+M.run_program = Runner.run_program
+M.run_with_keyframe = Runner.run_with_keyframe
+M.compute_hang_timeout = Runner.compute_hang_timeout
+M.check_batch = Runner.check_batch
+M.check_detailed = Runner.check_detailed
+M.check = Runner.check
+M.describe = Runner.describe
+M.format_flags = Runner.format_flags
+
+local function build_cli_spec()
+    local default_mahina = os.getenv("MAHINA") or M.DEFAULT_MAHINA
+    local default_jobs = math.max(1, fs.cpu_count() // 2)
+    return {
+        prog = "tools/fuzz_jit.mah",
+        description = "Program fuzzer: generated programs must print the same on every tier.\n"
+            .. "Shapes: "
+            .. table.concat(Gen.SHAPE_ORDER, ", "),
+        positionals = {
+            {
+                name = "seeds",
+                metavar = "FIRST-LAST",
+                optional = true,
+                default = "0-199",
+                help = "seeds to run, both ends included (default 0-199)",
+            },
+        },
+        options = {
+            {
+                name = "shape",
+                flag = "--shape",
+                kind = "append",
+                metavar = "SHAPE",
+                help = "only programs of this shape (repeatable; default: every shape)",
+            },
+            {
+                name = "file",
+                flag = "--file",
+                metavar = "LUA",
+                help = "fuzz an existing Lua file across random configurations/variants instead of generating",
+            },
+            {
+                name = "mahina",
+                flag = "--mahina",
+                default = default_mahina,
+                metavar = "BIN",
+                help = "primary mahina binary (default: $MAHINA or zig-out/bin/mahina)",
+            },
+            {
+                name = "also_mahina",
+                flag = "--also-mahina",
+                kind = "append",
+                metavar = "BIN",
+                help = "another binary that must agree (repeatable; use it for a Debug/ReleaseSafe build)",
+            },
+            {
+                name = "variants",
+                flag = "--variants",
+                kind = "flag",
+                help = "also run extra tiering and small recorder-limit settings, picked by the seed",
+            },
+            {
+                name = "configs",
+                flag = "--configs",
+                type = "int",
+                default = 0,
+                metavar = "N",
+                help = "also run N random JIT/trace flag configurations per seed (region-churn biased)",
+            },
+            {
+                name = "configs_only",
+                flag = "--configs-only",
+                kind = "flag",
+                help = "with --configs N, compare t0 directly against the N random configs (skip fixed trace/jit)",
+            },
+            {
+                name = "trace_max_records",
+                flag = "--trace-max-records",
+                type = "int",
+                metavar = "N",
+                help = "override snapshot max_records for traced runs",
+            },
+            {
+                name = "trace_max_slots",
+                flag = "--trace-max-slots",
+                type = "int",
+                metavar = "N",
+                help = "override snapshot max_slots for traced runs",
+            },
+            {
+                name = "trace_max_depth",
+                flag = "--trace-max-depth",
+                type = "int",
+                metavar = "N",
+                help = "override snapshot max_depth for traced runs",
+            },
+            {
+                name = "trace_max_length",
+                flag = "--trace-max-length",
+                type = "int",
+                metavar = "N",
+                help = "override max trace IR length for traced runs",
+            },
+            {
+                name = "out",
+                flag = "--out",
+                default = M.DEFAULT_OUT,
+                metavar = "DIR",
+                help = "where programs that differ are kept",
+            },
+            {
+                name = "timeout",
+                flag = "--timeout",
+                type = "number",
+                default = 120,
+                metavar = "SEC",
+                help = "seconds before tier 0 counts as slow/unfinished (default 120)",
+            },
+            {
+                name = "hang_timeout",
+                flag = "--hang-timeout",
+                type = "number",
+                default = 6.0,
+                metavar = "SEC",
+                help = "minimum seconds before a traced mode counts as a HANG once tier 0 finishes (default 6.0)",
+            },
+            {
+                name = "hang_mult",
+                flag = "--hang-mult",
+                type = "number",
+                default = 25.0,
+                metavar = "X",
+                help = "traced mode hang limit scales as max(--hang-timeout, t0_sec * X) (default 25.0)",
+            },
+            {
+                name = "no_keyframes",
+                flag = "--no-keyframes",
+                kind = "flag",
+                help = "skip --emit-keyframe byte-identity checks",
+            },
+            {
+                name = "jobs",
+                flag = "--jobs",
+                type = "int",
+                default = default_jobs,
+                metavar = "N",
+                help = "parallel subprocesses (default half of CPUs)",
+            },
+            { name = "show", flag = "--show", kind = "flag", help = "print the programs and run nothing" },
+            {
+                name = "timing",
+                flag = "--timing",
+                kind = "flag",
+                help = "print seeds/min and tool-vs-target time breakdown to stderr",
+            },
+        },
+    }
+end
+
+local function flush_stdout()
+    pcall(io.stdout.flush, io.stdout)
+end
+
+function M.main(argv)
+    local t_start = os.nsclock()
+    local spec = build_cli_spec()
+    local opts = args_mod.parse(spec, argv)
+
+    local seed_range, range_err = Configs.parse_seed_range(opts.seeds)
+    if not seed_range then
+        io.stderr:write("tools/fuzz_jit.mah: error: " .. range_err .. "\n")
+        return 2
+    end
+
+    local shapes = opts.shape
+    if not shapes or #shapes == 0 then
+        shapes = Gen.SHAPE_ORDER
+    else
+        for i = 1, #shapes do
+            local s_name = shapes[i]
+            if not Gen.SHAPES[s_name] then
+                io.stderr:write(
+                    "tools/fuzz_jit.mah: error: unknown --shape '"
+                        .. s_name
+                        .. "' (valid: "
+                        .. table.concat(Gen.SHAPE_ORDER, ", ")
+                        .. ")\n"
+                )
+                return 2
+            end
+        end
+    end
+
+    local limit_flags = Configs.limit_flags_from_args(opts)
+
+    if opts.show then
+        for seed = seed_range.lo, seed_range.hi do
+            for i = 1, #shapes do
+                local shape = shapes[i]
+                io.stdout:write(
+                    "-- " .. shape .. " " .. tostring(seed) .. "\n" .. Gen.generate(shape, seed)
+                )
+            end
+        end
+        return 0
+    end
+
+    local binaries = { fs.abspath(opts.mahina) }
+    for i = 1, #opts.also_mahina do
+        binaries[#binaries + 1] = fs.abspath(opts.also_mahina[i])
+    end
+    for i = 1, #binaries do
+        if not fs.exists(binaries[i]) then
+            io.stderr:write(
+                "mahina binary not found at " .. binaries[i] .. "\n  build it: zig build -Doptimize=ReleaseFast\n"
+            )
+            return 1
+        end
+    end
+
+    local out_dir = opts.out
+    fs.mkdir_p(out_dir)
+
+    local t_probe0 = os.nsclock()
+    local supported = (opts.configs > 0) and Runner.shared_supported_flags(binaries) or {}
+    local probe_ns = os.nsclock() - t_probe0
+    local include_base = not (opts.configs_only and opts.configs > 0)
+
+    local run_shapes
+    local src_file = nil
+    if opts.file then
+        src_file = fs.abspath(opts.file)
+        if not fs.exists(src_file) then
+            io.stderr:write("mahina source file not found at " .. src_file .. "\n")
+            return 1
+        end
+        run_shapes = { fs.stem(opts.file) }
+    else
+        run_shapes = shapes
+    end
+
+    local ran = 0
+    local differing = 0
+    local hung = 0
+    local raised = 0
+    local unfinished = 0
+
+    local total_gen_ns = 0
+    local total_kf_ns = 0
+    local total_pool_wall_ns = 0
+    local total_prog_elapsed_ns = 0
+    local total_runs = 0
+
+    local chunk_size = math.max(16, math.min(64, (opts.jobs or 1) * 4))
+    local check_opts = {
+        with_variants = opts.variants,
+        timeout = opts.timeout,
+        limit_flags = limit_flags,
+        check_keyframes = not opts.no_keyframes,
+        num_configs = opts.configs,
+        supported_flags = supported,
+        hang_timeout = opts.hang_timeout,
+        hang_mult = opts.hang_mult,
+        include_base_tiers = include_base,
+        source_file = src_file,
+        jobs = opts.jobs,
+    }
+
+    for s_idx = 1, #run_shapes do
+        local shape = run_shapes[s_idx]
+        local start_seed = seed_range.lo
+        while start_seed <= seed_range.hi do
+            local stop_seed = math.min(start_seed + chunk_size - 1, seed_range.hi)
+            local items = {}
+            for seed = start_seed, stop_seed do
+                items[#items + 1] = { shape = shape, seed = seed }
+            end
+            local outcomes, st = Runner.check_batch(items, binaries, out_dir, check_opts)
+            total_gen_ns = total_gen_ns + st.gen_ns
+            total_kf_ns = total_kf_ns + st.kf_ns
+            total_pool_wall_ns = total_pool_wall_ns + st.pool_wall_ns
+            total_prog_elapsed_ns = total_prog_elapsed_ns + st.prog_elapsed_ns
+            total_runs = total_runs + st.runs
+
+            for i = 1, #outcomes do
+                local o = outcomes[i]
+                ran = ran + 1
+                if o.want.rc ~= 0 and o.want.rc ~= "timeout" then
+                    raised = raised + 1
+                end
+                if o.want.rc == "timeout" then
+                    unfinished = unfinished + 1
+                    print(
+                        string.format(
+                            "SLOW/UNFINISHED %s seed %d: tier 0 exceeded %.1fs, kept %s",
+                            o.shape,
+                            o.seed,
+                            opts.timeout,
+                            o.path
+                        )
+                    )
+                    flush_stdout()
+                end
+                if #o.details > 0 then
+                    local has_hang = false
+                    local has_diff = false
+                    for j = 1, #o.details do
+                        if o.details[j].got.rc == "hang" then
+                            has_hang = true
+                        else
+                            has_diff = true
+                        end
+                    end
+                    if has_hang then
+                        hung = hung + 1
+                    end
+                    if has_diff then
+                        differing = differing + 1
+                    end
+                    local tag = (has_hang and has_diff) and "HANG+DIFF"
+                        or (has_hang and "HANG" or "DIFF")
+                    print(
+                        string.format(
+                            "%s %s seed %d (t0 %.2fs), kept %s",
+                            tag,
+                            o.shape,
+                            o.seed,
+                            o.t0_elapsed,
+                            o.path
+                        )
+                    )
+                    print("    t0: " .. Runner.describe(o.want))
+                    for j = 1, #o.details do
+                        local d = o.details[j]
+                        print(
+                            string.format(
+                                "    %s (%s) [flags: %s]: %s",
+                                d.mode,
+                                fs.relpath(d.binary, ROOT),
+                                Runner.format_flags(d.run_flags),
+                                Runner.describe(d.got)
+                            )
+                        )
+                    end
+                    flush_stdout()
+                end
+            end
+
+            start_seed = stop_seed + 1
+        end
+    end
+
+    local mode_count = (include_base and #corpus.TIER_ORDER or 1)
+        + (opts.variants and #Configs.variants("", 0, corpus.TIERS) or 0)
+        + math.max(0, opts.configs)
+    local failed = (differing > 0) or (hung > 0) or (unfinished > 0)
+    print(
+        string.format(
+            "fuzz %s: %d programs (%s) x %d modes x %d binaries, %d differ, %d hung, %d slow/unfinished, %d end in a runtime error",
+            failed and "FAILED" or "ok",
+            ran,
+            table.concat(run_shapes, ", "),
+            mode_count,
+            #binaries,
+            differing,
+            hung,
+            unfinished,
+            raised
+        )
+    )
+
+    if opts.timing then
+        local total_ns = os.nsclock() - t_start
+        local total_s = total_ns / 1e9
+        local seeds_per_min = total_s > 0 and (ran * 60.0 / total_s) or 0.0
+        local other_ns = math.max(0, total_ns - total_pool_wall_ns - total_gen_ns - probe_ns)
+        local tool_wall_ns = total_gen_ns + total_kf_ns + probe_ns + other_ns
+        local target_wall_ns = math.max(0, total_pool_wall_ns - total_kf_ns)
+        io.stderr:write(
+            string.format(
+                "[timing] wall=%.2fs  seeds=%d (%.1f seeds/min)  runs=%d  "
+                    .. "target_wall=%.2fs (%.1f%%)  tool_wall=%.2fs (%.1f%%: gen=%.2fs kf=%.2fs probe=%.2fs other=%.2fs)  prog_sum=%.2fs\n",
+                total_s,
+                ran,
+                seeds_per_min,
+                total_runs,
+                target_wall_ns / 1e9,
+                total_ns > 0 and (target_wall_ns * 100.0 / total_ns) or 0.0,
+                tool_wall_ns / 1e9,
+                total_ns > 0 and (tool_wall_ns * 100.0 / total_ns) or 0.0,
+                total_gen_ns / 1e9,
+                total_kf_ns / 1e9,
+                probe_ns / 1e9,
+                other_ns / 1e9,
+                total_prog_elapsed_ns / 1e9
+            )
+        )
+    end
+
+    return failed and 1 or 0
+end
+
+if arg and arg[0] and fs.basename(arg[0]) == "fuzz_jit.mah" then
+    os.exit(M.main())
+end
+
+return M

@@ -1,15 +1,12 @@
 -- Tiering variants, random JIT/trace flag configurations, CLI limit flags,
 -- and seed-range parsing.
 
+local corpus = require("tools.lib.corpus")
 local Rng = require("tools.fuzz.rng")
 
 local M = {}
 
-M.DEFAULT_TIERS = {
-    t0 = {},
-    trace = { "--trace" },
-    jit = { "--trace", "--jit-native" },
-}
+M.DEFAULT_TIERS = corpus.TIERS
 
 M.OPTIONAL_TRACE_FLAGS = {
     "--trace-hotloop",
@@ -249,7 +246,7 @@ function M.parse_seed_range(text)
         first = text
         last = text
     end
-    if not string.match(first, "^%-?%d+$") or not string.match(last, "^%-?%d+$") then
+    if not string.match(first, "^%d+$") or not string.match(last, "^%d+$") then
         return nil, string.format("%q is not SEED or FIRST-LAST", text)
     end
     local lo = math.tointeger(tonumber(first))

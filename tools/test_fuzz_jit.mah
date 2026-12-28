@@ -1,0 +1,889 @@
+-- Tests for tools/fuzz_jit.mah: its generator, shapes, and comparison logic.
+-- Run in plain tier 0: `mahina tools/test_fuzz_jit.mah`.
+
+local _src = (arg and arg[0]) or ""
+local _dir = _src:match("^(.*)[/\\][^/\\]+$")
+if _dir then
+    local _root = _dir:match("^(.*)[/\\][^/\\]+$") or "."
+    package.path = _root .. "/?.mah;" .. _root .. "/?/init.mah;" .. package.path
+end
+
+local bytes = require("tools.lib.bytes")
+local corpus = require("tools.lib.corpus")
+local fs = require("tools.lib.fs")
+local pool = require("tools.lib.pool")
+local T = require("tools.lib.test")
+local fuzz_jit = require("tools.fuzz_jit")
+
+local MAHINA = os.getenv("MAHINA") or fuzz_jit.DEFAULT_MAHINA
+local JOBS = math.max(1, fs.cpu_count() // 2)
+
+local function with_tmp(fn)
+    local tmp = fs.mkdtemp("mahina-test-fuzz")
+    local ok, err = pcall(fn, tmp)
+    fs.remove_tree(tmp)
+    if not ok then
+        error(err, 0)
+    end
+end
+
+-- Create a standalone POSIX shell stand-in binary (no Python).
+local function make_sh_binary(dir, name, body)
+    local path = fs.join(dir, name)
+    fs.write_text(path, "#!/bin/sh\n" .. body .. "\n")
+    fs.make_executable(path)
+    return path
+end
+
+local function make_u32_le(v)
+    return { v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff }
+end
+
+local function make_u64_le(v)
+    return {
+        v & 0xff,
+        (v >> 8) & 0xff,
+        (v >> 16) & 0xff,
+        (v >> 24) & 0xff,
+        (v >> 32) & 0xff,
+        (v >> 40) & 0xff,
+        (v >> 48) & 0xff,
+        (v >> 56) & 0xff,
+    }
+end
+
+local function repeat_byte(b, count)
+    local out = {}
+    for i = 1, count do
+        out[i] = b
+    end
+    return out
+end
+
+-- Build a synthetic v30 SnapshotFile byte array with `payload`, `safepoint_seq`,
+-- `next_display_number`, and `display_entries` (`{ { id, num }, ... }`).
+local function make_v30_keyframe(payload_bytes, safepoint_seq, next_disp, display_entries)
+    local chunks = {
+        make_u32_le(30), -- SnapshotFile.version = 30
+        payload_bytes,
+        make_u64_le(safepoint_seq), -- vm_state.safepoint_seq
+        repeat_byte(0x11, 33), -- vm_state 33 fixed tail bytes
+        repeat_byte(0, 13), -- host_roots (12 zeros) + host_entry.len (1 zero)
+        make_u64_le(next_disp), -- next_display_number
+        make_u32_le(#display_entries), -- display_numbers.len
+    }
+    for i = 1, #display_entries do
+        local e = display_entries[i]
+        chunks[#chunks + 1] = make_u32_le(e[1])
+        chunks[#chunks + 1] = make_u64_le(e[2])
+    end
+    local out = {}
+    local n = 0
+    for i = 1, #chunks do
+        local c = chunks[i]
+        for j = 1, #c do
+            n = n + 1
+            out[n] = c[j]
+        end
+    end
+    return out
+end
+
+local function concat_mode_flags(mode_list)
+    local parts = {}
+    for i = 1, #mode_list do
+        parts[#parts + 1] = table.concat(mode_list[i].flags, " ")
+    end
+    return table.concat(parts, " ")
+end
+
+-- Helper: scan `--dump-traces` output for seeds that entered a trace and seeds
+-- with both `hload` and `hstore` in a single trace.
+local function trace_coverage(shape, seed_count)
+    local entered = {}
+    local hash_traces = {}
+    local flags = {}
+    for i = 1, #corpus.TIERS.jit do
+        flags[#flags + 1] = corpus.TIERS.jit[i]
+    end
+    flags[#flags + 1] = "--jit-stats"
+    flags[#flags + 1] = "--dump-traces"
+
+    with_tmp(function(tmp)
+        local tasks = {}
+        for seed = 0, seed_count - 1 do
+            local p = fs.join(tmp, string.format("%s-%d.lua", shape, seed))
+            fs.write_text(p, fuzz_jit.generate(shape, seed))
+            local cmd = { MAHINA }
+            for j = 1, #flags do
+                cmd[#cmd + 1] = flags[j]
+            end
+            cmd[#cmd + 1] = p
+            cmd.timeout = 120
+            cmd.max_bytes = 16 * 1024 * 1024
+            tasks[#tasks + 1] = { seed = seed, spec = cmd }
+        end
+        local results = pool.run(tasks, { jobs = JOBS })
+        for i = 1, #tasks do
+            local seed = tasks[i].seed
+            local text = bytes.decode_lossy(results[i].stderr)
+            local entries_s = text:match("trace entries:%s+(%d+)")
+            if entries_s and tonumber(entries_s) > 0 then
+                entered[#entered + 1] = seed
+            end
+            -- Split traces on lines beginning with "trace ".
+            local pos = 1
+            local len = #text
+            while pos <= len do
+                local s = text:find("\ntrace ", pos, true)
+                local block_start
+                if pos == 1 and text:sub(1, 6) == "trace " then
+                    block_start = 1
+                elseif s then
+                    block_start = s + 1
+                else
+                    break
+                end
+                local nxt = text:find("\ntrace ", block_start + 1, true)
+                local block_end = nxt and (nxt - 1) or len
+                local trace_text = text:sub(block_start, block_end)
+                local has_hload = false
+                local has_hstore = false
+                for op in trace_text:gmatch("\n  %%%d+%s+([%w_]+)") do
+                    if op == "hload" then
+                        has_hload = true
+                    elseif op == "hstore" then
+                        has_hstore = true
+                    end
+                end
+                if has_hload and has_hstore then
+                    hash_traces[#hash_traces + 1] = seed
+                    break
+                end
+                if not nxt then
+                    break
+                end
+                pos = nxt
+            end
+        end
+    end)
+    return entered, hash_traces
+end
+
+-- ==========================================================================
+-- Generator tests
+-- ==========================================================================
+
+T.test("a seed gives the same program in every process and seed order", function()
+    T.ok(fs.exists(MAHINA), "no mahina at " .. MAHINA .. ": zig build first")
+    local here_parts = {}
+    for seed = 0, 19 do
+        for i = 1, #fuzz_jit.SHAPE_ORDER do
+            local shape = fuzz_jit.SHAPE_ORDER[i]
+            here_parts[#here_parts + 1] = "-- "
+                .. shape
+                .. " "
+                .. tostring(seed)
+                .. "\n"
+                .. fuzz_jit.generate(shape, seed)
+        end
+    end
+    local here = table.concat(here_parts)
+
+    -- Reverse generation order in-process must produce identical text.
+    for seed = 19, 0, -1 do
+        for i = #fuzz_jit.SHAPE_ORDER, 1, -1 do
+            local shape = fuzz_jit.SHAPE_ORDER[i]
+            local rev_src = fuzz_jit.generate(shape, seed)
+            local fwd_src = fuzz_jit.generate(shape, seed)
+            T.eq(
+                rev_src,
+                fwd_src,
+                "order-independence failed for " .. shape .. " " .. tostring(seed)
+            )
+        end
+    end
+
+    -- Two separate subprocesses (with differing environment) must match byte-for-byte.
+    local fuzz_script = fs.join(fuzz_jit.ROOT, "tools", "fuzz_jit.mah")
+    for _, salt in ipairs({ "1", "2" }) do
+        local r = pool.run_one({
+            MAHINA,
+            fuzz_script,
+            "0-19",
+            "--show",
+            env = { MAHINA_FUZZ_SALT = salt },
+            timeout = 60,
+            max_bytes = 16 * 1024 * 1024,
+        })
+        T.eq(r.code, 0, "show subprocess failed: " .. bytes.decode_lossy(r.stderr))
+        T.eq(bytes.decode_lossy(r.stdout), here, "subprocess --show mismatch for salt=" .. salt)
+    end
+end)
+
+T.test("seeds and shapes give different programs", function()
+    local seen = {}
+    local unique = 0
+    for i = 1, #fuzz_jit.SHAPE_ORDER do
+        local shape = fuzz_jit.SHAPE_ORDER[i]
+        for seed = 0, 49 do
+            local src = fuzz_jit.generate(shape, seed)
+            if not seen[src] then
+                seen[src] = true
+                unique = unique + 1
+            end
+        end
+    end
+    T.eq(unique, 50 * #fuzz_jit.SHAPE_ORDER)
+end)
+
+T.test("programs run cleanly on tier 0 (25 seeds x all 11 shapes)", function()
+    T.ok(fs.exists(MAHINA), "no mahina at " .. MAHINA .. ": zig build first")
+    with_tmp(function(tmp)
+        local tasks = {}
+        for i = 1, #fuzz_jit.SHAPE_ORDER do
+            local shape = fuzz_jit.SHAPE_ORDER[i]
+            for seed = 0, 24 do
+                local p = fs.join(tmp, string.format("%s-%d.lua", shape, seed))
+                fs.write_text(p, fuzz_jit.generate(shape, seed))
+                tasks[#tasks + 1] = {
+                    shape = shape,
+                    seed = seed,
+                    spec = { MAHINA, p, timeout = 120, max_bytes = 16 * 1024 * 1024 },
+                }
+            end
+        end
+        local results = pool.run(tasks, { jobs = JOBS })
+        for i = 1, #tasks do
+            local t = tasks[i]
+            local r = results[i]
+            local label = t.shape .. " seed " .. tostring(t.seed)
+            T.eq(r.start_error, nil, label .. " start_error")
+            T.eq(r.timed_out, false, label .. " timed_out")
+            T.eq(r.signal, nil, label .. " signal")
+            T.eq(r.code, 0, label .. " stderr=" .. bytes.decode_lossy(r.stderr))
+            T.eq(#r.stderr, 0, label .. " non-empty stderr=" .. bytes.decode_lossy(r.stderr))
+            T.ok(#r.stdout > 0, label .. " empty stdout")
+        end
+    end)
+end)
+
+T.test("programs run in traces (40 seeds x all 11 shapes, memory hload+hstore)", function()
+    T.ok(fs.exists(MAHINA), "no mahina at " .. MAHINA .. ": zig build first")
+    for i = 1, #fuzz_jit.SHAPE_ORDER do
+        local shape = fuzz_jit.SHAPE_ORDER[i]
+        local entered, hash_traces = trace_coverage(shape, 40)
+        T.ok(
+            #entered >= 30,
+            shape .. ": only " .. tostring(#entered) .. "/40 seeds entered a trace"
+        )
+        if shape == "memory" then
+            T.ok(
+                #hash_traces >= 8,
+                "memory: only " .. tostring(#hash_traces) .. "/40 seeds had hload+hstore in one trace"
+            )
+        end
+    end
+end)
+
+-- ==========================================================================
+-- Comparison & runner tests (non-Python POSIX shell stand-ins)
+-- ==========================================================================
+
+T.test("a program that agrees is deleted", function()
+    with_tmp(function(tmp)
+        local same = make_sh_binary(tmp, "same", "echo 1")
+        local path, want, diffs = fuzz_jit.check(
+            "glue",
+            7,
+            { same },
+            tmp,
+            { with_variants = true, timeout = 60 }
+        )
+        T.eq(want.rc, 0)
+        T.eq(bytes.decode_lossy(want.stdout), "1\n")
+        T.eq(#want.stderr, 0)
+        T.eq(#diffs, 0)
+        T.ok(not fs.exists(path), "agreeing script was not deleted: " .. path)
+    end)
+end)
+
+T.test("a program that differs is named and kept", function()
+    with_tmp(function(tmp)
+        local same = make_sh_binary(tmp, "same", "echo 1")
+        local broken = make_sh_binary(tmp, "broken", [[
+for a in "$@"; do
+    if [ "$a" = "--jit-native" ]; then
+        echo 2
+        exit 0
+    fi
+done
+echo 1
+]])
+        local path, _, diffs = fuzz_jit.check(
+            "glue",
+            7,
+            { same, broken },
+            tmp,
+            { with_variants = false, timeout = 60 }
+        )
+        T.eq(#diffs, 1)
+        T.eq(diffs[1].binary, broken)
+        T.eq(diffs[1].mode, "jit")
+        T.eq(diffs[1].got.rc, 0)
+        T.eq(bytes.decode_lossy(diffs[1].got.stdout), "2\n")
+        T.eq(fs.basename(path), "glue-7.lua")
+        T.eq(fs.read_text(path), fuzz_jit.generate("glue", 7))
+    end)
+end)
+
+T.test("an exit code, error message, or crash signal is a difference", function()
+    with_tmp(function(tmp)
+        local exit_diff = make_sh_binary(tmp, "exit_diff", [[
+echo 1
+for a in "$@"; do
+    if [ "$a" = "--trace" ]; then
+        exit 1
+    fi
+done
+exit 0
+]])
+        local _, _, diffs1 = fuzz_jit.check(
+            "glue",
+            7,
+            { exit_diff },
+            tmp,
+            { with_variants = false, timeout = 60 }
+        )
+        T.eq(#diffs1, 1)
+        T.eq(diffs1[1].mode, "trace")
+
+        local msg_diff = make_sh_binary(tmp, "msg_diff", [[
+for a in "$@"; do
+    if [ "$a" = "--trace" ]; then
+        echo "at 2" >&2
+        exit 1
+    fi
+done
+echo "at 1" >&2
+exit 1
+]])
+        local _, _, diffs2 = fuzz_jit.check(
+            "glue",
+            7,
+            { msg_diff },
+            tmp,
+            { with_variants = false, timeout = 60 }
+        )
+        T.eq(#diffs2, 1)
+        T.eq(diffs2[1].mode, "trace")
+
+        local sig_diff = make_sh_binary(tmp, "sig_diff", [[
+for a in "$@"; do
+    if [ "$a" = "--jit-native" ]; then
+        kill -ABRT $$
+    fi
+done
+echo ok
+]])
+        local path3, _, diffs3 = fuzz_jit.check(
+            "glue",
+            7,
+            { sig_diff },
+            tmp,
+            { with_variants = false, timeout = 60 }
+        )
+        T.eq(#diffs3, 1)
+        T.eq(diffs3[1].mode, "jit")
+        T.ok(
+            tostring(diffs3[1].got.rc):find("^signal:") ~= nil,
+            "expected signal status, got " .. tostring(diffs3[1].got.rc)
+        )
+        T.ok(fs.exists(path3), "crashing script must be kept")
+    end)
+end)
+
+T.test("a program tier 0 cannot finish is kept", function()
+    with_tmp(function(tmp)
+        local hung = make_sh_binary(tmp, "hung", "sleep 60")
+        local path, want, _ = fuzz_jit.check(
+            "glue",
+            7,
+            { hung },
+            tmp,
+            { with_variants = false, timeout = 0.2, check_keyframes = false }
+        )
+        T.eq(want.rc, "timeout")
+        T.ok(fs.exists(path))
+    end)
+end)
+
+T.test("seed ranges parse valid inputs and reject invalid ones", function()
+    local r1 = fuzz_jit.parse_seed_range("5")
+    T.eq(r1, { lo = 5, hi = 5 })
+    local r2 = fuzz_jit.parse_seed_range("5-9")
+    T.eq(r2, { lo = 5, hi = 9 })
+    for _, bad in ipairs({ "", "x", "9-5", "-5" }) do
+        local parsed, err = fuzz_jit.parse_seed_range(bad)
+        T.eq(parsed, nil, "expected rejection for " .. string.format("%q", bad))
+        T.ok(err ~= nil)
+    end
+end)
+
+T.test("closures, long, and strings shapes are registered and vary", function()
+    for _, shape in ipairs({ "closures", "long", "strings" }) do
+        T.ok(fuzz_jit.SHAPES[shape] ~= nil, shape .. " not registered")
+        T.ok(
+            fuzz_jit.generate(shape, 0) ~= fuzz_jit.generate(shape, 1),
+            shape .. " seed 0 == seed 1"
+        )
+    end
+end)
+
+T.test("closures shape rotates callbacks", function()
+    local has_rf = false
+    local has_rot = false
+    local has_mc = false
+    for seed = 0, 39 do
+        local t = fuzz_jit.generate("closures", seed)
+        if t:find("rf_a, rf_b = rf_b, rf_a", 1, true) then
+            has_rf = true
+        end
+        if t:find("rot_alias(nil)", 1, true) then
+            has_rot = true
+        end
+        if t:find("mc_a, mc_b = mc_b, mc_a", 1, true) then
+            has_mc = true
+        end
+    end
+    T.ok(has_rf, "missing rf_a, rf_b = rf_b, rf_a")
+    T.ok(has_rot, "missing rot_alias(nil)")
+    T.ok(has_mc, "missing mc_a, mc_b = mc_b, mc_a")
+end)
+
+T.test("long shape exhausts default recorder budgets (too_long and no_snapshot)", function()
+    T.ok(fs.exists(MAHINA), "no mahina at " .. MAHINA .. ": zig build first")
+    local too_long = 0
+    local no_snapshot = 0
+    with_tmp(function(tmp)
+        local tasks = {}
+        for seed = 0, 19 do
+            local p = fs.join(tmp, string.format("long-%d.lua", seed))
+            fs.write_text(p, fuzz_jit.generate("long", seed))
+            local cmd = { MAHINA }
+            for i = 1, #corpus.TIERS.jit do
+                cmd[#cmd + 1] = corpus.TIERS.jit[i]
+            end
+            cmd[#cmd + 1] = "--dump-aborts"
+            cmd[#cmd + 1] = "--jit-stats"
+            cmd[#cmd + 1] = p
+            cmd.timeout = 120
+            cmd.max_bytes = 16 * 1024 * 1024
+            tasks[#tasks + 1] = { seed = seed, spec = cmd }
+        end
+        local results = pool.run(tasks, { jobs = JOBS })
+        for i = 1, #tasks do
+            local r = results[i]
+            T.eq(r.code, 0, "long seed " .. tostring(tasks[i].seed) .. " failed")
+            local text = bytes.decode_lossy(r.stderr)
+            if text:find("too_long", 1, true) then
+                too_long = too_long + 1
+            end
+            if text:find("no_snapshot=", 1, true) then
+                no_snapshot = no_snapshot + 1
+            end
+        end
+    end)
+    T.ok(too_long > 0, "expected too_long > 0")
+    T.ok(no_snapshot > 0, "expected no_snapshot > 0")
+end)
+
+T.test("memory shape covers grid row reads and object-id prints", function()
+    local has_grid = false
+    local has_abs = false
+    for seed = 0, 39 do
+        local t = fuzz_jit.generate("memory", seed)
+        if t:find("local gs, rows, sink = {}, {}, {}", 1, true)
+            and t:find("last[2] = 77", 1, true) then
+            has_grid = true
+        end
+        if t:find("xs[81] = dg", 1, true) and t:find("print(abs_cnt, tostring({}))", 1, true) then
+            has_abs = true
+        end
+        T.ok(
+            t:find("print(tostring({}))", 1, true) ~= nil,
+            "missing print(tostring({})) on memory seed " .. tostring(seed)
+        )
+    end
+    T.ok(has_grid, "missing grid row reads")
+    T.ok(has_abs, "missing absent-get grid deflate case")
+end)
+
+T.test("variants include small recorder limits and are deterministic", function()
+    local v1 = fuzz_jit.variants("general", 17)
+    local v2 = fuzz_jit.variants("general", 17)
+    T.eq(v1, v2)
+    local flat = concat_mode_flags(v1)
+    for _, flag in ipairs({
+        "--trace-max-records",
+        "--trace-max-slots",
+        "--trace-max-depth",
+        "--trace-max-length",
+    }) do
+        T.ok(flat:find(flag, 1, true) ~= nil, "missing variant flag " .. flag)
+    end
+end)
+
+T.test("limit flags apply only to traced modes", function()
+    with_tmp(function(tmp)
+        -- Print all argv except the last argument (the script path).
+        local rec = make_sh_binary(tmp, "rec", [[
+out=""
+while [ $# -gt 1 ]; do
+    if [ -n "$out" ]; then out="$out "; fi
+    out="$out$1"
+    shift
+done
+printf '%s\n' "$out"
+]])
+        local lf = fuzz_jit.limit_flags_from_args({
+            trace_max_records = 7,
+            trace_max_slots = 64,
+            trace_max_depth = 2,
+            trace_max_length = 120,
+        })
+        local _, want, diffs = fuzz_jit.check(
+            "glue",
+            7,
+            { rec },
+            tmp,
+            { with_variants = false, timeout = 60, limit_flags = lf, check_keyframes = false }
+        )
+        T.eq(bytes.decode_lossy(want.stdout), "\n")
+        T.eq(#diffs, 2)
+        T.eq(diffs[1].mode, "trace")
+        T.eq(diffs[2].mode, "jit")
+        for i = 1, #diffs do
+            local out = bytes.decode_lossy(diffs[i].got.stdout)
+            for j = 1, #lf do
+                T.ok(out:find(lf[j], 1, true) ~= nil, "missing " .. lf[j] .. " in " .. out)
+            end
+        end
+    end)
+end)
+
+T.test("aliases shape generates freeze, setmetatable, tclone, and sencode", function()
+    local saw_freeze = false
+    local saw_setmt = false
+    local saw_tclone = false
+    local saw_sencode = false
+    for seed = 0, 39 do
+        local src = fuzz_jit.generate("aliases", seed)
+        if src:find("table.freeze(u)", 1, true) then
+            saw_freeze = true
+        end
+        if src:find("setmetatable(u,", 1, true) then
+            saw_setmt = true
+        end
+        if src:find("table.clone(", 1, true) then
+            saw_tclone = true
+        end
+        if src:find("string.encode(", 1, true) then
+            saw_sencode = true
+        end
+    end
+    T.ok(saw_freeze and saw_setmt and saw_tclone and saw_sencode)
+end)
+
+T.test("mutate shape covers properties and aliases", function()
+    T.ok(fuzz_jit.SHAPES.mutate ~= nil)
+    local checks = {
+        { "table.freeze(", false },
+        { "setmetatable(", false },
+        { "string.encode(", false },
+        { "coroutine.create(", false },
+        { "local function uv_mut", false },
+        { "local function mut_callee", false },
+        { "local sel1, sel2", false },
+        { "local isel = {}", false },
+        { "__newindex = function(", false },
+    }
+    local saw_trig_mt = false
+    for seed = 0, 159 do
+        local t = fuzz_jit.generate("mutate", seed)
+        for i = 1, #checks do
+            if t:find(checks[i][1], 1, true) then
+                checks[i][2] = true
+            end
+        end
+        if t:find("local trig", 1, true) and t:find("setmetatable(", 1, true) then
+            saw_trig_mt = true
+        end
+        T.ok(
+            t:find("tostring({})", 1, true) ~= nil,
+            "missing tostring({}) on mutate seed " .. tostring(seed)
+        )
+    end
+    for i = 1, #checks do
+        T.ok(checks[i][2], "mutate missing " .. checks[i][1])
+    end
+    T.ok(saw_trig_mt, "mutate missing trig+setmetatable")
+end)
+
+T.test("regions shape is registered and varies", function()
+    T.ok(fuzz_jit.SHAPES.regions ~= nil)
+    local seen = {}
+    local unique = 0
+    local saw_loop = false
+    for seed = 0, 39 do
+        local t = fuzz_jit.generate("regions", seed)
+        if not seen[t] then
+            seen[t] = true
+            unique = unique + 1
+        end
+        if t:find("for r = 1,", 1, true) then
+            saw_loop = true
+        end
+        T.ok(t:find("tostring({})", 1, true) ~= nil)
+    end
+    T.eq(unique, 40)
+    T.ok(saw_loop)
+end)
+
+T.test("random configs are deterministic and respect supported optional flags", function()
+    local sup = {}
+    for i = 1, #fuzz_jit.OPTIONAL_TRACE_FLAGS do
+        sup[fuzz_jit.OPTIONAL_TRACE_FLAGS[i]] = true
+    end
+    local c1 = fuzz_jit.random_configs("glue", 42, 8, sup)
+    local c2 = fuzz_jit.random_configs("glue", 42, 8, sup)
+    T.eq(c1, c2)
+    local flat = concat_mode_flags(c1)
+    for _, flag in ipairs({
+        "--trace-hotguard",
+        "--trace-silent-budget",
+        "--trace-hotloop",
+        "--trace-barren-budget",
+    }) do
+        T.ok(flat:find(flag, 1, true) ~= nil, "missing " .. flag)
+    end
+    local has_switch = flat:find("--jit-no-committed-exits", 1, true)
+        or flat:find("--jit-no-exit-side-native", 1, true)
+        or flat:find("--jit-no-loop-lane", 1, true)
+    T.ok(has_switch ~= nil, "missing ablation switch")
+
+    local c_plain = fuzz_jit.random_configs("glue", 42, 8, {})
+    local flat_plain = concat_mode_flags(c_plain)
+    for i = 1, #fuzz_jit.OPTIONAL_TRACE_FLAGS do
+        local flag = fuzz_jit.OPTIONAL_TRACE_FLAGS[i]
+        T.ok(flat_plain:find(flag, 1, true) == nil, "unexpected unsupported flag " .. flag)
+    end
+end)
+
+T.test("traced hang is reported apart from slow tier 0", function()
+    with_tmp(function(tmp)
+        local hanger = make_sh_binary(tmp, "hanger", [[
+for a in "$@"; do
+    if [ "$a" = "--jit-native" ]; then
+        sleep 60
+    fi
+done
+echo 1
+]])
+        local _, want, _, details = fuzz_jit.check_detailed(
+            "glue",
+            7,
+            { hanger },
+            tmp,
+            {
+                with_variants = false,
+                timeout = 10.0,
+                check_keyframes = false,
+                hang_timeout = 0.3,
+                hang_mult = 5.0,
+            }
+        )
+        T.eq(want.rc, 0)
+        T.eq(#details, 1)
+        T.eq(details[1].mode, "jit")
+        T.eq(details[1].got.rc, "hang")
+        T.ok(fuzz_jit.format_flags(details[1].run_flags):find("--jit-native", 1, true) ~= nil)
+        T.ok(fuzz_jit.describe(details[1].got):find("HANG", 1, true) ~= nil)
+    end)
+end)
+
+T.test(
+    "keyframe normalization works for legacy v28 and v29/v30 (K=0 and K>0) and catches payload diffs",
+    function()
+        -- Pure unit check on synthetic v30 keyframes with K=0 and K=3 DisplayNumbers.
+        local pay_a = repeat_byte(0x41, 24)
+        local pay_b = repeat_byte(0x42, 24)
+        local v30_k0_s1 = make_v30_keyframe(pay_a, 11, 1, {})
+        local v30_k0_s2 = make_v30_keyframe(pay_a, 99999, 1, {})
+        local v30_k0_diff = make_v30_keyframe(pay_b, 11, 1, {})
+        T.ok(
+            bytes.equal(
+                fuzz_jit.normalize_keyframe(v30_k0_s1),
+                fuzz_jit.normalize_keyframe(v30_k0_s2)
+            )
+        )
+        T.ok(
+            not bytes.equal(
+                fuzz_jit.normalize_keyframe(v30_k0_s1),
+                fuzz_jit.normalize_keyframe(v30_k0_diff)
+            )
+        )
+
+        local disps = {
+            { 10, 1 },
+            { 42, 2 },
+            { 99, 5 },
+        }
+        local v30_k3_s1 = make_v30_keyframe(pay_a, 123, 6, disps)
+        local v30_k3_s2 = make_v30_keyframe(pay_a, 456789, 6, disps)
+        local v30_k3_diff_disp = make_v30_keyframe(pay_a, 123, 6, {
+            { 10, 1 },
+            { 43, 2 },
+            { 99, 5 },
+        })
+        T.ok(
+            bytes.equal(
+                fuzz_jit.normalize_keyframe(v30_k3_s1),
+                fuzz_jit.normalize_keyframe(v30_k3_s2)
+            )
+        )
+        T.ok(
+            not bytes.equal(
+                fuzz_jit.normalize_keyframe(v30_k3_s1),
+                fuzz_jit.normalize_keyframe(v30_k3_diff_disp)
+            )
+        )
+
+        -- Stand-in binary check (POSIX sh + printf): v28 legacy blob, payload diff vs seq-only diff.
+        with_tmp(function(tmp)
+            local kf_diff = make_sh_binary(tmp, "kf_diff", [[
+echo ok
+kf=""
+is_trace=0
+is_jit=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --emit-keyframe) kf="$2"; shift 2 ;;
+        --trace) is_trace=1; shift ;;
+        --jit-native) is_jit=1; shift ;;
+        *) shift ;;
+    esac
+done
+if [ -n "$kf" ]; then
+    if [ "$is_trace" -eq 1 ] && [ "$is_jit" -eq 0 ]; then
+        printf 'BBBBBBBBBBBBBBBBBBBB\001\001\001\001\001\001\001\001' > "$kf"
+    else
+        printf 'AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+    fi
+    dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
+fi
+]])
+            local path, _, diffs = fuzz_jit.check(
+                "glue",
+                7,
+                { kf_diff },
+                tmp,
+                { with_variants = false, timeout = 60 }
+            )
+            T.eq(#diffs, 1)
+            T.eq(diffs[1].mode, "trace")
+            T.ok(bytes.decode_lossy(diffs[1].got.stderr):find("keyframe differs:", 1, true) ~= nil)
+            T.ok(fs.exists(path))
+
+            local kf_seq = make_sh_binary(tmp, "kf_seq", [[
+echo ok
+kf=""
+is_jit=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --emit-keyframe) kf="$2"; shift 2 ;;
+        --jit-native) is_jit=1; shift ;;
+        *) shift ;;
+    esac
+done
+if [ -n "$kf" ]; then
+    if [ "$is_jit" -eq 1 ]; then
+        printf 'AAAAAAAAAAAAAAAAAAAA\002\002\002\002\002\002\002\002' > "$kf"
+    else
+        printf 'AAAAAAAAAAAAAAAAAAAA\001\001\001\001\001\001\001\001' > "$kf"
+    fi
+    dd if=/dev/zero bs=46 count=1 >> "$kf" 2>/dev/null
+fi
+]])
+            local path2, _, diffs2 = fuzz_jit.check(
+                "glue",
+                7,
+                { kf_seq },
+                tmp,
+                { with_variants = false, timeout = 60 }
+            )
+            T.eq(#diffs2, 0)
+            T.ok(not fs.exists(path2))
+
+            -- Real mahina binary check: a program that loops (creating distinct safepoint_seq
+            -- across t0 vs jit) AND calls tostring({}) (populating v30 display_numbers).
+            if fs.exists(MAHINA) then
+                local real_prog = fs.join(tmp, "real_kf.lua")
+                fs.write_text(real_prog, [[
+local keep = {}
+local s = 0
+for i = 1, 200 do
+    s = s + i
+    if i == 10 or i == 50 or i == 150 then
+        local t = { i }
+        keep[#keep + 1] = t
+        print(tostring(t))
+    end
+end
+print(s)
+]])
+                local _, want3, diffs3 = fuzz_jit.check(
+                    "real_kf",
+                    0,
+                    { MAHINA },
+                    tmp,
+                    { with_variants = false, timeout = 60, check_keyframes = true, source_file = real_prog }
+                )
+                T.eq(want3.rc, 0)
+                T.eq(#diffs3, 0, "real v30 keyframe differed across tiers")
+                T.ok(fs.exists(real_prog), "--file source_file must never be deleted")
+            end
+        end)
+    end
+)
+
+T.test("probe_supported_flags and shared_supported_flags intersect accepted flags", function()
+    fuzz_jit.clear_probe_cache()
+    with_tmp(function(tmp)
+        local bin_a = make_sh_binary(tmp, "bin_a", [[
+case "$1" in
+    --trace-hotloop|--trace-barren-budget|--trace-hotexit) exit 0 ;;
+    *) exit 2 ;;
+esac
+]])
+        local bin_b = make_sh_binary(tmp, "bin_b", [[
+case "$1" in
+    --trace-hotloop|--trace-promote-after|--trace-hotexit) exit 0 ;;
+    *) exit 2 ;;
+esac
+]])
+        local sa = fuzz_jit.probe_supported_flags(bin_a)
+        T.eq(sa["--trace-hotloop"], true)
+        T.eq(sa["--trace-barren-budget"], true)
+        T.eq(sa["--trace-hotexit"], true)
+        T.eq(sa["--trace-promote-after"], nil)
+
+        local shared = fuzz_jit.shared_supported_flags({ bin_a, bin_b })
+        T.eq(shared["--trace-hotloop"], true)
+        T.eq(shared["--trace-hotexit"], true)
+        T.eq(shared["--trace-barren-budget"], nil)
+        T.eq(shared["--trace-promote-after"], nil)
+    end)
+end)
+
+os.exit(T.run("test_fuzz_jit"))
