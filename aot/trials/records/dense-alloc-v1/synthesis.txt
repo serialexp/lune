@@ -1,0 +1,335 @@
+2dd6b31ea00e9cf0a525b23ad9378cc662912b7806ebb5ffaedc68e56f9e96cf
+entry.c
+#include "alloc.h"
+
+typedef uint64_t u64;
+
+#define INLINE static inline __attribute__((always_inline))
+#define COLD   static __attribute__((noinline))
+
+#define PAGE       4096ull
+#define HUGE       (2ull << 20)
+#define ARENA      (32ull << 20)
+#define SLACK_MAX  (4ull << 20)
+#define ADDR_LIMIT (1ull << 47)
+#define THP_MIN    (208ull << 10)  /* below this a lone buffer uses 4K pages */
+#define SMALL      8184ull         /* words in the static pool */
+
+/*
+ * private_words[0]: usable capacity in words. For a pool block it always
+ *                   reaches the next block or the end of the pool.
+ * private_words[1]: DIRECT for a dedicated mapping; otherwise the address of
+ *                   the next block in the pool, plus GROWN if it was relocated
+ *                   by growth.
+ */
+#define DIRECT 1ull
+#define GROWN  2ull
+#define CAP(d)  ((d)->private_words[0])
+#define LINK(d) ((d)->private_words[1])
+
+static struct {
+    Dense *head[2];                /* 0: static pool, 1: arena */
+    uintptr_t arena;               /* arena base or 0 */
+    u64 direct;                    /* live dedicated mappings */
+    u64 pad[4];
+    u64 data[SMALL];
+} S __attribute__((aligned(64)));
+
+_Static_assert(sizeof S == 65536, "static storage limit");
+
+/* ---- system calls ---- */
+
+INLINE u64 sys4(u64 nr, u64 a, u64 b, u64 c, u64 d)
+{
+    register u64 r10 __asm__("r10") = d;
+    u64 r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10)
+                     : "rcx", "r11", "cc", "memory");
+    return r;
+}
+
+INLINE u64 map_rw(u64 len)
+{
+    register u64 r10 __asm__("r10") = 0x22;     /* PRIVATE | ANONYMOUS */
+    register u64 r8 __asm__("r8") = UINT64_MAX;
+    register u64 r9 __asm__("r9") = 0;
+    u64 r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(9ull), "D"(0ull), "S"(len), "d"(3ull),
+                       "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "cc", "memory");
+    return r;
+}
+
+INLINE int failed(u64 r) { return r >= (u64)-4095; }
+
+INLINE u64 remap(uintptr_t a, u64 old_len, u64 new_len)
+{
+    return sys4(25, a, old_len, new_len, 1);    /* MREMAP_MAYMOVE */
+}
+
+INLINE void unmap(uintptr_t a, u64 len) { (void)sys4(11, a, len, 0, 0); }
+
+/* Hints: failure only means ordinary demand faults. */
+INLINE void hint_huge(uintptr_t a, u64 len) { (void)sys4(28, a, len, 14, 0); }
+INLINE void populate(uintptr_t a, u64 len) { (void)sys4(28, a, len, 23, 0); }
+
+/* ---- helpers ---- */
+
+INLINE u64 round_up(u64 x, u64 a) { return (x + a - 1) & ~(a - 1); }
+
+INLINE uintptr_t addr(const Dense *d) { return (uintptr_t)d->words; }
+
+INLINE Dense *next(const Dense *d)
+{
+    return (Dense *)(uintptr_t)(LINK(d) & ~3ull);
+}
+
+INLINE u64 slack(u64 bytes)
+{
+    u64 s = (bytes >> 1) & ~7ull;
+    return s < SLACK_MAX ? s : SLACK_MAX;
+}
+
+/* Forward copy: ranges are disjoint, or dst <= src. */
+INLINE void move_words(uintptr_t dst, uintptr_t src, u64 n)
+{
+    if (dst != src)
+        __asm__ volatile("rep movsq"
+                         : "+D"(dst), "+S"(src), "+c"(n)
+                         :
+                         : "cc", "memory");
+}
+
+INLINE void drop_arena(void)
+{
+    unmap(S.arena, ARENA);
+    S.arena = 0;
+}
+
+/* Give back d's storage; its descriptor fields are left untouched. */
+INLINE void release(Dense *d)
+{
+    if (LINK(d) == DIRECT) {
+        unmap(addr(d), CAP(d) * 8);
+        S.direct--;
+        return;
+    }
+    unsigned ix = addr(d) - (uintptr_t)S.data >= sizeof S.data;
+    Dense *q = S.head[ix];
+    if (q == d) {
+        S.head[ix] = next(d);
+        return;
+    }
+    while (next(q) != d)
+        q = next(q);
+    CAP(q) += CAP(d);
+    LINK(q) = (LINK(q) & GROWN) | (u64)(uintptr_t)next(d);
+}
+
+INLINE void set_direct(Dense *d, uintptr_t a, u64 count, u64 len)
+{
+    d->words = (uint64_t *)a;
+    d->count = count;
+    CAP(d) = len >> 3;
+    LINK(d) = DIRECT;
+}
+
+/*
+ * First fit in one pool. In loose mode growing blocks receive, and keep,
+ * geometric headroom. The request must not exceed the pool size.
+ */
+COLD int place_in(unsigned ix, Dense *d, u64 count, int loose)
+{
+    uintptr_t lo = ix ? S.arena : (uintptr_t)S.data;
+    u64 span = ix ? ARENA : sizeof S.data;
+    uintptr_t end = lo + span, stop;
+    u64 need = count * 8;
+    Dense *prev = 0, *q = S.head[ix];
+
+    if (loose && d->count) {
+        need += slack(need);
+        if (need > span)
+            need = span;
+    }
+
+    for (;;) {
+        if (q == d) {
+            /* d's own space is available; never move it upward within it. */
+            if (lo > addr(d))
+                lo = addr(d);
+            q = next(q);
+        }
+        stop = q ? addr(q) : end;
+        if (lo + need <= stop)
+            break;
+        if (!q)
+            return 0;
+        lo = addr(q) + q->count * 8;
+        if (loose) {
+            if (LINK(q) & GROWN)
+                lo += slack(q->count * 8);
+            lo = round_up(lo, 64);
+        }
+        prev = q;
+        q = next(q);
+    }
+
+    u64 tag = 0;
+    if (d->count) {
+        tag = GROWN;
+        move_words(lo, addr(d), d->count);
+        release(d);
+    }
+    d->words = (uint64_t *)lo;
+    d->count = count;
+    CAP(d) = (stop - lo) >> 3;
+    LINK(d) = (u64)(uintptr_t)q | tag;
+    if (prev) {
+        CAP(prev) = (lo - addr(prev)) >> 3;
+        LINK(prev) = (LINK(prev) & GROWN) | (u64)(uintptr_t)d;
+    } else {
+        S.head[ix] = d;
+    }
+    return 1;
+}
+
+/* Dedicated mapping, extended by mremap where possible. */
+COLD int place_direct(Dense *d, u64 count)
+{
+    u64 bytes = count * 8;
+    u64 exact = round_up(bytes, PAGE);
+    u64 len = round_up(exact, HUGE);
+    int was_direct = LINK(d) == DIRECT;
+    int sole = !was_direct && d->count && bytes > ARENA &&
+               S.head[1] == d && !next(d);
+    u64 a;
+
+    for (;;) {
+        if (was_direct)
+            a = remap(addr(d), CAP(d) * 8, len);
+        else if (sole)
+            a = remap(S.arena, ARENA, len);
+        else
+            a = map_rw(len);
+        if (!failed(a))
+            break;
+        if (len != exact) {
+            len = exact;
+        } else if (S.arena && !S.head[1]) {
+            drop_arena();
+            len = round_up(exact, HUGE);
+        } else {
+            return 0;
+        }
+    }
+
+    if (was_direct) {
+        if (CAP(d) * 8 < HUGE && len >= HUGE)
+            hint_huge(a, len);
+    } else if (sole) {
+        move_words(a, a + (addr(d) - S.arena), d->count);
+        S.head[1] = 0;
+        S.arena = 0;
+        S.direct++;
+    } else {
+        if (len >= HUGE)
+            hint_huge(a, len);
+        if (d->count) {
+            move_words(a, addr(d), d->count);
+            release(d);
+        }
+        S.direct++;
+    }
+    set_direct(d, a, count, len);
+    return 1;
+}
+
+COLD uint32_t place(Dense *d, u64 count)
+{
+    if (count >> 61)
+        return OVERFLOW;
+    u64 bytes = count * 8;
+    if (bytes > ADDR_LIMIT)
+        return OOM;
+
+    if (bytes <= ARENA && !(LINK(d) == DIRECT && CAP(d) * 8 >= HUGE)) {
+        if (count <= SMALL && place_in(0, d, count, 1))
+            return OK;
+
+        if (!S.arena) {
+            /* A lone modest buffer is cheaper with prefaulted 4K pages. */
+            if (bytes < THP_MIN && !d->count && !S.head[0] && !S.direct) {
+                u64 len = round_up(bytes, PAGE);
+                u64 a = map_rw(len);
+                if (!failed(a)) {
+                    populate(a, len);
+                    S.direct++;
+                    set_direct(d, a, count, len);
+                    return OK;
+                }
+            }
+            u64 a = map_rw(ARENA);
+            if (!failed(a)) {
+                hint_huge(a, ARENA);
+                S.arena = a;
+            }
+        }
+        if (S.arena && place_in(1, d, count, 1))
+            return OK;
+    }
+
+    if (place_direct(d, count))
+        return OK;
+
+    /* Last resort: use headroom reserved for other blocks. */
+    if (S.arena && bytes <= ARENA && place_in(1, d, count, 0))
+        return OK;
+    if (count <= SMALL && place_in(0, d, count, 0))
+        return OK;
+    /* An arena created for this request must not outlive a failure. */
+    if (S.arena && !S.head[0] && !S.head[1] && !S.direct)
+        drop_arena();
+    return OOM;
+}
+
+uint32_t alloc_dense(Dense *d, uint64_t count)
+{
+    if (__builtin_expect(count == 0, 0))
+        return OK;
+    if (__builtin_expect(count <= SMALL && !S.head[0], 1)) {
+        S.head[0] = d;
+        d->words = S.data;
+        d->count = count;
+        CAP(d) = SMALL;
+        LINK(d) = 0;
+        return OK;
+    }
+    return place(d, count);
+}
+
+uint32_t grow_dense(Dense *d, uint64_t count)
+{
+    if (__builtin_expect(count <= CAP(d), 1)) {
+        d->count = count;
+        return OK;
+    }
+    return place(d, count);
+}
+
+uint32_t free_dense(Dense *d)
+{
+    if (__builtin_expect(d->count == 0, 0))
+        return OK;
+    release(d);
+    d->words = 0;
+    d->count = 0;
+    CAP(d) = 0;
+    LINK(d) = 0;
+    if (S.arena && !S.head[0] && !S.head[1] && !S.direct)
+        drop_arena();
+    return OK;
+}
