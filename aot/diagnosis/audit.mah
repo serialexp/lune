@@ -1,0 +1,61 @@
+-- Audited register conventions for the two straight-line numeric fixtures.
+-- This is not a general x86 classifier. Check the annotated disassembly first.
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local tags, boxes, probes, objects, mmaps, indirect, slots = 0, 0, 0, 0, 0, 0, 0
+local keytests = 0
+for line in h.text(h.read(arg[1])):gmatch("[^\n]+") do
+    local part, addr, count, ins = line:match("^(%a+)%s+(%x+)%s+(%d+)%s+(.+)")
+    local n = tonumber(count)
+    if part == "body" or part == "shared" then
+        if ins:match("^call%s") and not ins:match("^call%s+0x") then
+            indirect = indirect + n
+        end
+        if ins == "mov    eax,0x9" then
+            mmaps = mmaps + n
+        end
+        if ins == "movabs r10,0x9e3779b97f4a7c15" then
+            probes = probes + n
+        end
+        if part == "body" then
+            if ins:match("^mov    QWORD PTR %[rbp%-0x%x+%],0x6$") then
+                objects = objects + n
+            end
+            if ins == "mov    r8,QWORD PTR [rax+0x18]" then
+                boxes = boxes + n
+            end
+            if ins:match("^cmp    r[89],0x%d$")
+                or ins == "cmp    r8,r9"
+                or ins:match("^cmp    QWORD PTR %[rbp%-0x%x+%],0x%d$")
+                or ins == "cmp    QWORD PTR [rax+0x8],0x0"
+                or ins == "cmp    rdx,0x1" then
+                tags = tags + n
+            end
+            -- One nil-key check per normalization; other rdx==0 comparisons test step or remainder.
+            if ins == "cmp    rdx,0x2" then
+                tags = tags + 2 * n
+                keytests = keytests + n
+            end
+            local offset = ins:match("^mov    %w+,QWORD PTR %[rbp%-0x(%x+)%]$")
+            if offset and tonumber(offset, 16) % 16 == 8 then
+                slots = slots + n
+            end
+        end
+    end
+end
+assert(tags > 0 and boxes > 0 and probes >= keytests and objects > 0)
+print(
+    "body_tag_cmp",
+    tags,
+    "boxed_table_reads",
+    boxes,
+    "frame_tag_reads",
+    slots,
+    "hash",
+    probes,
+    "objects",
+    objects,
+    "mmap",
+    mmaps,
+    "indirect",
+    indirect
+)

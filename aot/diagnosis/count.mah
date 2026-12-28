@@ -1,0 +1,78 @@
+local h = dofile("../aot-open-corpus/capability/host.lua")
+
+local function read(file)
+    return h.text(h.read(arg[1] .. "/" .. file))
+end
+
+for _, mode in ipairs({ "aot", "jit" }) do
+    local cg = read(mode .. ".cg")
+    local cost, anon, total, skip, unknown = {}, 0, 0, false, false
+    for line in cg:gmatch("[^\n]+") do
+        if line:sub(1, 3) == "ob=" then
+            unknown = line == "ob=???"
+        end
+        if skip then
+            skip = false
+        elseif line:sub(1, 6) == "calls=" then
+            skip = true
+        else
+            local addr, count = line:match("^(0x%x+) (%d+)")
+            if addr then
+                local pc, n = tonumber(addr), tonumber(count)
+                total = total + n
+                if unknown then
+                    anon = anon + n
+                end
+                if mode == "aot" then
+                    cost[pc] = (cost[pc] or 0) + n
+                end
+            end
+        end
+    end
+    local reported = tonumber(cg:match("summary: (%d+)"))
+    print(mode, total, reported, anon)
+    assert(total == reported)
+    if mode == "aot" then
+        local base = 0x1080b0
+        for lo, hi, part in read("map"):gmatch("range (%d+) (%d+) (%w+)") do
+            if part == "body" or part == "shared" or part == "startup" then
+                local start = base + tonumber(hi)
+                for pc in pairs(cost) do
+                    if pc >= base + tonumber(lo) and pc < start then
+                        start = pc
+                    end
+                end
+                local dis = proc.run({
+                    max_bytes = 1048576,
+                    "objdump",
+                    "-z",
+                    "-D",
+                    "-b",
+                    "binary",
+                    "-mi386:x86-64",
+                    "-Mintel",
+                    "--no-show-raw-insn",
+                    "--adjust-vma=0x108000",
+                    "--start-address=" .. start,
+                    "--stop-address=" .. (base + tonumber(hi)),
+                    arg[1] .. "/program",
+                })
+                assert(not dis.truncated)
+                local text = h.text(dis.stdout)
+                for addr, ins in text:gmatch("\n%s*(%x+):%s*([^\n]+)") do
+                    local pc = tonumber(addr, 16)
+                    if cost[pc] then
+                        print(part, addr, cost[pc], ins)
+                        cost[pc] = nil
+                    end
+                end
+            end
+        end
+        local rest = 0
+        for pc, n in pairs(cost) do
+            rest = rest + n
+            print("miss", string.format("%x", pc), n)
+        end
+        print("other", rest)
+    end
+end

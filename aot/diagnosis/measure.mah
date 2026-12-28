@@ -1,0 +1,92 @@
+local corpus = "../aot-open-corpus/"
+local h = dofile(corpus .. "capability/host.lua")
+
+local function abs(p)
+    return h.command({ "realpath", "-e", p })
+end
+
+local root, vm = abs(arg[1]), abs(arg[2])
+local tmp = h.command({ "mktemp", "-d", root .. "/measure.XXXXXXXX" })
+local measure, usage = tmp .. "/measure", tmp .. "/usage"
+h.command({
+    "cc",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-o",
+    measure,
+    corpus .. "memory/measure.c",
+})
+local modes = { "tier0", "native", "jit", "aot" }
+for i = 3, #arg do
+    local name = arg[i]
+    local dir = root .. "/" .. name
+    local cases = assert(
+        h.text(h.read(corpus .. "cases.tsv")):match(name .. "\t[^\t]+\t[^\t]+\t([^\n]+)")
+    )
+    assert(h.same(h.read(dir .. "/program.lua"), h.read(corpus .. "programs/" .. name .. ".lua")))
+    for input in cases:gmatch("[^,]+") do
+        local expected
+        for rep = 1, input == "default" and 4 or 1 do
+            for j = 1, 4 do
+                local mode = modes[(rep + j - 2) % 4 + 1]
+                local interp = mode == "jit" or mode == "tier0"
+                local exe = interp and vm or dir .. (mode == "native" and "/native" or "/program")
+                h.command({ "test", "-f", exe })
+                h.command({ "test", "!", "-L", exe })
+                local cmd = {
+                    "/usr/bin/taskset",
+                    "-c",
+                    "3",
+                    "/tools/measure",
+                    "/tmp/usage",
+                    "/work/program",
+                }
+                if interp then
+                    cmd[#cmd + 1] = "--system"
+                    cmd[#cmd + 1] = "files,stdio,env,time,clock,random"
+                    if mode == "jit" then
+                        cmd[#cmd + 1] = "--jit-native"
+                    end
+                    cmd[#cmd + 1] = "/work/program.lua"
+                end
+                if input ~= "default" then
+                    cmd[#cmd + 1] = input
+                end
+                h.write(usage, string.encode(""))
+                local r = h.run(
+                    nil,
+                    {
+                        "--ro-bind",
+                        measure,
+                        "/tools/measure",
+                        "--bind",
+                        usage,
+                        "/tmp/usage",
+                        "--ro-bind",
+                        exe,
+                        "/work/program",
+                        "--ro-bind",
+                        dir .. "/program.lua",
+                        "/work/program.lua",
+                    },
+                    cmd,
+                    nil,
+                    { cpu = "--cpu=10:10", wall = 30 }
+                )
+                assert(
+                    r.ok and not h.fault(r) and #r.stderr == 0,
+                    mode .. ":" .. h.text(r.stderr):sub(1, 140)
+                )
+                assert(
+                    not expected or h.same(expected, r.stdout),
+                    mode .. ":" .. h.text(r.stdout) .. " / " .. h.text(expected or r.stdout)
+                )
+                expected = r.stdout
+                local us, kb = assert(h.text(h.read(usage)):match("^(%d+) (%d+) 0\n$"))
+                print(name, input, rep, mode, us, kb)
+            end
+        end
+    end
+end

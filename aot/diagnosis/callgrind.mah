@@ -1,0 +1,91 @@
+-- Diagnostic only: not an official corpus run or trial measurement.
+-- Valgrind needs its own process maps. Mount a fresh namespace's procfs,
+-- never host procfs. No writable host mounts, no executing the guest outside.
+local function run(binary, source, mode, args)
+    assert(mode == "jit" or mode == "aot" or mode == "tier0")
+    local cmd = {
+        "/usr/bin/setpriv",
+        "--no-new-privs",
+        "--",
+        "/usr/bin/prlimit",
+        "--core=0:0",
+        "--as=4294967296:4294967296",
+        "--cpu=180:180",
+        "--fsize=16777216:16777216",
+        "--",
+        "/usr/bin/bwrap",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--clearenv",
+        "--setenv",
+        "LC_ALL",
+        "C",
+        "--setenv",
+        "VALGRIND_LIB",
+        "/usr/libexec/valgrind",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--size",
+        "67108864",
+        "--tmpfs",
+        "/tmp",
+        "--size",
+        "16777216",
+        "--tmpfs",
+        "/work",
+        "--chdir",
+        "/work",
+        "--ro-bind",
+        "/usr/bin/valgrind.bin",
+        "/valgrind",
+        "--ro-bind",
+        "/usr/libexec/valgrind",
+        "/usr/libexec/valgrind",
+        "--ro-bind",
+        "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "/lib64/ld-linux-x86-64.so.2",
+        "--ro-bind",
+        "/usr/lib/x86_64-linux-gnu/libc.so.6",
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "--ro-bind",
+        binary,
+        "/work/program",
+        "--ro-bind",
+        source,
+        "/work/program.lua",
+        "--remount-ro",
+        "/",
+        "--",
+        "/valgrind",
+        "--tool=callgrind",
+        "--quiet",
+        "--dump-instr=yes",
+        "--dump-line=no",
+        "--compress-pos=no",
+        "--compress-strings=no",
+        "--callgrind-out-file=/proc/self/fd/2",
+        "/work/program",
+    }
+    if mode ~= "aot" then
+        cmd[#cmd + 1] = "--system"
+        cmd[#cmd + 1] = "none"
+        if mode == "jit" then
+            cmd[#cmd + 1] = "--jit-native"
+        end
+        cmd[#cmd + 1] = "/work/program.lua"
+    end
+    for _, v in ipairs(args) do
+        cmd[#cmd + 1] = v
+    end
+    cmd.check, cmd.timeout, cmd.max_bytes = false, 200, 16777216
+    return proc.run(cmd)
+end
+
+return run

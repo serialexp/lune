@@ -1,0 +1,40 @@
+local run = require("aot.diagnosis.callgrind")
+local corpus = "../aot-open-corpus/"
+local h = dofile(corpus .. "capability/host.lua")
+
+local function abs(p)
+    return h.command({ "realpath", "-e", p })
+end
+
+local root = abs(arg[1])
+for i = 3, #arg, 2 do
+    local name, n = arg[i], arg[i + 1]
+    local dir = root .. "/" .. name
+    h.command({ "mkdir", dir })
+    local src = dir .. "/program.lua"
+    h.write(src, h.read(corpus .. "programs/" .. name .. ".lua"))
+    local c = h.run(
+        dir,
+        { "--ro-bind", abs(arg[2]), "/tools/compiler" },
+        { "/tools/compiler", "--code-map", "program.lua" }
+    )
+    assert(c.ok and not c.truncated, h.text(c.stderr))
+    h.write(dir .. "/map", c.stdout)
+    local image = dir .. "/program"
+    h.command({ "test", "-f", image })
+    h.command({ "test", "!", "-L", image })
+    local output
+    for _, mode in ipairs({ "aot", "jit" }) do
+        local r = run(
+            mode == "jit" and abs(".zig-cache/whole-local/v3/bin/mahina") or image,
+            src,
+            mode,
+            { n }
+        )
+        assert(r.ok and not r.truncated, h.text(r.stderr):sub(1, 300))
+        assert(not output or h.same(output, r.stdout))
+        output = r.stdout
+        h.write(dir .. "/" .. mode .. ".cg", r.stderr)
+        print(name, n, mode, h.text(output), #r.stderr)
+    end
+end
