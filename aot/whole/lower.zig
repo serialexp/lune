@@ -238,6 +238,7 @@ fn frame(state: *State, out: *Output, p: *const bc.Proto, args: []const Fact, de
                     .print, .write => blk: {
                         if (c != 0) return unsupported;
                         try output(out, inputs, regs[a] == .print);
+                        try out.boundary(p.spans[next - 1].line);
                         break :blk null;
                     },
                     .tonumber => if (inputs.len == 1) .{ .constant = arith.toNumber(try inputs[0].known(), null) } else return unsupported,

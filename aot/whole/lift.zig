@@ -303,6 +303,7 @@ pub const Builder = struct {
                     if (is(callee, .print) or is(callee, .write)) {
                         if (c != 0) return unsupported;
                         for (params, 0..) |t, i| {
+                            if (is(callee, .write) and !(t.numeric() or t.kind == .string or t.kind == .formatted)) return unsupported;
                             if (i != 0 and is(callee, .print)) try g.add(.{ .text = "\t" });
                             try self.output(t, dst + 1 + @as(Id, @intCast(i)));
                         }

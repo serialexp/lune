@@ -90,3 +90,17 @@ array walks. Single-run before→after ms: 2.37→0.90, 1.85→0.42, 1.43→0.10
 four unsigned 32×32 products, retaining wrapping accumulation. A noninteger
 carry stays ordered on the original graph. The historical witness recheck
 `whole-before-grid` → `whole-after-grid` changed no image or work counter.
+
+### Ordered stdout
+
+The old image made four writes per two-column line. Both front ends now
+use one emitted 4096-byte streaming queue. A decimal with adjacent short
+literals is assembled around the backwards writer's returned pointer and
+copied once (`--disable=pack` keeps buffering but splits those pieces).
+Expected benefit: repeated CSV, labels and progress reports; no claim for
+an isolated final print. Provisional CPU 3 task-clock on io_print, 1M rows
+into /dev/null: 16.32 ms packed vs 22.24 split. The original 691.91 ms
+used a digest pipe and is not a matched comparison. With strace, verified
+terminal writes per line, EINTR retry and advancement by an injected short
+write. Tests compare closed-pipe failure during a call vs ignored teardown
+errors, ordered merged diagnostics, argv, oversized output and NUL bytes.

@@ -57,7 +57,7 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         return @import("emit.zig").emit(gpa, &builder.graph, path);
     };
     options.note(.constants);
-    return out.emit();
+    return out.emit(path, options);
 }
 
 pub fn file(io: std.Io, gpa: std.mem.Allocator, path: []const u8, options: *Options) !void {

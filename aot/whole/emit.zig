@@ -12,9 +12,10 @@ const Code = struct {
     v: V,
     labels: []Label,
     graph: *const ir.Graph,
-    write: Label,
+    stream: @import("stream.zig").Stream,
+    host_error: ?Label = null,
+    infallible: bool = false,
     fail: Label,
-    stderr: Label,
     path: []const u8,
     arena: std.mem.Allocator,
     line: u32 = 1,
@@ -37,9 +38,18 @@ const Code = struct {
         return label;
     }
     fn call(self: *Code, l: Label) !void {
-        if (l.id == self.write.id and self.diagnostic) try self.a.movRegImm32(.rdi, 2);
-        try self.a.code.append(self.a.gpa, 0xe8);
-        try self.a.recordFixup(if (l.id == self.write.id and self.diagnostic) self.stderr else l);
+        try @import("stream.zig").call(self.a, l);
+    }
+    fn write(self: *Code) !void {
+        if (self.diagnostic) {
+            try self.a.movRegImm32(.rdi, 2);
+            return self.call(self.stream.raw);
+        }
+        try self.call(self.stream.append);
+        if (self.infallible) return;
+        if (self.host_error == null) self.host_error = try self.fault("HostError at {s}:{d}", .{ self.path, self.line });
+        try self.a.cmpRegImm32(.rax, 0);
+        try self.a.jcc(.l, self.host_error.?);
     }
     fn literal(self: *Code, s: []const u8) !void {
         if (s.len == 0) return;
@@ -49,7 +59,7 @@ const Code = struct {
         try a.code.appendSlice(a.gpa, &.{ 0x48, 0x8d, 0x35 });
         try a.recordFixup(l);
         try a.movRegImm32(.rdx, @intCast(s.len));
-        try self.call(self.write);
+        try self.write();
     }
     fn argument(self: *Code, i: u16, parse: ?ir.Id) !void {
         const a = self.a;
@@ -77,7 +87,7 @@ const Code = struct {
             try a.cmpByteMemImm(.rdx, 0, 0);
             try a.jcc(.ne, loop);
             try a.subRegReg(.rdx, .rsi);
-            try self.call(self.write);
+            try self.write();
             try a.jmp(done);
             a.bind(none);
             try self.literal("nil");
@@ -123,7 +133,7 @@ const Code = struct {
             try self.call(self.shortest);
             try a.movRegReg(.rdx, .rax);
             try a.movRegReg(.rsi, .rsp);
-            try self.call(self.write);
+            try self.write();
             try a.jmp(done);
             a.bind(integer);
         }
@@ -137,8 +147,65 @@ const Code = struct {
         try a.movRegReg(.rdx, .rsp);
         try a.addRegImm32(.rdx, 256);
         try a.subRegReg(.rdx, .rax);
-        try self.call(self.write);
+        try self.write();
         a.bind(done);
+    }
+    // Decimal writes backwards. Stage literals on either side in the same
+    // scratch, then append once. Keep the generic path for floats and nil.
+    fn effects(self: *Code, ops: []const ir.Inst) !void {
+        var i: usize = 0;
+        while (i < ops.len) {
+            const start = i;
+            var prefix: usize = 0;
+            while (i < ops.len and ops[i] == .text and ops[i].text.len <= 32 - prefix) : (i += 1) prefix += ops[i].text.len;
+            if (!self.graph.options.enabled(.pack) or self.diagnostic or i == ops.len or ops[i] != .print or ops[i].print.kind == .boolean) {
+                i = start + 1;
+                try self.op(ops[start]);
+                continue;
+            }
+            const p = ops[i].print;
+            var end = i + 1;
+            var suffix: usize = 0;
+            while (end < ops.len and ops[end] == .text and ops[end].text.len <= 32 - suffix) : (end += 1) suffix += ops[end].text.len;
+            if (prefix + suffix == 0) {
+                try self.op(ops[i]);
+                i += 1;
+                continue;
+            }
+            self.graph.options.note(.pack);
+            const a = self.a;
+            const slow = try a.label();
+            const done = try a.label();
+            try self.v.load(.{ .reg = p.src }, .rdi, .r8);
+            try a.cmpRegImm32(.r8, 1);
+            try a.jcc(.ne, slow);
+            self.has_decimal = true;
+            try a.movRegReg(.rsi, .rsp);
+            try a.addRegImm32(.rsi, 256);
+            try a.xorRegReg(.rdx, .rdx);
+            try self.call(self.decimal);
+            try a.movRegReg(.rsi, .rax);
+            if (prefix != 0) try a.subRegImm32(.rsi, @intCast(prefix));
+            var offset: i32 = 0;
+            for (ops[start..i]) |part| for (part.text) |b| {
+                try a.movByteMemImm(.rsi, offset, b);
+                offset += 1;
+            };
+            offset = 256;
+            for (ops[i + 1 .. end]) |part| for (part.text) |b| {
+                try a.movByteMemImm(.rsp, offset, b);
+                offset += 1;
+            };
+            try a.movRegReg(.rdx, .rsp);
+            try a.addRegImm32(.rdx, offset);
+            try a.subRegReg(.rdx, .rsi);
+            try self.write();
+            try a.jmp(done);
+            a.bind(slow);
+            for (ops[start..end]) |ins| try self.op(ins);
+            a.bind(done);
+            i = end;
+        }
     }
     fn flags(self: *Code, owner: ir.Id) bool {
         return self.graph.ops.items[self.graph.blocks.items[owner].first].array.flags;
@@ -164,6 +231,7 @@ const Code = struct {
                 try a.jcc(.e, try self.fault("{s}:{d}: assertion failed!", .{ self.path, self.line }));
             },
             .error_start => {
+                try self.call(self.stream.flush);
                 self.diagnostic = true;
                 try self.literal(try std.fmt.allocPrint(self.arena, "mahina: runtime error: {s}:{d}: ", .{ self.path, self.line }));
             },
@@ -234,7 +302,7 @@ const Code = struct {
             .buffer => |id| {
                 try v.read(id, .rsi);
                 try v.read(id + 1, .rdx);
-                try self.call(self.write);
+                try self.write();
             },
             .text => |t| try self.literal(t),
             .argument => |i| try self.argument(i, null),
@@ -381,7 +449,10 @@ const Code = struct {
         const a = self.a;
         const v = self.v;
         switch (t) {
-            .exit => try exit(a, 0),
+            .exit => {
+                try self.call(self.stream.flush);
+                try exit(a, 0);
+            },
             .unreachable_block => {},
             .jump => |j| if (j != next) try a.jmp(self.labels[j]),
             .branch => |b| {
@@ -462,15 +533,24 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     defer a.deinit();
     try @import("startup.zig").emit(&a);
     const homes = try @import("allocation.zig").Homes.init(g);
-    var c = Code{ .graph = g, .path = path, .arena = g.arena, .stderr = try a.label(), .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .write = try a.label(), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
+    try a.movRegReg(.rbp, .rsp);
+    const size: i32 = @intCast(g.count * 16 + @import("stream.zig").space);
+    try a.subRegImm32(.rsp, size + 320);
+    var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
     for (c.labels) |*l| l.* = try a.label();
-    try a.movRegReg(.rbp, .rsp);
-    try a.subRegImm32(.rsp, @intCast(g.count * 16 + 256));
+    c.infallible = g.blocks.items.len == 2 and g.ops.items.len == 1 and g.ops.items[0] == .text and g.ops.items[0].text.len <= 4096;
     for (g.blocks.items, 0..) |block, i| {
         c.line = block.line;
         a.bind(c.labels[i]);
-        for (g.ops.items[block.first..block.end]) |ins| try c.op(ins);
+        c.host_error = null;
+        const ops = g.ops.items[block.first..block.end];
+        var newline = false;
+        for (ops) |ins| if (ins == .text and std.mem.findScalar(u8, ins.text, '\n') != null) {
+            newline = true;
+        };
+        try c.effects(ops);
+        if (newline) try c.stream.newline(&a);
         if (g.options.enabled(.fill)) {
             const before = a.code.items.len;
             try @import("fill.zig").emit(g, c.v, i, c.labels);
@@ -490,36 +570,19 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     }
     for (c.faults.items) |fault| {
         a.bind(fault.label);
+        try c.call(c.stream.flush);
         const msg = try a.label();
         try c.pool.append(gpa, .{ .label = msg, .bytes = fault.bytes });
         try a.code.appendSlice(gpa, &.{ 0x48, 0x8d, 0x35 });
         try a.recordFixup(msg);
         try a.movRegImm32(.rdx, @intCast(fault.bytes.len));
         try a.movRegImm32(.rdi, 2);
-        try c.call(c.stderr);
+        try c.call(c.stream.raw);
         try a.jmp(c.fail);
     }
     a.bind(c.fail);
     try exit(&a, 1);
-    a.bind(c.write);
-    try a.movRegImm32(.rdi, 1);
-    a.bind(c.stderr);
-    const done = try a.label();
-    try a.cmpRegImm32(.rdx, 0);
-    try a.jcc(.e, done);
-    const retry = try a.label();
-    a.bind(retry);
-    try a.movRegImm32(.rax, 1);
-    try a.code.appendSlice(gpa, &.{ 0x0f, 0x05 });
-    try a.cmpRegImm32(.rax, -4);
-    try a.jcc(.e, retry);
-    try a.cmpRegImm32(.rax, 0);
-    try a.jcc(.le, c.fail);
-    try a.addRegReg(.rsi, .rax);
-    try a.subRegReg(.rdx, .rax);
-    try a.jcc(.ne, retry);
-    a.bind(done);
-    try a.ret();
+    try c.stream.emit(&a);
     for (c.pool.items) |t| {
         a.bind(t.label);
         try a.code.appendSlice(gpa, t.bytes);
