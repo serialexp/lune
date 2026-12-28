@@ -91,15 +91,20 @@ excludes negative keys. No callee-saved register or FP control changes.
 The callable entry goes through existing `sandbox.mah` snapshot, isolated GCC,
 `nm`/`readelf`/`objdump`, static link and runtime namespaces. No judge data in
 the public packet. A second isolated link uses **the same inspected object**
-plus `process.S` (static, stripped, no CRT). The trusted local reference only
-is measured with the published open corpus `capability/host.lua`, `memory/measure.c`
-and `memory/cold.c` harness, with no host execution fallback. It does not run
-third-party whole images under that profile. No direct provider code enters a
-host benchmark. The adapter reads the same 16-record binary file as tier 0
+plus `process.S` (static, stripped, no CRT). The published open corpus `capability/host.lua`, `memory/measure.c`
+and `memory/cold.c` harness runs the standalone image **inside** its namespace,
+with no host execution fallback. A manually reviewed submission must match an
+isolated callable score (source, packet, conditions, disassembly and sections)
+before linking. The native-only replay adds the 512 MiB address-space limit
+and descriptor and file limits ahead of the measurement helper. No provider
+code enters a host benchmark. The adapter reads the same 16-record binary file as tier 0
 and JIT and writes the complete output. The VM includes source loading and
 compilation, the assembly includes startup/IO, not offline assembly time.
 
-Each engine runs once untimed, then three rotations on logical CPU 3. For
+Each engine runs once untimed, then three rotations on logical CPU 3.
+Native-only replays retain the same three cold/warm repetitions but omit
+VM launches; compare with the frozen VM rows. These fresh-process results
+are not back-to-back callable pairs. For
 each engine verify cold pages on dedicated file copies (executable, input,
 and VM source where applicable) with fsync, fadvise and mincore, then run a
 fresh warm process. Failure aborts; never clear global caches. Validate every
@@ -120,6 +125,9 @@ stale entries; the measured build used `ZIG_LOCAL_CACHE_DIR=.zig-cache/whole-loc
 just trial-test aot-source-test
 V aot/blind/dense-loop-v1/process.mah D V 3 [existing-private-seed-file]
 V aot/blind/dense-loop-v1/report.mah D/local.XXXXXXXX fresh-report.tsv
+# After manual review and isolated trial-score, native-only replay:
+V aot/blind/dense-loop-v1/process.mah D V 3 seed-file entry-path score-1.json
+V aot/blind/dense-loop-v1/report.mah D/local.XXXXXXXX fresh-native.tsv native
 ```
 
 The archived `callable.json` has disassembly, section and packet/object hashes,

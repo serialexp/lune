@@ -5,7 +5,9 @@ local root = arg[1]
 local callable = R.read(root .. "/callable.json")
 local scores = require("aot.blind.scores").reduce(spec, callable.scores)["16"]
 local rows = {}
-local engines = { "assembly", "tier0", "jit" }
+local entrant = arg[3] == "native"
+assert(#arg == 2 or #arg == 3 and entrant)
+local engines = entrant and { "native" } or { "assembly", "tier0", "jit" }
 for _, name in ipairs(spec.modes) do
     rows[name] = {}
     for _, e in ipairs(engines) do
@@ -45,7 +47,7 @@ for _, name in ipairs(spec.modes) do
         table.sort(w)
         table.sort(c)
         local tail = "-\t-\t-"
-        if e == "assembly" then
+        if entrant or e == "assembly" then
             tail = table.concat(
                 {
                     tostring(scores.median_ns[name]),
@@ -70,12 +72,12 @@ for _, name in ipairs(spec.modes) do
         )
     end
     for _, phase in ipairs({ "warm", "cold" }) do
-        if data.assembly[phase][2] > data.jit[phase][2] then
+        if not entrant and data.assembly[phase][2] > data.jit[phase][2] then
             print("JIT PROCESS FAILURE", name, phase)
             failed = failed + 1
         end
     end
 end
 F.publish(arg[2], table.concat(report))
-print(#spec.modes, "regions", failed, "losses")
+print(#spec.modes, "regions", entrant and "native only" or failed .. " losses")
 assert(failed == 0)

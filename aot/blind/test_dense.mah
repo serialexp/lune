@@ -19,7 +19,14 @@ local function verify(path)
     runner.compiled(spec, path, function(exe, meta)
         assert(not meta.disassembly:find("zmm", 1, true))
         local text = runner.measure(exe, cpu, 4294967295)
-        local row = scores.summarize(spec, text)["16"]
+        meta.scores = scores.summarize(spec, text)
+        if path == entry then
+            meta.logical_cpu = cpu
+            meta.seed = 4294967295
+            F.write(root .. "/seed", "4294967295\n")
+            require("aot.blind.records").publish(root .. "/score.json", meta)
+        end
+        local row = meta.scores["16"]
         for _, mode in ipairs(spec.modes) do
             assert(#row.raw_batch_ns[mode] == 13)
         end
@@ -87,7 +94,21 @@ local function verify(path)
 end
 
 verify(entry)
-verify(spec.packet .. "/control/entry.S")
+local other = spec.packet .. "/control/entry.S"
+verify(other)
+local mixed = proc.run({
+    "./zig-out/bin/mahina",
+    spec.packet .. "/process.mah",
+    root,
+    "./zig-out/bin/mahina",
+    tostring(cpu),
+    root .. "/seed",
+    other,
+    root .. "/score.json",
+    check = false,
+})
+assert(not mixed.ok and string.decode(mixed.stderr):find("unmatched source", 1, true))
+assert(os.remove(root .. "/score.json") and os.remove(root .. "/seed"))
 
 local function rejects(old, replacement, reason)
     local first, last = source:find(old, 1, true)
