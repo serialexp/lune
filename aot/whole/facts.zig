@@ -1,0 +1,151 @@
+//! Forward may-types over the entire CFG. A bound on cells and edge work
+//! makes specialization optional even for very wide or branchy frames.
+const ir = @import("ir.zig");
+const Id = ir.Id;
+const int = 1;
+const float = 2;
+const boolean = 4;
+const nil = 8;
+const number = int | float;
+const any = number | boolean | nil;
+fn get(row: []const u8, o: ir.Operand) u8 {
+    return switch (o) {
+        .reg => row[o.reg],
+        .int => int,
+        .float => float,
+        .boolean => boolean,
+        .nil => nil,
+    };
+}
+fn kind(t: u8) ir.Kind {
+    return switch (t) {
+        int => .int,
+        float => .float,
+        boolean => .boolean,
+        number => .numeric,
+        else => .unknown,
+    };
+}
+fn result(op: ir.Binary, l: u8, r: u8) u8 {
+    return switch (op) {
+        .eq, .ne, .lt, .gt, .le, .ge => boolean,
+        .pow, .div => float,
+        .band, .bor, .bxor, .sar, .shr, .shl => int,
+        else => if (l == int and r == int) int else if (l == float or r == float) float else number,
+    };
+}
+fn step(row: []u8, ins: *ir.Inst, annotate: bool) void {
+    switch (ins.*) {
+        .copy => |*c| {
+            const t = get(row, c.src);
+            if (annotate) {
+                c.kind = kind(t);
+                c.same_tag = row[c.dst] == t;
+            }
+            row[c.dst] = t;
+        },
+        .binary => |*b| {
+            const l = get(row, b.x);
+            const r = get(row, b.y);
+            if (annotate) {
+                b.same_tag = row[b.dst] == result(b.op, l, r);
+                b.left = kind(l);
+                b.right = kind(r);
+            }
+            row[b.dst] = result(b.op, l, r);
+        },
+        .print => |*p| if (annotate and p.kind == .int and row[p.src] != int) {
+            p.kind = .numeric;
+        },
+        .parse => |p| row[p.dst] = number | nil,
+        .logical_not => |p| row[p.dst] = boolean,
+        .load => |p| row[p.dst] = any,
+        .array => |p| row[p.dst] = any,
+        .len => |p| row[p.dst] = int,
+        .floor => |p| row[p.dst] = number,
+        .check_number => |*p| {
+            if (annotate) p.proven = row[p.src] & ~@as(u8, number) == 0;
+            row[p.src] &= number;
+        },
+        else => {},
+    }
+}
+const Flow = struct {
+    rows: []u8,
+    seen: []bool,
+    pending: []bool,
+    queue: []Id,
+    len: usize = 0,
+    budget: usize = 8000000,
+    fn send(f: *Flow, id: Id, row: []const u8) !void {
+        if (row.len > f.budget) return error.Limit;
+        f.budget -= row.len;
+        var changed = !f.seen[id];
+        f.seen[id] = true;
+        for (f.rows[id * row.len ..][0..row.len], row) |*old, t| {
+            const next = old.* | t;
+            if (old.* != next) {
+                old.* = next;
+                changed = true;
+            }
+        }
+        if (changed and !f.pending[id]) {
+            f.pending[id] = true;
+            f.queue[f.len] = id;
+            f.len += 1;
+        }
+    }
+    fn run(f: *Flow, g: *ir.Graph, row: []u8) !void {
+        try f.send(0, row);
+        while (f.len > 0) {
+            f.len -= 1;
+            const id = f.queue[f.len];
+            f.pending[id] = false;
+            @memcpy(row, f.rows[id * row.len ..][0..row.len]);
+            const b = g.blocks.items[id];
+            for (g.ops.items[b.first..b.end]) |*op| step(row, op, false);
+            switch (b.term) {
+                .jump => |j| try f.send(j, row),
+                .branch => |br| {
+                    try f.send(br.no, row);
+                    if (br.condition == .truth) row[br.condition.truth] &= number | boolean;
+                    if (br.condition == .present) row[br.condition.present] &= number | boolean;
+                    try f.send(br.yes, row);
+                },
+                .counted => |c| {
+                    const t: u8 = if (c.integral) int else number;
+                    row[c.base] = t;
+                    try f.send(c.done, row);
+                    row[c.base + 3] = t;
+                    try f.send(c.body, row);
+                },
+                else => {},
+            }
+        }
+    }
+};
+pub fn analyze(g: *ir.Graph) !void {
+    if (!g.options.enabled(.typed) or g.count == 0) return;
+    const n = g.blocks.items.len;
+    const cells = n * g.count;
+    if (cells > 4000000) return;
+    const a = g.arena;
+    var f = Flow{ .rows = try a.alloc(u8, cells), .seen = try a.alloc(bool, n), .pending = try a.alloc(bool, n), .queue = try a.alloc(Id, n) };
+    @memset(f.rows, 0);
+    @memset(f.seen, false);
+    @memset(f.pending, false);
+    const row = try a.alloc(u8, g.count);
+    @memset(row, any);
+    f.run(g, row) catch return;
+    for (g.blocks.items, 0..) |*b, i| {
+        if (!f.seen[i]) continue;
+        @memcpy(row, f.rows[i * g.count ..][0..g.count]);
+        for (g.ops.items[b.first..b.end]) |*op| step(row, op, true);
+        if (b.term == .branch and b.term.branch.condition == .compare) {
+            const c = &b.term.branch.condition.compare;
+            c.left = kind(get(row, c.x));
+            c.right = kind(get(row, c.y));
+        }
+        b.typed = true;
+    }
+}

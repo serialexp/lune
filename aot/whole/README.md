@@ -19,8 +19,13 @@ The CLI is experimental, not a claim to support arbitrary Mahina scripts.
 - **Optimization.** Specialization is by operation and storage facts. There
   is no quotient-grid or modular recurrence replacement. Historical witness
   scores are not compiler results.
-- **Emission.** The allocator reserves callee-saved payload registers for
-  high-use values and spills the rest. The emitter generates branches,
+- **Emission.** One CFG worklist joins possible tags over all predecessors,
+  including backedges and inlined returns. `typed` uses only converged facts
+  to remove repeated checks and fuse comparisons. A four-million-cell and
+  eight-million-edge-cell budget bounds the analysis; exceeding either keeps
+  tagged instructions. The allocator weights uses inside backedge intervals,
+  chooses callee-saved GPR and XMM homes, preserves the latter across leaf
+  calls and spills the rest. The emitter generates branches,
   arithmetic, comparisons and table accesses, and includes only needed
   self-contained [text operations](numbers.md). See [bounds](bounds.md).
   Neither a source-language interpreter nor a generic support library is

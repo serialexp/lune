@@ -30,8 +30,8 @@ pub fn bitwise(op: Binary) bool {
     };
 }
 pub const Inst = union(enum) {
-    copy: struct { dst: Id, src: Operand, kind: Kind = .unknown },
-    binary: struct { dst: Id, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },
+    copy: struct { dst: Id, src: Operand, same_tag: bool = false, kind: Kind = .unknown },
+    binary: struct { dst: Id, same_tag: bool = false, x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown },
     parse: struct { dst: Id, index: u16 },
     text: []const u8,
     format: struct { dst: Id, src: Id, precision: u8 = 0, width: u8 = 0, arg: u16 },
@@ -47,10 +47,10 @@ pub const Inst = union(enum) {
     load: struct { dst: Id, table: Id, index: Operand, owner: Id, integer_key: bool },
     store: struct { table: Id, index: Operand, value: Operand, owner: Id, integer_key: bool = true, key: ?i64 = null, list: bool = false, boolean: bool = false },
     len: struct { dst: Id, table: Id, owner: Id },
-    check_number: struct { src: Id, comparison: bool = false, right: bool = false },
+    check_number: struct { src: Id, proven: bool = false, comparison: bool = false, right: bool = false },
     logical_not: struct { dst: Id, src: Id },
 };
-pub const Test = union(enum) { truth: Id, present: Id, compare: struct { x: Operand, y: Operand, op: Binary } };
+pub const Test = union(enum) { truth: Id, present: Id, compare: struct { x: Operand, y: Operand, op: Binary, left: Kind = .unknown, right: Kind = .unknown } };
 pub const Term = union(enum) {
     exit,
     unreachable_block,
@@ -58,7 +58,7 @@ pub const Term = union(enum) {
     branch: struct { condition: Test, yes: Id, no: Id },
     counted: struct { base: Id, advance: bool, integral: bool, body: Id, done: Id, initial: ?i64, step: ?i64, limit: ?i64 },
 };
-pub const Block = struct { live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
+pub const Block = struct { typed: bool = false, live: []const u64 = &.{}, base: Id = 0, first: usize = 0, end: usize = 0, term: Term = .unreachable_block, line: u32 = 1 };
 pub const Graph = struct {
     arena: std.mem.Allocator,
     options: *@import("passes.zig").Options,

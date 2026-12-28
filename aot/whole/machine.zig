@@ -8,13 +8,16 @@ const Id = ir.Id;
 pub const ValueCode = struct {
     a: *Asm,
     homes: []?Reg,
+    xmm: []?Reg,
     pub fn offset(id: Id) i32 {
         return -16 * (@as(i32, @intCast(id)) + 1);
     }
     pub fn read(self: ValueCode, id: Id, r: Reg) !void {
+        if (self.xmm[id]) |fp| return self.a.movqRegXmm(r, fp);
         if (self.homes[id]) |home| try self.a.movRegReg(r, home) else try self.a.movRegMem(r, .rbp, offset(id));
     }
     pub fn write(self: ValueCode, id: Id, r: Reg) !void {
+        if (self.xmm[id]) |fp| return self.a.movqXmmReg(fp, r);
         if (self.homes[id]) |home| try self.a.movRegReg(home, r) else try self.a.movMemReg(.rbp, offset(id), r);
     }
     pub fn tag(self: ValueCode, id: Id, t: i32) !void {

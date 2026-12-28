@@ -53,6 +53,7 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
             failure.* = .{ .line = builder.graph.proof_line, .operation = "storage proof" };
             return why;
         };
+        try @import("facts.zig").analyze(&builder.graph);
         failure.operation = "native emission";
         return @import("emit.zig").emit(gpa, &builder.graph, path);
     };

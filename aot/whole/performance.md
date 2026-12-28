@@ -104,3 +104,13 @@ used a digest pipe and is not a matched comparison. With strace, verified
 terminal writes per line, EINTR retry and advancement by an injected short
 write. Tests compare closed-pipe failure during a call vs ignored teardown
 errors, ordered merged diagnostics, argv, oversized output and NUL bytes.
+### General CFG selection
+
+`scalar_loop.zig` is gone. All blocks, including while, repeat, counted,
+conditional and inlined code, use the same instruction selection and homes.
+The first version cost 110.30 ms on pi; disassembly showed tag stores on
+unchanged carries and materialized comparisons. Suppressing those stores
+and fusing the integer arm of mixed compares brought it to 82.09 ms on
+CPU 3. This remains behind the former straight-line-only allocator (38.21).
+Unboxed live ranges, tag liveness and invariant mixed comparisons are still
+opportunities. Do not treat the generalization as a uniform speed gain.

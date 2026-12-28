@@ -12,6 +12,8 @@ const Code = struct {
     v: V,
     labels: []Label,
     graph: *const ir.Graph,
+    typed: bool = false,
+    fp: []const ir.Id,
     stream: @import("stream.zig").Stream,
     host_error: ?Label = null,
     infallible: bool = false,
@@ -38,7 +40,10 @@ const Code = struct {
         return label;
     }
     fn call(self: *Code, l: Label) !void {
+        const leaf = l.id == self.parse.id or l.id == self.decimal.id or l.id == self.shortest.id or l.id == self.significant.id;
+        if (leaf) for (self.fp) |id| try self.a.movsdMemReg(.rbp, V.offset(id), self.v.xmm[id].?);
         try @import("stream.zig").call(self.a, l);
+        if (leaf) for (self.fp) |id| try self.a.movsdRegMem(self.v.xmm[id].?, .rbp, V.offset(id));
     }
     fn write(self: *Code) !void {
         if (self.diagnostic) {
@@ -216,6 +221,10 @@ const Code = struct {
     fn op(self: *Code, ins: ir.Inst) !void {
         const a = self.a;
         const v = self.v;
+        if (self.typed and ((ins == .check_number and ins.check_number.proven) or try @import("typed.zig").emit(v, ins))) {
+            self.graph.options.note(.typed);
+            return;
+        }
         switch (ins) {
             .copy => |c| {
                 try v.load(c.src, .rax, .r8);
@@ -458,6 +467,10 @@ const Code = struct {
             .branch => |b| {
                 switch (b.condition) {
                     .compare => |c| {
+                        if (self.typed and try @import("typed.zig").branch(v, c, self.labels[b.yes], self.labels[b.no], b.yes == next)) {
+                            self.graph.options.note(.typed);
+                            return;
+                        }
                         try v.binary(c.op, c.x, c.y, null);
                         try a.cmpRegImm32(.rax, 0);
                     },
@@ -536,12 +549,13 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
     try a.movRegReg(.rbp, .rsp);
     const size: i32 = @intCast(g.count * 16 + @import("stream.zig").space);
     try a.subRegImm32(.rsp, size + 320);
-    var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical }, .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
+    var c = Code{ .graph = g, .path = path, .arena = g.arena, .stream = try @import("stream.zig").Stream.init(&a, -size), .a = &a, .v = .{ .a = &a, .homes = homes.physical, .xmm = homes.xmm }, .fp = homes.live[0..homes.count], .labels = try g.arena.alloc(Label, g.blocks.items.len), .fail = try a.label(), .parse = try a.label(), .decimal = try a.label(), .shortest = try a.label(), .significant = try a.label() };
     defer c.pool.deinit(gpa);
     for (c.labels) |*l| l.* = try a.label();
     c.infallible = g.blocks.items.len == 2 and g.ops.items.len == 1 and g.ops.items[0] == .text and g.ops.items[0].text.len <= 4096;
     for (g.blocks.items, 0..) |block, i| {
         c.line = block.line;
+        c.typed = block.typed;
         a.bind(c.labels[i]);
         c.host_error = null;
         const ops = g.ops.items[block.first..block.end];
@@ -560,11 +574,6 @@ pub fn emit(gpa: std.mem.Allocator, g: *ir.Graph, path: []const u8) ![]u8 {
             const before = a.code.items.len;
             try @import("reduce.zig").emit(g, c.v, i, c.labels);
             if (a.code.items.len != before) g.options.note(.reduce);
-        }
-        if (g.options.enabled(.scalar)) {
-            const before = a.code.items.len;
-            try @import("scalar_loop.zig").emit(g, c.v, i, c.labels);
-            if (a.code.items.len != before) g.options.note(.scalar);
         }
         try c.term(block.term, i + 1);
     }
