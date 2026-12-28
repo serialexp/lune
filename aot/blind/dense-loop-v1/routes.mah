@@ -1,0 +1,62 @@
+-- Offline invitation tests: reserve real private lanes, never invoke a CLI.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local invite = require("aot.blind.invitations").invite
+return function(spec)
+    local root = F.cmd({ "mktemp", "-d", ".zig-cache/dense-routes.XXXXXXXX" })
+    local function version()
+        return "offline"
+    end
+    local calls = 0
+    local function mock(cmd)
+        calls = calls + 1
+        local output
+        if cmd[1] == "agy" then
+            assert(cmd[2] == "--model" and cmd[3] == "gemini-4-neon-high")
+            output = '{"event":"result","result":{"response":"answer","model":"gemini-4-neon-high"}}'
+        else
+            for _, arg in ipairs(cmd) do
+                assert(arg ~= "--model" and arg ~= "-m")
+            end
+            assert(cmd.stdin:find("dense.h", 1, true))
+            output = cmd[1] == "bwrap"
+                and '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}\n{"type":"turn.completed"}'
+                or '{"type":"result","modelUsage":{"claude-test":{}},"result":"answer"}'
+        end
+        return { ok = true, stdout = string.encode(output) }
+    end
+    assert(not pcall(invite, spec, "grok", root, 1, mock, version))
+    assert(not pcall(invite, spec, "codex", root, 1, mock, version, true))
+    for provider, model in pairs({
+        claude = "claude-test",
+        agy = "gemini-4-neon-high",
+        codex = "unreported",
+    }) do
+        local dir = invite(spec, provider, root, 1, mock, version)
+        local run = R.read(dir .. "/run.json")
+        assert(
+            run.model == model and run.requested_model == (provider == "agy" and model or "default")
+        )
+        assert(#run.transcript_sha256 == 64)
+        assert(not pcall(invite, spec, provider, root, 1, mock, version))
+    end
+    assert(calls == 3)
+    local function bad()
+        return {
+            ok = true,
+            stdout = string.encode(
+                '{"event":"result","result":{"response":"private","model":"gemini-4-helium"}}'
+            ),
+        }
+    end
+    local failed = root .. "/fail"
+    assert(not pcall(invite, spec, "agy", failed, 1, bad, version))
+    local run = R.read(failed .. "/agy-r1/run.json")
+    assert(run.validation == "unauthorized model" and #run.transcript_sha256 == 64)
+    local dir = invite(spec, "agy", failed, 2, mock, version)
+    local prompt = F.read(dir .. "/prompt.txt")
+    assert(
+        prompt:find("failed response validation", 1, true) and not prompt:find("helium", 1, true)
+    )
+    assert(not pcall(invite, spec, "agy", failed, 2, mock, version) and calls == 4)
+end

@@ -190,6 +190,11 @@ end
 -- Archive only fixed categories. Never include event payloads or parser text.
 function p.failureCategory(err)
     for _, reason in ipairs({
+        "unauthorized model",
+        "missing Claude model",
+        "provider failed",
+        "timeout",
+        "response limit exceeded",
         "provider reported an error",
         "no completed answer",
         "oversized CLI event",
@@ -273,6 +278,41 @@ function p.response(provider, stream, lab, diagnostics)
         assert(rawlen(line) + #lf <= maxEventBytes, "oversized CLI event")
         malformed(line:match("^[ \t\r]*{"))
         local event = json.decode(line, "strict")
+        if diagnostics and diagnostics.workload == "dense-loop-v1" then
+            local function observe(name)
+                if name == nil or name == json.null then
+                    return
+                end
+                assert(type(name) == "string", "unauthorized model")
+                local lower = name:lower()
+                assert(
+                    not lower:match("grok")
+                        and not lower:match("helium")
+                        and not lower:match("hydrogen")
+                        and (provider == "agy" and name == "gemini-4-neon-high"
+                            or provider == "claude" and name:match("^claude%-%w[%w.-]*$")
+                            or provider == "codex" and name:match("^gpt%-%w[%w.-]*$")),
+                    "unauthorized model"
+                )
+                assert(
+                    not diagnostics.reported or diagnostics.reported == name,
+                    "unauthorized model"
+                )
+                diagnostics.reported = name
+            end
+            observe(event.model)
+            if type(event.result) == "table" then
+                observe(event.result.model)
+            end
+            if type(event.message) == "table" then
+                observe(event.message.model)
+            end
+            if type(event.modelUsage) == "table" then
+                for name in pairs(event.modelUsage) do
+                    observe(name)
+                end
+            end
+        end
         local kind = event.type
         if provider == "agy" then
             kind = event.event
@@ -465,6 +505,10 @@ function p.response(provider, stream, lab, diagnostics)
             ),
         "no completed answer"
     )
+    if diagnostics and diagnostics.workload == "dense-loop-v1" then
+        assert(provider ~= "claude" or diagnostics.reported, "missing Claude model")
+        model = diagnostics.reported or "unreported"
+    end
     return answer, model, session
 end
 

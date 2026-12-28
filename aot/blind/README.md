@@ -8,7 +8,7 @@ private judge, score dimensions, units and archive. No default workload.
 
 | ID | Public packet | Score | Archive under `~/Projects/` |
 | --- | --- | --- | --- |
-| `dense-loop-v1` | [Gate 1 audit draft](dense-loop-v1/README.md) | 129 regions, ns/call and whole processes | `dense-loop-v1-trial-runs` |
+| `dense-loop-v1` | [Dense loop trial](dense-loop-v1/README.md) | 129 regions, ns/call and whole processes | `dense-loop-v1-trial-runs` |
 | `objects-v1` | [local controls only](objects-v1/TASK.md) | allocation, fields, hash and marking; 90 regions, ns/node | `objects-v1-trial-runs` |
 | `shortest-v1` | [round trip](shortest-v1/TASK.md) | 16 regions, ns/call | `shortest-v1-trial-runs` |
 | `significant-v1` | [general format](significant-v1/TASK.md) | 272 regions, ns/call | `significant-v1-trial-runs` |

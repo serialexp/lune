@@ -6,12 +6,14 @@ local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_l
 local root = F.cmd({ "mktemp", "-d", ".zig-cache/dense-test.XXXXXXXX" })
 local entry = spec.packet .. "/reference/entry.S"
 local source = F.read(entry)
-assert(spec.local_only and #spec.modes == 129 and not runner.validName(spec, "entry.zig"))
+assert(
+    spec.dense_routes
+        and not spec.local_only
+        and #spec.modes == 129
+        and not runner.validName(spec, "entry.zig")
+)
 assert(runner.validName(spec, "entry.c") and runner.validName(spec, "entry.S"))
-local ok, err = pcall(require("aot.blind.invitations").invite, spec, "agy", root, 1, function()
-    error("unexpected launch")
-end)
-assert(not ok and tostring(err):find("local controls only", 1, true))
+require("aot.blind.dense-loop-v1.routes")(spec)
 
 local function verify(path)
     runner.compiled(spec, path, function(exe, meta)

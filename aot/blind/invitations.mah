@@ -67,7 +67,17 @@ local function launch(provider, work, argv, env, prompt, run, meta)
         meta.signal = result.signal
         meta.output_bytes = rawlen(result.stdout or "")
     end
-    local acp = meta and provider == "agy"
+    if meta and meta.workload == "dense-loop-v1" then
+        meta.transcript_sha256 = F.digest(
+            prompt .. "\n" .. string.decode(result.stdout or string.encode("")) .. "\n" .. R.encode({
+                    result.code or -1,
+                    result.signal or 0,
+                    result.timed_out or false,
+                    result.truncated or false,
+                })
+        )
+    end
+    local acp = meta and meta.workload ~= "dense-loop-v1" and provider == "agy"
     if acp then
         local ok, status = pcall(R.read, work .. "/lab/acp-status.json")
         if ok then
@@ -98,6 +108,13 @@ end
 
 function M.invite(spec, provider, root, round, runProcess, getVersion, replacement)
     assert(not spec.local_only, "local controls only")
+    if spec.dense_routes then
+        assert(
+            provider == "claude" or provider == "codex" or provider == "agy",
+            "unauthorized route"
+        )
+        assert(not replacement and not spec.lab and not spec.zig, "invalid dense profile")
+    end
     local lane
     if spec.revisions then
         assert(round == 2, "revision-only cohort")
@@ -163,7 +180,16 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
         local profile = spec.lab and require("aot.blind.lab_profile") or P
         local argv, env = profile.request(provider, work, prompt, initial)
         local requested
-        if spec.text_leaf then
+        if spec.dense_routes then
+            for _, arg in ipairs(argv) do
+                assert(
+                    not arg:match("^%-%-model") and arg ~= "-m" and not arg:match("^model="),
+                    "unauthorized model"
+                )
+            end
+            requested = "default"
+        end
+        if spec.text_leaf or spec.dense_routes then
             assert(not spec.lab and provider ~= "grok", "unauthorized route")
             if provider == "agy" then
                 requested = "gemini-4-neon-high"
@@ -205,8 +231,11 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
             env,
             prompt,
             runProcess or proc.run,
-            spec.lab and meta or nil
+            (spec.lab or spec.dense_routes) and meta or nil
         )
+        if spec.dense_routes and not meta.transcript_sha256 then
+            meta.transcript_sha256 = F.digest(prompt .. "\nlaunch failure")
+        end
         if spec.lab then
             profile.archive(work, run, meta)
         end
@@ -217,15 +246,18 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
                 provider,
                 stream,
                 spec.lab,
-                (spec.lab or spec.text_leaf) and meta or nil
+                (spec.lab or spec.text_leaf or spec.dense_routes) and meta or nil
             )
         end
         if not accepted then
-            if (spec.lab or spec.text_leaf) and stream then
+            if (spec.lab or spec.text_leaf or spec.dense_routes) and called and stream then
                 -- Retain a bounded category, not raw tool traffic or model reasoning.
                 meta.validation = P.failureCategory(answer)
             end
             meta.status = called and not stream and reason or "invalid or failed response"
+            if spec.dense_routes and not (called and stream) then
+                meta.validation = P.failureCategory(meta.status)
+            end
             F.write(path, R.encode(meta))
             error("invitation failed; inspect private run metadata")
         end

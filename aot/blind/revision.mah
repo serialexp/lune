@@ -25,7 +25,9 @@ local function firstRound(spec, provider, root, allowFailure)
                 or allowFailure
                     and (meta.status == "invalid or failed response"
                         or meta.status == "timeout"
-                        or spec.text_leaf and meta.status == "provider failed")),
+                        or (spec.text_leaf or spec.dense_routes)
+                            and meta.status == "provider failed"
+                        or spec.dense_routes and meta.status == "response limit exceeded")),
         "wrong or incomplete first round"
     )
     return dir, meta.status
@@ -180,7 +182,7 @@ function M.prompt(spec, provider, root, lane)
                 .. ". No measurements accepted. Submit one complete replacement under the revised scoring protocol. No tools."
         end
         dir, name, sha = root .. "/baseline-" .. lane, "entry.zig", assert(pin.sha)
-    elseif spec.zig then
+    elseif spec.zig or spec.dense_routes then
         local dir, status = firstRound(spec, provider, root, true)
         if spec.rejection_feedback and status == "unscored; review isolation and source" then
             local item = R.read(decision(spec, dir))
@@ -194,7 +196,7 @@ function M.prompt(spec, provider, root, lane)
         if status == "timeout" then
             return "\nRound 2. Your first request timed out. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
         end
-        if status == "provider failed" then
+        if status == "provider failed" or status == "response limit exceeded" then
             return "\nRound 2. The first session failed. No source or measurements were accepted. Return one complete submission under the original contract. No tools."
         end
         if status == "invalid or failed response" then

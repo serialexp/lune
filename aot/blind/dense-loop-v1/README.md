@@ -1,12 +1,10 @@
-# dense-loop-v1 — operator audit, not a freeze
+# dense-loop-v1 — native trial
 
-Gate 1 only. No invitation, score of another author's submission, trial seal,
-compiler change or claim of compiler support. `workloads.mah` keeps this ID
-local-only. Export only **TASK.md and dense.h** after approval. The three
-future routes are Claude default, Codex default and Antigravity
-`gemini-4-neon-high`; no Grok. The invitation hold must not be lifted without
-the audited freeze and explicit direction. Before opening, enforce the route
-allowlist/model and C/assembly failure-feedback path and retest with mocks.
+Gate 1 audited at `74dd8a94`. Export only **TASK.md and dense.h** after the
+freeze commit. Authorized routes: Claude default, Codex default and Antigravity
+`gemini-4-neon-high`; no Grok. Each gets one independent attempt and one private
+revision. Failures consume attempts. Separate Claude synthesis only after both
+rounds are sealed. No compiler support is implied.
 
 ## Source and scope
 
@@ -35,7 +33,7 @@ largest element is below `16*(3*65536+8)+60`; the weighted sum fits i64.
 The maximum stack scratch of the reference is 524288 bytes in addition to
 caller-owned output. Invalid extents cannot reach a scale, allocation or load.
 
-## Reproducible sampling plan (proposed, not sealed)
+## Reproducible sampling plan
 
 `coverage.mah` order and `cases.zig` indices must agree. Each region is a
 batch of 16 calls. Sweep one axis at a time **crossed** with other values:
@@ -126,9 +124,7 @@ V aot/blind/dense-loop-v1/report.mah D/local.XXXXXXXX fresh-report.tsv
 
 The archived `callable.json` has disassembly, section and packet/object hashes,
 raw batches and spreads. `samples.tsv` holds rotated process data; `seed` stays
-private. Use the same seed file for replay. The first cohort stage remains
-**unfrozen**. The preview is outside `aot/trials/`; do not commit it without
-steering audit. See [region results](regions.tsv) for the measurements.
+private. Use the same seed file for replay. See [region results](regions.tsv) for the measurements.
 ## Audit run — 2026-12-28, baseline 38abd5ab
 
 Unchanged open inputs verified in the published sandbox against tier 0 and
