@@ -27,7 +27,7 @@ the operator replay matched all 56 regions with zero JIT median losses.
 | Entry | text / allocated other B | mixed batch ns | mixed warm/cold µs | mixed ELF B | 900 digits × 256 ns |
 |---|---:|---:|---:|---:|---:|
 | Operator |1601 / 216|18654|124/191|14928|109715|
-| Claude |7347 / 11096|4608|99/149|31792|14807|
+| Claude |7347 / 11080|4608|99/149|31792|14807|
 | Codex |5847 / 2928|4879|91/125|22136|246492|
 
 Mixed peak 196608 B, three strace calls each; precision=900 four calls each.
