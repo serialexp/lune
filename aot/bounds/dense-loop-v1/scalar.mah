@@ -1,0 +1,7 @@
+-- Controlled swap: identical count, tap state and sum, scalar stores only.
+local F = require("aot.blind.files")
+local source = F.read("aot/bounds/dense-loop-v1/entry.S")
+local i = assert(source:find("    cmp r8d,16\n", 1, true))
+local j = assert(source:find(".Ltail:\n", i, true))
+assert(arg[1]:match("/entry%.S$"))
+F.publish(arg[1], source:sub(1, i - 1) .. source:sub(j))
