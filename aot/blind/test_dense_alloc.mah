@@ -1,0 +1,110 @@
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("dense-alloc-v1")
+local sandbox = require("aot.blind.sandbox")
+local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
+assert(
+    spec.local_only
+        and spec.dense_routes
+        and spec.mask_agy
+        and spec.freestanding_flags
+        and spec.rejection_feedback
+)
+assert(#spec.modes == 49 and not sandbox.validName(spec, "entry.zig"))
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/alloc.XXXXXXXX" })
+local ok, err = pcall(require("aot.blind.invitations").invite, spec, "claude", root, 1, function()
+    error("unexpected provider")
+end)
+assert(not ok and tostring(err):find("local controls only", 1, true))
+local scripts = require("aot.blind.dense-alloc-v1.scripts")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+sandbox.compiled(spec, spec.reference, function(exe, meta, link)
+    assert(F.packet(spec)["TASK.md"]:find("GCC 13.3.0 " .. table.concat(meta.flags, " "), 1, true))
+    for _, seed in ipairs({ 1, 4294967295 }) do
+        require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+        local rows = scripts(sandbox.denseCases(exe, cpu, seed), spec)
+        if seed == 1 then
+            for _, i in ipairs({ 1, 11, 16, 21, 24, 25, 26, 36 }) do
+                local case = rows[i]
+                F.write(root .. "/steps.S", case.descriptor)
+                F.write(root .. "/program.lua", case.source)
+                link(root .. "/native", root .. "/steps.S")
+                local function run(path, vm)
+                    local bind = {
+                        "--ro-bind",
+                        path,
+                        "/work/program",
+                        "--ro-bind",
+                        root .. "/program.lua",
+                        "/work/program.lua",
+                    }
+                    local cmd = { "/work/program" }
+                    if vm then
+                        cmd[2] = "program.lua"
+                    end
+                    cmd[#cmd + 1] = case.args[1]
+                    local r = h.run(nil, bind, cmd)
+                    assert(
+                        not h.fault(r) and r.code == 0 and #r.stderr == 0,
+                        spec.modes[i] .. " " .. tostring(r.code) .. " " .. h.text(r.stderr)
+                    )
+                    return h.text(r.stdout)
+                end
+                assert(
+                    run(root .. "/native", false) == run("./zig-out/bin/mahina", true),
+                    spec.modes[i]
+                )
+                assert(os.remove(root .. "/native"))
+            end
+        end
+    end
+end)
+local source = F.read(spec.reference)
+-- Public header must work in the other permitted language as well.
+F.write(root .. "/entry.c", [=[#include "alloc.h"
+_Static_assert(sizeof(Dense)==32 && _Alignof(Dense)==8, "ABI");
+uint32_t alloc_dense(Dense *d,uint64_t n){return n ? OOM : OK;}
+uint32_t grow_dense(Dense *d,uint64_t n){return OVERFLOW;}
+uint32_t free_dense(Dense *d){return OK;}
+]=])
+local accepted, reason = pcall(sandbox.compiled, spec, root .. "/entry.c", function(exe)
+    sandbox.measure(exe, cpu, 1)
+end)
+assert(not accepted and tostring(reason):find("WrongStatus", 1, true), tostring(reason))
+assert(os.remove(root .. "/entry.c"))
+
+local function reject(old, new, why)
+    local a, b = source:find(old, 1, true)
+    assert(a)
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. new .. source:sub(b + 1))
+    local accepted, reason = pcall(sandbox.compiled, spec, root .. "/entry.S", function(exe)
+        sandbox.measure(exe, cpu, 42)
+    end)
+    assert(not accepted and tostring(reason):find(why, 1, true), tostring(reason))
+end
+
+reject(".Loverflow:", ".Loverflow:\n    jmp .Loom", "WrongStatus")
+reject(".Loom:", ".Loom:\n    jmp .Lok", "WrongStatus")
+reject(
+    "    je .Loom",
+    "    jne 1f\n    mov qword ptr [r9+16],0\n    jmp .Loom\n1:",
+    "FailureMutation"
+)
+reject(".Lmoved:", ".Lmoved:\n    inc byte ptr [rax]", "WrongWord")
+reject(".Lcount:", ".Lcount:\n    mov qword ptr [r9],1", "InvalidStorage")
+reject("mov eax,11\n    syscall", "xor eax,eax", "WrongStatus")
+reject("alloc_dense:", "alloc_dense:\n    xor r15d,r15d", "BadAbi")
+reject("free_dense:", "free_dense:\n    std", "BadAbi")
+reject(
+    "grow_dense:",
+    "grow_dense:\n    mov dword ptr [rsp-4],0x3f80\n    ldmxcsr [rsp-4]",
+    "BadFpControls"
+)
+reject("alloc_dense:", "alloc_dense:\n    mov eax,39\n    syscall", "sandbox exit")
+reject(".text", ".bss\n.zero 65537\n.text", "static pool budget")
+reject(".text", ".text\n.zero 8192", "object budget")
+reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+for _, name in ipairs({ "entry.S", "program.lua", "steps.S" }) do
+    assert(os.remove(root .. "/" .. name))
+end
+assert(os.remove(root))
+print("dense-alloc-v1: lifecycle, limits, ABI, isolation and CLI checked")

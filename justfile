@@ -259,6 +259,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_lab_revision.mah
     ./zig-out/bin/mahina aot/blind/test_codec.mah
     ./zig-out/bin/mahina aot/blind/test_dense.mah
+    ./zig-out/bin/mahina aot/blind/test_dense_alloc.mah
     ./zig-out/bin/mahina aot/blind/test_cli_print.mah
     ./zig-out/bin/mahina aot/blind/test_cli_print_v2.mah
     ./zig-out/bin/mahina aot/blind/test_cli_startup.mah

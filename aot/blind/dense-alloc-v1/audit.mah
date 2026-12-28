@@ -1,0 +1,34 @@
+-- No provider source, host procfs, timing or writable host mounts.
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("dense-alloc-v1")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local path = F.cmd({ "mktemp", "-d", ".zig-cache/alloc-audit.XXXXXXXX" })
+local exe = path .. "/audit"
+require("aot.blind.sandbox").compiled(spec, spec.reference, function(_, _, link)
+    link(exe)
+    local r = h.run(
+        nil,
+        {
+            "--unshare-user",
+            "--disable-userns",
+            "--proc",
+            "/proc",
+            "--ro-bind",
+            exe,
+            "/work/audit",
+        },
+        { "/work/audit" }
+    )
+    assert(not h.fault(r) and r.code == 0 and #r.stderr == 0, h.text(r.stderr))
+    local values = {}
+    for kb in h.text(r.stdout):gmatch("\nAnonymous:%s+(%d+) kB") do
+        values[#values + 1] = tonumber(kb)
+    end
+    assert(#values == 65, #values)
+    for i = 2, 65, 2 do
+        assert(values[i] == values[1] + 512 and values[i + 1] == values[1], i)
+    end
+    print("32 cycles, anonymous KiB before/live/released", values[1], values[2], values[65])
+end)
+assert(os.remove(exe))
+assert(os.remove(path))

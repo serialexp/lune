@@ -400,19 +400,27 @@ function M.compiled(spec, source, callback)
         local disassembly, sections = inspect_object(obj, spec.exports, spec.imports)
 
         local startup = spec.id == "cli-startup-v1"
+        local allocation = spec.id == "dense-alloc-v1"
         if startup
+            or allocation
             or spec.id == "int-arith-v1"
             or spec.id == "cli-number-v1"
             or spec.id == "cli-print-v1"
             or spec.id == "cli-print-v2" then
-            local code, data = 0, 0
+            local code, data, writable = 0, 0, 0
             for size, attr in sections:gmatch(
                 "%s%x+%s+%x+%s+(%x+)%s+%x+%s+([A-Z]+)%s+%d+%s+%d+%s+%d+%s*\n"
             ) do
                 if attr:find("A", 1, true) then
                     local n = tonumber(size, 16)
-                    assert(n == 0 or not attr:find("W", 1, true), "mutable static data")
-                    if attr:find("X", 1, true) then
+                    if attr:find("W", 1, true) then
+                        writable = writable + n
+                        assert(
+                            n == 0 or allocation and not attr:find("X", 1, true),
+                            "mutable static data"
+                        )
+                        assert(writable <= 65536, "static pool budget")
+                    elseif attr:find("X", 1, true) then
                         code = code + n
                     else
                         data = data + n
@@ -449,7 +457,27 @@ function M.compiled(spec, source, callback)
         end
         append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
-            if spec.id == "int-arith-v1" then
+            if allocation and not descriptor then
+                assert(source == spec.reference, "proc audit is reference-only")
+                sandbox(
+                    {
+                        gcc,
+                        "-static",
+                        "-nostdlib",
+                        "-s",
+                        "-Wl,-z,noexecstack",
+                        "/audit.S",
+                        "/entry.o",
+                        "-o",
+                        "/product",
+                    },
+                    { ["audit.S"] = spec.packet .. "/audit.S", ["entry.o"] = obj },
+                    true,
+                    output
+                )
+                return
+            end
+            if allocation or spec.id == "int-arith-v1" then
                 assert(descriptor)
                 sandbox(
                     {

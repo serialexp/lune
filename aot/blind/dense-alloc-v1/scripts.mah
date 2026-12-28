@@ -1,0 +1,53 @@
+-- Trusted judge export only. The descriptor describes a schedule, never n or a result.
+return function(text, spec)
+    local rows = {}
+    for line in text:gmatch("[^\n]+") do
+        local size, b, c, g = line:match("^(%d+) ([1-4]) (%d+) ([01])$")
+        local n, buffers, cycles = tonumber(size), tonumber(b), tonumber(c)
+        local name = spec.modes[#rows + 1]
+        assert(name and n and n <= 1048576 and cycles >= 1 and cycles <= 32)
+        local axis, value = name:match("^(%w+)=(%d+)$")
+        if axis then
+            assert(
+                ({ n = n, grow = n, cycles = cycles, buffers = buffers })[axis] == tonumber(value)
+            )
+        end
+        assert((g == "1") == (axis == "grow" or name == "mixed-growth"))
+        local lines = {
+            "local n = tonumber(arg[1])",
+            "local sum = 0",
+            "for cycle = 1, " .. c .. " do",
+        }
+        local function emit(s)
+            lines[#lines + 1] = s
+        end
+        for j = 1, buffers do
+            emit("local a" .. j .. " = {}")
+            emit("for k = 1, n do a" .. j .. "[k] = k + " .. j .. " + cycle end")
+        end
+        if buffers == 2 then
+            emit("for pass = 1, 2 do")
+            emit("for k = 1, n do a2[k] = a1[k] + a2[k] end")
+            emit("a1, a2 = a2, a1")
+            emit("end")
+        end
+        for j = 1, buffers do
+            emit("for k = 1, n do sum = sum + a" .. j .. "[k] end")
+        end
+        emit("end")
+        emit("print(sum)")
+        rows[#rows + 1] = {
+            source = table.concat(lines, "\n") .. "\n",
+            args = { size },
+            descriptor = ".section .rodata\n.globl steps\nsteps: .quad "
+                .. b
+                .. ","
+                .. c
+                .. ","
+                .. g
+                .. '\n.section .note.GNU-stack,"",@progbits\n',
+        }
+    end
+    assert(#rows == #spec.modes)
+    return rows
+end

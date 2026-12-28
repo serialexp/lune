@@ -615,6 +615,38 @@ specs["int-arith-v1"] = {
         },
     },
 }
+specs["dense-alloc-v1"] = {
+    packet = root .. "dense-alloc-v1",
+    header = "alloc.h",
+    local_only = true,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    hashes = {
+        ["TASK.md"] = "77925dfd9d859066cb156efdd945f440d168cbef7fd55586bf554ad3074c69e3",
+        ["alloc.h"] = "a4b3c4e87b1f1ba075647754ebffa58f17e45731dacc4b2b64807f61148d76e8",
+    },
+    reference = root .. "dense-alloc-v1/reference/entry.S",
+    judge = root .. "dense-alloc-v1/judge.zig",
+    object = ".zig-cache/trial-dense-alloc-v1.o",
+    exports = { "alloc_dense", "grow_dense", "free_dense" },
+    sizes = { 1 },
+    unit = "session",
+    archive = "dense-alloc-v1-trial-runs",
+    coverage = {
+        axes = {
+            { "n", 0, 1048576 },
+            { "grow", 256, 262144 },
+            { "cycles", 1, 32 },
+            { "buffers", 1, 4 },
+        },
+        mixed = {
+            "n=1", "n=16", "n=256", "n=511", "n=512", "n=513", "n=4096", "n=16384", "n=65536",
+            "n=262144", "ping-pong", "four-large", "cycles=16", "mixed", "mixed-growth",
+        },
+    },
+}
 local M = {}
 
 function M.get(id)
