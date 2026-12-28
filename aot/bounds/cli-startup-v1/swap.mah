@@ -1,0 +1,22 @@
+-- Reproduce the bounded ASCII scans without touching the frozen reference.
+local F = require("aot.blind.files")
+local src = F.read("aot/trials/records/cli-startup-v1/entry.S")
+assert(F.digest(src) == "ff2d87112c1e34d9d9d649e88b7d0b58172b6133746793013f96b625f4e2685c")
+local width = assert(tonumber(arg[1]))
+assert(width >= 1 and width <= 16 and width % 1 == 0 and arg[2]:match("/entry%.S$"))
+local first = assert(src:find(".Lascii:", 1, true))
+local last = assert(src:find("    cmp al, 0xc2", first, true))
+local scan = { src:sub(1, first - 1), ".Lascii:\n" }
+for i = 0, width - 2 do
+    scan[#scan + 1] = string.format("    cmp byte ptr [rcx+%d], 0\n    jle .Lat%d\n", i, i)
+end
+scan[#scan + 1] = string.format(
+    "    add rcx, %d\n    cmp byte ptr [rcx-1], 0\n    jg .Lascii\n    jmp .Lend\n",
+    width
+)
+for i = 0, width - 2 do
+    scan[#scan + 1] = string.format(".Lat%d:\n    lea rcx, [rcx+%d]\n    jmp .Lend\n", i, i + 1)
+end
+scan[#scan + 1] = ".Lend:\n    je .Lnext\n    mov al, [rcx-1]\n"
+scan[#scan + 1] = src:sub(last)
+F.publish(arg[2], table.concat(scan))
