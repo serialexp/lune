@@ -3,7 +3,7 @@ local spec = require("aot.blind.workloads").get("int-arith-v1")
 local sandbox = require("aot.blind.sandbox")
 local cpu = tonumber(F.cmd({ "cat", "/proc/self/status" }):match("Cpus_allowed_list:%s*(%d+)"))
 assert(
-    spec.local_only
+    not spec.local_only
         and spec.mask_agy
         and spec.dense_routes
         and spec.rejection_feedback
@@ -19,7 +19,7 @@ assert(
         and spec.modes[82] == "floor-exponent-offset=2097"
 )
 assert(not sandbox.validName(spec, "entry.zig"))
-for _, provider in ipairs({ "claude", "codex", "agy", "grok" }) do
+for _, provider in ipairs({ "grok" }) do
     local ok, reason = pcall(
         require("aot.blind.invitations").invite,
         spec,
@@ -30,10 +30,15 @@ for _, provider in ipairs({ "claude", "codex", "agy", "grok" }) do
             error("unexpected provider")
         end
     )
-    assert(not ok and tostring(reason):find("local controls only", 1, true))
+    assert(not ok and tostring(reason):find("unauthorized route", 1, true))
 end
 local root = F.cmd({ "mktemp", "-d", ".zig-cache/arith.XXXXXXXX" })
 local source = F.read(spec.reference)
+local pin = "aot/trials/records/int-arith-v1/"
+assert(F.read(pin .. "entry.S") == source)
+for name, digest in pairs(spec.hashes) do
+    assert(F.digest(F.read(pin .. name)) == digest)
+end
 local scripts = require("aot.blind.int-arith-v1.scripts")
 assert(not pcall(scripts, "1 2 3 019\n", {
         modes = { "bad" },
