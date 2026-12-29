@@ -19,6 +19,7 @@ const seam = @import("system.zig");
 const gc = @import("gc.zig");
 const mio = @import("io.zig");
 const host_system = @import("host_system.zig");
+const append_file = @import("append_file.zig");
 const proc_host = @import("proc_host.zig");
 const proc_wait = @import("proc_wait.zig");
 
@@ -411,16 +412,18 @@ pub const AioHost = struct {
                 j.outcome = .{ .bytes = bytes };
             },
             .write, .append => {
-                const file = cwd.createFile(self.io, j.path, .{ .truncate = j.op == .write }) catch |e| {
+                const file = (if (j.op == .append)
+                    append_file.open(self.io, j.path, .one_shot, true)
+                else
+                    cwd.createFile(self.io, j.path, .{})) catch |e| {
                     j.outcome = .{ .fail = host_system.RealSystem.classOf(e) };
                     return;
                 };
                 defer file.close(self.io);
-                const at = if (j.op == .append) file.length(self.io) catch |e| {
-                    j.outcome = .{ .fail = host_system.RealSystem.classOf(e) };
-                    return;
-                } else 0;
-                file.writePositionalAll(self.io, j.data, at) catch |e| {
+                (if (j.op == .append)
+                    append_file.writeAll(self.io, file, j.data)
+                else
+                    file.writePositionalAll(self.io, j.data, 0)) catch |e| {
                     j.outcome = .{ .fail = host_system.RealSystem.classOf(e) };
                     return;
                 };
@@ -1432,6 +1435,36 @@ test "aio host: write, append and read a file; failures are classes" {
     try testing.expectEqual(seam.ErrorClass.not_found, m.outcome.fail);
 }
 
+test "aio host: concurrent appends preserve every record" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = mio.hostIo();
+    var h = AioHost.init(testing.allocator, io);
+    defer h.deinit();
+    const ah = h.host();
+    var path_buf: [256]u8 = undefined;
+    const path = scratchPath(&path_buf, &tmp, "appends.txt");
+    const n = 512;
+    const width = 16;
+    for (0..n) |i| {
+        var buf: [width]u8 = undefined;
+        const record = try std.fmt.bufPrint(&buf, "{d:0>15}\n", .{i});
+        try testing.expect(ah.vtable.start(ah.ctx, i + 1, .{ .write = .{ .path = path, .data = record, .append = true } }));
+    }
+    for (0..n) |_| try testing.expect(ah.vtable.next(ah.ctx).outcome == .done);
+    const bytes = try tmp.dir.readFileAlloc(io, "appends.txt", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(n * width, bytes.len);
+    var seen: [n]bool = @splat(false);
+    for (0..n) |i| {
+        const record = bytes[i * width ..][0..width];
+        try testing.expectEqual(@as(u8, '\n'), record[width - 1]);
+        const id = try std.fmt.parseInt(usize, record[0 .. width - 1], 10);
+        try testing.expect(id < n and !seen[id]);
+        seen[id] = true;
+    }
+}
+
 test "aio host: many reads in flight all come back once" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1716,7 +1749,7 @@ test "doc 95 review H3: EMFILE on multi-stage spawn_pipe and sync pipe returns t
 
     var stages: [12][]const []const u8 = undefined;
     const first_stage = [_][]const u8{ "/bin/sh", "-c", "echo hi" };
-    const cat_stage = [_][]const u8{ "/bin/cat" };
+    const cat_stage = [_][]const u8{"/bin/cat"};
     stages[0] = &first_stage;
     for (1..12) |i| stages[i] = &cat_stage;
 
@@ -1747,7 +1780,7 @@ test "doc 95 review H3: EMFILE on multi-stage spawn_pipe and sync pipe returns t
 fn processGroupGone(pgid: i32) bool {
     var tries: usize = 0;
     while (tries < 60) : (tries += 1) {
-        if (std.posix.system.kill(-@as(std.posix.pid_t, @intCast(pgid)), @enumFromInt(0)) != 0) return true;
+        if (std.posix.system.kill(-@as(std.posix.pid_t, @intCast(pgid)), @fromBackingInt(@intCast(0))) != 0) return true;
         var ts = std.posix.timespec{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
         _ = std.posix.system.nanosleep(&ts, null);
     }

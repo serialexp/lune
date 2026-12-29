@@ -13,6 +13,7 @@ const datetime = @import("datetime.zig");
 const tzif = @import("tzif.zig");
 const proc_host = @import("proc_host.zig");
 const fs_host = @import("fs_host.zig");
+const append_file = @import("append_file.zig");
 
 const Io = std.Io;
 const HostSystem = seam.HostSystem;
@@ -215,11 +216,11 @@ pub const RealSystem = struct {
     /// larger stdout buffer).
     const write_buffer_len = 8 * 1024;
 
-    /// One open file. Its position is the program's (`pos`): the read buffer
-    /// holds the bytes from `pos` on, the write buffer the bytes just before
-    /// it, and at most one of them is non-empty. A regular file reads and
-    /// writes positionally at `pos`; anything else (stdin, a pipe, a device)
-    /// streams and cannot seek.
+    /// One open file. The read buffer holds bytes from the program's `pos`
+    /// on; the write buffer holds bytes before it (or an unflushed append).
+    /// At most one buffer is non-empty. Regular files read positionally;
+    /// they also write positionally except on OS append handles. Pipes and
+    /// devices stream and cannot seek.
     const Handle = struct {
         file: Io.File,
         positional: bool,
@@ -250,15 +251,17 @@ pub const RealSystem = struct {
         /// Write `bytes` to the OS at the handle's position, which advances
         /// past them. In append mode that position is the end of the file.
         fn writeOut(h: *Handle, io: Io, bytes: []const u8) ?seam.ErrorClass {
+            if (h.append) {
+                append_file.writeAll(io, h.file, bytes) catch |e| return classOf(e);
+                if (h.positional) h.pos = append_file.position(h.file) catch |e| return classOf(e);
+                return null;
+            }
             if (!h.positional) {
                 h.file.writeStreamingAll(io, bytes) catch |e| return classOf(e);
                 return null;
             }
-            // The position counts the bytes now being written already
-            // (`write` advanced it), so they start `bytes.len` before it.
-            const at = if (h.append) h.file.length(io) catch |e| return classOf(e) else h.pos - bytes.len;
-            h.file.writePositionalAll(io, bytes, at) catch |e| return classOf(e);
-            if (h.append) h.pos = at + bytes.len;
+            // `write` already advanced the position by the buffered bytes.
+            h.file.writePositionalAll(io, bytes, h.pos - bytes.len) catch |e| return classOf(e);
             return null;
         }
     };
@@ -353,6 +356,7 @@ pub const RealSystem = struct {
     /// Open `path` in `mode` as an OS file. `w` truncates and `a` creates;
     /// `reopening` (after a restore, Q7) does neither.
     fn openPath(self: *RealSystem, path: []const u8, mode: seam.OpenMode, reopening: bool) !Io.File {
+        if (mode.kind == .append) return append_file.open(self.io, path, if (mode.update) .update else .write, !reopening);
         const cwd = Io.Dir.cwd();
         if (mode.kind == .read or reopening) {
             return cwd.openFile(self.io, path, .{ .mode = if (mode.update or (reopening and mode.kind != .read))
@@ -360,7 +364,7 @@ pub const RealSystem = struct {
             else
                 .read_only });
         }
-        return cwd.createFile(self.io, path, .{ .read = mode.update, .truncate = mode.kind == .write });
+        return cwd.createFile(self.io, path, .{ .read = mode.update });
     }
 
     /// Whether `file` is a regular file, which reads and writes positionally.
@@ -449,7 +453,8 @@ pub const RealSystem = struct {
         if (h.wlen + bytes.len > write_buffer_len) {
             if (h.flushWrites(self.io)) |c| return c;
         }
-        h.pos += bytes.len;
+        // An append's offset is known only when the OS has written it.
+        if (!h.append) h.pos += bytes.len;
         if (bytes.len >= write_buffer_len) {
             if (h.writeOut(self.io, bytes)) |c| return c;
         } else {
@@ -841,6 +846,127 @@ test "[REQ-94.2] [REQ-94.3] [REQ-95.1] remove, rename and tmpname on the real fi
     defer testing.allocator.free(name);
     try testing.expect(std.mem.indexOf(u8, name, "lua_") != null);
     try testing.expectEqual(@as(?seam.ErrorClass, null), RealSystem.remove(ctx, name));
+}
+
+test "append: independent handles do not overwrite concurrent records" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const path = scratchPath(&path_buf, &tmp, "concurrent.txt");
+    const io = mio.hostIo();
+    const Worker = struct {
+        const records = 1024;
+        const width = 64;
+        path: []const u8,
+        byte: u8,
+        start: *Io.Event,
+        ready: Io.Event = .unset,
+        failed: bool = false,
+
+        fn run(w: *@This()) void {
+            const host_io = mio.hostIo();
+            var sys = RealSystem.init(testing.allocator, host_io, null);
+            defer sys.deinit();
+            const open_err = RealSystem.open(&sys, 3, w.path, .{ .kind = .append });
+            w.ready.set(host_io);
+            if (open_err != null) {
+                w.failed = true;
+                return;
+            }
+            w.start.waitUncancelable(host_io);
+            var record: [width]u8 = @splat(w.byte);
+            record[width - 1] = '\n';
+            for (0..records) |_| {
+                if (RealSystem.write(&sys, 3, &record) != null or RealSystem.flush(&sys, 3) != null) {
+                    w.failed = true;
+                    return;
+                }
+            }
+            w.failed = RealSystem.close(&sys, 3) != null;
+        }
+    };
+    var start: Io.Event = .unset;
+    var workers: [4]Worker = undefined;
+    var threads: [workers.len]std.Thread = undefined;
+    var spawned: usize = 0;
+    {
+        defer {
+            start.set(io);
+            for (threads[0..spawned]) |thread| thread.join();
+        }
+        for (&workers, &threads, 0..) |*w, *thread, i| {
+            w.* = .{ .path = path, .byte = 'A' + @as(u8, @intCast(i)), .start = &start };
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+            spawned += 1;
+        }
+        for (&workers) |*w| w.ready.waitUncancelable(io);
+    }
+    for (workers) |w| try testing.expect(!w.failed);
+    const bytes = try tmp.dir.readFileAlloc(io, "concurrent.txt", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try testing.expectEqual(workers.len * Worker.records * Worker.width, bytes.len);
+    var counts: [workers.len]usize = @splat(0);
+    var at: usize = 0;
+    while (at < bytes.len) : (at += Worker.width) {
+        const record = bytes[at..][0..Worker.width];
+        const byte = record[0];
+        try testing.expect(byte >= 'A' and byte < 'A' + workers.len);
+        for (record[0 .. Worker.width - 1]) |b| try testing.expectEqual(byte, b);
+        try testing.expectEqual(@as(u8, '\n'), record[Worker.width - 1]);
+        counts[byte - 'A'] += 1;
+    }
+    for (counts) |count| try testing.expectEqual(Worker.records, count);
+}
+
+test "append: update reads, seek, buffered position and snapshot reopen" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = mio.hostIo();
+    var sys = RealSystem.init(testing.allocator, io, null);
+    defer sys.deinit();
+    var buf: [256]u8 = undefined;
+    const path = scratchPath(&buf, &tmp, "update.txt");
+    const name = "update.txt";
+    const result = seam.Result(u64);
+    const mode: seam.OpenMode = .{ .kind = .append, .update = true };
+    const ok: ?seam.ErrorClass = null;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "abc" });
+    try testing.expectEqual(ok, RealSystem.open(&sys, 3, path, mode));
+    try testing.expectEqualStrings("abc", RealSystem.fill(&sys, 3).ok);
+    RealSystem.consume(&sys, 3, 1);
+    try testing.expectEqual(result{ .ok = 1 }, RealSystem.seek(&sys, 3, .cur, 0));
+    try testing.expectEqual(ok, RealSystem.write(&sys, 3, "d"));
+    const buffered_fp = RealSystem.fingerprint(&sys, 3).?;
+    try testing.expectEqual(@as(u64, 4), buffered_fp.size);
+    try testing.expectEqual(@as(u64, 4), buffered_fp.position);
+
+    try testing.expectEqual(result{ .ok = 2 }, RealSystem.seek(&sys, 3, .set, 2));
+    const fp = RealSystem.fingerprint(&sys, 3).?;
+    try testing.expectEqual(@as(u64, 2), fp.position);
+    try testing.expectEqual(ok, RealSystem.close(&sys, 3));
+    try testing.expectEqual(ok, RealSystem.reopen(&sys, 3, path, mode, fp));
+    try testing.expectEqualStrings("cd", RealSystem.fill(&sys, 3).ok);
+
+    // Unbuffered writes also append after an explicit seek. A later append
+    // on another handle cannot move this handle's reported position.
+    try testing.expectEqual(ok, RealSystem.setvbuf(&sys, 3, .no, 0));
+    try testing.expectEqual(result{ .ok = 0 }, RealSystem.seek(&sys, 3, .set, 0));
+    try testing.expectEqual(ok, RealSystem.write(&sys, 3, "e"));
+    try testing.expectEqual(ok, RealSystem.open(&sys, 4, path, .{ .kind = .append }));
+    try testing.expectEqual(ok, RealSystem.write(&sys, 4, "f"));
+    try testing.expectEqual(result{ .ok = 6 }, RealSystem.seek(&sys, 4, .cur, 0));
+    try testing.expectEqual(ok, RealSystem.close(&sys, 4));
+    try testing.expectEqual(result{ .ok = 5 }, RealSystem.seek(&sys, 3, .cur, 0));
+    try testing.expectEqualStrings("f", RealSystem.fill(&sys, 3).ok);
+    try testing.expectEqual(ok, RealSystem.close(&sys, 3));
+    var bytes: [8]u8 = undefined;
+    try testing.expectEqualStrings("abcdef", try tmp.dir.readFile(io, name, &bytes));
+
+    try testing.expectEqual(@as(?seam.ErrorClass, .other), RealSystem.reopen(&sys, 3, path, mode, fp));
+    try tmp.dir.deleteFile(io, name);
+    try testing.expectEqual(@as(?seam.ErrorClass, .not_found), RealSystem.reopen(&sys, 3, path, mode, fp));
+    try testing.expect(!RealSystem.fileExists(&sys, path));
 }
 
 /// The zone a fresh system finds under `TZ=tz` (null: unset).
