@@ -12,6 +12,7 @@ end
 local jit = {}
 if native then
     local pin = F.read("aot/trials/records/record-shape-v1/regions.tsv")
+    assert(F.digest(pin) == "525bbab785c0ee32b1a61edc4753d8e6509528c47f71510f72fca58be3653536")
     for line in pin:gmatch("[^\n]+") do
         local name, w, c = line:match("^([^\t]+)\tjit\t(%d+)\t(%d+)\t")
         if name then
