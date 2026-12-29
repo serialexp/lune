@@ -55,6 +55,11 @@ local function launch(provider, work, argv, env, prompt, run, meta, denseRoutes)
     end
     if provider == "claude" or provider == "codex" then
         cmd.stdin = prompt
+    elseif provider == "agy" and rawlen(prompt) >= 131072 then
+        cmd.stdin = R.encode({
+            event = "user",
+            message = { content = prompt },
+        }) .. "\n"
     end
     cmd.cwd = work
     cmd.timeout = 1800
@@ -147,7 +152,7 @@ function M.invite(spec, provider, root, round, runProcess, getVersion, replaceme
     end
     local prompt = spec.lab and body or P.prompt(provider, body)
     -- Linux limits individual argv strings to 32 pages including the NUL.
-    if provider == "agy" and not spec.lab or provider == "grok" then
+    if provider == "grok" then
         assert(rawlen(prompt) < 131072, "packet exceeds provider argument limit")
     end
     if replacement then

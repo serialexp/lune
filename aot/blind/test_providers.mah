@@ -56,6 +56,21 @@ local agyArgv = request("agy", prefix .. body, {
     prefix .. body,
 })
 assert(json.decode(agyArgv[4], "strict").toolPermission == "strict")
+local longPrompt = string.rep("x", 131072)
+local longArgv, longEnv = p.request("agy", work, longPrompt)
+sameArray(longArgv, {
+    "agy",
+    "--disable-slash-commands",
+    "--settings",
+    '{"toolPermission": "strict", "permissions": {"deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]}}',
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--print-timeout",
+    "12m",
+})
+assert(next(longEnv) == nil)
 local dense = require("aot.blind.workloads").get("dense-loop-v1")
 assert(p.isolateAgy(dense, work, agyArgv) == agyArgv)
 local neon = { "agy", "--model", "gemini-4-neon-high", table.unpack(agyArgv, 2) }

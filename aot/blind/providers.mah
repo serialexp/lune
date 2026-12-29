@@ -81,6 +81,21 @@ function p.request(provider, work, prompt)
         },
             { CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1" }
     elseif provider == "agy" then
+        if rawlen(prompt) >= 131072 then
+            return {
+                "agy",
+                "--disable-slash-commands",
+                "--settings",
+                agySettings,
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--print-timeout",
+                "12m",
+            },
+                {}
+        end
         return {
             "agy",
             "--disable-slash-commands",
