@@ -2,6 +2,17 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+- **Narrow caller-keyed region teardown to SCC anchors.** `linkDependsOnRegion`
+  uses the observer footprint, which includes recorded body PCs and can
+  conservatively disarm an unrelated caller link. Keep this separate from
+  promotion membership: teardown needs exact anchors even after a region has
+  become non-armable. Pin the disarm behavior before changing it.
+- **Measure the cost of unused stdlib state in GC and CLI startup.** The 0.3.0
+  release comparison points to repeated GC work for growing strings and a
+  fixed startup increase for very short scripts. Count default VM roots,
+  live objects visited and collections before proposing a general trim;
+  preserve object-ID allocation, GC pacing and snapshot/replay equivalence.
+
 ## What the Python tools needed that mahina lacks
 
 Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
