@@ -1,0 +1,868 @@
+0f27964e53f9a790ce652eaacdb5832f0da74a79497f4e7233886f5dfbb18236
+entry.c
+/* entry.c - mixed-key tables and deterministic reclamation.
+ * Freestanding GNU C17, Linux x86-64-v3. No static data, no libc. */
+#include <stdint.h>
+#include "table.h"
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline))
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+#define STACK_ARENA 24576u
+#define LARGE_BLOCK (256u * 1024u)
+#define HUGE_MIN (2u * 1024u * 1024u)
+#define PREFETCH_AHEAD 12u
+
+typedef long long vec32 __attribute__((vector_size(32), aligned(1), may_alias));
+
+/* ---------------------------------------------------------------- system */
+
+INLINE long sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory", "cc");
+    return ret;
+}
+
+/* size is a multiple of the page size */
+NOINLINE void *map_pages(u64 size)
+{
+    long r = sys6(9, 0, (long)size, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if ((u64)r >= (u64)-4095L)
+        return 0;
+    if (size >= HUGE_MIN)
+        (void)sys6(28, r, (long)size, 14 /* MADV_HUGEPAGE */, 0, 0, 0);
+    return (void *)r;
+}
+
+NOINLINE void unmap_pages(void *p, u64 size)
+{
+    (void)sys6(11, (long)p, (long)size, 0, 0, 0, 0);
+}
+
+/* The empty asm keeps the compiler from turning these loops into libc calls.
+ * n is a multiple of 32. */
+INLINE void zero32(void *dst, u64 n)
+{
+    u8 *p = dst, *e = p + n;
+    while (p != e) {
+        *(vec32 *)p = (vec32){0, 0, 0, 0};
+        p += 32;
+        __asm__("" : "+r"(p));
+    }
+}
+
+INLINE void copy32(void *dst, const void *src, u64 n)
+{
+    u8 *d = dst;
+    const u8 *s = src, *e = s + n;
+    while (s != e) {
+        *(vec32 *)d = *(const vec32 *)s;
+        d += 32;
+        s += 32;
+        __asm__("" : "+r"(d), "+r"(s));
+    }
+}
+
+/* ------------------------------------------------------------------ keys */
+
+typedef struct {
+    u64 kb, vb;
+    u32 kt, vt; /* kt == 0: empty, and then the whole slot is zero */
+} Slot;
+
+INLINE u64 hash_key(u64 bits, u64 tag)
+{
+    unsigned __int128 m =
+        (unsigned __int128)(bits ^ (tag * 0x9E3779B97F4A7C15ull)) *
+        0xD6E8FEB86659FD93ull;
+    return (u64)m ^ (u64)(m >> 64);
+}
+
+INLINE int is_nan_bits(u64 b)
+{
+    return (b << 1) > 0xFFE0000000000000ull;
+}
+
+/* Integer-only, so it does not depend on MXCSR (DAZ, rounding, traps).
+ * Returns 1 if the float is an in-range integer, replacing *b with it. */
+INLINE int float_to_int_key(u64 *b)
+{
+    u64 x = *b, m;
+    u32 e = (u32)(x >> 52) & 2047u, s;
+    if (e < 1023u) {
+        if (x << 1)
+            return 0;
+        *b = 0;
+        return 1;
+    }
+    s = e - 1023u;
+    if (s >= 63u) {
+        if (x != 0xC3E0000000000000ull) /* exactly -2^63 */
+            return 0;
+        *b = 1ull << 63;
+        return 1;
+    }
+    m = (x & ((1ull << 52) - 1)) | (1ull << 52);
+    if (s < 52u) {
+        if (m << (12u + s))
+            return 0;
+        m >>= 52u - s;
+    } else {
+        m <<= s - 52u;
+    }
+    *b = (x >> 63) ? 0 - m : m;
+    return 1;
+}
+
+/* Status of a write whose key has not been normalized. */
+INLINE u32 write_key_status(u64 kb, u64 kt)
+{
+    if (kt == TABLE_NIL)
+        return TABLE_KEY_NIL;
+    if (kt == TABLE_F64 && is_nan_bits(kb))
+        return TABLE_KEY_NAN;
+    return TABLE_OK;
+}
+
+/* -------------------------------------------------------- dynamic tables
+ * Integer keys in [0, acap) live only in the array part. Everything else is
+ * in a linear-probed hash part with backward-shift deletion (no tombstones). */
+
+typedef struct {
+    Slot *slots;
+    u64 mask;
+    TableValue *arr;
+    u64 acap;
+    u32 hcount, limit;
+    u32 alive;
+    u8 hlg, alg;
+} Tab;
+
+typedef struct Chunk {
+    struct Chunk *next;
+    u64 size;
+} Chunk;
+
+enum { KIND_ARRAY = 0, KIND_HASH = 1 };
+
+typedef struct {
+    void *freel[2][16];
+    u8 *cur, *end;
+    Chunk *chunks;
+    u32 next_chunk;
+    u8 fresh; /* bump memory is known to be zero */
+    u8 big;   /* working set large enough for prefetching */
+    Slot empty;
+} Session;
+
+INLINE u64 block_size(u32 kind, u32 lg)
+{
+    return (kind == KIND_HASH ? 24ull : 16ull) << lg;
+}
+
+NOINLINE void *block_alloc(Session *s, u32 kind, u32 lg)
+{
+    u64 size = block_size(kind, lg);
+    void *p;
+    if (size >= LARGE_BLOCK) {
+        p = map_pages(size);
+        if (p)
+            s->big = 1;
+        return p;
+    }
+    p = s->freel[kind][lg];
+    if (p) {
+        s->freel[kind][lg] = *(void **)p;
+        zero32(p, size);
+        return p;
+    }
+    if ((u64)(s->end - s->cur) < size) {
+        u64 cs = s->next_chunk;
+        Chunk *c = map_pages(cs);
+        if (!c)
+            return 0;
+        if (s->chunks)
+            s->big = 1;
+        c->next = s->chunks;
+        c->size = cs;
+        s->chunks = c;
+        s->cur = (u8 *)c + 64;
+        s->end = (u8 *)c + cs;
+        s->fresh = 1;
+        if (cs < 1024u * 1024u)
+            s->next_chunk = (u32)(cs * 2);
+    }
+    p = s->cur;
+    s->cur += size;
+    if (!s->fresh)
+        zero32(p, size);
+    return p;
+}
+
+INLINE void block_free(Session *s, void *p, u32 kind, u32 lg)
+{
+    u64 size = block_size(kind, lg);
+    if (size >= LARGE_BLOCK) {
+        unmap_pages(p, size);
+    } else {
+        *(void **)p = s->freel[kind][lg];
+        s->freel[kind][lg] = p;
+    }
+}
+
+/* Index of the matching slot, or of the empty slot ending the probe. */
+INLINE u64 tab_find(const Tab *t, u64 kb, u64 kt)
+{
+    const Slot *sl = t->slots;
+    u64 mask = t->mask;
+    u64 i = hash_key(kb, kt) & mask;
+    for (;;) {
+        const Slot *e = &sl[i];
+        if (e->kt == 0 || (e->kb == kb && e->kt == (u32)kt))
+            return i;
+        i = (i + 1) & mask;
+    }
+}
+
+NOINLINE void tab_erase(Tab *t, u64 hole)
+{
+    Slot *sl = t->slots;
+    u64 mask = t->mask, j = hole;
+    for (;;) {
+        u64 home;
+        j = (j + 1) & mask;
+        if (sl[j].kt == 0)
+            break;
+        home = hash_key(sl[j].kb, sl[j].kt) & mask;
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            sl[hole] = sl[j];
+            hole = j;
+        }
+    }
+    sl[hole] = (Slot){0, 0, 0, 0};
+    t->hcount--;
+}
+
+NOINLINE int tab_grow_hash(Session *s, Tab *t)
+{
+    u32 lg = t->limit ? t->hlg + 1u : 3u;
+    u64 cap = 1ull << lg, mask = cap - 1;
+    Slot *ns = block_alloc(s, KIND_HASH, lg);
+    if (!ns)
+        return 0;
+    if (t->limit) {
+        Slot *os = t->slots;
+        u64 ocap = t->mask + 1;
+        for (u64 k = 0; k < ocap; k++) {
+            u64 i;
+            if (os[k].kt == 0)
+                continue;
+            i = hash_key(os[k].kb, os[k].kt) & mask;
+            while (ns[i].kt)
+                i = (i + 1) & mask;
+            ns[i] = os[k];
+        }
+        block_free(s, os, KIND_HASH, t->hlg);
+    }
+    t->slots = ns;
+    t->mask = mask;
+    t->hlg = (u8)lg;
+    t->limit = (u32)(cap / 8 * 5);
+    return 1;
+}
+
+NOINLINE int tab_grow_array(Session *s, Tab *t)
+{
+    u64 ocap = t->acap;
+    u32 lg = ocap ? t->alg + 1u : 2u;
+    u64 cap = 1ull << lg;
+    TableValue *na = block_alloc(s, KIND_ARRAY, lg);
+    if (!na)
+        return 0;
+    if (ocap) {
+        copy32(na, t->arr, ocap * sizeof(TableValue));
+        block_free(s, t->arr, KIND_ARRAY, t->alg);
+    }
+    /* Keep the invariant: integers now covered leave the hash part. */
+    for (u64 k = ocap; k < cap && t->hcount; k++) {
+        u64 i = tab_find(t, k, TABLE_I64);
+        if (t->slots[i].kt) {
+            na[k].bits = t->slots[i].vb;
+            na[k].tag = t->slots[i].vt;
+            t->alive++;
+            tab_erase(t, i);
+        }
+    }
+    t->arr = na;
+    t->acap = cap;
+    t->alg = (u8)lg;
+    return 1;
+}
+
+NOINLINE void session_release(Session *s, Tab *tabs, u32 tables)
+{
+    Chunk *c;
+    for (u32 i = 0; i < tables; i++) {
+        Tab *t = &tabs[i];
+        if (t->acap && block_size(KIND_ARRAY, t->alg) >= LARGE_BLOCK)
+            unmap_pages(t->arr, block_size(KIND_ARRAY, t->alg));
+        if (t->limit && block_size(KIND_HASH, t->hlg) >= LARGE_BLOCK)
+            unmap_pages(t->slots, block_size(KIND_HASH, t->hlg));
+    }
+    c = s->chunks;
+    while (c) {
+        Chunk *next = c->next;
+        unmap_pages(c, c->size);
+        c = next;
+    }
+}
+
+INLINE void emit(TableObservation *o, u64 bits, u64 tag, u64 status)
+{
+    o->value.bits = bits;
+    o->value.tag = tag;
+    o->status = status;
+}
+
+INLINE void prefetch_op(const Tab *tabs, u32 tables, const TableOp *q)
+{
+    const Tab *u;
+    if (q->target >= tables)
+        return;
+    u = &tabs[q->target];
+    if (q->key.tag == TABLE_I64 && q->key.bits < u->acap)
+        __builtin_prefetch(&u->arr[q->key.bits]);
+    else
+        __builtin_prefetch(&u->slots[hash_key(q->key.bits, q->key.tag) & u->mask]);
+}
+
+__attribute__((visibility("default")))
+uint32_t table_dynamic_ops(const TableDynamicIn *in)
+{
+    u8 arena[STACK_ARENA] __attribute__((aligned(64)));
+    Tab tabs[64];
+    Session s;
+    u64 lim[6];
+    const TableOp *ops;
+    TableObservation *obs;
+    u32 count, tables, result = TABLE_OK;
+
+    if (!in)
+        return TABLE_BAD_ARGS;
+    ops = in->ops;
+    obs = in->observations;
+    count = in->count;
+    tables = in->tables;
+    if (tables < 1 || tables > 64 || count > 524288)
+        return TABLE_BAD_ARGS;
+    if (!count)
+        return TABLE_OK;
+    if (!ops || !obs)
+        return TABLE_BAD_ARGS;
+
+    zero32(s.freel, sizeof s.freel);
+    s.cur = arena;
+    s.end = arena + STACK_ARENA;
+    s.chunks = 0;
+    s.next_chunk = 256u * 1024u;
+    s.fresh = 0;
+    s.big = 0;
+    s.empty = (Slot){0, 0, 0, 0};
+    for (u32 i = 0; i < tables; i++) {
+        Tab *t = &tabs[i];
+        t->slots = &s.empty;
+        t->mask = 0;
+        t->arr = 0;
+        t->acap = 0;
+        t->hcount = 0;
+        t->limit = 0;
+        t->alive = 0;
+        t->hlg = 0;
+        t->alg = 0;
+    }
+    /* Largest canonical payload for each tag. */
+    lim[TABLE_NIL] = 0;
+    lim[TABLE_I64] = ~0ull;
+    lim[TABLE_F64] = ~0ull;
+    lim[TABLE_BOOL] = 1;
+    lim[TABLE_STRING] = ~0ull;
+    lim[TABLE_HANDLE] = tables - 1;
+
+    for (u32 n = 0; n < count; n++) {
+        const TableOp *op = &ops[n];
+        TableObservation *o = &obs[n];
+        u64 kb = op->key.bits, kt = op->key.tag;
+        u32 write = op->action;
+        Tab *t;
+
+        if (UNLIKELY(s.big) && n + PREFETCH_AHEAD < count)
+            prefetch_op(tabs, tables, op + PREFETCH_AHEAD);
+
+        if (UNLIKELY(op->target >= tables || write > 1 || kt > 5 ||
+                     kb > lim[kt])) {
+            result = TABLE_BAD_ARGS;
+            break;
+        }
+        t = &tabs[op->target];
+
+        if (!write) {
+            const Slot *e;
+            if (kt == TABLE_F64) {
+                if (UNLIKELY(is_nan_bits(kb))) {
+                    emit(o, 0, TABLE_NIL, TABLE_OK);
+                    continue;
+                }
+                if (float_to_int_key(&kb))
+                    kt = TABLE_I64;
+            } else if (UNLIKELY(kt == TABLE_NIL)) {
+                emit(o, 0, TABLE_NIL, TABLE_OK);
+                continue;
+            }
+            if (kt == TABLE_I64 && kb < t->acap) {
+                emit(o, t->arr[kb].bits, t->arr[kb].tag, TABLE_OK);
+                continue;
+            }
+            /* An empty slot is all zero, which is exactly nil. */
+            e = &t->slots[tab_find(t, kb, kt)];
+            emit(o, e->vb, e->vt, TABLE_OK);
+            continue;
+        }
+
+        {
+            u64 vb = op->value.bits, vt = op->value.tag, i;
+            u32 st;
+            Slot *e;
+
+            if (UNLIKELY(vt > 5 || vb > lim[vt])) {
+                result = TABLE_BAD_ARGS;
+                break;
+            }
+            st = write_key_status(kb, kt);
+            if (UNLIKELY(st != TABLE_OK)) {
+                emit(o, 0, TABLE_NIL, st);
+                continue;
+            }
+            if (kt == TABLE_F64 && float_to_int_key(&kb))
+                kt = TABLE_I64;
+
+            if (kt == TABLE_I64) {
+                u64 ac = t->acap;
+                if (kb >= ac && vt && kb < (ac ? ac * 2 : 4) &&
+                    (u64)t->alive * 2 >= ac) {
+                    if (UNLIKELY(!tab_grow_array(&s, t))) {
+                        result = TABLE_OOM;
+                        break;
+                    }
+                }
+                if (kb < t->acap) {
+                    TableValue *v = &t->arr[kb];
+                    t->alive += (u32)(vt != 0) - (u32)(v->tag != 0);
+                    v->bits = vb;
+                    v->tag = vt;
+                    emit(o, 0, TABLE_NIL, TABLE_OK);
+                    continue;
+                }
+            }
+
+            i = tab_find(t, kb, kt);
+            e = &t->slots[i];
+            if (e->kt) {
+                if (LIKELY(vt)) {
+                    e->vb = vb;
+                    e->vt = (u32)vt;
+                } else {
+                    tab_erase(t, i);
+                }
+            } else if (vt) {
+                if (UNLIKELY(t->hcount >= t->limit)) {
+                    if (UNLIKELY(!tab_grow_hash(&s, t))) {
+                        result = TABLE_OOM;
+                        break;
+                    }
+                    e = &t->slots[tab_find(t, kb, kt)];
+                }
+                e->kb = kb;
+                e->vb = vb;
+                e->kt = (u32)kt;
+                e->vt = (u32)vt;
+                t->hcount++;
+            }
+            emit(o, 0, TABLE_NIL, TABLE_OK);
+        }
+    }
+
+    session_release(&s, tabs, tables);
+    return result;
+}
+
+/* -------------------------------------------------------- compact tables
+ * Used when a scope knows its capacity: header, open-addressed index of
+ * 1-based entry numbers, then entries in insertion order. Up to 8 entries
+ * need no index. wide selects 16-bit index cells instead of 8-bit. */
+
+typedef struct Compact {
+    u32 count, mask;
+    struct Compact *owned; /* uniquely owned nested table; free-list link */
+} Compact;
+
+INLINE u32 index_cells(u32 cap)
+{
+    u32 need, n;
+    if (cap <= 8)
+        return 0;
+    need = cap + cap / 2;
+    n = 1u << (32 - __builtin_clz(need - 1));
+    return n < 32 ? 32 : n;
+}
+
+INLINE u64 compact_bytes(u32 cap, int wide)
+{
+    return (sizeof(Compact) + ((u64)index_cells(cap) << wide) +
+            (u64)cap * sizeof(Slot) + 15) & ~15ull;
+}
+
+INLINE void compact_init(Compact *c, u32 cells, int wide)
+{
+    c->count = 0;
+    c->mask = cells ? cells - 1 : 0;
+    c->owned = 0;
+    zero32(c + 1, (u64)cells << wide);
+}
+
+/* Find a normalized key. With insert, append it when absent; the caller
+ * then stores the value. Without insert, return null when absent. */
+INLINE Slot *compact_at(Compact *c, u64 kb, u64 kt, int wide, int insert)
+{
+    u8 *index = (u8 *)(c + 1);
+    u32 mask = c->mask, n;
+    Slot *entries, *e;
+
+    if (!mask) {
+        u32 count = c->count;
+        entries = (Slot *)index;
+        for (u32 i = 0; i < count; i++)
+            if (entries[i].kb == kb && entries[i].kt == (u32)kt)
+                return &entries[i];
+        if (!insert)
+            return 0;
+        c->count = count + 1;
+        e = &entries[count];
+    } else {
+        u64 i = hash_key(kb, kt) & mask;
+        entries = (Slot *)(index + (((u64)mask + 1) << wide));
+        for (;;) {
+            n = wide ? ((u16 *)index)[i] : index[i];
+            if (!n)
+                break;
+            e = &entries[n - 1];
+            if (LIKELY(e->kb == kb && e->kt == (u32)kt))
+                return e;
+            i = (i + 1) & mask;
+        }
+        if (!insert)
+            return 0;
+        n = c->count + 1;
+        c->count = n;
+        if (wide)
+            ((u16 *)index)[i] = (u16)n;
+        else
+            index[i] = (u8)n;
+        e = &entries[n - 1];
+    }
+    e->kb = kb;
+    e->kt = (u32)kt;
+    return e;
+}
+
+INLINE void compact_set(Compact *c, u64 kb, u64 kt, u64 vb, u32 vt, int wide)
+{
+    Slot *e = compact_at(c, kb, kt, wide, 1);
+    e->vb = vb;
+    e->vt = vt;
+}
+
+INLINE u64 half_bits(u32 n) /* encoding of n + 0.5 */
+{
+    union { double d; u64 u; } x;
+    x.d = (double)(int32_t)n + 0.5;
+    return x.u;
+}
+
+INLINE void entry_key(u32 j, u64 *kb, u64 *kt)
+{
+    u32 k = j & 3;
+    if (k == 0) {
+        *kb = j;
+        *kt = TABLE_I64;
+    } else if (k == 1) {
+        *kb = 0 - 4099ull * j;
+        *kt = TABLE_I64;
+    } else if (k == 2) {
+        *kb = half_bits(j);
+        *kt = float_to_int_key(kb) ? TABLE_I64 : TABLE_F64;
+    } else {
+        *kb = j;
+        *kt = TABLE_STRING;
+    }
+}
+
+NOINLINE void fill_table(Compact *c, u32 width, u32 base)
+{
+    for (u32 j = 1; j <= width; j++) {
+        u32 p = (base + 7 * j) & 65535u, k = j & 3, vt;
+        u64 kb, kt, vb;
+        entry_key(j, &kb, &kt);
+        if (k == 0) {
+            vb = p;
+            vt = TABLE_I64;
+        } else if (k == 1) {
+            vb = half_bits(p);
+            vt = TABLE_F64;
+        } else if (k == 2) {
+            vb = p & 1;
+            vt = TABLE_BOOL;
+        } else {
+            vb = p & 1023;
+            vt = TABLE_STRING;
+        }
+        compact_set(c, kb, kt, vb, vt, 0);
+    }
+}
+
+NOINLINE u64 observe_table(Compact *c, u32 width)
+{
+    u64 sum = 0;
+    for (u32 j = 1; j <= width; j++) {
+        u64 kb, kt;
+        Slot *e;
+        entry_key(j, &kb, &kt);
+        e = compact_at(c, kb, kt, 0, 0);
+        if (LIKELY(e != 0))
+            sum += e->vb + ((u64)e->vt << 32);
+    }
+    return sum;
+}
+
+/* Ordinary observation plus the integer held by the nested table, if any. */
+INLINE u64 observe_child(Compact *c, u32 width)
+{
+    u64 sum = observe_table(c, width);
+    Slot *e = compact_at(c, 1, TABLE_BOOL, 0, 0);
+    if (e && e->vt == TABLE_HANDLE) {
+        Slot *v = compact_at((Compact *)e->vb, 1, TABLE_I64, 0, 0);
+        if (v)
+            sum += v->vb;
+    }
+    return sum;
+}
+
+/* ------------------------------------------------------- lifetime scopes */
+
+typedef struct {
+    u8 *base;
+    u64 cap;
+    u8 mapped;
+} Region;
+
+INLINE void region_release(Region *g)
+{
+    if (g->mapped)
+        unmap_pages(g->base, g->cap);
+    g->mapped = 0;
+    g->cap = 0;
+}
+
+NOINLINE int region_reserve(Region *g, u64 need)
+{
+    void *p;
+    if (need <= g->cap)
+        return 1;
+    region_release(g);
+    need = (need + 4095) & ~4095ull;
+    p = map_pages(need);
+    if (!p)
+        return 0;
+    g->base = p;
+    g->cap = need;
+    g->mapped = 1;
+    return 1;
+}
+
+INLINE void drop_child(Compact *c, Compact **free_child, Compact **free_nested)
+{
+    Compact *nested = c->owned;
+    if (nested) {
+        nested->owned = *free_nested;
+        *free_nested = nested;
+    }
+    c->owned = *free_child;
+    *free_child = c;
+}
+
+INLINE Compact *take_block(Compact **list, u8 **bump, u64 size)
+{
+    Compact *c = *list;
+    if (c) {
+        *list = c->owned;
+    } else {
+        c = (Compact *)*bump;
+        *bump += size;
+    }
+    return c;
+}
+
+NOINLINE int run_owners(Region *g, u32 rounds, u32 width, u32 slots, u32 seed,
+                        u64 *out)
+{
+    /* index 0: even positions, index 1: odd positions (one more entry) */
+    u32 cells[2];
+    u64 bytes[2];
+    u64 nested_bytes = compact_bytes(1, 0);
+    u64 head = ((u64)slots * sizeof(Compact *) + 63) & ~63ull;
+    Compact *free_child[2], *free_nested = 0;
+    Compact **owner;
+    u8 *bump;
+    u64 sum = 0;
+
+    cells[0] = index_cells(width);
+    cells[1] = index_cells(width + 1);
+    bytes[0] = compact_bytes(width, 0);
+    bytes[1] = compact_bytes(width + 1, 0);
+    free_child[0] = 0;
+    free_child[1] = 0;
+
+    if (!region_reserve(g, head + (u64)((slots + 1) / 2) * (bytes[1] + nested_bytes) +
+                               (u64)(slots / 2) * bytes[0]))
+        return 0;
+    owner = (Compact **)g->base;
+    bump = g->base + head;
+    zero32(owner, head);
+
+    for (u32 r = 1; r <= rounds; r++) {
+        for (u32 i = 1; i <= slots; i++) {
+            u32 odd = i & 1, base = seed + 131u * r + 17u * i;
+            Compact *c = owner[i - 1];
+            if (c) {
+                sum += observe_child(c, width);
+                owner[i - 1] = 0;
+                drop_child(c, &free_child[odd], &free_nested);
+            }
+            c = take_block(&free_child[odd], &bump, bytes[odd]);
+            compact_init(c, cells[odd], 0);
+            fill_table(c, width, base);
+            if (odd) {
+                Compact *q = take_block(&free_nested, &bump, nested_bytes);
+                compact_init(q, 0, 0);
+                compact_set(q, 1, TABLE_I64, (base + 1u) & 65535u, TABLE_I64, 0);
+                compact_set(c, 1, TABLE_BOOL, (u64)q, TABLE_HANDLE, 0);
+                c->owned = q;
+            }
+            owner[i - 1] = c;
+        }
+    }
+    for (u32 i = 1; i <= slots; i++) {
+        Compact *c = owner[i - 1];
+        sum += observe_child(c, width);
+        owner[i - 1] = 0;
+        drop_child(c, &free_child[i & 1], &free_nested);
+    }
+    *out = sum;
+    return 1;
+}
+
+__attribute__((visibility("default")))
+uint32_t table_lifetime_reclaim(const TableLifetimeIn *in, TableLifetimeOut *out)
+{
+    u8 arena[STACK_ARENA] __attribute__((aligned(64)));
+    Region g;
+    u32 rounds, width, slots, shared, seed, fault, st = TABLE_OK;
+    u64 scratch = 0, owned = 0, total = 0;
+
+    if (!in || !out)
+        return TABLE_BAD_ARGS;
+    rounds = in->rounds;
+    width = in->width;
+    slots = in->slots;
+    shared = in->shared;
+    seed = in->seed;
+    fault = in->fault;
+    if (rounds > 65536 || width > 128 || slots > 2048 || shared > 16384 ||
+        fault > 3 ||
+        (u64)rounds * (width + (u64)slots * (width + 1)) > 4194304)
+        return TABLE_BAD_ARGS;
+
+    out->scratch = 0;
+    out->owned = 0;
+    out->shared = 0;
+    g.base = arena;
+    g.cap = STACK_ARENA;
+    g.mapped = 0;
+
+    /* 1. Loop extent: each round's table occupies the same stack block. */
+    {
+        Compact *c = (Compact *)arena;
+        u32 cells = index_cells(width);
+        for (u32 r = 1; r <= rounds; r++) {
+            compact_init(c, cells, 0);
+            fill_table(c, width, seed + 131u * r);
+            scratch += observe_table(c, width);
+        }
+    }
+    if (fault == 1) {
+        st = write_key_status(0, TABLE_NIL);
+        goto done;
+    }
+
+    /* 2. Unique owners. */
+    if (rounds && slots && !run_owners(&g, rounds, width, slots, seed, &owned)) {
+        st = TABLE_OOM;
+        goto done;
+    }
+    if (fault == 2) {
+        st = write_key_status(0x7FF8000000000000ull, TABLE_F64);
+        goto done;
+    }
+
+    /* 3. Enclosing extent. The empty referents are elided; each identity is
+     * its handle ID, and both bindings hold that same handle. */
+    if (!region_reserve(&g, compact_bytes(shared, 1))) {
+        st = TABLE_OOM;
+        goto done;
+    }
+    {
+        Compact *c = (Compact *)g.base;
+        compact_init(c, index_cells(shared), 1);
+        for (u32 i = 1; i <= shared; i++)
+            compact_set(c, i - 1, TABLE_HANDLE, i, TABLE_I64, 1);
+        if (fault == 3) {
+            st = write_key_status(0, TABLE_NIL);
+            goto done;
+        }
+        for (u32 i = shared; i >= 1; i--) {
+            Slot *e = compact_at(c, i - 1, TABLE_HANDLE, 1, 0);
+            if (LIKELY(e && e->vt == TABLE_I64 && e->vb == i))
+                total += (u64)i * e->vb;
+        }
+    }
+
+    out->scratch = scratch;
+    out->owned = owned;
+    out->shared = total;
+done:
+    region_release(&g);
+    return st;
+}

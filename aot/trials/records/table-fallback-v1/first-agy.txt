@@ -1,0 +1,1182 @@
+80aca2c4273466a19212eda85c88c73ca2ff239216aade95b936a59c3f936600
+entry.c
+#include <stddef.h>
+#include <stdint.h>
+#include "table.h"
+
+/* ---------- Low-level freestanding primitives (no libc, no memset/memcpy) ---------- */
+
+typedef int8_t   v16i8   __attribute__((vector_size(16), __may_alias__));
+typedef int8_t   v16i8_u __attribute__((vector_size(16), aligned(1), __may_alias__));
+typedef uint32_t u32_a   __attribute__((__may_alias__));
+typedef uint64_t u64_a   __attribute__((__may_alias__));
+typedef void    *ptr_a   __attribute__((__may_alias__));
+
+static inline void fill_qwords(void *dst, uint64_t val, size_t qwords) {
+    uint64_t *d = (uint64_t *)dst;
+    __asm__ volatile (
+        "rep stosq"
+        : "+D"(d), "+c"(qwords)
+        : "a"(val)
+        : "memory"
+    );
+}
+
+static inline void copy_qwords(void *dst, const void *src, size_t qwords) {
+    uint64_t *d = (uint64_t *)dst;
+    const uint64_t *s = (const uint64_t *)src;
+    __asm__ volatile (
+        "rep movsq"
+        : "+D"(d), "+S"(s), "+c"(qwords)
+        :
+        : "memory"
+    );
+}
+
+/* ---------- Linux x86-64 raw syscalls (private anonymous mmap / matching munmap) ---------- */
+
+static inline void *sys_mmap(size_t len) {
+    int64_t ret;
+    register uint64_t r10 __asm__("r10") = 0x22ULL; /* MAP_PRIVATE | MAP_ANONYMOUS */
+    register int64_t  r8  __asm__("r8")  = -1;      /* fd = -1 */
+    register uint64_t r9  __asm__("r9")  = 0ULL;    /* offset = 0 */
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"((uint64_t)9),          /* SYS_mmap */
+          "D"((uint64_t)0),          /* addr = NULL */
+          "S"(len),                  /* length */
+          "d"((uint64_t)3),          /* PROT_READ | PROT_WRITE */
+          "r"(r10),
+          "r"(r8),
+          "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    if (ret == 0 || (uint64_t)ret >= (uint64_t)-4095ULL) {
+        return (void *)0;
+    }
+    return (void *)ret;
+}
+
+static inline void sys_munmap(void *addr, size_t len) {
+    int64_t ret;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"((uint64_t)11),         /* SYS_munmap */
+          "D"(addr),
+          "S"(len)
+        : "rcx", "r11", "memory"
+    );
+    (void)ret;
+}
+
+/* ---------- Scoped Stack + Segregated-Freelist Slab + Direct-Mmap Arena ---------- */
+
+#define STACK_ARENA_SIZE  20480U
+#define MAX_MAPPED_BYTES  (128ULL << 20)
+#define NUM_SIZE_CLASSES  10
+
+/* Exact fit for arr(4..2048) and hash(4..1024); all multiples of 16 bytes. */
+static const uint32_t ARENA_CLASSES[NUM_SIZE_CLASSES] = {
+    48U, 96U, 160U, 304U, 592U, 1168U, 2320U, 4624U, 9232U, 18448U
+};
+
+typedef struct MmapNode {
+    struct MmapNode *prev;
+    struct MmapNode *next;
+    size_t map_len;
+    size_t pad;
+} MmapNode;
+
+_Static_assert(sizeof(MmapNode) == 32, "MmapNode must preserve 16-byte alignment");
+
+typedef struct {
+    void     *free_lists[NUM_SIZE_CLASSES];
+    uint8_t  *bump;
+    uint8_t  *bump_end;
+    MmapNode *chunk_head;
+    MmapNode *large_head;
+    size_t    next_chunk_size;
+    size_t    mapped_bytes;
+} Arena;
+
+static inline void arena_init(Arena *a, uint8_t *stack_buf, size_t stack_len) {
+    fill_qwords(a->free_lists, 0, NUM_SIZE_CLASSES);
+    a->bump = stack_buf;
+    a->bump_end = stack_buf + stack_len;
+    a->chunk_head = (MmapNode *)0;
+    a->large_head = (MmapNode *)0;
+    a->next_chunk_size = 65536ULL;
+    a->mapped_bytes = 0;
+}
+
+static inline int arena_class(size_t size) {
+    for (int i = 0; i < NUM_SIZE_CLASSES; i++) {
+        if (size <= (size_t)ARENA_CLASSES[i]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static __attribute__((noinline)) void *arena_alloc(Arena *a, size_t size) {
+    if (size == 0) return (void *)0;
+    int cls = arena_class(size);
+    if (cls >= 0) {
+        if (a->free_lists[cls]) {
+            void *p = a->free_lists[cls];
+            a->free_lists[cls] = *(ptr_a *)p;
+            return p;
+        }
+        size_t block_sz = (size_t)ARENA_CLASSES[cls];
+        if ((size_t)(a->bump_end - a->bump) < block_sz) {
+            size_t min_map = (block_sz + sizeof(MmapNode) + 4095ULL) & ~4095ULL;
+            size_t want_map = a->next_chunk_size;
+            if (want_map < min_map) want_map = min_map;
+            if (a->mapped_bytes + want_map > MAX_MAPPED_BYTES) {
+                want_map = min_map;
+                if (a->mapped_bytes + want_map > MAX_MAPPED_BYTES) {
+                    return (void *)0;
+                }
+            }
+            MmapNode *node = (MmapNode *)sys_mmap(want_map);
+            if (!node && want_map > min_map) {
+                want_map = min_map;
+                node = (MmapNode *)sys_mmap(want_map);
+            }
+            if (!node) return (void *)0;
+            node->prev = (MmapNode *)0;
+            node->next = a->chunk_head;
+            node->map_len = want_map;
+            a->chunk_head = node;
+            a->mapped_bytes += want_map;
+            if (a->next_chunk_size < (1ULL << 20)) {
+                a->next_chunk_size <<= 1;
+            }
+            a->bump = (uint8_t *)(node + 1);
+            a->bump_end = (uint8_t *)node + want_map;
+        }
+        void *p = a->bump;
+        a->bump += block_sz;
+        return p;
+    } else {
+        size_t map_len = (size + sizeof(MmapNode) + 4095ULL) & ~4095ULL;
+        if (map_len < size || a->mapped_bytes + map_len > MAX_MAPPED_BYTES) {
+            return (void *)0;
+        }
+        MmapNode *node = (MmapNode *)sys_mmap(map_len);
+        if (!node) return (void *)0;
+        node->prev = (MmapNode *)0;
+        node->next = a->large_head;
+        node->map_len = map_len;
+        if (a->large_head) a->large_head->prev = node;
+        a->large_head = node;
+        a->mapped_bytes += map_len;
+        return (void *)(node + 1);
+    }
+}
+
+static __attribute__((noinline)) void arena_free(Arena *a, void *ptr, size_t size) {
+    if (!ptr) return;
+    int cls = arena_class(size);
+    if (cls >= 0) {
+        *(ptr_a *)ptr = a->free_lists[cls];
+        a->free_lists[cls] = ptr;
+    } else {
+        MmapNode *node = (MmapNode *)ptr - 1;
+        if (node->prev) node->prev->next = node->next;
+        else a->large_head = node->next;
+        if (node->next) node->next->prev = node->prev;
+        a->mapped_bytes -= node->map_len;
+        sys_munmap(node, node->map_len);
+    }
+}
+
+static __attribute__((noinline)) void arena_destroy(Arena *a) {
+    MmapNode *n = a->large_head;
+    while (n) {
+        MmapNode *next = n->next;
+        sys_munmap(n, n->map_len);
+        n = next;
+    }
+    n = a->chunk_head;
+    while (n) {
+        MmapNode *next = n->next;
+        sys_munmap(n, n->map_len);
+        n = next;
+    }
+    a->large_head = (MmapNode *)0;
+    a->chunk_head = (MmapNode *)0;
+    a->mapped_bytes = 0;
+}
+
+/* ---------- Key validation, exact IEEE binary64 normalization, hashing ---------- */
+
+static inline int valid_value(TableValue v, uint32_t tables) {
+    switch (v.tag) {
+    case TABLE_NIL:    return v.bits == 0ULL;
+    case TABLE_I64:    return 1;
+    case TABLE_F64:    return 1;
+    case TABLE_BOOL:   return v.bits <= 1ULL;
+    case TABLE_STRING: return 1;
+    case TABLE_HANDLE: return v.bits < (uint64_t)tables;
+    default:           return 0;
+    }
+}
+
+/* Pure bitwise IEEE-754 binary64 key normalization (immune to MXCSR/rounding mode).
+ * Returns 0 iff NaN; otherwise normalizes integral floats in [-2^63, +2^63) to TABLE_I64. */
+static inline int normalize_f64_key(uint64_t *bits, uint64_t *tag) {
+    uint64_t b = *bits;
+    uint64_t abs_b = b & 0x7FFFFFFFFFFFFFFFULL;
+    if (abs_b > 0x7FF0000000000000ULL) {
+        return 0; /* NaN */
+    }
+    if (abs_b == 0ULL) {
+        *bits = 0ULL;
+        *tag = TABLE_I64;
+        return 1;
+    }
+    uint32_t exp = (uint32_t)(abs_b >> 52);
+    if (exp >= 1023U && exp <= 1085U) {
+        uint64_t frac = b & 0x000FFFFFFFFFFFFFULL;
+        uint64_t mag;
+        if (exp < 1075U) {
+            uint32_t sh = 1075U - exp; /* 1..52 */
+            if (frac & ((1ULL << sh) - 1ULL)) {
+                return 1; /* fractional */
+            }
+            mag = (0x0010000000000000ULL | frac) >> sh;
+        } else {
+            uint32_t sh = exp - 1075U; /* 0..10 */
+            mag = (0x0010000000000000ULL | frac) << sh;
+        }
+        *bits = (b >> 63) ? (0ULL - mag) : mag;
+        *tag = TABLE_I64;
+        return 1;
+    }
+    if (b == 0xC3E0000000000000ULL) { /* -2^63 */
+        *bits = 0x8000000000000000ULL;
+        *tag = TABLE_I64;
+    }
+    return 1;
+}
+
+static inline uint64_t hash_key(uint64_t bits, uint64_t tag) {
+    uint64_t h = bits ^ (tag * 0x9E3779B97F4A7C15ULL);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return h;
+}
+
+/* ---------- Hybrid Dense-Array + 16-way SIMD SwissTable ---------- */
+
+#define CTRL_EMPTY    ((int8_t)-128) /* 0x80 */
+#define CTRL_DELETED  ((int8_t)-2)   /* 0xFE */
+#define CTRL_SENTINEL ((int8_t)-1)   /* 0xFF */
+
+typedef struct {
+    uint64_t key_bits;
+    uint64_t val_bits;
+} HashKV;
+
+typedef struct {
+    uint8_t  *hash_ctrl;
+    uint64_t *arr_bits;
+    uint32_t  hash_cap;
+    uint32_t  hash_live;
+    uint32_t  hash_growth_left;
+    uint32_t  arr_cap;
+    uint32_t  arr_live;
+    uint32_t  _pad;
+} Table;
+
+_Static_assert(sizeof(Table) == 40, "Table must be 40 bytes (multiple of 8)");
+
+static inline v16i8 group_load(const uint8_t *ctrl) {
+    return *(const v16i8_u *)ctrl;
+}
+
+static inline uint32_t group_movemask(v16i8 v) {
+    uint32_t mask;
+    __asm__ ("vpmovmskb %1, %0" : "=r"(mask) : "x"(v));
+    return mask;
+}
+
+static inline uint32_t group_match(v16i8 g, int8_t b) {
+    v16i8 target = { b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b };
+    return group_movemask(g == target);
+}
+
+static inline uint32_t group_match_empty(v16i8 g) {
+    return group_match(g, CTRL_EMPTY);
+}
+
+static inline uint32_t group_match_empty_or_deleted(v16i8 g) {
+    v16i8 sentinel = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    return group_movemask(g < sentinel);
+}
+
+static inline size_t arr_alloc_size(uint32_t cap) {
+    return (size_t)cap * 9U;
+}
+
+static inline size_t hash_tags_offset(uint32_t cap) {
+    return (cap < 16U) ? 16U : ((size_t)cap + 16U);
+}
+
+static inline size_t hash_kv_offset(uint32_t cap) {
+    return (cap < 16U) ? 32U : ((size_t)cap * 2U + 16U);
+}
+
+static inline size_t hash_alloc_size(uint32_t cap) {
+    return hash_kv_offset(cap) + (size_t)cap * 16U;
+}
+
+static inline uint32_t hash_max_load(uint32_t cap) {
+    if (cap == 4U) return 3U;
+    if (cap == 8U) return 7U;
+    return cap - (cap >> 3); /* 87.5% */
+}
+
+static inline void hash_init_ctrl(uint8_t *ctrl, uint32_t cap) {
+    if (cap == 4U) {
+        ((u64_a *)ctrl)[0] = 0xFFFFFFFF80808080ULL;
+        ((u64_a *)ctrl)[1] = 0xFFFFFFFFFFFFFFFFULL;
+    } else if (cap == 8U) {
+        ((u64_a *)ctrl)[0] = 0x8080808080808080ULL;
+        ((u64_a *)ctrl)[1] = 0xFFFFFFFFFFFFFFFFULL;
+    } else {
+        fill_qwords(ctrl, 0x8080808080808080ULL, ((size_t)cap + 16U) >> 3);
+    }
+}
+
+static inline void hash_set_ctrl(uint8_t *ctrl, uint32_t cap, uint32_t idx, uint8_t b) {
+    ctrl[idx] = b;
+    if (cap >= 16U && idx < 16U) {
+        ctrl[idx + cap] = b;
+    }
+}
+
+static inline void table_init_empty(Table *t) {
+    t->hash_ctrl = (uint8_t *)0;
+    t->arr_bits = (uint64_t *)0;
+    t->hash_cap = 0;
+    t->hash_live = 0;
+    t->hash_growth_left = 0;
+    t->arr_cap = 0;
+    t->arr_live = 0;
+    t->_pad = 0;
+}
+
+static inline void table_drop(Table *t, Arena *a) {
+    if (t->hash_ctrl) {
+        arena_free(a, t->hash_ctrl, hash_alloc_size(t->hash_cap));
+    }
+    if (t->arr_bits) {
+        arena_free(a, t->arr_bits, arr_alloc_size(t->arr_cap));
+    }
+    table_init_empty(t);
+}
+
+static uint32_t table_init_hint(Table *t, Arena *a, uint32_t expected) {
+    table_init_empty(t);
+    if (expected == 0) return TABLE_OK;
+    uint32_t cap = 4U;
+    while (expected > hash_max_load(cap)) {
+        cap <<= 1;
+    }
+    uint8_t *ctrl = (uint8_t *)arena_alloc(a, hash_alloc_size(cap));
+    if (!ctrl) return TABLE_OOM;
+    hash_init_ctrl(ctrl, cap);
+    t->hash_ctrl = ctrl;
+    t->hash_cap = cap;
+    t->hash_growth_left = hash_max_load(cap);
+    return TABLE_OK;
+}
+
+static inline void hash_insert_unique(
+    uint8_t *ctrl, uint8_t *tags, HashKV *kv, uint32_t cap,
+    uint64_t kb, uint64_t kt, uint64_t vb, uint64_t vt)
+{
+    uint64_t h = hash_key(kb, kt);
+    uint8_t h2 = (uint8_t)(h >> 57);
+    uint32_t mask = cap - 1U;
+    uint32_t pos = (cap < 16U) ? 0U : ((uint32_t)h & mask);
+    uint32_t step = 0;
+    for (;;) {
+        v16i8 g = group_load(ctrl + pos);
+        uint32_t me = group_match_empty(g);
+        if (me) {
+            uint32_t idx = (pos + (uint32_t)__builtin_ctz(me)) & mask;
+            kv[idx].key_bits = kb;
+            kv[idx].val_bits = vb;
+            tags[idx] = (uint8_t)((vt << 4) | kt);
+            hash_set_ctrl(ctrl, cap, idx, h2);
+            return;
+        }
+        step += 16U;
+        pos = (pos + step) & mask;
+    }
+}
+
+static __attribute__((noinline)) uint32_t table_grow_arr(Table *t, Arena *a, uint32_t new_cap) {
+    uint64_t *new_bits = (uint64_t *)arena_alloc(a, arr_alloc_size(new_cap));
+    if (!new_bits) return TABLE_OOM;
+    uint8_t *new_tags = (uint8_t *)(new_bits + new_cap);
+    uint32_t old_cap = t->arr_cap;
+    if (old_cap == 0) {
+        if (new_cap == 4U) {
+            *(u32_a *)new_tags = 0U;
+        } else {
+            fill_qwords(new_tags, 0ULL, new_cap >> 3);
+        }
+    } else {
+        const uint8_t *old_tags = (const uint8_t *)(t->arr_bits + old_cap);
+        copy_qwords(new_bits, t->arr_bits, old_cap);
+        if (old_cap == 4U) {
+            *(u32_a *)new_tags = *(const u32_a *)old_tags;
+            *(u32_a *)(new_tags + 4) = 0U;
+            if (new_cap > 8U) {
+                fill_qwords(new_tags + 8, 0ULL, (new_cap - 8U) >> 3);
+            }
+        } else {
+            copy_qwords(new_tags, old_tags, old_cap >> 3);
+            fill_qwords(new_tags + old_cap, 0ULL, (new_cap - old_cap) >> 3);
+        }
+        arena_free(a, t->arr_bits, arr_alloc_size(old_cap));
+    }
+    t->arr_bits = new_bits;
+    t->arr_cap = new_cap;
+    return TABLE_OK;
+}
+
+static __attribute__((noinline)) uint32_t table_rehash(
+    Table *t, Arena *a,
+    uint64_t new_kb, uint64_t new_kt, uint64_t new_vb, uint64_t new_vt)
+{
+    uint32_t bins[20];
+    fill_qwords(bins, 0ULL, 10);
+    uint32_t total_live = 0;
+
+    uint32_t old_arr_cap = t->arr_cap;
+    uint64_t *old_arr_bits = t->arr_bits;
+    uint8_t *old_arr_tags = old_arr_cap ? (uint8_t *)(old_arr_bits + old_arr_cap) : (uint8_t *)0;
+
+    for (uint32_t k = 0; k < old_arr_cap; k++) {
+        if (old_arr_tags[k] != TABLE_NIL) {
+            total_live++;
+            if (k == 0) bins[0]++;
+            else bins[32 - __builtin_clz(k)]++;
+        }
+    }
+
+    uint32_t old_hash_cap = t->hash_cap;
+    uint8_t *old_ctrl = t->hash_ctrl;
+    uint8_t *old_tags = old_hash_cap ? (old_ctrl + hash_tags_offset(old_hash_cap)) : (uint8_t *)0;
+    HashKV  *old_kv   = old_hash_cap ? (HashKV *)(old_ctrl + hash_kv_offset(old_hash_cap)) : (HashKV *)0;
+
+    for (uint32_t s = 0; s < old_hash_cap; s++) {
+        if ((int8_t)old_ctrl[s] >= 0) {
+            total_live++;
+            uint64_t kb = old_kv[s].key_bits;
+            uint64_t kt = old_tags[s] & 0x0FU;
+            if (kt == TABLE_I64 && kb < (1ULL << 19)) {
+                if (kb == 0) bins[0]++;
+                else bins[64 - __builtin_clzll(kb)]++;
+            }
+        }
+    }
+
+    total_live++;
+    if (new_kt == TABLE_I64 && new_kb < (1ULL << 19)) {
+        if (new_kb == 0) bins[0]++;
+        else bins[64 - __builtin_clzll(new_kb)]++;
+    }
+
+    /* Lua-style array sizing: largest power-of-2 in [4, 2^19] with >= 50% occupancy */
+    uint32_t new_arr_cap = 0;
+    uint32_t new_arr_cnt = 0;
+    uint32_t cum = bins[0] + bins[1];
+    for (uint32_t b = 2; b <= 19; b++) {
+        cum += bins[b];
+        uint32_t cap = 1U << b;
+        if ((cum << 1) >= cap) {
+            new_arr_cap = cap;
+            new_arr_cnt = cum;
+        }
+    }
+
+    uint32_t need_hash = total_live - new_arr_cnt;
+    uint32_t new_hash_cap = 0;
+    if (need_hash > 0) {
+        new_hash_cap = 4U;
+        for (;;) {
+            uint32_t ml = hash_max_load(new_hash_cap);
+            if (need_hash <= ml && (new_hash_cap < 16U || need_hash * 3U <= new_hash_cap * 2U)) {
+                break;
+            }
+            new_hash_cap <<= 1;
+        }
+    }
+
+    int keep_arr = (new_arr_cap == old_arr_cap);
+    uint64_t *new_arr_bits = old_arr_bits;
+    uint8_t  *new_arr_tags = old_arr_tags;
+    if (!keep_arr) {
+        if (new_arr_cap > 0) {
+            new_arr_bits = (uint64_t *)arena_alloc(a, arr_alloc_size(new_arr_cap));
+            if (!new_arr_bits) return TABLE_OOM;
+            new_arr_tags = (uint8_t *)(new_arr_bits + new_arr_cap);
+            if (new_arr_cap == 4U) {
+                *(u32_a *)new_arr_tags = 0U;
+            } else {
+                fill_qwords(new_arr_tags, 0ULL, new_arr_cap >> 3);
+            }
+        } else {
+            new_arr_bits = (uint64_t *)0;
+            new_arr_tags = (uint8_t *)0;
+        }
+    }
+
+    uint8_t *new_ctrl = (uint8_t *)0;
+    uint8_t *new_tags = (uint8_t *)0;
+    HashKV  *new_kv   = (HashKV *)0;
+    if (new_hash_cap > 0) {
+        new_ctrl = (uint8_t *)arena_alloc(a, hash_alloc_size(new_hash_cap));
+        if (!new_ctrl) {
+            if (!keep_arr && new_arr_bits) {
+                arena_free(a, new_arr_bits, arr_alloc_size(new_arr_cap));
+            }
+            return TABLE_OOM;
+        }
+        hash_init_ctrl(new_ctrl, new_hash_cap);
+        new_tags = new_ctrl + hash_tags_offset(new_hash_cap);
+        new_kv   = (HashKV *)(new_ctrl + hash_kv_offset(new_hash_cap));
+    }
+
+    if (!keep_arr) {
+        for (uint32_t k = 0; k < old_arr_cap; k++) {
+            uint8_t vt = old_arr_tags[k];
+            if (vt != TABLE_NIL) {
+                if (k < new_arr_cap) {
+                    new_arr_bits[k] = old_arr_bits[k];
+                    new_arr_tags[k] = vt;
+                } else {
+                    hash_insert_unique(new_ctrl, new_tags, new_kv, new_hash_cap,
+                                       (uint64_t)k, TABLE_I64, old_arr_bits[k], (uint64_t)vt);
+                }
+            }
+        }
+    }
+
+    for (uint32_t s = 0; s < old_hash_cap; s++) {
+        if ((int8_t)old_ctrl[s] >= 0) {
+            uint64_t kb = old_kv[s].key_bits;
+            uint64_t vb = old_kv[s].val_bits;
+            uint8_t  tg = old_tags[s];
+            uint64_t kt = tg & 0x0FU;
+            uint64_t vt = tg >> 4;
+            if (kt == TABLE_I64 && kb < (uint64_t)new_arr_cap) {
+                new_arr_bits[kb] = vb;
+                new_arr_tags[kb] = (uint8_t)vt;
+            } else {
+                hash_insert_unique(new_ctrl, new_tags, new_kv, new_hash_cap, kb, kt, vb, vt);
+            }
+        }
+    }
+
+    if (new_kt == TABLE_I64 && new_kb < (uint64_t)new_arr_cap) {
+        new_arr_bits[new_kb] = new_vb;
+        new_arr_tags[new_kb] = (uint8_t)new_vt;
+    } else {
+        hash_insert_unique(new_ctrl, new_tags, new_kv, new_hash_cap, new_kb, new_kt, new_vb, new_vt);
+    }
+
+    if (!keep_arr && old_arr_bits) {
+        arena_free(a, old_arr_bits, arr_alloc_size(old_arr_cap));
+    }
+    if (old_ctrl) {
+        arena_free(a, old_ctrl, hash_alloc_size(old_hash_cap));
+    }
+
+    t->arr_bits = new_arr_bits;
+    t->arr_cap = new_arr_cap;
+    t->arr_live = new_arr_cnt;
+    t->hash_ctrl = new_ctrl;
+    t->hash_cap = new_hash_cap;
+    t->hash_live = need_hash;
+    t->hash_growth_left = new_hash_cap ? (hash_max_load(new_hash_cap) - need_hash) : 0U;
+    return TABLE_OK;
+}
+
+static inline TableValue table_read(const Table *t, uint64_t kb, uint64_t kt) {
+    if (kt == TABLE_I64 && kb < (uint64_t)t->arr_cap) {
+        const uint8_t *arr_tags = (const uint8_t *)(t->arr_bits + t->arr_cap);
+        uint8_t vt = arr_tags[kb];
+        if (vt != TABLE_NIL) {
+            return (TableValue){ t->arr_bits[kb], (uint64_t)vt };
+        }
+        return (TableValue){ 0ULL, TABLE_NIL };
+    }
+    uint32_t cap = t->hash_cap;
+    if (cap == 0) {
+        return (TableValue){ 0ULL, TABLE_NIL };
+    }
+    uint64_t h = hash_key(kb, kt);
+    uint8_t h2 = (uint8_t)(h >> 57);
+    uint32_t mask = cap - 1U;
+    const uint8_t *ctrl = t->hash_ctrl;
+    const uint8_t *tags = ctrl + hash_tags_offset(cap);
+    const HashKV  *kv   = (const HashKV *)(ctrl + hash_kv_offset(cap));
+    uint32_t pos = (cap < 16U) ? 0U : ((uint32_t)h & mask);
+    uint32_t step = 0;
+    for (;;) {
+        v16i8 g = group_load(ctrl + pos);
+        uint32_t m = group_match(g, (int8_t)h2);
+        while (m) {
+            uint32_t b = (uint32_t)__builtin_ctz(m);
+            m &= m - 1U;
+            uint32_t idx = (pos + b) & mask;
+            if (kv[idx].key_bits == kb && (tags[idx] & 0x0FU) == kt) {
+                return (TableValue){ kv[idx].val_bits, (uint64_t)(tags[idx] >> 4) };
+            }
+        }
+        if (group_match_empty(g)) {
+            return (TableValue){ 0ULL, TABLE_NIL };
+        }
+        step += 16U;
+        pos = (pos + step) & mask;
+    }
+}
+
+static inline uint32_t table_write(
+    Table *t, Arena *a,
+    uint64_t kb, uint64_t kt, uint64_t vb, uint64_t vt)
+{
+    /* Fast path: dense integer array */
+    if (kt == TABLE_I64 && kb < (uint64_t)t->arr_cap) {
+        uint8_t *arr_tags = (uint8_t *)(t->arr_bits + t->arr_cap);
+        uint8_t old_t = arr_tags[kb];
+        if (vt != TABLE_NIL) {
+            t->arr_bits[kb] = vb;
+            arr_tags[kb] = (uint8_t)vt;
+            if (old_t == TABLE_NIL) t->arr_live++;
+        } else if (old_t != TABLE_NIL) {
+            arr_tags[kb] = TABLE_NIL;
+            t->arr_live--;
+        }
+        return TABLE_OK;
+    }
+
+    /* Delete path (nil write) */
+    if (vt == TABLE_NIL) {
+        uint32_t cap = t->hash_cap;
+        if (cap == 0) return TABLE_OK;
+        uint64_t h = hash_key(kb, kt);
+        uint8_t h2 = (uint8_t)(h >> 57);
+        uint32_t mask = cap - 1U;
+        uint8_t *ctrl = t->hash_ctrl;
+        uint8_t *tags = ctrl + hash_tags_offset(cap);
+        HashKV  *kv   = (HashKV *)(ctrl + hash_kv_offset(cap));
+        uint32_t pos = (cap < 16U) ? 0U : ((uint32_t)h & mask);
+        uint32_t step = 0;
+        for (;;) {
+            v16i8 g = group_load(ctrl + pos);
+            uint32_t m = group_match(g, (int8_t)h2);
+            while (m) {
+                uint32_t b = (uint32_t)__builtin_ctz(m);
+                m &= m - 1U;
+                uint32_t idx = (pos + b) & mask;
+                if (kv[idx].key_bits == kb && (tags[idx] & 0x0FU) == kt) {
+                    t->hash_live--;
+                    if (cap < 16U) {
+                        ctrl[idx] = (uint8_t)CTRL_EMPTY;
+                        t->hash_growth_left++;
+                    } else {
+                        uint32_t mb = group_match_empty(group_load(ctrl + ((idx - 16U) & mask)));
+                        uint32_t ma = group_match_empty(group_load(ctrl + idx));
+                        if (mb && ma && ((uint32_t)__builtin_clz(mb) + (uint32_t)__builtin_ctz(ma) <= 31U)) {
+                            hash_set_ctrl(ctrl, cap, idx, (uint8_t)CTRL_EMPTY);
+                            t->hash_growth_left++;
+                        } else {
+                            hash_set_ctrl(ctrl, cap, idx, (uint8_t)CTRL_DELETED);
+                        }
+                    }
+                    return TABLE_OK;
+                }
+            }
+            if (group_match_empty(g)) return TABLE_OK;
+            step += 16U;
+            pos = (pos + step) & mask;
+        }
+    }
+
+    /* Fast path: pure dense array bootstrap or doubling when hash is empty */
+    if (kt == TABLE_I64 && t->hash_live == 0) {
+        if (t->arr_cap == 0 && kb < 4ULL) {
+            uint32_t rc = table_grow_arr(t, a, 4U);
+            if (rc != TABLE_OK) return rc;
+            uint8_t *arr_tags = (uint8_t *)(t->arr_bits + 4U);
+            t->arr_bits[kb] = vb;
+            arr_tags[kb] = (uint8_t)vt;
+            t->arr_live = 1U;
+            return TABLE_OK;
+        }
+        if (t->arr_cap > 0 && t->arr_cap < (1U << 19) &&
+            kb < ((uint64_t)t->arr_cap << 1) && t->arr_live + 1U >= t->arr_cap) {
+            uint32_t rc = table_grow_arr(t, a, t->arr_cap << 1);
+            if (rc != TABLE_OK) return rc;
+            uint8_t *arr_tags = (uint8_t *)(t->arr_bits + t->arr_cap);
+            t->arr_bits[kb] = vb;
+            arr_tags[kb] = (uint8_t)vt;
+            t->arr_live++;
+            return TABLE_OK;
+        }
+    }
+
+    /* Bootstrap empty hash part directly with cap = 4 */
+    uint32_t cap = t->hash_cap;
+    if (cap == 0) {
+        uint8_t *ctrl = (uint8_t *)arena_alloc(a, hash_alloc_size(4U));
+        if (!ctrl) return TABLE_OOM;
+        hash_init_ctrl(ctrl, 4U);
+        uint64_t h = hash_key(kb, kt);
+        uint8_t h2 = (uint8_t)(h >> 57);
+        uint8_t *tags = ctrl + 16U;
+        HashKV  *kv   = (HashKV *)(ctrl + 32U);
+        ctrl[0] = h2;
+        tags[0] = (uint8_t)((vt << 4) | kt);
+        kv[0].key_bits = kb;
+        kv[0].val_bits = vb;
+        t->hash_ctrl = ctrl;
+        t->hash_cap = 4U;
+        t->hash_live = 1U;
+        t->hash_growth_left = 2U;
+        return TABLE_OK;
+    }
+
+    /* General SwissTable insert/update */
+    uint64_t h = hash_key(kb, kt);
+    uint8_t h2 = (uint8_t)(h >> 57);
+    uint32_t mask = cap - 1U;
+    uint8_t *ctrl = t->hash_ctrl;
+    uint8_t *tags = ctrl + hash_tags_offset(cap);
+    HashKV  *kv   = (HashKV *)(ctrl + hash_kv_offset(cap));
+    uint32_t pos = (cap < 16U) ? 0U : ((uint32_t)h & mask);
+    uint32_t step = 0;
+    uint32_t first_avail = ~0U;
+
+    for (;;) {
+        v16i8 g = group_load(ctrl + pos);
+        uint32_t m = group_match(g, (int8_t)h2);
+        while (m) {
+            uint32_t b = (uint32_t)__builtin_ctz(m);
+            m &= m - 1U;
+            uint32_t idx = (pos + b) & mask;
+            if (kv[idx].key_bits == kb && (tags[idx] & 0x0FU) == kt) {
+                kv[idx].val_bits = vb;
+                tags[idx] = (uint8_t)((vt << 4) | kt);
+                return TABLE_OK;
+            }
+        }
+        uint32_t me = group_match_empty(g);
+        if (first_avail == ~0U) {
+            uint32_t ma = group_match_empty_or_deleted(g);
+            if (ma) {
+                first_avail = (pos + (uint32_t)__builtin_ctz(ma)) & mask;
+            }
+        }
+        if (me) break;
+        step += 16U;
+        pos = (pos + step) & mask;
+    }
+
+    if (ctrl[first_avail] == (uint8_t)CTRL_DELETED) {
+        kv[first_avail].key_bits = kb;
+        kv[first_avail].val_bits = vb;
+        tags[first_avail] = (uint8_t)((vt << 4) | kt);
+        hash_set_ctrl(ctrl, cap, first_avail, h2);
+        t->hash_live++;
+        return TABLE_OK;
+    }
+
+    if (t->hash_growth_left == 0) {
+        return table_rehash(t, a, kb, kt, vb, vt);
+    }
+
+    kv[first_avail].key_bits = kb;
+    kv[first_avail].val_bits = vb;
+    tags[first_avail] = (uint8_t)((vt << 4) | kt);
+    hash_set_ctrl(ctrl, cap, first_avail, h2);
+    t->hash_live++;
+    t->hash_growth_left--;
+    return TABLE_OK;
+}
+
+static inline uint32_t table_op_write(Table *t, Arena *a, TableValue key, TableValue val) {
+    if (key.tag == TABLE_NIL) {
+        return TABLE_KEY_NIL;
+    }
+    if (key.tag == TABLE_F64 && !normalize_f64_key(&key.bits, &key.tag)) {
+        return TABLE_KEY_NAN;
+    }
+    return table_write(t, a, key.bits, key.tag, val.bits, val.tag);
+}
+
+/* ---------- Export 1: table_dynamic_ops ---------- */
+
+uint32_t table_dynamic_ops(const TableDynamicIn *in) {
+    if (!in || in->tables < 1U || in->tables > 64U || in->count > 524288U) {
+        return TABLE_BAD_ARGS;
+    }
+    uint32_t count = in->count;
+    if (count == 0) {
+        return TABLE_OK;
+    }
+    if (!in->ops || !in->observations) {
+        return TABLE_BAD_ARGS;
+    }
+
+    uint32_t num_tables = in->tables;
+    const TableOp *ops = in->ops;
+    TableObservation *obs = in->observations;
+
+    _Alignas(16) uint8_t stack_buf[STACK_ARENA_SIZE];
+    Arena arena;
+    arena_init(&arena, stack_buf, sizeof(stack_buf));
+
+    Table tables[64];
+    fill_qwords(tables, 0ULL, ((size_t)num_tables * sizeof(Table)) >> 3);
+
+    uint32_t ret = TABLE_OK;
+    for (uint32_t i = 0; i < count; i++) {
+        const TableOp *op = &ops[i];
+        uint32_t target = op->target;
+        uint32_t action = op->action;
+        if (target >= num_tables || action > TABLE_WRITE) {
+            ret = TABLE_BAD_ARGS;
+            break;
+        }
+
+        TableValue key = op->key;
+        if (!valid_value(key, num_tables)) {
+            ret = TABLE_BAD_ARGS;
+            break;
+        }
+
+        if (action == TABLE_READ) {
+            TableValue res = { 0ULL, TABLE_NIL };
+            if (key.tag != TABLE_NIL) {
+                if (key.tag == TABLE_F64) {
+                    if (normalize_f64_key(&key.bits, &key.tag)) {
+                        res = table_read(&tables[target], key.bits, key.tag);
+                    }
+                } else {
+                    res = table_read(&tables[target], key.bits, key.tag);
+                }
+            }
+            obs[i].value.bits = res.bits;
+            obs[i].value.tag  = res.tag;
+            obs[i].status     = TABLE_OK;
+        } else {
+            TableValue val = op->value;
+            if (!valid_value(val, num_tables)) {
+                ret = TABLE_BAD_ARGS;
+                break;
+            }
+            uint32_t wrc = table_op_write(&tables[target], &arena, key, val);
+            if (wrc == TABLE_OOM) {
+                ret = TABLE_OOM;
+                break;
+            }
+            obs[i].value.bits = 0ULL;
+            obs[i].value.tag  = TABLE_NIL;
+            obs[i].status     = (uint64_t)wrc;
+        }
+    }
+
+    arena_destroy(&arena);
+    return ret;
+}
+
+/* ---------- Helpers for table_lifetime_reclaim ---------- */
+
+/* Exact IEEE binary64 encoding of (x + 0.5) for x in [0, 65535], no FP ops/rodata. */
+static inline uint64_t u32_plus_half_to_f64(uint32_t x) {
+    uint32_t m = (x << 1) | 1U;
+    uint32_t k = 31U - (uint32_t)__builtin_clz(m);
+    uint64_t exp = (uint64_t)(1022U + k) << 52;
+    uint64_t frac = (uint64_t)(m ^ (1U << k)) << (52U - k);
+    return exp | frac;
+}
+
+static __attribute__((noinline)) uint32_t table_fill_width(
+    Table *t, Arena *a, uint32_t width, uint32_t base)
+{
+    for (uint32_t j = 1; j <= width; j++) {
+        uint32_t p = (base + 7U * j) & 65535U;
+        uint64_t kb, kt, vb, vt;
+        switch (j & 3U) {
+        case 0U:
+            kb = (uint64_t)j;
+            kt = TABLE_I64;
+            vb = (uint64_t)p;
+            vt = TABLE_I64;
+            break;
+        case 1U:
+            kb = (uint64_t)(-(int64_t)(4099ULL * (uint64_t)j));
+            kt = TABLE_I64;
+            vb = u32_plus_half_to_f64(p);
+            vt = TABLE_F64;
+            break;
+        case 2U:
+            kb = u32_plus_half_to_f64(j);
+            kt = TABLE_F64;
+            vb = (uint64_t)(p & 1U);
+            vt = TABLE_BOOL;
+            break;
+        default: /* 3 */
+            kb = (uint64_t)j;
+            kt = TABLE_STRING;
+            vb = (uint64_t)(p & 1023U);
+            vt = TABLE_STRING;
+            break;
+        }
+        uint32_t rc = table_write(t, a, kb, kt, vb, vt);
+        if (rc != TABLE_OK) return rc;
+    }
+    return TABLE_OK;
+}
+
+static __attribute__((noinline)) uint64_t table_observe_width(const Table *t, uint32_t width) {
+    uint64_t sum = 0;
+    for (uint32_t j = 1; j <= width; j++) {
+        uint64_t kb, kt;
+        switch (j & 3U) {
+        case 0U:
+            kb = (uint64_t)j;
+            kt = TABLE_I64;
+            break;
+        case 1U:
+            kb = (uint64_t)(-(int64_t)(4099ULL * (uint64_t)j));
+            kt = TABLE_I64;
+            break;
+        case 2U:
+            kb = u32_plus_half_to_f64(j);
+            kt = TABLE_F64;
+            break;
+        default: /* 3 */
+            kb = (uint64_t)j;
+            kt = TABLE_STRING;
+            break;
+        }
+        TableValue v = table_read(t, kb, kt);
+        sum += v.bits + (v.tag << 32);
+    }
+    return sum;
+}
+
+/* ---------- Export 2: table_lifetime_reclaim ---------- */
+
+uint32_t table_lifetime_reclaim(const TableLifetimeIn *in, TableLifetimeOut *out) {
+    if (!in || !out) {
+        return TABLE_BAD_ARGS;
+    }
+
+    uint32_t rounds = in->rounds;
+    uint32_t width  = in->width;
+    uint32_t slots  = in->slots;
+    uint32_t shared = in->shared;
+    uint32_t seed   = in->seed;
+    uint32_t fault  = in->fault;
+
+    if (rounds > 65536U || width > 128U || slots > 2048U || shared > 16384U || fault > 3U) {
+        return TABLE_BAD_ARGS;
+    }
+    uint64_t work = (uint64_t)rounds * ((uint64_t)width + (uint64_t)slots * ((uint64_t)width + 1ULL));
+    if (work > 4194304ULL) {
+        return TABLE_BAD_ARGS;
+    }
+
+    out->scratch = 0ULL;
+    out->owned   = 0ULL;
+    out->shared  = 0ULL;
+
+    _Alignas(16) uint8_t stack_buf[STACK_ARENA_SIZE];
+    Arena arena;
+    uint64_t acc_scratch = 0ULL;
+    uint64_t acc_owned   = 0ULL;
+    uint64_t acc_shared  = 0ULL;
+
+    /* 1. Loop extent: per-round table immediately reclaimed at loop edge */
+    arena_init(&arena, stack_buf, sizeof(stack_buf));
+    for (uint32_t r = 1; r <= rounds; r++) {
+        Table t;
+        uint32_t rc = table_init_hint(&t, &arena, width);
+        if (rc != TABLE_OK) {
+            arena_destroy(&arena);
+            return rc;
+        }
+        uint32_t base = seed + 131U * r;
+        rc = table_fill_width(&t, &arena, width, base);
+        if (rc != TABLE_OK) {
+            table_drop(&t, &arena);
+            arena_destroy(&arena);
+            return rc;
+        }
+        acc_scratch += table_observe_width(&t, width);
+        table_drop(&t, &arena);
+    }
+    if (fault == 1U) {
+        Table ft;
+        table_init_empty(&ft);
+        TableValue nil_v = { 0ULL, TABLE_NIL };
+        uint32_t frc = table_op_write(&ft, &arena, nil_v, nil_v);
+        table_drop(&ft, &arena);
+        arena_destroy(&arena);
+        return frc;
+    }
+    arena_destroy(&arena);
+
+    /* 2. Unique owners: slot-owned children + odd-slot nested tables recycled deterministically */
+    arena_init(&arena, stack_buf, sizeof(stack_buf));
+    if (rounds > 0 && slots > 0) {
+        size_t children_bytes = (size_t)slots * sizeof(Table);
+        uint32_t odd_count = (slots + 1U) >> 1;
+        size_t nested_bytes = (size_t)odd_count * sizeof(Table);
+
+        Table *children = (Table *)arena_alloc(&arena, children_bytes);
+        if (!children) {
+            arena_destroy(&arena);
+            return TABLE_OOM;
+        }
+        Table *nested = (Table *)arena_alloc(&arena, nested_bytes);
+        if (!nested) {
+            arena_destroy(&arena);
+            return TABLE_OOM;
+        }
+        fill_qwords(children, 0ULL, children_bytes >> 3);
+        fill_qwords(nested, 0ULL, nested_bytes >> 3);
+
+        for (uint32_t r = 1; r <= rounds; r++) {
+            uint32_t r_base = seed + 131U * r;
+            for (uint32_t i = 1; i <= slots; i++) {
+                Table *slot_t = &children[i - 1U];
+                if (r > 1U) {
+                    acc_owned += table_observe_width(slot_t, width);
+                    TableValue nh = table_read(slot_t, 1ULL, TABLE_BOOL);
+                    if (nh.tag == TABLE_HANDLE) {
+                        Table *nt = &nested[nh.bits];
+                        TableValue nv = table_read(nt, 1ULL, TABLE_I64);
+                        acc_owned += nv.bits;
+                        table_drop(nt, &arena);
+                    }
+                    table_drop(slot_t, &arena);
+                }
+
+                uint32_t base = r_base + 17U * i;
+                uint32_t rc = table_init_hint(slot_t, &arena, width + (i & 1U));
+                if (rc != TABLE_OK) {
+                    arena_destroy(&arena);
+                    return rc;
+                }
+                rc = table_fill_width(slot_t, &arena, width, base);
+                if (rc != TABLE_OK) {
+                    arena_destroy(&arena);
+                    return rc;
+                }
+                if (i & 1U) {
+                    uint32_t nid = (i - 1U) >> 1;
+                    Table *nt = &nested[nid];
+                    table_init_empty(nt);
+                    rc = table_write(nt, &arena, 1ULL, TABLE_I64,
+                                     (uint64_t)((base + 1U) & 65535U), TABLE_I64);
+                    if (rc != TABLE_OK) {
+                        arena_destroy(&arena);
+                        return rc;
+                    }
+                    rc = table_write(slot_t, &arena, 1ULL, TABLE_BOOL,
+                                     (uint64_t)nid, TABLE_HANDLE);
+                    if (rc != TABLE_OK) {
+                        arena_destroy(&arena);
+                        return rc;
+                    }
+                }
+            }
+        }
+
+        /* Scope exit: observe and drop final retained children and nested tables */
+        for (uint32_t i = 1; i <= slots; i++) {
+            Table *slot_t = &children[i - 1U];
+            acc_owned += table_observe_width(slot_t, width);
+            TableValue nh = table_read(slot_t, 1ULL, TABLE_BOOL);
+            if (nh.tag == TABLE_HANDLE) {
+                Table *nt = &nested[nh.bits];
+                TableValue nv = table_read(nt, 1ULL, TABLE_I64);
+                acc_owned += nv.bits;
+                table_drop(nt, &arena);
+            }
+            table_drop(slot_t, &arena);
+        }
+    }
+    if (fault == 2U) {
+        Table ft;
+        table_init_empty(&ft);
+        TableValue nan_k = { 0x7FF8000000000000ULL, TABLE_F64 };
+        TableValue nil_v = { 0ULL, TABLE_NIL };
+        uint32_t frc = table_op_write(&ft, &arena, nan_k, nil_v);
+        table_drop(&ft, &arena);
+        arena_destroy(&arena);
+        return frc;
+    }
+    arena_destroy(&arena);
+
+    /* 3. Enclosing extent: aliased handle keys in a growing table, bulk-released on exit */
+    arena_init(&arena, stack_buf, sizeof(stack_buf));
+    {
+        Table enclosing;
+        table_init_empty(&enclosing);
+        uint32_t *aliases = (uint32_t *)0;
+        if (shared > 0) {
+            aliases = (uint32_t *)arena_alloc(&arena, (size_t)shared * sizeof(uint32_t));
+            if (!aliases) {
+                arena_destroy(&arena);
+                return TABLE_OOM;
+            }
+            for (uint32_t i = 1; i <= shared; i++) {
+                TableValue bind_a = { (uint64_t)i, TABLE_HANDLE };
+                TableValue bind_b = bind_a;
+                aliases[i - 1U] = (uint32_t)bind_b.bits;
+                uint32_t rc = table_write(&enclosing, &arena, bind_a.bits, bind_a.tag,
+                                          (uint64_t)i, TABLE_I64);
+                if (rc != TABLE_OK) {
+                    arena_destroy(&arena);
+                    return rc;
+                }
+            }
+        }
+        if (fault == 3U) {
+            TableValue nil_v = { 0ULL, TABLE_NIL };
+            uint32_t frc = table_op_write(&enclosing, &arena, nil_v, nil_v);
+            arena_destroy(&arena);
+            return frc;
+        }
+        for (uint32_t i = shared; i >= 1U; i--) {
+            TableValue v = table_read(&enclosing, (uint64_t)aliases[i - 1U], TABLE_HANDLE);
+            if (v.tag == TABLE_I64) {
+                acc_shared += (uint64_t)i * v.bits;
+            }
+        }
+    }
+    arena_destroy(&arena);
+
+    out->scratch = acc_scratch;
+    out->owned   = acc_owned;
+    out->shared  = acc_shared;
+    return TABLE_OK;
+}

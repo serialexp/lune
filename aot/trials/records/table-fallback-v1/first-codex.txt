@@ -1,0 +1,780 @@
+bc5255afdcbf6aaece965cd645fcbc45ac5fe885015f853a843242669d3cf89c
+entry.c
+/* entry.c */
+#include "table.h"
+
+typedef uint64_t U;
+typedef uint32_t I;
+typedef uint16_t H;
+typedef TableValue V;
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline))
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("no-jump-tables,no-tree-switch-conversion")
+#endif
+
+/* Linux x86-64 system calls. */
+NOINLINE void *map_memory(U bytes)
+{
+    register long r10 __asm__("r10") = 0x22;
+    register long r8  __asm__("r8") = -1;
+    register long r9  __asm__("r9") = 0;
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(9L), "D"(0L), "S"(bytes), "d"(3L),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory", "cc"
+    );
+
+    if ((U)result >= (U)-4095)
+        return (void *)0;
+    return (void *)(uintptr_t)result;
+}
+
+NOINLINE void release_memory(void *address, U bytes)
+{
+    long result;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(11L), "D"(address), "S"(bytes)
+        : "rcx", "r11", "memory", "cc"
+    );
+}
+
+INLINE void clear_tags(H *p, U count)
+{
+    __asm__ volatile (
+        "rep stosw"
+        : "+D"(p), "+c"(count)
+        : "a"(0)
+        : "memory", "cc"
+    );
+}
+
+INLINE V make_value(U bits, U tag)
+{
+    return (V){bits, tag};
+}
+
+INLINE int valid_value(V v, I tables)
+{
+    if (v.tag == TABLE_NIL)
+        return v.bits == 0;
+    if (v.tag == TABLE_BOOL)
+        return v.bits <= 1;
+    if (v.tag == TABLE_HANDLE)
+        return v.bits < tables;
+    return v.tag <= TABLE_STRING;
+}
+
+/*
+ * Classify floating keys using their integer representation. This also
+ * handles signaling NaNs without executing a floating-point comparison.
+ */
+INLINE I normalize_key(V *key)
+{
+    if (key->tag == TABLE_NIL)
+        return TABLE_KEY_NIL;
+    if (key->tag != TABLE_F64)
+        return TABLE_OK;
+
+    U bits = key->bits;
+    U magnitude = bits & UINT64_C(0x7fffffffffffffff);
+
+    if (magnitude > UINT64_C(0x7ff0000000000000))
+        return TABLE_KEY_NAN;
+
+    if (magnitude == 0) {
+        key->bits = 0;
+        key->tag = TABLE_I64;
+        return TABLE_OK;
+    }
+
+    I exponent = (I)(magnitude >> 52);
+
+    if (exponent < 1023)
+        return TABLE_OK;
+
+    if (exponent >= 1086) {
+        if (bits == UINT64_C(0xc3e0000000000000)) {
+            key->bits = UINT64_C(0x8000000000000000);
+            key->tag = TABLE_I64;
+        }
+        return TABLE_OK;
+    }
+
+    U significand = (magnitude & UINT64_C(0x000fffffffffffff))
+                  | UINT64_C(0x0010000000000000);
+    U integer;
+
+    if (exponent < 1075) {
+        I shift = 1075 - exponent;
+        integer = significand >> shift;
+        if ((integer << shift) != significand)
+            return TABLE_OK;
+    } else {
+        integer = significand << (exponent - 1075);
+    }
+
+    key->bits = (bits >> 63) ? 0 - integer : integer;
+    key->tag = TABLE_I64;
+    return TABLE_OK;
+}
+
+/*
+ * The target identity is part of the dictionary key. The independently
+ * addressable tables share an allocation and a pool of free slots.
+ *
+ * Metadata layout:
+ *   bits 0..2    key tag
+ *   bits 3..8    target identity
+ *   bits 9..11   value tag
+ *   bits 12..15  hash fingerprint
+ *
+ * Zero metadata denotes an empty slot.
+ */
+enum {
+    LOCAL_CAP = 1728,
+    FIRST_CAP = 4096,
+    KEY_MASK = 0x01ff,
+    MATCH_MASK = 0xf1ff
+};
+
+typedef struct {
+    U *keys;
+    U *values;
+    H *meta;
+    I capacity;
+    I used;
+    I limit;
+} Dictionary;
+
+typedef struct {
+    U keys[LOCAL_CAP];
+    U values[LOCAL_CAP];
+    H meta[LOCAL_CAP];
+} LocalDictionary;
+
+INLINE U hash_key(U bits, I kind)
+{
+    U x = bits + (U)kind * UINT64_C(0x9e3779b97f4a7c15);
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+INLINE I home_slot(U hash, I capacity)
+{
+    return (I)(((hash >> 32) * capacity) >> 32);
+}
+
+INLINE I next_slot(I slot, I capacity)
+{
+    ++slot;
+    return slot == capacity ? 0 : slot;
+}
+
+INLINE I find_slot(const Dictionary *d, U bits, H match, U hash)
+{
+    I capacity = d->capacity;
+    I slot = home_slot(hash, capacity);
+
+    for (;;) {
+        H m = d->meta[slot];
+        if (!m || ((m & MATCH_MASK) == match && d->keys[slot] == bits))
+            return slot;
+        slot = next_slot(slot, capacity);
+    }
+}
+
+INLINE U dictionary_bytes(I capacity)
+{
+    return (U)capacity * (2 * sizeof(U) + sizeof(H));
+}
+
+NOINLINE int grow_dictionary(Dictionary *d)
+{
+    I old_capacity = d->capacity;
+    I capacity = old_capacity == LOCAL_CAP
+               ? FIRST_CAP : old_capacity * 2;
+
+    U *allocation = (U *)map_memory(dictionary_bytes(capacity));
+    if (!allocation)
+        return 0;
+
+    U *keys = allocation;
+    U *values = keys + capacity;
+    H *meta = (H *)(values + capacity);
+
+    /* Anonymous mappings supply zeroed metadata. */
+    for (I i = 0; i < old_capacity; ++i) {
+        H m = d->meta[i];
+        if (!m)
+            continue;
+
+        U bits = d->keys[i];
+        U hash = hash_key(bits, m & KEY_MASK);
+        I slot = home_slot(hash, capacity);
+
+        while (meta[slot])
+            slot = next_slot(slot, capacity);
+
+        keys[slot] = bits;
+        values[slot] = d->values[i];
+        meta[slot] = m;
+    }
+
+    if (old_capacity != LOCAL_CAP)
+        release_memory(d->keys, dictionary_bytes(old_capacity));
+
+    d->keys = keys;
+    d->values = values;
+    d->meta = meta;
+    d->capacity = capacity;
+    d->limit = capacity - (capacity >> 2);
+    return 1;
+}
+
+/*
+ * Repair the probe cluster after deletion. Move an entry into the hole
+ * exactly when the hole lies on that entry's original probe path.
+ */
+NOINLINE void erase_slot(Dictionary *d, I hole)
+{
+    I capacity = d->capacity;
+    I scan = next_slot(hole, capacity);
+
+    for (;;) {
+        H m = d->meta[scan];
+        if (!m)
+            break;
+
+        U bits = d->keys[scan];
+        I home = home_slot(hash_key(bits, m & KEY_MASK), capacity);
+
+        I distance_scan = scan >= home
+                        ? scan - home : scan + capacity - home;
+        I distance_hole = hole >= home
+                        ? hole - home : hole + capacity - home;
+
+        if (distance_hole < distance_scan) {
+            d->keys[hole] = bits;
+            d->values[hole] = d->values[scan];
+            d->meta[hole] = m;
+            hole = scan;
+        }
+
+        scan = next_slot(scan, capacity);
+    }
+
+    d->meta[hole] = 0;
+    --d->used;
+}
+
+NOINLINE I run_dynamic(const TableDynamicIn *in)
+{
+    LocalDictionary local;
+    Dictionary d;
+
+    d.keys = local.keys;
+    d.values = local.values;
+    d.meta = local.meta;
+    d.capacity = LOCAL_CAP;
+    d.used = 0;
+    d.limit = LOCAL_CAP - 1;
+
+    clear_tags(local.meta, LOCAL_CAP);
+
+    const TableOp *ops = in->ops;
+    TableObservation *observations = in->observations;
+    I count = in->count;
+    I tables = in->tables;
+    I result = TABLE_OK;
+
+    for (I n = 0; n < count; ++n) {
+        const TableOp *op = ops + n;
+        I target = op->target;
+        I action = op->action;
+        V key = op->key;
+        V value = {0, 0};
+
+        if (target >= tables || action > TABLE_WRITE ||
+            !valid_value(key, tables)) {
+            result = TABLE_BAD_ARGS;
+            break;
+        }
+
+        if (action == TABLE_WRITE) {
+            value = op->value;
+            if (!valid_value(value, tables)) {
+                result = TABLE_BAD_ARGS;
+                break;
+            }
+        }
+
+        V observed = {0, 0};
+        I status = normalize_key(&key);
+
+        if (status == TABLE_OK) {
+            I kind = (target << 3) | (I)key.tag;
+            U hash = hash_key(key.bits, kind);
+            H match = (H)(kind | ((I)hash & 0xf000));
+            I slot = find_slot(&d, key.bits, match, hash);
+            H m = d.meta[slot];
+
+            if (action == TABLE_READ) {
+                if (m) {
+                    observed.bits = d.values[slot];
+                    observed.tag = (m >> 9) & 7;
+                }
+            } else if (value.tag == TABLE_NIL) {
+                if (m)
+                    erase_slot(&d, slot);
+            } else {
+                if (!m) {
+                    if (d.used == d.limit) {
+                        if (!grow_dictionary(&d)) {
+                            result = TABLE_OOM;
+                            break;
+                        }
+                        slot = find_slot(&d, key.bits, match, hash);
+                    }
+                    d.keys[slot] = key.bits;
+                    ++d.used;
+                }
+                d.values[slot] = value.bits;
+                d.meta[slot] = (H)(match | ((I)value.tag << 9));
+            }
+        } else if (action == TABLE_READ) {
+            status = TABLE_OK;
+        }
+
+        observations[n].value.bits = observed.bits;
+        observations[n].value.tag = observed.tag;
+        observations[n].status = status;
+    }
+
+    if (d.capacity != LOCAL_CAP)
+        release_memory(d.keys, dictionary_bytes(d.capacity));
+
+    return result;
+}
+
+uint32_t table_dynamic_ops(const TableDynamicIn *in)
+{
+    if (!in || !in->tables || in->tables > 64 ||
+        in->count > 524288)
+        return TABLE_BAD_ARGS;
+
+    if (!in->count)
+        return TABLE_OK;
+
+    if (!in->ops || !in->observations)
+        return TABLE_BAD_ARGS;
+
+    return run_dynamic(in);
+}
+
+/*
+ * Lifetime tables share an immutable key shape. A shape maps actual typed
+ * keys to payload offsets and records the value tag at each offset.
+ * Every live instance has its own backing payload array.
+ *
+ * The shape is built once per call. Its key dictionary has no deletions
+ * and a maximum load factor of one half.
+ */
+enum {
+    SHAPE_CAP = 256,
+    MAX_WIDTH = 128,
+    EXTENT_WORDS = 3072
+};
+
+typedef struct {
+    V keys[MAX_WIDTH];
+    unsigned char tags[MAX_WIDTH];
+    unsigned char slots[SHAPE_CAP];
+    I width;
+} Shape;
+
+INLINE U half_bits(I x)
+{
+    union {
+        double d;
+        U bits;
+    } representation;
+
+    representation.d = (double)x + 0.5;
+    return representation.bits;
+}
+
+INLINE V ordinary_key(I j)
+{
+    I type = j & 3;
+
+    if (type == 0)
+        return make_value(j, TABLE_I64);
+    if (type == 1)
+        return make_value(0 - (U)4099 * j, TABLE_I64);
+    if (type == 2)
+        return make_value(half_bits(j), TABLE_F64);
+    return make_value(j, TABLE_STRING);
+}
+
+INLINE V ordinary_value(I j, I base)
+{
+    I p = (base + 7 * j) & 65535;
+    I type = j & 3;
+
+    if (type == 0)
+        return make_value(p, TABLE_I64);
+    if (type == 1)
+        return make_value(half_bits(p), TABLE_F64);
+    if (type == 2)
+        return make_value(p & 1, TABLE_BOOL);
+    return make_value(p & 1023, TABLE_STRING);
+}
+
+INLINE I shape_home(V key)
+{
+    return (I)hash_key(key.bits, (I)key.tag) & (SHAPE_CAP - 1);
+}
+
+NOINLINE void initialize_shape(Shape *shape, I width)
+{
+    unsigned char *p = shape->slots;
+    U length = SHAPE_CAP;
+
+    __asm__ volatile (
+        "rep stosb"
+        : "+D"(p), "+c"(length)
+        : "a"(0)
+        : "memory", "cc"
+    );
+
+    shape->width = width;
+
+    for (I j = 1; j <= width; ++j) {
+        V key = ordinary_key(j);
+        I slot = shape_home(key);
+
+        while (shape->slots[slot])
+            slot = (slot + 1) & (SHAPE_CAP - 1);
+
+        shape->keys[j - 1] = key;
+        shape->tags[j - 1] = (unsigned char)ordinary_value(j, 0).tag;
+        shape->slots[slot] = (unsigned char)j;
+    }
+}
+
+INLINE I shape_lookup(const Shape *shape, V key)
+{
+    I slot = shape_home(key);
+
+    for (;;) {
+        I index = shape->slots[slot];
+        if (!index)
+            return 0;
+
+        V stored = shape->keys[index - 1];
+        if (stored.bits == key.bits && stored.tag == key.tag)
+            return index;
+
+        slot = (slot + 1) & (SHAPE_CAP - 1);
+    }
+}
+
+INLINE V instance_read(const Shape *shape, const U *payloads, V key)
+{
+    I index = shape_lookup(shape, key);
+    if (!index)
+        return make_value(0, TABLE_NIL);
+
+    return make_value(payloads[index - 1], shape->tags[index - 1]);
+}
+
+/*
+ * Construction follows the insertion order of the immutable shape.
+ * Consequently each write already has its resolved field offset.
+ */
+NOINLINE void construct_instance(const Shape *shape, U *payloads, I base)
+{
+    I width = shape->width;
+
+    for (I j = 1; j <= width; ++j) {
+        V value = ordinary_value(j, base);
+        payloads[j - 1] = value.bits;
+    }
+}
+
+NOINLINE U observe_instance(const Shape *shape, const U *payloads)
+{
+    U sum = 0;
+    I width = shape->width;
+
+    for (I j = 1; j <= width; ++j) {
+        V key = ordinary_key(j);
+        V value = instance_read(shape, payloads, key);
+        sum += value.bits + (value.tag << 32);
+    }
+
+    return sum;
+}
+
+/*
+ * Odd owners have a boolean-true field containing an inline, uniquely
+ * owned child. Its single integer-keyed payload follows the ordinary
+ * payloads. The owning field's address supplies the nested identity.
+ */
+INLINE U *nested_binding(U *owner, I width, I odd, V key)
+{
+    if (odd && key.tag == TABLE_BOOL && key.bits == 1)
+        return owner + width;
+    return (U *)0;
+}
+
+INLINE void nested_write(U *nested, V key, V value)
+{
+    if (key.tag == TABLE_I64 && key.bits == 1)
+        nested[0] = value.bits;
+}
+
+INLINE V nested_read(const U *nested, V key)
+{
+    if (key.tag == TABLE_I64 && key.bits == 1)
+        return make_value(nested[0], TABLE_I64);
+    return make_value(0, TABLE_NIL);
+}
+
+INLINE void construct_owner(const Shape *shape, U *owner, I odd, I base)
+{
+    construct_instance(shape, owner, base);
+
+    U *nested = nested_binding(owner, shape->width, odd,
+                               make_value(1, TABLE_BOOL));
+    if (nested) {
+        nested_write(nested, make_value(1, TABLE_I64),
+                     make_value((base + 1) & 65535, TABLE_I64));
+    }
+}
+
+INLINE U observe_owner(const Shape *shape, U *owner, I odd)
+{
+    U sum = observe_instance(shape, owner);
+    U *nested = nested_binding(owner, shape->width, odd,
+                               make_value(1, TABLE_BOOL));
+
+    if (nested)
+        sum += nested_read(nested, make_value(1, TABLE_I64)).bits;
+
+    return sum;
+}
+
+/*
+ * Each owner has a permanent reusable storage position. A pass retires
+ * the previous instance before constructing its replacement in place.
+ */
+NOINLINE U run_owners(const Shape *shape, U *storage,
+                      I rounds, I slots, I seed)
+{
+    U sum = 0;
+    I width = shape->width;
+
+    for (I r = 1; r <= rounds; ++r) {
+        U *owner = storage;
+        I base = seed + 131 * r;
+
+        for (I i = 1; i <= slots; ++i) {
+            I odd = i & 1;
+
+            if (r != 1)
+                sum += observe_owner(shape, owner, odd);
+
+            construct_owner(shape, owner, odd, base + 17 * i);
+            owner += width + odd;
+        }
+    }
+
+    if (rounds) {
+        U *owner = storage;
+
+        for (I i = 1; i <= slots; ++i) {
+            I odd = i & 1;
+            sum += observe_owner(shape, owner, odd);
+            owner += width + odd;
+        }
+    }
+
+    return sum;
+}
+
+/*
+ * The enclosing table receives consecutive handle keys. A dense handle
+ * array represents the growing initialized prefix, with capacity reserved
+ * for the enclosing extent. Empty referents need only their identities.
+ */
+typedef struct {
+    U *payloads;
+    I length;
+} EnclosingTable;
+
+INLINE V identity_binding(I identity)
+{
+    return make_value(identity, TABLE_HANDLE);
+}
+
+INLINE void enclosing_write(EnclosingTable *table, V key, V value)
+{
+    if (key.tag == TABLE_HANDLE && key.bits == (U)table->length + 1) {
+        table->payloads[table->length] = value.bits;
+        ++table->length;
+    }
+}
+
+INLINE V enclosing_read(const EnclosingTable *table, V key)
+{
+    if (key.tag == TABLE_HANDLE && key.bits &&
+        key.bits <= table->length)
+        return make_value(table->payloads[key.bits - 1], TABLE_I64);
+
+    return make_value(0, TABLE_NIL);
+}
+
+NOINLINE void fill_enclosing(EnclosingTable *table, I shared)
+{
+    for (I i = 1; i <= shared; ++i) {
+        V binding = identity_binding(i);
+        enclosing_write(table, binding, make_value(i, TABLE_I64));
+    }
+}
+
+NOINLINE U observe_enclosing(const EnclosingTable *table, I shared)
+{
+    U sum = 0;
+
+    for (I i = shared; i; --i) {
+        V other_binding = identity_binding(i);
+        V value = enclosing_read(table, other_binding);
+
+        if (value.tag != TABLE_I64 || value.bits != i)
+            return 0;
+
+        sum += (U)i * value.bits;
+    }
+
+    return sum;
+}
+
+/* Invalid keys are rejected before a deletion can inspect any storage. */
+NOINLINE I attempt_delete(V key)
+{
+    return normalize_key(&key);
+}
+
+NOINLINE I run_lifetimes(const TableLifetimeIn *in, TableLifetimeOut *out)
+{
+    Shape shape;
+    U local[EXTENT_WORDS];
+    U scratch = 0;
+    U owned = 0;
+    U shared_sum = 0;
+
+    I width = in->width;
+    I rounds = in->rounds;
+    I slots = in->slots;
+    I seed = in->seed;
+    I fault = in->fault;
+    I shared = in->shared;
+
+    initialize_shape(&shape, width);
+
+    /* The loop extent ends immediately after each observation. */
+    for (I r = 1; r <= rounds; ++r) {
+        construct_instance(&shape, local, seed + 131 * r);
+        scratch += observe_instance(&shape, local);
+    }
+
+    if (fault == 1)
+        return attempt_delete(make_value(0, TABLE_NIL));
+
+    if (rounds && slots) {
+        U words = (U)slots * width + ((slots + 1) >> 1);
+        U *storage = local;
+
+        if (words > EXTENT_WORDS) {
+            storage = (U *)map_memory(words * sizeof(U));
+            if (!storage)
+                return TABLE_OOM;
+        }
+
+        owned = run_owners(&shape, storage, rounds, slots, seed);
+
+        if (storage != local)
+            release_memory(storage, words * sizeof(U));
+    }
+
+    if (fault == 2)
+        return attempt_delete(make_value(UINT64_C(0x7ff8000000000000),
+                                         TABLE_F64));
+
+    {
+        U *storage = local;
+        U bytes = (U)shared * sizeof(U);
+
+        if (shared > EXTENT_WORDS) {
+            storage = (U *)map_memory(bytes);
+            if (!storage)
+                return TABLE_OOM;
+        }
+
+        EnclosingTable enclosing = {storage, 0};
+        fill_enclosing(&enclosing, shared);
+
+        I status = TABLE_OK;
+        if (fault == 3)
+            status = attempt_delete(make_value(0, TABLE_NIL));
+        else
+            shared_sum = observe_enclosing(&enclosing, shared);
+
+        if (storage != local)
+            release_memory(storage, bytes);
+
+        if (status != TABLE_OK)
+            return status;
+    }
+
+    out->scratch = scratch;
+    out->owned = owned;
+    out->shared = shared_sum;
+    return TABLE_OK;
+}
+
+uint32_t table_lifetime_reclaim(const TableLifetimeIn *in,
+                                TableLifetimeOut *out)
+{
+    if (!in || !out)
+        return TABLE_BAD_ARGS;
+
+    if (in->rounds > 65536 || in->width > 128 ||
+        in->slots > 2048 || in->shared > 16384 || in->fault > 3)
+        return TABLE_BAD_ARGS;
+
+    U work = (U)in->rounds *
+             ((U)in->width + (U)in->slots * (in->width + 1));
+
+    if (work > 4194304)
+        return TABLE_BAD_ARGS;
+
+    out->scratch = 0;
+    out->owned = 0;
+    out->shared = 0;
+
+    return run_lifetimes(in, out);
+}
