@@ -10,7 +10,7 @@ local packet = "aot/blind/cross-call-loop-v1/"
 local vm = "/home/bart/Projects/cli-number-v1-trial-runs/gate1-vm/mahina"
 
 local spec = workloads.get("cross-call-loop-v1")
-assert(spec.local_only and spec.mask_agy and spec.freestanding_flags and spec.strict_fp)
+assert(not spec.local_only and spec.mask_agy and spec.freestanding_flags and spec.strict_fp)
 assert(
     #modes == 76
         and modes[11] == "int-tails"
