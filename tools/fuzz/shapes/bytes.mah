@@ -1,0 +1,128 @@
+-- Doc 94 §3: warm the same bytecode before changing bounds, values or input type.
+
+local Program = require("tools.fuzz.program")
+
+local Bytes = Program.subclass({})
+
+function Bytes.new(rng)
+    return setmetatable(Program.new(rng), Bytes)
+end
+
+function Bytes:build()
+    local n = self.r:randint(272, 336)
+    local bad_at = self.r:randint(156, 224)
+    local fill = self.r:randint(0, 255)
+    local text = self.r:choice({ '"abc"', '"clé"', '"aλ界"', '"bé🙂"', '"x\\0z"' })
+    local oob = self.r:choice({ "0", "-1", "math.mininteger", "math.maxinteger" })
+    self:add(string.format("local n, bad_at, fill = %d, %d, %d", n, bad_at, fill))
+    self:add(string.format("local text, oob = %s, %s", text, oob))
+    self:add([=[
+local function scan(b, offset, laps)
+    local total = 0
+    for i = 1, laps do
+        total = total + #b + (b[i + offset] or -1)
+    end
+    return total
+end
+
+local function write(dst, alias, bias, laps)
+    local total = 0
+    for i = 1, laps do
+        -- This read/modify/write must not repeat on a later guard miss.
+        dst[1] = (alias[1] + 1) & 255
+        dst[i + 1] = bias + (i & 255)
+        total = total + #alias + alias[i + 1]
+    end
+    return total
+end
+
+local full = bytes.new(n + 1, fill)
+local written = write(full, full, 0, n)
+local expected = 0
+for i = 1, n do
+    assert(full[i + 1] == (i & 255))
+    expected = expected + n + 1 + (i & 255)
+end
+assert(written == expected and full[1] == ((fill + n) & 255))
+
+-- The same hot store/alias load PCs now fail due to the bound or byte value.
+local short = bytes.new(bad_at, fill)
+local ok_bound, err_bound = pcall(write, short, short, 0, n)
+local invalid = bytes.new(n + 1, fill)
+local ok_value, err_value = pcall(write, invalid, invalid, 256 - bad_at, n)
+assert(not ok_bound and tostring(err_bound):find("bytes index out of range", 1, true))
+assert(not ok_value and tostring(err_value):find("bytes value must be an integer in 0..255", 1, true))
+assert(short[1] == ((fill + bad_at) & 255) and invalid[1] == short[1])
+for i = 1, bad_at - 1 do
+    assert(short[i + 1] == i and invalid[i + 1] == (256 - bad_at + i))
+end
+assert(invalid[bad_at + 1] == fill and invalid[n + 1] == fill)
+
+local scan_sum = scan(full, 1, n)
+assert(scan_sum == expected)
+-- An initially in-bounds byte load crosses the end of a non-empty buffer.
+local short_sum = (bad_at * n) + short[1] + ((bad_at - 1) * bad_at // 2) - (n - bad_at)
+assert(scan(short, 0, n) == short_sum)
+assert(scan(bytes.new(0), oob, n) == -n)
+assert(scan({ 65, 66 }, 0, n) == n + 133)
+
+local function store_one(b, k, v)
+    b[k] = v
+    return b[k]
+end
+for i = 1, n do
+    store_one(full, 2, i & 255)
+end
+assert(store_one(full, 2.0, 255.0) == 255)
+assert(not pcall(store_one, full, oob, 1))
+assert(not pcall(store_one, full, 2.5, 1))
+assert(not pcall(store_one, full, 2, -1))
+assert(not pcall(store_one, full, 2, 1.5))
+assert(not pcall(store_one, full, 2, false))
+assert(not pcall(store_one, bytes.new(0), 1, 1))
+assert(not pcall(table.freeze, full) and not pcall(setmetatable, full, {}))
+
+local function roundtrip(s, laps)
+    local b, sibling, out
+    for i = 1, laps do
+        b = string.encode(s)
+        sibling = string.encode(s)
+        b[1] = 65 + (i & 15)
+        out = string.decode(b)
+    end
+    return b, sibling, out
+end
+local encoded, unmodified, decoded = roundtrip(text, n)
+assert(decoded == string.char(65 + (n & 15)) .. string.sub(text, 2))
+assert(encoded == string.encode(decoded) and string.decode(unmodified) == text)
+assert(not pcall(roundtrip, false, n))
+
+local function strict(b, laps)
+    local out
+    for i = 1, laps do
+        out = string.decode(b)
+    end
+    return out
+end
+assert(strict(encoded, n) == decoded)
+encoded[1] = 255
+assert(not pcall(strict, encoded, n))
+assert(not pcall(strict, { 65 }, n))
+
+local function explicit(b, mode, laps)
+    local out
+    for i = 1, laps do
+        out = string.decode(b, mode)
+    end
+    return out
+end
+local malformed = bytes.from_hex("41e282") -- truncated UTF-8 maximal subpart
+assert(explicit(malformed, "replace", n) == "A�")
+assert(not pcall(explicit, malformed, nil, n))
+assert(not pcall(explicit, malformed, "strict", n))
+assert(not pcall(explicit, malformed, "bad-mode", n))
+print(written, scan_sum, short:hex(), invalid:hex(), encoded:hex(), #decoded, tostring({}))
+]=])
+end
+
+return Bytes

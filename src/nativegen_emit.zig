@@ -1800,7 +1800,7 @@ pub fn emitInlineGlueEnter(
 
 /// Doc 89 §6.15 link contract part 4: one entry-contract guard on the slab
 /// cell `disp` slots from `rdi`/`rsi`, the full predicate of
-/// `EntryGuardType.accepts`: the tag; for `.table`/`.string` the object
+/// `EntryGuardType.accepts`: the tag; for `.table`/`.string`/`.bytes` the object
 /// header's type as well; for a value pin the canonical payload. A miss
 /// jumps to `miss`. Clobbers r11 only.
 fn emitContractCheck(a: *x64.Assembler, ty: trace_code.EntryGuardType, disp: i32, miss: x64.Label) !void {
@@ -1823,11 +1823,16 @@ fn emitContractCheck(a: *x64.Assembler, ty: trace_code.EntryGuardType, disp: i32
             try a.jcc(.ne, miss);
             a.bind(ok);
         },
-        .table, .string => {
+        .table, .string, .bytes => {
             try a.cmpByteMemImm(.rdi, disp, TAG_HEAP);
             try a.jcc(.ne, miss);
             try a.movRegMem(.r11, .rsi, disp * 8);
-            try a.cmpByteMemImm(.r11, HEADER_TYPE_OFF, if (ty == .table) TABLE_TYPE else STRING_TYPE);
+            try a.cmpByteMemImm(.r11, HEADER_TYPE_OFF, switch (ty) {
+                .table => TABLE_TYPE,
+                .string => STRING_TYPE,
+                .bytes => layout.BYTES_TYPE,
+                else => unreachable,
+            });
             try a.jcc(.ne, miss);
         },
         .false_, .true_ => {
@@ -2639,7 +2644,7 @@ pub fn emitSnewCallout(
     try emitCalloutSave(a, alloc);
 
     // arg1 (rsi): the string `*GcHeader` (ssub/srev/srep2) or the codepoint
-    // int (schar1) — `ins.a` in every shape.
+    // int (schar1), or bytes `*GcHeader` (sdecode) — `ins.a` in every shape.
     try placeToReg(a, .rsi, placeOfRef(alloc, ins.a));
     switch (ins.op) {
         // ssub(heap, s, i, j): start in rdx, end in rcx (the aux ref — the one
@@ -2668,7 +2673,7 @@ pub fn emitSnewCallout(
         .supper => @intFromPtr(&stralloc.supperRuntime),
         .slower => @intFromPtr(&stralloc.slowerRuntime),
         .sencode => @intFromPtr(&stralloc.sencodeRuntime),
-        .sdecode => @intFromPtr(&stralloc.sdecodeRuntime),
+        .sdecode => if (ins.aux == 0) @intFromPtr(&stralloc.sdecodeRuntime) else @intFromPtr(&stralloc.sdecodeReplaceRuntime),
         .tconcat => @intFromPtr(&stralloc.tconcatRuntime),
         .sgsub => @intFromPtr(&stralloc.sgsubRuntime),
         .sfmt => @intFromPtr(&stralloc.sfmtRuntime),

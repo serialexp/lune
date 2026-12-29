@@ -15,6 +15,8 @@ const function = @import("../function.zig");
 const interp = @import("../interp.zig");
 const bytes_obj = @import("../bytes_obj.zig");
 const table_mod = @import("../table.zig");
+const gc = @import("../gc.zig");
+const String = @import("../string.zig").String;
 
 const Value = value.Value;
 const Vm = interp.Vm;
@@ -245,11 +247,11 @@ fn bHex(ctx: *anyopaque, args: []const Value) anyerror!Value {
 
 /// Validate UTF-8 with 1 MiB interrupt polling (chunks split only on UTF-8
 /// sequence boundaries, never mid-codepoint).
-fn utf8ValidateInterruptible(vm: *Vm, data: []const u8) error{Interrupted}!bool {
+fn utf8ValidateInterruptible(heap: *const gc.Heap, data: []const u8) error{Interrupted}!bool {
     if (data.len <= chunk_bytes) return std.unicode.utf8ValidateSlice(data);
     var off: usize = 0;
     while (off < data.len) {
-        if (off != 0 and vm.heap.interruptPending()) return error.Interrupted;
+        if (off != 0 and heap.interruptPending()) return error.Interrupted;
         var end = @min(off + chunk_bytes, data.len);
         // Walk back up to 3 bytes if `end` landed on a UTF-8 continuation byte.
         if (end < data.len) {
@@ -329,37 +331,46 @@ pub fn decodeUtf8(vm: *Vm, data: []const u8, mode_arg: ?Value) anyerror!Value {
         }
     }
 
-    if (try utf8ValidateInterruptible(vm, data)) {
-        return vm.heap.internValue(data);
-    }
-    if (!replace) return vm.raiseLocatedError("invalid UTF-8 in bytes", 1);
+    const s = decodeUtf8Core(vm.heap, data, replace) catch |err| return switch (err) {
+        error.InvalidUtf8 => vm.raiseLocatedError("invalid UTF-8 in bytes", 1),
+        error.OutOfMemory, error.Interrupted => err,
+    };
+    return Value.heap(&s.header);
+}
+
+/// Shared heap-only implementation (doc 94 §§3, 4.2). The JIT arms the
+/// trace GC charge check before calling this. A failure never links an
+/// object; UTF-8 validation always precedes interning.
+pub fn decodeUtf8Core(heap: *gc.Heap, data: []const u8, replace: bool) error{ OutOfMemory, Interrupted, InvalidUtf8 }!*String {
+    if (try utf8ValidateInterruptible(heap, data)) return heap.intern(data);
+    if (!replace) return error.InvalidUtf8;
 
     // Lossy path: copy runs of valid UTF-8 and emit U+FFFD for each maximal
     // subpart of an ill-formed subsequence.
     const fffd = "\xEF\xBF\xBD";
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(vm.gpa);
-    try out.ensureTotalCapacity(vm.gpa, data.len);
+    defer out.deinit(heap.gpa);
+    try out.ensureTotalCapacity(heap.gpa, data.len);
     var i: usize = 0;
     var run_start: usize = 0;
     var next_poll: usize = chunk_bytes;
     while (i < data.len) {
         if (i >= next_poll) {
-            if (vm.heap.interruptPending()) return error.Interrupted;
+            if (heap.interruptPending()) return error.Interrupted;
             next_poll = i + chunk_bytes;
         }
         const st = utf8Step(data, i);
         if (st.valid) {
             i += st.len;
         } else {
-            if (i > run_start) try out.appendSlice(vm.gpa, data[run_start..i]);
-            try out.appendSlice(vm.gpa, fffd);
+            if (i > run_start) try out.appendSlice(heap.gpa, data[run_start..i]);
+            try out.appendSlice(heap.gpa, fffd);
             i += st.len;
             run_start = i;
         }
     }
-    if (i > run_start) try out.appendSlice(vm.gpa, data[run_start..i]);
-    return vm.heap.internValue(out.items);
+    if (i > run_start) try out.appendSlice(heap.gpa, data[run_start..i]);
+    return heap.intern(out.items);
 }
 
 /// `bytes.decode(b [, mode])` / `b:decode([mode])`.

@@ -2427,8 +2427,6 @@ fn sGsubN(ctx: *anyopaque, args: []const Value, out: []Value) anyerror!usize {
     return copyOut(buf[0..n], out);
 }
 
-
-
 /// Copy `src` results into `out` (capped at `out.len`), returning the count
 /// written. The VM nil-pads `out[count..]`.
 fn copyOut(src: []const Value, out: []Value) usize {
@@ -2442,11 +2440,8 @@ fn copyOut(src: []const Value, out: []Value) usize {
 // encode / decode — the text↔bytes boundary (design doc 06, chunk S-A)
 // ---------------------------------------------------------------------------
 
-/// `string.encode(s)` / `s:encode()` — a string's UTF-8 bytes as a **byte array**
-/// (an ordinary mahina array: a table with integer keys `1..#bytes`, each value an
-/// `string.encode(s)` / `s:encode()` — a string's UTF-8 bytes as a `bytes`
-/// buffer (doc 94 §4.2). Total: a valid string always has valid UTF-8 bytes,
-/// so this never fails. Single exact-size `memcpy` of the string's bytes.
+/// `string.encode(s)` / `s:encode()` — a string's UTF-8 bytes as a fresh
+/// `bytes` buffer (doc 94 §4.2). Single exact-size `memcpy` of the string's bytes.
 fn sEncode(ctx: *anyopaque, args: []const Value) anyerror!Value {
     const vm = vmOf(ctx);
     const s = try strArg(vm, args, 0);
@@ -2488,11 +2483,9 @@ pub const natives = [_]function.BaseNative{
     .{ .name = "string.codepoint", .func = &sCodepoint1, .multi = &sCodepointN, .module = "string", .field = "codepoint", .recorded = .codepoint },
     .{ .name = "string.codes", .func = &sCodes1, .multi = &sCodesN, .module = "string", .field = "codes", .recorded = .codes },
     .{ .name = "string.format", .func = &sFormat, .module = "string", .field = "format", .recorded = .format },
-    // The text↔bytes boundary (design doc 06, S-A; doc 94). JIT recording for
-    // `encode`/`decode` is intentionally disabled while JIT work is paused so
-    // traces fall back to tier-0 until native `bytes` IR lands.
-    .{ .name = "string.encode", .func = &sEncode, .module = "string", .field = "encode" },
-    .{ .name = "string.decode", .func = &sDecode, .module = "string", .field = "decode" },
+    // Doc 94 §3: the JIT uses the same codec cores as tier-0.
+    .{ .name = "string.encode", .func = &sEncode, .module = "string", .field = "encode", .recorded = .encode },
+    .{ .name = "string.decode", .func = &sDecode, .module = "string", .field = "decode", .recorded = .decode },
     .{ .name = "string.find", .func = &sFind1, .multi = &sFindN, .module = "string", .field = "find", .recorded = .find },
     .{ .name = "string.match", .func = &sMatch1, .multi = &sMatchN, .module = "string", .field = "match", .recorded = .match },
     .{ .name = "string.gmatch", .func = &sGmatch1, .multi = &sGmatchN, .module = "string", .field = "gmatch", .recorded = .gmatch },

@@ -1,0 +1,30 @@
+-- @bench args="1200" luajit=skip
+-- Doc 94 §3.2: benchmark the actual Zig lexer from check-jit-boundaries.
+-- Keep the input fixed so JIT/source changes don't alter the measured work.
+local dir = arg[0]:match("^(.*[/\\])") or ""
+package.path = dir .. "../?.mah;" .. dir .. "../?/init.mah"
+local scanner = require("tools.check-jit-boundaries")
+
+local source = string.rep([=[
+// A quoted "not an import" stays inside this comment.
+const std = @import("std");
+const foreign = @import("caf\u{e9}.zig");
+const label = "λ \t \x41 \"trace\"";
+const quote = '\'';
+const multiline =
+    \\ @import("ignored")
+;
+pub fn f(a: usize) usize {
+    return a + 7;
+}
+]=], 16)
+local n = tonumber(arg[1]) or 1200
+local sum = 0
+for _ = 1, n do
+    local tokens = scanner.tokenize_zig(source)
+    for i = 1, #tokens do
+        local token = tokens[i]
+        sum = sum + token.line + #token.kind + #token.value
+    end
+end
+print(sum)

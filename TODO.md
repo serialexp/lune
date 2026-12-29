@@ -56,9 +56,20 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Mahina now*: `math.random` / `math.randomseed` is a single VM-wide generator with integer seeds only and no collection helpers.
   - *Workaround*: pure-mahina 64-bit SplitMix64 PRNG object seeded via FNV-1a from strings in `tools/fuzz/rng.mah`.
   - *Suggested API*: `math.rng(seed)` (or `random.new(seed)`) returning an independent PRNG handle with `:int(lo, hi)`, `:float()`, `:choice(t)`, `:shuffle(t)`.
-- **Release blocker (doc 94 §3) — native JIT lowering for `bytes` indexing, `string.encode`, and `string.decode`:**
-  - *Needed*: before the next release containing doc 94 (`ObjectType.bytes`), implement native JIT recording/lowering for `bytes` (`guard_bytes`, `blen`, `bload`, `bstore`) and update `IrOp.sencode` / `IrOp.sdecode` (currently `.recorded` is disabled in `src/stdlib/string.zig` while `IrOp.sencode`/`sdecode` and their direct IR/lowering tests remain intact).
-  - *Impact*: per-byte Lua loops over `bytes` currently fall back to tier-0 under `--trace --jit-native` (`tools/check-jit-boundaries.mah` 1938 -> 2430 ms, `tools/fuzz/rng.mah` `Rng.new` 50k 36.1 -> 48.6 ms).
+
+## Inline-effect loop branch exits (doc 89 §6.17, doc 94 §3)
+
+- **Record alternate paths through precise loops without replaying effects.**
+  `bytes_encode` alternates two inputs via an `if` before `string.encode`.
+  On Exodus, 400k iterations, ReleaseFast `just bench --filter bytes_`:
+  master `52f9171f` (compact buffers, no codec recording) JIT 29.5 ms / 455.7M
+  instructions; with lowering tier 0 28.7 ms / 439.0M, JIT 34.2 ms / 528.8M
+  (+16.0% instructions vs master). `--jit-stats` shows 199,972 exits at the
+  pre-effect branch, 49.9% traced iterations. The fresh object requires
+  `inline_effects`, which rules out exit-side attachment for this loop;
+  `perf` attributes 31.6% to `enterSelectedTrace`. Revisit doc 89's merge
+  lift with this evidence, not a codec-specific shortcut. `bytes_encode_stream`
+  without that branch falls from 449.4M to 204.9M JIT instructions.
 
 ## `mahina self-update` and a new-version notice — DONE (2026-12-29)
 

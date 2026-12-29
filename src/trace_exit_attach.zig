@@ -179,6 +179,9 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .int_of_float,
         .alen,
         .tlen,
+        .blen,
+        .bload,
+        .guard_bytes,
         .slen,
         .scp,
         .scodes_step,
@@ -225,7 +228,7 @@ pub fn resumeClass(op: IrOp) ResumeClass {
         .smatch, .sgmatch => .neutral,
         .tostr_int, .tostr_num, .ssub, .srev, .schar1, .srep2, .supper, .slower, .scap_str, .sjpart, .sjoin, .sconcat, .sdecode, .tconcat, .sgsub, .sfmt_arg, .sfmt => .neutral,
         .astore, .hstore, .gstore, .ustore => .flush_store,
-        .astore_append, .sgm_setpos, .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => .effect,
+        .bstore, .astore_append, .sgm_setpos, .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => .effect,
         // Doc 63 §5.1: the host call is an effect. The checks around it
         // change nothing themselves; the call before them is what makes its
         // bytecode unsafe to re-run.

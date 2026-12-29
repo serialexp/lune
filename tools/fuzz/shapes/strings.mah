@@ -1,4 +1,4 @@
--- Strings shape: string builtins and table-returning string ops in loop-carried slots.
+-- Strings shape: string builtins and byte buffers in loop-carried slots.
 
 local Program = require("tools.fuzz.program")
 
@@ -67,9 +67,8 @@ function Strings:build()
                 self:add('  cur = string.sub("' .. w2 .. '", 1, 3)')
                 self:add("end")
             elseif mode == "carry_encode_periodic" then
-                -- Doc 94: string.encode/decode are trace barriers until native
-                -- bytes lowering lands; run them periodically so the hot loop
-                -- traces string builtins and side-exits into encode/decode.
+                -- Exercise cold entries to the codec in addition to the hot
+                -- loops in the dedicated bytes shape.
                 self:add("acc = acc + #cur")
                 self:add("if k % 30 == 0 and i == 1 then")
                 self:add('  local b = string.encode("' .. w1 .. '")')

@@ -986,9 +986,9 @@ pub const IrOp = enum(u8) {
     sconcat,
     /// `setmetatable(t, mt)` — precise-only metatable store (`a` = guarded writable table, `b` = table or nil). Wire ordinal 140.
     tsetmt,
-    /// `string.encode(s)` — precise-only UTF-8 byte array table (`a` = string → table, alloc). Wire ordinal 141.
+    /// `string.encode(s)` — precise-only UTF-8 bytes (`a` = string → bytes, alloc). Wire ordinal 141.
     sencode,
-    /// `string.decode(t)` — validate byte array table and intern UTF-8 string (`a` = table → string, alloc). Wire ordinal 142.
+    /// `string.decode(t)` — validate bytes and intern UTF-8 string (`a` = bytes → string, alloc; `aux` = 0 strict, 1 replace). Wire ordinal 142.
     sdecode,
     /// General `#t` / `rawlen(t)` via `Table.length()` (`a` = guarded table → `.int`). Total: handles trailing nils, non-empty hash borders, and grids without side-exiting. Wire ordinal 143.
     tlen,
@@ -1013,6 +1013,14 @@ pub const IrOp = enum(u8) {
     /// `b` = count `1..gc.stage_max` (staged in `heap.fmt_args[0..b]`),
     /// `aux` = 1-based start key `k0 >= 1`. Calls `table_runtime.tsetRun`. Wire ordinal 145.
     tset_run,
+    /// Doc 94: pin the bytes subtype of heap operand a.
+    guard_bytes,
+    /// Fixed byte length of guarded a.
+    blen,
+    /// Integer byte at guarded a, 1-based index b; exits on bounds miss.
+    bload,
+    /// Precise ordered mutation: a[b] = ref(aux); checks bounds and u8 first.
+    bstore,
 };
 
 /// `guard_room`'s `aux` (doc 89 §6.12): the frames pushed past the trace's
@@ -1305,7 +1313,7 @@ pub fn isSideExitGuardOp(op: IrOp) bool {
         // Doc 85 §5.2: the string twin of `guard_table` — the subtype pin
         // behind a `.heap` load, which a table or a closure in the string's
         // place fails.
-        .guard_string => true,
+        .guard_string, .guard_bytes, .bload, .bstore => true,
         else => false,
     };
 }
@@ -1398,6 +1406,8 @@ pub const ResultType = enum {
     string,
     /// Always produces a `*Table` (`Value.heap`, `ObjectType.table`).
     table,
+    /// Fixed-length mutable byte buffer.
+    bytes,
     /// Result type depends on the instruction's operands, `ty`, `aux`, or
     /// runtime/pool data (`slot_load`, `konst`, `phi`, polymorphic arithmetic,
     /// typed/polymorphic loads, `tremove`, `host_result`).
@@ -1407,7 +1417,7 @@ pub const ResultType = enum {
 pub const OpSpec = struct {
     result: ResultType,
     /// True iff the op allocates a fresh, non-frozen, non-grid table (`tnew`,
-    /// `tclone`, `sencode`) — never `_G` and guaranteed to be a mutable table
+    /// `tclone`) — never `_G` and guaranteed to be a mutable table
     /// at the point it is produced.
     fresh_table: bool = false,
 };
@@ -1429,7 +1439,7 @@ pub fn opSpec(op: IrOp) OpSpec {
         // Always-int producers
         .band, .bor, .bxor, .shl, .shr, .sar, .bnot => .{ .result = .int },
         .int_of_float, .ffloor, .fceil, .iabs, .imin, .imax => .{ .result = .int },
-        .alen, .tlen, .slen => .{ .result = .int },
+        .alen, .tlen, .slen, .blen, .bload => .{ .result = .int },
         .scp, .scodes_step, .tbounds, .sfindp, .smatch, .sgmatch, .scap_int, .str2num_i => .{ .result = .int },
 
         // Always-boolean producers
@@ -1440,8 +1450,9 @@ pub fn opSpec(op: IrOp) OpSpec {
         .ssub, .srev, .schar1, .srep2, .supper, .slower, .sdecode => .{ .result = .string },
         .scap_str, .sjpart, .sjoin, .sconcat, .tconcat, .sgsub, .sfmt => .{ .result = .string },
 
-        // Always-table producers (`*Table` by construction)
-        .tnew, .tclone, .sencode => .{ .result = .table, .fresh_table = true },
+        // Heap producers with distinct subtypes. Only tables carry table facts.
+        .sencode => .{ .result = .bytes },
+        .tnew, .tclone => .{ .result = .table, .fresh_table = true },
         .load_meta => .{ .result = .table },
 
         // Internal address / cursor tokens (not guest values)
@@ -1452,14 +1463,14 @@ pub fn opSpec(op: IrOp) OpSpec {
         .guard_table, .guard_lane, .guard_bounds, .guard_present, .guard_fits, .guard_append => .{ .result = .none },
         .guard_func, .guard_hash, .guard_builtin => .{ .result = .none },
         .guard_grid, .guard_stride, .guard_gcol, .guard_gpresent => .{ .result = .none },
-        .guard_string, .guard_gc, .guard_sid, .guard_absent => .{ .result = .none },
+        .guard_bytes, .guard_string, .guard_gc, .guard_sid, .guard_absent => .{ .result = .none },
         .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool => .{ .result = .none },
         .guard_native, .guard_host_epoch => .{ .result = .none },
         .guard_step_up, .guard_step_down, .guard_for_nov => .{ .result = .none },
         .guard_uvslot, .guard_room => .{ .result = .none },
 
         // Stores, effects, staging ops, markers, terminators (produce no value)
-        .astore, .astore_append, .hstore, .gstore, .sgm_setpos, .ustore => .{ .result = .none },
+        .bstore, .astore, .astore_append, .hstore, .gstore, .sgm_setpos, .ustore => .{ .result = .none },
         .tset, .tset_run, .call_host, .sfmt_arg, .tfreeze, .tinsert, .tmove, .tsort, .tsetmt => .{ .result = .none },
         .loop, .preheader, .link, .terminal => .{ .result = .none },
     };
@@ -1488,7 +1499,7 @@ pub fn isStrAllocOp(op: IrOp) bool {
 /// Allocating producers (`tostr_*`, `snew`, …) only intern and are not here.
 pub fn isStateEffectOp(op: IrOp) bool {
     return switch (op) {
-        .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
+        .bstore, .astore, .astore_append, .hstore, .gstore, .ustore, .sgm_setpos, .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => true,
         .call_host => true,
         else => false,
     };
@@ -1612,14 +1623,16 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .tostr_int,
         .tostr_num,
         .slen,
+        .guard_bytes,
+        .blen,
         .guard_string,
         .srev,
         .schar1,
         .supper,
         .slower,
         .sencode,
-        .sdecode,
         => try w.print("%{d}", .{ins.a}),
+        .sdecode => try w.print("%{d}  {s}", .{ ins.a, if (ins.aux == 1) "replace" else "strict" }),
         // guard_lane pins the array lane in aux — print it, so a dump answers
         // "which lane does this sibling specialize on?" directly (the
         // alternating-lane eviction diagnosis needed exactly this).
@@ -1639,7 +1652,7 @@ pub fn writeIrInstr(w: *io.Writer, ins: IrInstr) io.Writer.Error!void {
         .host_result => try w.print("site={d}  [{d}]", .{ ins.a, ins.aux }),
         // ssub's third operand rides aux as a ref (codex #4); scp shares the
         // encoding (doc 26 D3), as do doc 30's sfindp/smatch.
-        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .bstore, .tset, .tinsert, .tmove => try w.print("%{d}  %{d}  %{d}", .{ ins.a, ins.b, ins.aux }),
         .tset_run => try w.print("%{d}  n={d}  k0={d}", .{ ins.a, ins.b, ins.aux }),
         .tremove => try w.print("%{d}  %{d}  spec=0x{x}", .{ ins.a, ins.b, @as(u32, @bitCast(ins.aux)) }),
         // Doc 30: sgmatch reads the state `%a` and pins the pattern konst id.
@@ -1808,6 +1821,12 @@ test "doc 85: the typed loads are side exits, a narrow-lane aload is not" {
     // The guard ops keep their op-level membership, `guard_string` with them.
     try std.testing.expect(isSideExitInstr(.{ .op = .guard_table }));
     try std.testing.expect(isSideExitInstr(.{ .op = .guard_string }));
+    try std.testing.expect(isSideExitInstr(.{ .op = .guard_bytes }));
+    try std.testing.expect(isSideExitInstr(.{ .op = .bload }));
+    try std.testing.expect(isSideExitInstr(.{ .op = .bstore }));
+    try std.testing.expect(!isSideExitInstr(.{ .op = .blen }));
+    try std.testing.expect(isStateEffectOp(.bstore));
+    try std.testing.expect(!opSpec(.sencode).fresh_table);
     // A hash cell resolution misses on another shape of table; an array
     // address cannot fail.
     try std.testing.expect(isSideExitInstr(.{ .op = .href, .aux = HrefAux.encode(1, 3).? }));

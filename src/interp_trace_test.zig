@@ -13721,7 +13721,8 @@ test "JIT: fresh-table alias freeze and setmetatable preserve guards and match t
         \\end
         \\print(hits, sum, tostring({}))
         ,
-        // 5. sencode escaped into bucket, frozen via alias, then t[1] = 99:
+        // 5. A byte buffer is not a table. A late alias reaching table.freeze
+        // must still fail at that call, after the same allocation and writes.
         \\local b = { {} }
         \\local k = {}
         \\for i = 1, 200 do k[i] = 1 end
@@ -13738,7 +13739,7 @@ test "JIT: fresh-table alias freeze and setmetatable preserve guards and match t
         \\    b[1] = {}
         \\  end
         \\end)
-        \\print(ok, last, tostring({}))
+        \\print(ok, last, b[2][1], tostring({}))
         ,
         // 6. tnew escaped via nested constructor ({ {}, t } -> sfmt_arg + tset_run) and frozen via alias:
         \\local k = {}
@@ -13848,6 +13849,98 @@ test "JIT: fresh-table alias freeze and setmetatable preserve guards and match t
             try ktu.expectSameStateAcrossTiers(ref.snap, got.snap);
         }
     }
+}
+
+test "doc 94 §3: encode and decode literals record and consume the current bytes across tiers" {
+    const source: [:0]const u8 =
+        \\local encode, decode, cp = string.encode, string.decode, string.codepoint
+        \\local total = 0
+        \\for i = 1, 120 do
+        \\  local b = encode("é")
+        \\  local implicit = decode(b)
+        \\  local strict = decode(b, "strict")
+        \\  local defaulted = decode(b, nil)
+        \\  b[1] = 65
+        \\  local replaced = decode(b, "replace")
+        \\  total = total + cp(implicit) + cp(strict) + cp(defaulted) + cp(replaced, 2)
+        \\end
+        \\print(total)
+    ;
+    const Check = struct {
+        fn inspect(vm: *Vm, mode: TraceMode) !void {
+            if (mode == .off or mode == .record_only or vm.heap.gc_stress) return;
+            if (mode == .record_execute_native and comptime !@import("nativegen.zig").is_x64_linux) return;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (!ct.code.inline_effects or ct.hit_count == 0) continue;
+                var encodes: usize = 0;
+                var strict: usize = 0;
+                var replace: usize = 0;
+                for (ct.code.instrs) |ins| switch (ins.op) {
+                    .sencode => encodes += 1,
+                    .sdecode => if (ins.aux == 1) {
+                        replace += 1;
+                    } else {
+                        strict += 1;
+                    },
+                    else => {},
+                };
+                if (encodes == 0 or strict != 3 or replace != 1) continue;
+                try testing.expectEqual(@as(u32, 5), ct.code.alloc_bound);
+                if (mode == .record_execute_native) try testing.expect(vm.trace.native_entries > 0);
+                return;
+            }
+            return error.CodecTraceNotExecuted;
+        }
+    };
+    try util.expectProgramTuned(source, "7947840\n", .{ .inspect = Check.inspect });
+}
+
+test "doc 94 §3: a late invalid UTF-8 decode resumes after the committed encode and byte store" {
+    const source: [:0]const u8 =
+        \\local encode, decode, cp = string.encode, string.decode, string.codepoint
+        \\local function work()
+        \\  local total = 0
+        \\  for i = 1, 140 do
+        \\    local b = encode("a")
+        \\    b[1] = i
+        \\    local s = decode(b)
+        \\    total = total + cp(s)
+        \\  end
+        \\  print(total)
+        \\end
+        \\local ok, err = pcall(work)
+        \\local at = string.find(err, "invalid UTF-8 in bytes", 1, true)
+        \\print(ok, at ~= nil)
+    ;
+    const Result = struct { next_id: u32, object_count: usize, collections: u64 };
+    const Run = struct {
+        fn run(mode: TraceMode) !Result {
+            const gpa = testing.allocator;
+            var vm = try Vm.init(gpa);
+            defer vm.deinit();
+            configTraceMode(&vm, mode);
+            var out: [64]u8 = undefined;
+            var sink = io.Writer.fixed(&out);
+            vm.out = &sink;
+            try util.compileRun(gpa, &vm, source);
+            try testing.expectEqualStrings("false\ttrue\n", sink.buffered());
+            if (mode != .off) {
+                var saw_decode_exit = false;
+                for (vm.trace.registry.cache.items) |ct| {
+                    const at = vm.trace.last_exit_instr;
+                    if (ct.hit_count == 0 or at >= ct.code.instrs.len) continue;
+                    if (ct.code.instrs[at].op == .sdecode) saw_decode_exit = true;
+                }
+                try testing.expect(saw_decode_exit);
+                try testing.expect(vm.trace.precise_resumes > 0);
+                if (mode == .record_execute_native) try testing.expect(vm.trace.native_entries > 0);
+            }
+            return .{ .next_id = vm.heap.next_obj_id, .object_count = vm.heap.object_count, .collections = vm.heap.collections };
+        }
+    };
+    const tier0 = try Run.run(.off);
+    try testing.expectEqual(tier0, try Run.run(.record_execute));
+    if (comptime @import("nativegen.zig").is_x64_linux) try testing.expectEqual(tier0, try Run.run(.record_execute_native));
 }
 
 test "JIT: clean fresh-table loop elides all redundant guard_table ops via tropt.elideTableGuards" {

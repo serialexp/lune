@@ -34,6 +34,7 @@ pub const EntryGuardType = enum(u8) {
     true_,
     // Doc 63 §5.10.7: `guard_bool`, either boolean.
     boolean,
+    bytes,
 
     /// Does an entry value `v` satisfy this guard? The one definition every
     /// fingerprint check (the dispatcher's `matchesFingerprint` and the
@@ -45,6 +46,7 @@ pub const EntryGuardType = enum(u8) {
             .number => v.isNumber(),
             .table => v.isHeap() and v.heapType() == .table,
             .string => v.isHeap() and v.heapType() == .string,
+            .bytes => v.isHeap() and v.heapType() == .bytes,
             .nil => v.isNil(),
             .false_ => v.isBool() and !v.asBool(),
             .true_ => v.isBool() and v.asBool(),

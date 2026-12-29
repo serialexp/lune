@@ -99,11 +99,11 @@ local function concat_mode_flags(mode_list)
     return table.concat(parts, " ")
 end
 
--- Helper: scan `--dump-traces` output for seeds that entered a trace and seeds
--- with both `hload` and `hstore` in a single trace.
+-- Collect trace entries, recorded ops, and seeds with hload+hstore together.
 local function trace_coverage(shape, seed_count)
     local entered = {}
     local hash_traces = {}
+    local recorded = {}
     local flags = {}
     for i = 1, #corpus.TIERS.jit do
         flags[#flags + 1] = corpus.TIERS.jit[i]
@@ -136,6 +136,7 @@ local function trace_coverage(shape, seed_count)
             -- Split traces on lines beginning with "trace ".
             local pos = 1
             local len = #text
+            local hash_pair = false
             while pos <= len do
                 local s = text:find("\ntrace ", pos, true)
                 local block_start
@@ -152,24 +153,25 @@ local function trace_coverage(shape, seed_count)
                 local has_hload = false
                 local has_hstore = false
                 for op in trace_text:gmatch("\n  %%%d+%s+([%w_]+)") do
+                    recorded[op] = true
                     if op == "hload" then
                         has_hload = true
                     elseif op == "hstore" then
                         has_hstore = true
                     end
                 end
-                if has_hload and has_hstore then
-                    hash_traces[#hash_traces + 1] = seed
-                    break
-                end
+                hash_pair = hash_pair or (has_hload and has_hstore)
                 if not nxt then
                     break
                 end
                 pos = nxt
             end
+            if hash_pair then
+                hash_traces[#hash_traces + 1] = seed
+            end
         end
     end)
-    return entered, hash_traces
+    return entered, hash_traces, recorded
 end
 
 -- ==========================================================================
@@ -239,7 +241,7 @@ T.test("seeds and shapes give different programs", function()
     T.eq(unique, 50 * #fuzz_jit.SHAPE_ORDER)
 end)
 
-T.test("programs run cleanly on tier 0 (25 seeds x all 11 shapes)", function()
+T.test("programs run cleanly on tier 0 (25 seeds x all shapes)", function()
     T.ok(fs.exists(MAHINA), "no mahina at " .. MAHINA .. ": zig build first")
     with_tmp(function(tmp)
         local tasks = {}
@@ -270,11 +272,11 @@ T.test("programs run cleanly on tier 0 (25 seeds x all 11 shapes)", function()
     end)
 end)
 
-T.test("programs run in traces (40 seeds x all 11 shapes, memory hload+hstore)", function()
+T.test("programs run in traces (40 seeds x all shapes, memory hload+hstore)", function()
     T.ok(fs.exists(MAHINA), "no mahina at " .. MAHINA .. ": zig build first")
     for i = 1, #fuzz_jit.SHAPE_ORDER do
         local shape = fuzz_jit.SHAPE_ORDER[i]
-        local entered, hash_traces = trace_coverage(shape, 40)
+        local entered, hash_traces, recorded = trace_coverage(shape, 40)
         T.ok(
             #entered >= 30,
             shape .. ": only " .. tostring(#entered) .. "/40 seeds entered a trace"
@@ -284,6 +286,12 @@ T.test("programs run in traces (40 seeds x all 11 shapes, memory hload+hstore)",
                 #hash_traces >= 8,
                 "memory: only " .. tostring(#hash_traces) .. "/40 seeds had hload+hstore in one trace"
             )
+        elseif shape == "bytes" then
+            for _, op in ipairs({
+                "guard_bytes", "blen", "bload", "bstore", "sencode", "sdecode",
+            }) do
+                T.ok(recorded[op], "bytes: no seed recorded " .. op)
+            end
         end
     end
 end)
@@ -574,11 +582,11 @@ printf '%s\n' "$out"
     end)
 end)
 
-T.test("aliases shape generates freeze, setmetatable, tclone, and sencode", function()
+T.test("aliases shape generates freeze, setmetatable, tclone, and small-int tables", function()
     local saw_freeze = false
     local saw_setmt = false
     local saw_tclone = false
-    local saw_sencode = false
+    local saw_small_ints = false
     for seed = 0, 39 do
         local src = fuzz_jit.generate("aliases", seed)
         if src:find("table.freeze(u)", 1, true) then
@@ -591,10 +599,10 @@ T.test("aliases shape generates freeze, setmetatable, tclone, and sencode", func
             saw_tclone = true
         end
         if src:find("local t = { 99, 98, 97 }", 1, true) then
-            saw_sencode = true
+            saw_small_ints = true
         end
     end
-    T.ok(saw_freeze and saw_setmt and saw_tclone and saw_sencode)
+    T.ok(saw_freeze and saw_setmt and saw_tclone and saw_small_ints)
 end)
 
 T.test("mutate shape covers properties and aliases", function()

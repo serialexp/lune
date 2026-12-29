@@ -11,12 +11,13 @@ local Strings = require("tools.fuzz.shapes.strings")
 local Aliases = require("tools.fuzz.shapes.aliases")
 local Mutate = require("tools.fuzz.shapes.mutate")
 local Regions = require("tools.fuzz.shapes.regions")
+local Bytes = require("tools.fuzz.shapes.bytes")
 
 local M = {}
 
 M.SHAPE_ORDER = {
     "general", "frames", "glue", "multret", "memory", "closures", "long", "strings", "aliases",
-    "mutate", "regions",
+    "mutate", "regions", "bytes",
 }
 
 M.SHAPES = {
@@ -52,6 +53,9 @@ M.SHAPES = {
     end,
     regions = function(rng)
         return Regions.new(rng)
+    end,
+    bytes = function(rng)
+        return Bytes.new(rng)
     end,
 }
 

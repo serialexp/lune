@@ -12,6 +12,7 @@ const table = @import("table.zig");
 const hash_part = @import("hash_part.zig");
 const arr = @import("array.zig");
 const object = @import("object.zig");
+const Bytes = @import("bytes_obj.zig").Bytes;
 const function = @import("function.zig");
 const bytecode = @import("bytecode.zig");
 const trace_ir = @import("trace_ir.zig");
@@ -152,6 +153,12 @@ pub const NATIVE_TYPE: u8 = @intFromEnum(object.ObjectType.native);
 /// doc 24 c3: the header-type byte a `guard_string`-pinned slot's prologue check
 /// compares against (the snew ops' string operands).
 pub const STRING_TYPE: u8 = @intFromEnum(object.ObjectType.string);
+
+/// Offsets from *GcHeader, not *Bytes: Bytes is an auto-layout struct.
+pub const BYTES_TYPE: u8 = @backingInt(object.ObjectType.bytes);
+pub const BYTES_LEN_OFF = @as(i32, @offsetOf(Bytes, "len")) - @as(i32, @offsetOf(Bytes, "header"));
+pub const BYTES_DATA_OFF = @as(i32, @offsetOf(Bytes, "data")) - @as(i32, @offsetOf(Bytes, "header"));
+
 /// Offset of `Native.recorded` (a `?RecordedBuiltin` — an `enum(u8)` optional, 2 bytes laid
 /// out `[payload, has_value]`) from a `*GcHeader`. `guard_builtin` proves the callee is
 /// the recorded builtin with two byte compares: `[native + recorded]` (the payload

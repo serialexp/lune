@@ -12,7 +12,11 @@ end
 
 function Aliases:build()
     local origin = self.r:choice({
-        "tnew_empty", "tnew_list", "tclone_plain", "tclone_meta", "tnew_bytes",
+        "tnew_empty",
+        "tnew_list",
+        "tclone_plain",
+        "tclone_meta",
+        "tnew_small_ints",
     })
     local escape = self.r:choice({ "bucket_array", "bucket_hash", "nested_ctor" })
     local mutation = self.r:choice({ "freeze", "setmt_newindex", "setmt_index" })

@@ -18,6 +18,77 @@ const Vm = interp.Vm;
 const Value = value.Value;
 const expectProgram = util.expectProgram;
 
+test "doc 94 §3: compiled bytes indexing sees aliased writes, exact float keys and values" {
+    try util.expectProgramTuned(
+        \\local b = bytes.new(100)
+        \\local alias, sum = b, 0
+        \\for i = 1, 100 do
+        \\    b[i / 1] = (i + 100) / 1
+        \\    sum = sum + alias[i] + #b
+        \\end
+        \\print(sum, b[1], b[100])
+    , "25050\t101\t200\n", .{ .inspect = &struct {
+        fn inspect(vm: *Vm, mode: util.TraceMode) !void {
+            if (mode != .record_execute_native or vm.heap.gc_stress or !@import("nativegen.zig").is_x64_linux) return;
+            for (vm.trace.registry.cache.items) |ct| {
+                if (ct.native != .compiled) continue;
+                var guard = false;
+                var len = false;
+                var load = false;
+                var store = false;
+                for (ct.code.instrs) |ins| switch (ins.op) {
+                    .guard_bytes => guard = true,
+                    .blen => len = true,
+                    .bload => load = true,
+                    .bstore => store = true,
+                    else => {},
+                };
+                if (guard and len and load and store) return;
+            }
+            return error.MissingNativeBytesLoop;
+        }
+    }.inspect });
+}
+
+test "doc 94 §3: late byte guard failures preserve previous effects exactly once" {
+    try expectProgram(
+        \\local b = bytes.new(2)
+        \\local alias = { b }
+        \\local ok = pcall(function()
+        \\    for i = 1, 80 do
+        \\        b[1] = b[1] + 1
+        \\        alias[1][2] = i + 200
+        \\    end
+        \\end)
+        \\print(ok, b[1], b[2])
+        \\local c = bytes.new(64, 255)
+        \\local last = 0
+        \\for i = 1, 65 do last = c[i] end
+        \\print(last, c[0], c[-1])
+        \\ok = pcall(function()
+        \\    for i = 1, 65 do c[i] = 0 end
+        \\end)
+        \\print(ok, c[64], #c)
+    , "false\t56\t255\nnil\tnil\tnil\nfalse\t0\t64\n");
+}
+
+test "doc 94 §3: subtype and decode policy changes after recording" {
+    try expectProgram(
+        \\local b, t = bytes.new(1, 3), { 7 }
+        \\local buffers, modes = {}, {}
+        \\for i = 1, 80 do buffers[i] = b; modes[i] = "replace" end
+        \\buffers[80], modes[80] = t, "strict"
+        \\local total = 0
+        \\for i = 1, 80 do total = total + buffers[i][1] end
+        \\local bad = bytes.new(1, 255)
+        \\local n = 0
+        \\local ok = pcall(function()
+        \\    for i = 1, 80 do n = n + #string.decode(bad, modes[i]) end
+        \\end)
+        \\print(total, ok, n)
+    , "244\tfalse\t79\n");
+}
+
 test "bytes: constructors, indexing, mutation, length, ipairs, metatable, and refusals" {
     try expectProgram(
         \\local b = bytes.new(4, 0x41)

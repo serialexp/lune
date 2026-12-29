@@ -60,6 +60,7 @@ const fmath = @import("fmath.zig");
 const gc = @import("gc.zig");
 const stralloc = @import("stralloc.zig");
 const string_mod = @import("string.zig");
+const Bytes = @import("bytes_obj.zig").Bytes;
 const table_runtime = @import("table_runtime.zig");
 const string_std = @import("stdlib/string.zig");
 const Value = value.Value;
@@ -608,6 +609,37 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                     break :iter ExecResult{ .completed = completed, .exit_instr = @as(u32, @intCast(i)) };
                 },
 
+                .guard_bytes => if (Bytes.asBytes(values[ins.a]) != null) {
+                    if (record) rec.guardPass(i, values[ins.a]);
+                } else {
+                    if (record) rec.exit(i, .guard, values[ins.a]);
+                    break :iter ExecResult{ .completed = completed, .exit_instr = @intCast(i) };
+                },
+                .blen => {
+                    values[i] = Value.int(@intCast(Bytes.fromHeader(values[ins.a].asHeap()).len));
+                    if (record) rec.value(i, values[i]);
+                },
+                .bload, .bstore => {
+                    const buf = Bytes.fromHeader(values[ins.a].asHeap());
+                    const index = values[ins.b].asInt();
+                    if (index < 1 or index > buf.len) {
+                        if (record) rec.exit(i, .guard, values[ins.b]);
+                        break :iter ExecResult{ .completed = completed, .exit_instr = @intCast(i) };
+                    }
+                    const offset: usize = @intCast(index - 1);
+                    if (ins.op == .bload) {
+                        values[i] = Value.int(buf.bytes()[offset]);
+                    } else {
+                        const v = values[@intCast(ins.aux)];
+                        if (v.asInt() < 0 or v.asInt() > 255) {
+                            if (record) rec.exit(i, .guard, v);
+                            break :iter ExecResult{ .completed = completed, .exit_instr = @intCast(i) };
+                        }
+                        buf.mutBytes()[offset] = @intCast(v.asInt());
+                        values[i] = Value.nil();
+                    }
+                    if (record) rec.value(i, values[i]);
+                },
                 // ---- `#t` fast-case border (doc 23 D3) ----
                 // Produce `max(asize−1, 0)` when the exact fast case holds (hash
                 // empty ∧ the lane is in the recorded probe's class ∧ (asize ≤ 1
@@ -1337,9 +1369,9 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 },
                 .sdecode => {
                     const tv = values[ins.a];
-                    if (tv.isHeap() and tv.heapType() == .table) {
+                    if (Bytes.asBytes(tv) != null) {
                         if (ctx.heap) |heap| {
-                            const r = stralloc.sdecodeRuntime(heap, tv.asHeap());
+                            const r = if (ins.aux == 1) stralloc.sdecodeReplaceRuntime(heap, tv.asHeap()) else stralloc.sdecodeRuntime(heap, tv.asHeap());
                             if (r.hdr()) |h| {
                                 values[i] = Value.heap(h);
                                 if (record) rec.value(i, values[i]);

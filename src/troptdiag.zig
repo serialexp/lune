@@ -149,7 +149,7 @@ fn detectDeadCarries(
             // Grid-cell ops reading only `a` (doc 14): the cell load and the
             // structural guards that reach the table/cell through the address chain.
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
-            .alen, .tlen,
+            .alen, .tlen, .blen, .guard_bytes,
             => {
                 uses[ins.a] += 1;
             },
@@ -179,7 +179,7 @@ fn detectDeadCarries(
             },
             // Grid-cell address producers + store + the column guard read both operands
             // (table+row, garow+col, gcell+value, gcell+col).
-            .aref, .astore, .astore_append, .href, .hstore,
+            .bload, .aref, .astore, .astore_append, .href, .hstore,
             .garow, .gcell, .gstore, .guard_gcol,
             // Doc 43 P5: the closed-cell store reads its uref + value.
             .ustore => {
@@ -208,7 +208,7 @@ fn detectDeadCarries(
             .slot_load, .konst, .loop, .preheader, .link, .guard_gc, .guard_room, .uref, .terminal, .tnew => {},
             // Doc 45 D3: `tset` is reserved (nothing emits it yet); its
             // declared encoding reads table (`a`), key (`b`), value (`aux`).
-            .tset, .tinsert, .tmove => {
+            .bstore, .tset, .tinsert, .tmove => {
                 uses[ins.a] += 1;
                 uses[ins.b] += 1;
                 uses[@intCast(ins.aux)] += 1;
@@ -325,7 +325,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1,
             .supper, .slower, .sencode, .sdecode,
             .gload, .guard_grid, .guard_stride, .guard_gpresent,
-            .alen, .tlen,
+            .alen, .tlen, .blen, .guard_bytes,
             => ins.a == idx,
             .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scodes_step, .tbounds, .tnext, .tremove, .tsetmt, .guard_absent, .guard_for_nov => ins.a == idx or ins.b == idx,
             // scp shares ssub's three-operand encoding (doc 26 D3); doc 30's
@@ -334,7 +334,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             // Doc 30 one-ref ops (aux/b are immediates, never refs).
             .sgmatch, .scap_int, .scap_str, .str2num_i, .str2num_f, .guard_sid, .sfmt_arg, .tset_run, .kvload => ins.a == idx,
             .sgm_setpos => ins.a == idx or ins.b == idx,
-            .aref, .astore, .astore_append, .href, .hstore,
+            .bload, .aref, .astore, .astore_append, .href, .hstore,
             .garow, .gcell, .gstore, .guard_gcol => ins.a == idx or ins.b == idx,
             // Doc 43 P5: the closed-cell pair — ustore reads uref + value,
             // uload reads its uref token.
@@ -342,7 +342,7 @@ fn allConsumersInSet(instrs: []const IrInstr, idx: usize, dead_set: *const std.A
             .uload, .uvload => ins.a == idx,
             .phi => (ins.aux == trace.PHI_INTERNAL and ins.a == idx) or ins.b == idx,
             // Doc 45 D3: `tset` (reserved) declares table/key/value refs.
-            .tset, .tinsert, .tmove => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
+            .bstore, .tset, .tinsert, .tmove => ins.a == idx or ins.b == idx or @as(trace.Ref, @intCast(ins.aux)) == idx,
             // `.link` (doc 15) consumes no refs (`aux` is the inner anchor pc).
             // `guard_gc` (doc 24) is operand-free: `a` unused, `aux` = bound A.
             // `uref` (doc 43 P5) likewise reads nothing (`aux` = seed slot).

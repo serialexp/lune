@@ -3637,10 +3637,7 @@ test "opSpec exhaustive over IrOp and verified against stralloc/table_runtime re
     const s_fmt = try heap.intern("%s:%d");
     const s_sep = try heap.intern("-");
 
-    const bytes_tbl = try heap.newTable();
-    try bytes_tbl.set(testing.allocator, Value.int(1), Value.int('A'));
-    try bytes_tbl.set(testing.allocator, Value.int(2), Value.int('B'));
-
+    const buffer = try heap.newBytesCopy("AB");
     const parts_tbl = try heap.newTable();
     try parts_tbl.set(testing.allocator, Value.int(1), Value.heap(&s_hi.header));
     try parts_tbl.set(testing.allocator, Value.int(2), Value.heap(&s_rep.header));
@@ -3659,8 +3656,7 @@ test "opSpec exhaustive over IrOp and verified against stralloc/table_runtime re
         if (spec.fresh_table) try testing.expectEqual(trace.ResultType.table, spec.result);
 
         // Every StrResult-returning op must actually return the heap object
-        // type that opSpec declares (catching a table-returning string builtin
-        // like `.sencode` from ever being listed as `.string`).
+        // type that opSpec declares (in particular, `.sencode` yields bytes).
         if (trace_ir.isStrAllocOp(op)) {
             const hdr: *object.GcHeader = switch (op) {
                 .tostr_int => stralloc.tostrIntRuntime(&heap, 42).hdr().?,
@@ -3672,7 +3668,7 @@ test "opSpec exhaustive over IrOp and verified against stralloc/table_runtime re
                 .supper => stralloc.supperRuntime(&heap, &s_hi.header).hdr().?,
                 .slower => stralloc.slowerRuntime(&heap, &s_hi.header).hdr().?,
                 .sencode => stralloc.sencodeRuntime(&heap, &s_hi.header).hdr().?,
-                .sdecode => stralloc.sdecodeRuntime(&heap, &bytes_tbl.header).hdr().?,
+                .sdecode => stralloc.sdecodeRuntime(&heap, &buffer.header).hdr().?,
                 .scap_str => stralloc.scapStrRuntime(&heap, gc.MatchScratch.slot_cap0).hdr().?,
                 .sjpart => stralloc.sjpartRuntime(&heap, &s_hi.header, 0).hdr().?,
                 .sjoin => blk: {
@@ -3702,6 +3698,7 @@ test "opSpec exhaustive over IrOp and verified against stralloc/table_runtime re
             const expected_obj: object.ObjectType = switch (spec.result) {
                 .string => .string,
                 .table => .table,
+                .bytes => .bytes,
                 else => return error.UnexpectedResultType,
             };
             try testing.expectEqual(expected_obj, hdr.type);
@@ -3715,20 +3712,20 @@ test "opSpec exhaustive over IrOp and verified against stralloc/table_runtime re
             try testing.expectEqual(trace.ResultType.table, spec.result);
         } else if (op == .tclone) {
             var out_t: *table.Table = undefined;
-            try testing.expectEqual(table_rt.Status.ok, table_rt.tclone(&heap, &bytes_tbl.header, &out_t));
+            try testing.expectEqual(table_rt.Status.ok, table_rt.tclone(&heap, &parts_tbl.header, &out_t));
             try testing.expectEqual(object.ObjectType.table, out_t.header.type);
             try testing.expectEqual(trace.ResultType.table, spec.result);
         }
     }
 }
 
-test "carried string slot overwritten by sencode (table) bails in nativegen" {
+test "carried string slot overwritten by sencode (bytes) bails in nativegen" {
     var heap = @import("gc.zig").Heap.init(testing.allocator);
     defer heap.deinit();
     const s_lit = try heap.intern("abcdefgh");
     var consts = [_]Value{Value.heap(&s_lit.header)};
     var instrs = [_]I{
-        .{ .op = .slot_load, .aux = 0 }, // 0: s (string at entry, table on iter 2)
+        .{ .op = .slot_load, .aux = 0 }, // 0: s (string at entry, bytes on iter 2)
         .{ .op = .guard_string, .a = 0, .snap = 1 }, // 1
         .{ .op = .slen, .a = 0, .ty = .int, .snap = 1 }, // 2: #s
         .{ .op = .slot_load, .aux = 1 }, // 3: acc
@@ -3736,8 +3733,8 @@ test "carried string slot overwritten by sencode (table) bails in nativegen" {
         .{ .op = .add, .a = 3, .b = 2, .ty = .int, .snap = 1 }, // 5
         .{ .op = .guard_gc, .aux = 1, .snap = 1 }, // 6
         .{ .op = .konst, .aux = 0 }, // 7: "abcdefgh"
-        .{ .op = .sencode, .a = 7, .ty = .heap, .snap = 1 }, // 8: returns *Table, NOT *String
-        .{ .op = .phi, .b = 8, .aux = 0 }, // s <- table
+        .{ .op = .sencode, .a = 7, .ty = .heap, .snap = 1 }, // 8: returns *Bytes, NOT *String
+        .{ .op = .phi, .b = 8, .aux = 0 }, // s <- bytes
         .{ .op = .phi, .b = 5, .aux = 1 }, // acc <- acc + #s
         .{ .op = .loop },
     };
@@ -3762,4 +3759,345 @@ test "carried string slot overwritten by sencode (table) bails in nativegen" {
         al.deinit(testing.allocator);
         return error.ExpectedBail;
     }
+}
+
+const Bytes = @import("bytes_obj.zig").Bytes;
+
+test "doc 94: native byte length and zero-extended read agree with tier-1a at both endpoints and on misses" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+    const buffer = try heap.newBytesCopy(&.{ 0, 255 });
+    const empty = try heap.newBytesCopy("");
+    const other = try heap.newTable();
+    var code = [_]bytecode.Instr{.{ .op = .ret }};
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 4 };
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: buffer
+        .{ .op = .guard_bytes, .a = 0 },
+        .{ .op = .slot_load, .aux = 1 }, // 2: index
+        .{ .op = .guard_int, .a = 2 },
+        .{ .op = .blen, .a = 0, .ty = .int }, // 4
+        .{ .op = .bload, .a = 0, .b = 2, .ty = .int }, // 5
+        .{ .op = .phi, .b = 4, .aux = 2 },
+        .{ .op = .phi, .b = 5, .aux = 3 },
+        .{ .op = .terminal },
+    };
+    const t = Trace{ .anchor = .{ .proto = &proto, .pc = trace.FUNC_HEAD_PC, .proto_id = proto.id }, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+    var ct = nativegen.compile(gpa, &t, 0) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    const cases = [_]struct { input: Value, index: i64, output: ?i64, exit: u32 = 5 }{
+        .{ .input = Value.heap(&buffer.header), .index = 1, .output = 0 },
+        .{ .input = Value.heap(&buffer.header), .index = 2, .output = 255 },
+        .{ .input = Value.heap(&buffer.header), .index = 0, .output = null },
+        .{ .input = Value.heap(&buffer.header), .index = -1, .output = null },
+        .{ .input = Value.heap(&buffer.header), .index = -0x8000_0000_0000_0000, .output = null },
+        .{ .input = Value.heap(&buffer.header), .index = 3, .output = null },
+        .{ .input = Value.heap(&buffer.header), .index = 0x7fff_ffff_ffff_ffff, .output = null },
+        .{ .input = Value.heap(&empty.header), .index = 1, .output = null },
+        .{ .input = Value.heap(&other.header), .index = 1, .output = null, .exit = 1 },
+        .{ .input = Value.int(0), .index = 1, .output = null, .exit = 1 },
+    };
+    for (cases) |c| {
+        const init = [_]Value{ c.input, Value.int(c.index), Value.int(-1), Value.int(-1) };
+        var iregs = init;
+        var nregs = init;
+        var values: [instrs.len]Value = undefined;
+        const ir = irinterp.executeValues(&t, &iregs, &values);
+        const nr = try util.runNative(ct, &nregs);
+        try testing.expectEqual(ir.completed, nr.local_completed);
+        try util.expectRegsEqual(&iregs, &nregs);
+        if (c.output) |v| {
+            try testing.expectEqual(@as(i64, 2), nregs[2].asInt());
+            try testing.expectEqual(v, nregs[3].asInt());
+        } else {
+            try testing.expectEqual(c.exit, ir.exit_instr);
+            if (c.exit == 1) {
+                try testing.expectEqual(trace_exec.ExitReason.prologue_fail, nr.exit_reason);
+            } else {
+                try testing.expectEqual(c.exit, nr.exit_instr);
+            }
+            try util.expectRegsEqual(&init, &nregs);
+        }
+    }
+}
+
+test "doc 94: carried bytes guard rechecks the current pointer after a back edge" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+    const buf = try heap.newBytesCopy("cat");
+    const str = try heap.intern("string, not bytes");
+    var code = [_]bytecode.Instr{.{ .op = .jmp }};
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 3 };
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: current object
+        .{ .op = .guard_bytes, .a = 0 }, // 1: must run again after the shuffle
+        .{ .op = .blen, .a = 0, .ty = .int },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .guard_string, .a = 3 },
+        .{ .op = .phi, .b = 3, .aux = 0 },
+        .{ .op = .phi, .b = 2, .aux = 2 },
+        .{ .op = .loop },
+    };
+    const t = Trace{ .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id }, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+    const init = [_]Value{ Value.heap(&buf.header), Value.heap(&str.header), Value.int(0) };
+    try expectMatch(&t, &init);
+    var ct = nativegen.compile(gpa, &t, 0) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    var regs = init;
+    const result = try util.runNative(ct, &regs);
+    try testing.expectEqual(@as(usize, 1), result.local_completed);
+    try testing.expectEqual(@as(u32, 1), result.exit_instr);
+    try testing.expectEqual(@as(i64, 3), regs[2].asInt());
+    try testing.expectEqual(init[1].payload.bits, regs[0].payload.bits);
+}
+
+test "doc 94: native bstore checks bounds and byte range before mutation and preserves earlier stores on a later exit" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const Snapshot = @import("trace_snapshot.zig").Snapshot;
+    const SnapshotSlot = @import("trace_snapshot.zig").SnapshotSlot;
+    const gpa = testing.allocator;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+    const oracle = try heap.newBytesCopy("ab");
+    const native = try heap.newBytesCopy("ab");
+    var code = [_]bytecode.Instr{ .{ .op = .jmp }, .{ .op = .jmp }, .{ .op = .jmp } };
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 5 };
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 }, // 0: buffer
+        .{ .op = .guard_bytes, .a = 0, .snap = 1 },
+        .{ .op = .slot_load, .aux = 1 }, // 2: index
+        .{ .op = .guard_int, .a = 2, .snap = 1 },
+        .{ .op = .slot_load, .aux = 2 }, // 4: value (only read in aux)
+        .{ .op = .guard_int, .a = 4, .snap = 1 },
+        .{ .op = .bstore, .a = 0, .b = 2, .aux = 4, .snap = 1, .ord = 1 }, // 6
+        .{ .op = .bload, .a = 0, .b = 2, .ty = .int, .snap = 2, .ord = 2 }, // 7: observes committed byte
+        .{ .op = .slot_load, .aux = 3 }, // 8: always out of bounds
+        .{ .op = .guard_int, .a = 8, .snap = 3, .ord = 3 },
+        .{ .op = .bload, .a = 0, .b = 8, .ty = .int, .snap = 3, .ord = 3 }, // 10
+        .{ .op = .loop },
+    };
+    var snapshots = [_]Snapshot{
+        .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 0, .register_count = 5 },
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 0, .register_count = 5 },
+        .{ .resume_pc = 2, .slots_begin = 0, .slots_len = 1, .register_count = 5 },
+    };
+    var slots = [_]SnapshotSlot{.{ .slot = 4, .ref = 7 }};
+    var t = Trace{
+        .anchor = .{ .proto = &proto, .pc = 0, .proto_id = proto.id },
+        .instrs = &instrs,
+        .consts = &.{},
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .deopt_mode = .committed,
+        .inline_effects = true,
+        .exit_snapshots = &snapshots,
+        .exit_snapshot_slots = &slots,
+    };
+    var arena = McodeArena.init(gpa);
+    defer arena.deinit();
+    var ct = compileInto(gpa, &arena, &t, 0, null, null) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    const cases = [_]struct { index: i64, byte: i64, written: bool }{
+        .{ .index = 1, .byte = 255, .written = true },
+        .{ .index = 2, .byte = 0, .written = true },
+        .{ .index = 0, .byte = 42, .written = false },
+        .{ .index = 3, .byte = 42, .written = false },
+        .{ .index = 1, .byte = -1, .written = false },
+        .{ .index = 2, .byte = 256, .written = false },
+    };
+    for (cases) |c| {
+        @memcpy(oracle.mutBytes(), "ab");
+        @memcpy(native.mutBytes(), "ab");
+        var iregs = [_]Value{ Value.heap(&oracle.header), Value.int(c.index), Value.int(c.byte), Value.int(3), Value.int(-1) };
+        var nregs = iregs;
+        nregs[0] = Value.heap(&native.header);
+        var values: [instrs.len]Value = undefined;
+        const ir = irinterp.executeValues(&t, &iregs, &values);
+        const nr = try util.runNative(ct, &nregs);
+        try testing.expectEqual(trace_exec.ExitReason.committed, nr.exit_reason);
+        try testing.expectEqual(@as(u32, if (c.written) 10 else 6), nr.exit_instr);
+        try testing.expectEqual(ir.exit_instr, nr.exit_instr);
+        try testing.expectEqual(ir.completed, nr.local_completed);
+        try util.expectRegsEqual(iregs[1..], nregs[1..]);
+        try testing.expectEqualSlices(u8, oracle.bytes(), native.bytes());
+        try testing.expectEqual(if (c.written) c.byte else -1, nregs[4].asInt());
+        if (!c.written) try testing.expectEqualSlices(u8, "ab", native.bytes());
+    }
+    t.inline_effects = false;
+    var kinds: [instrs.len]Kind = undefined;
+    var slot_of: [instrs.len]i32 = undefined;
+    try testing.expect(!proveKinds(gpa, &t, &kinds, &slot_of));
+}
+
+test "doc 94: native sencode writes fresh compact bytes and sdecode accepts that producer directly" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const Snapshot = @import("trace_snapshot.zig").Snapshot;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+    const source = try heap.intern("hé\x00");
+    var code = [_]bytecode.Instr{ .{ .op = .jmp }, .{ .op = .jmp }, .{ .op = .ret } };
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 4 };
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_string, .a = 0, .snap = 1 },
+        .{ .op = .guard_gc, .aux = 2, .snap = 1 },
+        .{ .op = .sencode, .a = 0, .ty = .heap, .snap = 1, .ord = 1 }, // 3
+        .{ .op = .blen, .a = 3, .ty = .int }, // 4
+        .{ .op = .sdecode, .a = 3, .ty = .heap, .snap = 2, .ord = 2 }, // 5
+        .{ .op = .phi, .b = 3, .aux = 1 },
+        .{ .op = .phi, .b = 4, .aux = 2 },
+        .{ .op = .phi, .b = 5, .aux = 3 },
+        .{ .op = .terminal, .aux = 2 },
+    };
+    var snapshots = [_]Snapshot{
+        .{ .resume_pc = 0, .slots_begin = 0, .slots_len = 0, .register_count = 4 },
+        .{ .resume_pc = 1, .slots_begin = 0, .slots_len = 0, .register_count = 4 },
+    };
+    const t = Trace{
+        .anchor = .{ .proto = &proto, .pc = trace.FUNC_HEAD_PC, .proto_id = proto.id },
+        .instrs = &instrs,
+        .consts = &.{},
+        .entry_slots = &.{},
+        .entry_guards = &.{},
+        .deopt_mode = .committed,
+        .inline_effects = true,
+        .exit_snapshots = &snapshots,
+    };
+    var arena = McodeArena.init(gpa);
+    defer arena.deinit();
+    var ct = compileInto(gpa, &arena, &t, 0, null, &heap) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    const init = [_]Value{ Value.heap(&source.header), Value.nil(), Value.nil(), Value.nil() };
+    const before = heap.object_count;
+    var iregs = init;
+    var nregs = init;
+    var values: [instrs.len]Value = undefined;
+    const ir = irinterp.executeValuesCtx(.{ .heap = &heap }, &t, &iregs, &values);
+    try testing.expectEqual(before + 1, heap.object_count);
+    const nr = try util.runNative(ct, &nregs);
+    try testing.expectEqual(before + 2, heap.object_count);
+    try testing.expectEqual(ir.exit_instr, nr.exit_instr);
+    try util.expectRegsEqual(iregs[2..], nregs[2..]);
+    const ib = Bytes.asBytes(iregs[1]) orelse return error.ExpectedBytes;
+    const nb = Bytes.asBytes(nregs[1]) orelse return error.ExpectedBytes;
+    try testing.expect(ib != nb);
+    try testing.expectEqualSlices(u8, source.bytes(), nb.bytes());
+    try testing.expectEqualSlices(u8, ib.bytes(), nb.bytes());
+    try testing.expectEqual(@as(i64, 4), nregs[2].asInt());
+    try testing.expectEqual(init[0].payload.bits, nregs[3].payload.bits); // intern hit
+}
+
+test "doc 94: native sdecode strict declines invalid UTF-8 and replace returns repaired text" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+    const broken = try heap.newBytesCopy("A\xffB");
+    const valid = try heap.newBytesCopy("AéB");
+    var code = [_]bytecode.Instr{.{ .op = .ret }};
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 2 };
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_bytes, .a = 0 },
+        .{ .op = .guard_gc, .aux = 1 },
+        .{ .op = .sdecode, .a = 0, .ty = .heap }, // 3
+        .{ .op = .phi, .b = 3, .aux = 1 },
+        .{ .op = .terminal },
+    };
+    const t = Trace{ .anchor = .{ .proto = &proto, .pc = trace.FUNC_HEAD_PC, .proto_id = proto.id }, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+    for ([_]i32{ 0, 1 }) |mode| {
+        instrs[3].aux = mode;
+        var ct = nativegen.compileWithHeap(gpa, &t, 0, &heap) orelse return error.NativeBailedUnexpectedly;
+        defer ct.deinit();
+        for ([_]*Bytes{ broken, valid }) |input| {
+            var iregs = [_]Value{ Value.heap(&input.header), Value.nil() };
+            var nregs = iregs;
+            var values: [instrs.len]Value = undefined;
+            const ir = irinterp.executeValuesCtx(.{ .heap = &heap }, &t, &iregs, &values);
+            const nr = try util.runNative(ct, &nregs);
+            try testing.expectEqual(ir.exit_instr, nr.exit_instr);
+            try util.expectRegsEqual(&iregs, &nregs);
+            if (mode == 0 and input == broken) {
+                try testing.expectEqual(@as(u32, 3), nr.exit_instr);
+                try testing.expectEqual(value.Tag.nil, nregs[1].tag);
+            } else {
+                const want: []const u8 = if (input == valid) "AéB" else "A�B";
+                const interned = heap.internedLookup(want) orelse return error.ExpectedDecodedString;
+                try testing.expectEqual(Value.heap(&interned.header).payload.bits, nregs[1].payload.bits);
+            }
+        }
+    }
+    // Reject malformed modes or a decode with only a generic/table heap proof.
+    var kinds: [instrs.len]Kind = undefined;
+    var slot_of: [instrs.len]i32 = undefined;
+    instrs[3].aux = 2;
+    try testing.expect(!proveKinds(gpa, &t, &kinds, &slot_of));
+    instrs[3].aux = 0;
+    instrs[1].op = .guard_table;
+    try testing.expect(!proveKinds(gpa, &t, &kinds, &slot_of));
+}
+
+test "doc 94: glue's bytes fingerprint proves the heap tag and only the bytes subtype" {
+    const trace_code = @import("trace_code.zig");
+    var guards = [_]trace_code.EntryGuard{.{ .slot = 0, .ty = .bytes }};
+    const t = Trace{ .anchor = undefined, .instrs = &.{}, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &guards };
+    const wall: nativegen.boundary.GlueContract = .{ .t = &t, .plan = .{}, .active = true };
+    const slot: nativegen.SlotInfo = .{ .slot = 0, .kind = .heap, .class = .invariant, .load_ref = 0, .store_ref = -1, .lane = -1, .coalesced = false };
+    try testing.expect(wall.coversTag(slot));
+    try testing.expect(wall.coversObject(0, .bytes));
+    try testing.expect(!wall.coversObject(0, .string));
+    try testing.expect(!wall.coversObject(0, .table));
+    try testing.expect(!wall.coversObject(1, .bytes));
+}
+
+test "doc 94: a bytes guard on a heap array element checks the loaded subtype" {
+    if (comptime !is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var heap = gc.Heap.init(gpa);
+    defer heap.deinit();
+    const buf = try heap.newBytesCopy("abcd");
+    const str = try heap.intern("not a buffer");
+    const arr_tbl = try heap.newTable();
+    try arr_tbl.set(gpa, Value.int(1), Value.heap(&buf.header));
+    try arr_tbl.set(gpa, Value.int(2), Value.heap(&str.header));
+    var code = [_]bytecode.Instr{.{ .op = .ret }};
+    var proto = bytecode.Proto{ .code = &code, .num_registers = 3 };
+    var instrs = [_]I{
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_table, .a = 0 },
+        .{ .op = .guard_lane, .a = 0, .aux = nativegen.VALUE_LANE },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .guard_int, .a = 3 },
+        .{ .op = .aref, .a = 0, .b = 3, .aux = nativegen.VALUE_LANE },
+        .{ .op = .guard_bounds, .a = 5 },
+        .{ .op = .aload, .a = 5, .aux = nativegen.VALUE_LANE, .ty = .heap },
+        .{ .op = .guard_bytes, .a = 7 }, // 8
+        .{ .op = .blen, .a = 7, .ty = .int },
+        .{ .op = .phi, .b = 9, .aux = 2 },
+        .{ .op = .terminal },
+    };
+    const t = Trace{ .anchor = .{ .proto = &proto, .pc = trace.FUNC_HEAD_PC, .proto_id = proto.id }, .instrs = &instrs, .consts = &.{}, .entry_slots = &.{}, .entry_guards = &.{} };
+    var ct = nativegen.compile(gpa, &t, 0) orelse return error.NativeBailedUnexpectedly;
+    defer ct.deinit();
+    for ([_]i64{ 1, 2 }) |index| {
+        var iregs = [_]Value{ Value.heap(&arr_tbl.header), Value.int(index), Value.int(-1) };
+        var nregs = iregs;
+        var values: [instrs.len]Value = undefined;
+        const ir = irinterp.executeValues(&t, &iregs, &values);
+        const nr = try util.runNative(ct, &nregs);
+        try testing.expectEqual(ir.exit_instr, nr.exit_instr);
+        try util.expectRegsEqual(&iregs, &nregs);
+        try testing.expectEqual(@as(i64, if (index == 1) 4 else -1), nregs[2].asInt());
+        if (index == 2) try testing.expectEqual(@as(u32, 8), nr.exit_instr);
+    }
+    // The heap-tag proof at aload is not a bytes proof for raw field loads.
+    instrs[8] = .{ .op = .guard_int, .a = 3 };
+    var kinds: [instrs.len]Kind = undefined;
+    var slot_of: [instrs.len]i32 = undefined;
+    try testing.expect(!proveKinds(gpa, &t, &kinds, &slot_of));
 }

@@ -126,6 +126,8 @@ pub noinline fn tostrNumRuntime(heap: *gc.Heap, x: f64) callconv(.c) StrResult {
 // ---------------------------------------------------------------------------
 
 const string_std = @import("stdlib/string.zig");
+const bytes_std = @import("stdlib/bytes.zig");
+const Bytes = @import("bytes_obj.zig").Bytes;
 const string_mod = @import("string.zig");
 
 // Doc 80 §3: a core that can build a string past `gc.nominal_object_bytes`
@@ -290,45 +292,170 @@ pub noinline fn sconcatRuntime(heap: *gc.Heap, tag_a: u8, pay_a: u64, tag_b: u8,
     return sconcatValue(heap, decodeRawVal(tag_a, pay_a), decodeRawVal(tag_b, pay_b));
 }
 
-/// `sencode` body (`string.encode(s)`, precise-only): allocate a fresh byte-array
-/// table populated with `s`'s UTF-8 bytes at 1..#s (matching `sEncode` identically).
-/// Returns `.ok(&t.header)` or `.oom`.
+/// `sencode` body (`string.encode(s)`): make one fresh, compact `bytes`
+/// object using the same exact-size copy as tier-0. Check the byte debt
+/// before allocating: `guard_gc` accounts for the link, not its byte charge.
 pub noinline fn sencodeRuntime(heap: *gc.Heap, s_hdr: *object.GcHeader) callconv(.c) StrResult {
     const s = string_mod.String.fromHeader(s_hdr).bytes();
     armCharge(heap);
     defer disarmCharge(heap);
-    const t = heap.newTable() catch return chargeFailure(heap);
-    for (s, 0..) |b, i| {
-        t.set(heap.gpa, Value.int(@intCast(i + 1)), Value.int(@intCast(b))) catch return .oom;
-    }
-    return .ok(&t.header);
+    heap.precheckTraceCharge(s.len) catch return chargeFailure(heap);
+    const b = heap.newBytesCopy(s) catch return .oom;
+    return .ok(&b.header);
 }
 
-/// `sdecode` body (`string.decode(t)`): read `t[1..#t]`, validate each element is
-/// an integer in `0..255` and valid UTF-8, and intern the resulting string (≤1 link).
-/// Returns `.decline` on any validation error (zero links, tier-0 raises exact error)
-/// or `.oom` on allocation failure.
-pub noinline fn sdecodeRuntime(heap: *gc.Heap, t_hdr: *object.GcHeader) callconv(.c) StrResult {
-    const t = table_mod.Table.fromHeader(t_hdr);
-    const n_i64 = t.length();
-    if (n_i64 < 0) return .decline;
-    const n: usize = @intCast(n_i64);
-    const out = &heap.str_scratch;
-    out.clearRetainingCapacity();
-    out.ensureTotalCapacity(heap.gpa, n) catch return .oom;
-    var i: i64 = 1;
-    while (i <= n_i64) : (i += 1) {
-        const v = t.getInt(i);
-        if (!v.isInt()) return .decline;
-        const code = v.asInt();
-        if (code < 0 or code > 255) return .decline;
-        out.appendAssumeCapacity(@intCast(code));
-    }
-    if (!std.unicode.utf8ValidateSlice(out.items)) return .decline;
+/// `sdecode` body (`string.decode(b)`, default strict mode). Read the current
+/// bytes, validate and intern using tier-0's core. An intern hit links nothing;
+/// on a miss the intern path checks byte debt before linking. Invalid UTF-8
+/// and interrupts decline so the VM handles them at the proper boundary.
+pub noinline fn sdecodeRuntime(heap: *gc.Heap, b_hdr: *object.GcHeader) callconv(.c) StrResult {
+    return sdecode(heap, b_hdr, false);
+}
+
+/// `sdecode` body for an explicit `"replace"` mode. Repair uses tier-0's
+/// scratch, then interns once with the same byte-debt check as strict decode.
+pub noinline fn sdecodeReplaceRuntime(heap: *gc.Heap, b_hdr: *object.GcHeader) callconv(.c) StrResult {
+    return sdecode(heap, b_hdr, true);
+}
+
+inline fn sdecode(heap: *gc.Heap, b_hdr: *object.GcHeader, replace: bool) StrResult {
+    const data = Bytes.fromHeader(b_hdr).bytes();
     armCharge(heap);
     defer disarmCharge(heap);
-    const r = heap.intern(out.items) catch return chargeFailure(heap);
-    return .ok(&r.header);
+    const s = bytes_std.decodeUtf8Core(heap, data, replace) catch |err| return switch (err) {
+        error.InvalidUtf8, error.Interrupted => .decline,
+        error.OutOfMemory => chargeFailure(heap),
+    };
+    return .ok(&s.header);
+}
+
+test "doc 94 §3: encode debt refusal and allocation failure never link" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    var data: [gc.nominal_object_bytes * 4]u8 = undefined;
+    @memset(&data, 'a');
+    const s = try heap.intern(&data);
+    heap.trace_alloc_bound = 2;
+    heap.setGcTarget(heap.object_count + heap.string_debt + heap.trace_alloc_bound + gc.stringUnits(data.len));
+
+    const id = heap.next_obj_id;
+    const count = heap.object_count;
+    const debt = heap.string_debt;
+    const refusal = sencodeRuntime(&heap, &s.header);
+    try std.testing.expectEqual(StrResult.decline, refusal);
+    try std.testing.expect(!heap.trace_callout);
+    try std.testing.expectEqual(id, heap.next_obj_id);
+    try std.testing.expectEqual(count, heap.object_count);
+    try std.testing.expectEqual(debt, heap.string_debt);
+
+    heap.setGcTarget(heap.object_count + heap.string_debt + 20);
+    for (0..2) |fail_index| {
+        // Both the descriptor allocation and its payload are fallible. If
+        // the payload fails, the discarded descriptor must also be freed.
+        const real = heap.gpa;
+        var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = fail_index });
+        const result = blk: {
+            heap.gpa = failing.allocator();
+            defer heap.gpa = real;
+            break :blk sencodeRuntime(&heap, &s.header);
+        };
+        try std.testing.expectEqual(StrResult.oom, result);
+        try std.testing.expect(!heap.trace_callout);
+        try std.testing.expectEqual(id, heap.next_obj_id);
+        try std.testing.expectEqual(count, heap.object_count);
+        try std.testing.expectEqual(debt, heap.string_debt);
+    }
+
+    const first = Bytes.fromHeader(sencodeRuntime(&heap, &s.header).hdr() orelse return error.EncodeDeclined);
+    const second = Bytes.fromHeader(sencodeRuntime(&heap, &s.header).hdr() orelse return error.EncodeDeclined);
+    try std.testing.expect(first != second);
+    first.mutBytes()[0] = 'b';
+    try std.testing.expectEqualStrings(&data, second.bytes());
+    try std.testing.expectEqualStrings(&data, s.bytes());
+    try std.testing.expectEqual(id + 2, heap.next_obj_id);
+    try std.testing.expectEqual(debt + 2 * gc.stringUnits(data.len), heap.string_debt);
+}
+
+test "doc 94 §3: strict decode reads current bytes, honors intern hits, and declines invalid UTF-8" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    var data: [gc.nominal_object_bytes * 2]u8 = undefined;
+    @memset(&data, 'a');
+    const b = try heap.newBytesCopy(&data);
+    const s = try heap.intern(&data);
+    const id = heap.next_obj_id;
+    const debt = heap.string_debt;
+    heap.trace_alloc_bound = 1;
+    heap.setGcTarget(heap.object_count + debt + 2);
+    // A charge would not fit, but an existing intern is still returned.
+    try std.testing.expectEqual(&s.header, sdecodeRuntime(&heap, &b.header).hdr().?);
+    b.mutBytes()[0] = 'b';
+    try std.testing.expectEqual(StrResult.decline, sdecodeRuntime(&heap, &b.header));
+    try std.testing.expect(heap.trace_charge_refused);
+    b.mutBytes()[0] = 0xff;
+    try std.testing.expectEqual(StrResult.decline, sdecodeRuntime(&heap, &b.header));
+    try std.testing.expect(!heap.trace_charge_refused);
+    try std.testing.expectEqual(id, heap.next_obj_id);
+    try std.testing.expectEqual(debt, heap.string_debt);
+
+    heap.setGcTarget(heap.object_count + debt + 10);
+    b.mutBytes()[0] = 'b';
+    const real = heap.gpa;
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    const result = blk: {
+        heap.gpa = failing.allocator();
+        defer heap.gpa = real;
+        break :blk sdecodeRuntime(&heap, &b.header);
+    };
+    try std.testing.expectEqual(StrResult.oom, result);
+    try std.testing.expectEqual(id, heap.next_obj_id);
+    try std.testing.expectEqual(debt, heap.string_debt);
+    const decoded = string_mod.String.fromHeader(sdecodeRuntime(&heap, &b.header).hdr() orelse return error.DecodeDeclined);
+    data[0] = 'b';
+    try std.testing.expectEqualStrings(&data, decoded.bytes());
+    b.mutBytes()[0] = 'c';
+    try std.testing.expectEqualStrings(&data, decoded.bytes());
+    try std.testing.expectEqual(id + 1, heap.next_obj_id);
+}
+
+test "doc 94 §3: lossy decode charges repaired length and drops scratch on failure" {
+    var heap = gc.Heap.init(std.testing.allocator);
+    defer heap.deinit();
+    // Replacing each 0xff with U+FFFD triples the input's length, so the
+    // charge must be for the repaired string, not the original buffer.
+    const input_len = gc.nominal_object_bytes;
+    const b = try heap.newBytesFilled(input_len, 0xff);
+    const id = heap.next_obj_id;
+    const debt = heap.string_debt;
+    heap.trace_alloc_bound = 1;
+    heap.setGcTarget(heap.object_count + debt + heap.trace_alloc_bound + 3);
+    try std.testing.expectEqual(StrResult.decline, sdecodeReplaceRuntime(&heap, &b.header));
+    try std.testing.expect(heap.trace_charge_refused);
+    try std.testing.expectEqual(id, heap.next_obj_id);
+    try std.testing.expectEqual(debt, heap.string_debt);
+
+    heap.setGcTarget(heap.object_count + debt + 10);
+    const real = heap.gpa;
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    const result = blk: {
+        heap.gpa = failing.allocator();
+        defer heap.gpa = real;
+        break :blk sdecodeReplaceRuntime(&heap, &b.header);
+    };
+    try std.testing.expectEqual(StrResult.oom, result);
+    try std.testing.expect(!heap.trace_charge_refused);
+    try std.testing.expectEqual(id, heap.next_obj_id);
+    try std.testing.expectEqual(debt, heap.string_debt);
+
+    const h = sdecodeReplaceRuntime(&heap, &b.header).hdr() orelse return error.DecodeDeclined;
+    const decoded = string_mod.String.fromHeader(h);
+    try std.testing.expectEqual(@as(usize, input_len * 3), decoded.bytes().len);
+    for (0..input_len) |i| try std.testing.expectEqualStrings("\xEF\xBF\xBD", decoded.bytes()[i * 3 ..][0..3]);
+    try std.testing.expectEqual(@as(usize, input_len), decoded.cpLen());
+    try std.testing.expectEqual(id + 1, heap.next_obj_id);
+    try std.testing.expectEqual(debt + 3, heap.string_debt);
+    try std.testing.expectEqual(h, sdecodeReplaceRuntime(&heap, &b.header).hdr().?);
+    try std.testing.expectEqual(id + 1, heap.next_obj_id);
 }
 
 /// `supper` body: `string.upper(s)` via the shared `caseCore` (doc 26 D2).

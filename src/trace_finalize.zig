@@ -522,6 +522,7 @@ pub fn finalize(gpa: std.mem.Allocator, rec: anytype, options: Options) !Recordi
             .guard_number => .number,
             .guard_table => .table,
             .guard_string => .string,
+            .guard_bytes => .bytes,
             .guard_is_nil => .nil,
             .guard_is_false => .false_,
             .guard_is_true => .true_,
@@ -1228,7 +1229,7 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // Doc 24 D4: `tostr_*` read their guarded numeric operand,
             // `slen`/`guard_string` their string operand — all prior nodes.
             // Doc 26: `supper`/`slower` read their string operand like `srev`.
-            .tostr_int, .tostr_num, .slen, .guard_string, .srev, .schar1, .supper, .slower, .sdecode => std.debug.assert(ins.a < i),
+            .tostr_int, .tostr_num, .slen, .blen, .guard_bytes, .guard_string, .srev, .schar1, .supper, .slower, .sdecode => std.debug.assert(ins.a < i),
             .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scodes_step, .tbounds, .tnext => {
                 std.debug.assert(ins.a < i);
                 std.debug.assert(ins.b < i);
@@ -1351,7 +1352,8 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
             // `requiresPreciseSnapshot`).
             .tnew => std.debug.assert(precise),
             // Doc 45 D3 `tset`/`tinsert`/`tmove`: precise-only ternary table ops.
-            .tset, .tinsert, .tmove => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
+            .bload => std.debug.assert(ins.a < i and ins.b < i),
+            .bstore, .tset, .tinsert, .tmove => std.debug.assert(precise and ins.a < i and ins.b < i and ins.aux >= 0 and ins.aux < i),
             .tset_run => std.debug.assert(precise and ins.a < i and ins.b >= 1 and ins.b <= gc.stage_max and ins.aux >= 1),
             .tremove => std.debug.assert(precise and ins.a < i and ins.b < i),
             .tclone, .tfreeze, .tsort, .sencode => std.debug.assert(precise and ins.a < i),
@@ -1387,11 +1389,16 @@ fn assertWellFormed(instrs: []const IrInstr, consts_len: usize, num_registers: u
     if (std.debug.runtime_safety) {
         for (instrs, 0..) |ins, i| {
             const tab: ?Ref = switch (ins.op) {
-                .guard_absent, .href, .tis_frozen, .tconcat, .sdecode, .tnext, .tlen, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
+                .guard_absent, .href, .tis_frozen, .tconcat, .tnext, .tlen, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt => ins.a,
                 .guard_hash => instrs[ins.a].a,
                 else => null,
             };
             if (tab) |r| std.debug.assert(tableGuardedBefore(instrs, i, r));
+            if (ins.op == .blen or ins.op == .bload or ins.op == .bstore or ins.op == .sdecode) {
+                for (instrs[0..i]) |g| {
+                    if (g.op == .guard_bytes and g.a == ins.a) break;
+                } else std.debug.assert(instrs[ins.a].op == .sencode);
+            }
             if (ins.op == .tmove) std.debug.assert(tableGuardedBefore(instrs, i, ins.b));
         }
         // Doc 77 §6.6: a `uvload` indexes its closure's cells, so the

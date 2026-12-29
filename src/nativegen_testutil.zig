@@ -103,7 +103,7 @@ pub fn expectMatch(t: *const Trace, regs_init: []const Value) !void {
                 try testing.expectEqual(trace.IrOp.aload, load.op);
                 try testing.expectEqual(nativegen.VALUE_LANE, load.aux);
                 try testing.expectEqual(nresult.exit_instr, @as(u32, guard.a));
-                try testing.expect(guard.op == .guard_int or guard.op == .guard_float or guard.op == .guard_table);
+                try testing.expect(guard.op == .guard_int or guard.op == .guard_float or guard.op == .guard_table or guard.op == .guard_bytes);
             }
         },
         .prologue_fail => try testing.expectEqual(@as(usize, 0), iresult.completed),

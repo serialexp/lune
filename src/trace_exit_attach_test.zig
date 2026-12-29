@@ -982,7 +982,7 @@ test "doc 89 §6.16 R3: a one-shot trace with an exit after a non-replayable eff
     var c = oneShotCode(&f, trace_code.FUNC_HEAD_PC);
     // Instruction 5 (pc 3's constant) stands in for the effect: exits 7, 9
     // and 11 follow it.
-    const ops = [_]trace_ir.IrOp{ .tset, .tnew, .tinsert, .tsetmt, .sencode, .call_host, .sgm_setpos };
+    const ops = [_]trace_ir.IrOp{ .tset, .tnew, .tinsert, .tsetmt, .sencode, .bstore, .call_host, .sgm_setpos };
     for (ops) |op| {
         try testing.expectEqual(attach.ResumeClass.effect, attach.resumeClass(op));
         f.instrs[5].op = op;

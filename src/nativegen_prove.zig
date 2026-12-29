@@ -100,7 +100,7 @@ fn markBodyReads(t: *const Trace, body_read: []bool) void {
             markRead(body_read, ins.b, i);
         }
         // Ternary ops whose third ref rides `aux` (the analyzeInner list).
-        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset or ins.op == .tinsert or ins.op == .tmove) and
+        if ((ins.op == .ssub or ins.op == .scp or ins.op == .sfindp or ins.op == .smatch or ins.op == .tconcat or ins.op == .sgsub or ins.op == .tset or ins.op == .tinsert or ins.op == .tmove or ins.op == .bstore) and
             ins.aux >= 0 and @as(usize, @intCast(ins.aux)) < n) markRead(body_read, @intCast(ins.aux), i);
     }
 }
@@ -215,6 +215,12 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
     const is_string = gpa.alloc(bool, n) catch return false;
     defer gpa.free(is_string);
     @memset(is_string, false);
+    // The preliminary slot pin admits the TAG_HEAP input. Byte operations
+    // still need a dominating proof: a carried slot's guard runs in the body.
+    // Non-bytes traces do not allocate this scratch array.
+    const BytesProof = packed struct { slot_guarded: bool = false, proven: bool = false };
+    var bytes: []BytesProof = &.{};
+    defer if (bytes.len != 0) gpa.free(bytes);
     // Per-aref: has a `guard_bounds` on this aref been proven before we reach a
     // `guard_present`/`aload`? [I4 / review] `present` is non-null only when
     // `len > 0`, which a passing `guard_bounds` (idx0 <u len) implies — so the
@@ -418,6 +424,17 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (r >= i) return false; // not linear SSA → malformed
                 if (t.instrs[r].op == .slot_load) string_guarded[r] = true;
             },
+            .guard_bytes, .sencode => {
+                if (bytes.len == 0) {
+                    bytes = gpa.alloc(BytesProof, n) catch return false;
+                    @memset(bytes, .{});
+                }
+                if (ins.op == .guard_bytes) {
+                    const r = ins.a;
+                    if (r >= i) return false;
+                    if (t.instrs[r].op == .slot_load) bytes[r].slot_guarded = true;
+                }
+            },
             // Doc 57: a value pin. On a slot_load it types the load (Pass B);
             // two different pins on one load are malformed (the recorder pins
             // a ref once, from its one observed value).
@@ -453,7 +470,7 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
         if (reads.a and ins.a < n) href_key[ins.a] = false;
         if (reads.b and ins.op != .href and ins.b < n) href_key[ins.b] = false;
         switch (ins.op) {
-            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove, .bstore => {
                 if (ins.aux >= 0 and ins.aux < n) href_key[@intCast(ins.aux)] = false;
             },
             .phi => if (ins.b < n) {
@@ -501,9 +518,32 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
     // Pass B: assign kinds, validating operands and constants as we go.
     for (t.instrs, 0..) |ins, i| {
         dbgNoteIdx(i);
+        // The generic GP heap kind describes storage, not a licence to read
+        // another object's layout. Reject known bytes in the existing table
+        // (and closure) operand positions that interpret that generic kind.
+        // eq/ne also cannot use the native heap-identity lowering for bytes.
+        if (bytes.len != 0) {
+            const bytes_a = ins.a < i and (bytes[ins.a].proven or bytes[ins.a].slot_guarded);
+            switch (ins.op) {
+                .alen, .tlen, .guard_table, .guard_lane, .guard_absent, .aref, .href, .load_meta, .tis_frozen, .tconcat, .tnext, .sgmatch, .sgm_setpos, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tsort, .guard_uvslot, .uvload => if (bytes_a) return false,
+                .tmove, .tsetmt, .eq, .ne => {
+                    const bytes_b = ins.b < i and (bytes[ins.b].proven or bytes[ins.b].slot_guarded);
+                    if (bytes_a or bytes_b) return false;
+                },
+                .sgsub => if (ins.aux >= 0 and ins.aux < i and
+                    (bytes[@intCast(ins.aux)].proven or bytes[@intCast(ins.aux)].slot_guarded)) return false,
+                else => {},
+            }
+        }
         switch (ins.op) {
             .slot_load => {
-                if (guarded[i]) {
+                if (bytes.len != 0 and bytes[i].slot_guarded) {
+                    // A bytes input is not a table/string/callee. Do not let
+                    // incompatible entry-time assumptions license a raw access.
+                    if (guarded[i] or float_guarded[i] or table_guarded[i] or func_guarded[i] or
+                        pure_guarded[i] or host_guarded[i] or string_guarded[i] or pin_of[i] != null or bool_init[i]) return false;
+                    kinds[i] = .heap;
+                } else if (guarded[i]) {
                     kinds[i] = .int;
                 } else if (float_guarded[i]) {
                     kinds[i] = .float; // guard_float-covered → float input
@@ -927,6 +967,23 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 } else if (!is_string[ins.a]) return false;
                 kinds[i] = .none;
             },
+            // A covering guard checks the real header subtype of a raw heap
+            // input/loaded object. Only a bytes producer can omit the check.
+            .guard_bytes => {
+                if (ins.a >= i or kinds[ins.a] != .heap or is_string[ins.a]) return false;
+                bytes[ins.a].proven = true;
+                kinds[i] = .none;
+            },
+            .blen, .bload, .bstore => {
+                if (ins.a >= i or bytes.len == 0 or !bytes[ins.a].proven) return false;
+                if (ins.op != .blen and (ins.b >= i or kinds[ins.b] != .int)) return false;
+                if (ins.op == .bstore) {
+                    if (!t.inline_effects or ins.aux < 0 or ins.aux >= i or kinds[@intCast(ins.aux)] != .int) return false;
+                    kinds[i] = .none;
+                } else {
+                    kinds[i] = .int;
+                }
+            },
             // --- snew class (doc 24 D4/c3): allocating string→string producers,
             // mid-body callouts into the shared `stralloc` shims. Each returns a
             // fresh-or-interned `*GcHeader` (kind `.heap`) or null — OOM *or* a
@@ -969,10 +1026,11 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 if (!is_string[ins.a]) return false;
                 if (ins.ty != .heap) return false;
                 kinds[i] = .heap;
+                bytes[i].proven = true;
             },
             .sdecode => {
-                if (ins.a >= i) return false;
-                if (kinds[ins.a] != .ptr and kinds[ins.a] != .heap) return false;
+                if (ins.aux != 0 and ins.aux != 1) return false;
+                if (ins.a >= i or bytes.len == 0 or !bytes[ins.a].proven) return false;
                 if (ins.ty != .heap) return false;
                 kinds[i] = .heap;
                 is_string[i] = true;
@@ -1956,7 +2014,8 @@ pub fn proveKinds(gpa: std.mem.Allocator, t: *const Trace, kinds: []Kind, slot_o
                 .float => std.debug.assert(kinds[i] == .float and !is_string[i]),
                 .boolean => std.debug.assert(kinds[i] == .bool and !is_string[i]),
                 .string => std.debug.assert(kinds[i] == .heap and is_string[i]),
-                .table => std.debug.assert(kinds[i] == .heap and !is_string[i]),
+                .table => std.debug.assert(kinds[i] == .heap and !is_string[i] and (bytes.len == 0 or !bytes[i].proven)),
+                .bytes => std.debug.assert(kinds[i] == .heap and bytes[i].proven and !is_string[i]),
                 .dynamic => {},
             }
         }
@@ -2030,8 +2089,8 @@ pub fn operandReads(ins: trace_ir.IrInstr) struct { a: bool, b: bool } {
         // table through aref.a, so they read only the aref token (a). astore reads
         // the aref token (a) plus the value to write (b). astore_append is the grow
         // analogue (aref token + value).
-        .aref, .astore, .astore_append, .guard_absent => .{ .a = true, .b = true },
-        .aload, .guard_bounds, .guard_present, .guard_table, .guard_lane => .{ .a = true, .b = false },
+        .aref, .astore, .astore_append, .guard_absent, .bload, .bstore => .{ .a = true, .b = true },
+        .aload, .guard_bounds, .guard_present, .guard_table, .guard_lane, .guard_bytes, .blen => .{ .a = true, .b = false },
         // Doc 77: load_meta reads the table it loads the metatable from (a).
         .load_meta, .tis_frozen, .tclone, .tfreeze, .tsort => .{ .a = true, .b = false },
         // Doc 77 §6.6: uvload reads the closure whose cell it loads (a).

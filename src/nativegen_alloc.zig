@@ -162,6 +162,8 @@ pub const SlotInfo = struct {
     /// carried string bails in classification), so the pin holds for the whole
     /// native run. `false` for every other slot.
     is_string: bool = false,
+    /// Doc 94: an invariant TAG_HEAP slot whose bytes subtype is checked at entry.
+    is_bytes: bool = false,
     /// Doc 57: the payload a value pin (`guard_is_false/true` directly on this
     /// slot's `slot_load`) demands. An INVARIANT slot's prologue compares it
     /// once and the body pin emits nothing; a carried slot leaves it to the
@@ -586,6 +588,13 @@ fn stringPinned(t: *const Trace, ref: u16) bool {
     return false;
 }
 
+fn bytesPinned(t: *const Trace, ref: u16) bool {
+    for (t.instrs) |g| {
+        if (g.op == .guard_bytes and g.a == ref) return true;
+    }
+    return false;
+}
+
 fn tablePinned(t: *const Trace, ref: u16) bool {
     for (t.instrs) |g| {
         if (g.op == .guard_table and g.a == ref) return true;
@@ -721,7 +730,7 @@ fn reuseDyingXmm(ins: trace_ir.IrInstr, i: usize, last_use: []const u32, loc: []
 /// two-field shape cannot express (ssub's end index, sfindp's pattern, ...).
 pub fn readsAuxRef(op: trace_ir.IrOp) bool {
     return switch (op) {
-        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => true,
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove, .bstore => true,
         else => false,
     };
 }
@@ -968,6 +977,10 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 // entry tag-check and every flush use TAG_HEAP. Structural bails below
                 // refuse anything this cut cannot check per-iteration (grid roots).
                 s.kind = .heap;
+            } else if (lk == .heap and (sk == .ptr or sk == .heap) and bytesPinned(t, @intCast(s.load_ref))) {
+                // Like a carried table, this home holds a raw heap pointer.
+                // Its subtype can change, so guard_bytes runs per iteration.
+                s.kind = .heap;
             } else if (lk == .heap and sk == .heap) {
                 // [doc 30 c4b] Carried STRING: a `guard_string`-covered slot whose φ
                 // writeback is a STATIC string producer — the gmatch for-in's loop
@@ -1180,7 +1193,7 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
                 .garow, .guard_grid, .guard_stride => {
                     if (g.a == lr) return error.Bail;
                 },
-                .guard_table, .href, .guard_lane => if (g.a == lr and gi < ms) return error.Bail,
+                .guard_table, .href, .guard_lane, .guard_bytes => if (g.a == lr and gi < ms) return error.Bail,
                 .guard_hash => if (t.instrs[g.a].a == lr and gi < ms) return error.Bail,
                 else => {},
             }
@@ -1342,28 +1355,25 @@ pub fn analyzeInner(gpa: std.mem.Allocator, t: *const Trace, kinds: []const Kind
         // proveKinds only set .native via a guard_builtin, so one always exists.
         if (!found) return error.Bail;
     }
-    // A `.heap` INVARIANT slot (doc 24 c3) can only arise via a covering
-    // `guard_string` (proveKinds' sole path to an invariant `.heap` slot_load);
-    // tag it so the prologue emits the once-per-entry `header.type == string`
-    // check. Defensive: bail rather than miscompile if no guard is found — an
-    // unpinned invariant heap slot would let a table payload flow into the snew
-    // callouts as a `*String`. (A CARRIED `.heap` string slot got the same
-    // `is_string` tag — plus the writeback-producer proof — in the doc 30 c4b
-    // classification arm above; this block is the invariant half only.)
-    // Doc 63: the other path is a `guard_native`-covered host callee, which
-    // its body guard identity-checks against the native constant, so it needs
-    // no type pin. A table has its own guard.
+    // Record the entry-time subtype check on invariant string and bytes
+    // inputs. Carried string slots already have their pin and writeback proof;
+    // carried bytes slots, host callees, and dynamic tables guard in the body.
+    // Reject invariant heap inputs with no guard rather than treating a raw
+    // TAG_HEAP pointer as proof of a particular object layout.
     for (slots.items) |*s| {
         if (s.class != .invariant or s.kind != .heap) continue;
         const lr: u16 = @intCast(s.load_ref);
         var string = false;
+        var bytes = false;
         var host = false;
         for (t.instrs) |g| {
             if (g.op == .guard_string and g.a == lr) string = true;
+            if (g.op == .guard_bytes and g.a == lr) bytes = true;
             if ((g.op == .guard_native or g.op == .guard_table) and g.a == lr) host = true;
         }
-        if (!string and !host) return error.Bail;
+        if (!string and !bytes and !host) return error.Bail;
         s.is_string = string;
+        s.is_bytes = bytes;
     }
 
     // --- liveness: last_use, single backward pass; carried/write store_refs live to the marker ---
@@ -2522,7 +2532,7 @@ fn gatherReaders(t: *const Trace, out: []Readers) void {
             if (ins.b < n) out[ins.b].value = true;
         }
         switch (ins.op) {
-            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => {
+            .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove, .bstore => {
                 const x = std.math.cast(usize, ins.aux) orelse continue;
                 if (x < n) out[x].value = true;
             },
@@ -2600,6 +2610,7 @@ const HomeReads = struct {
             // Doc 85: the body forms read the loaded value.
             .guard_builtin => if (kinds[r] == .heap) self.hot.set(r),
             .guard_string => if (prove.isLoadedHeapRef(t, kinds, r)) self.hot.set(r),
+            .guard_bytes => if (bytesGuardInBody(t, slots, slot_id_of_ref, r)) self.hot.set(r),
             .guard_is_false, .guard_is_true => if (!pinHoisted(t, slots, slot_id_of_ref, r)) self.hot.set(r),
             .guard_table => if (isDynTableRoot(kinds, slots, slot_id_of_ref, r)) self.hot.set(r),
             .guard_lane => if (isInlineGuardLane(kinds, slots, slot_id_of_ref, r)) self.hot.set(r),
@@ -2960,6 +2971,15 @@ pub fn isCarriedHeapRoot(slots: []const SlotInfo, slot_id_of_ref: []const i32, r
     return s.class == .carried and s.kind == .heap;
 }
 
+/// An invariant bytes input was checked by the prologue (or the glue wall).
+/// A producer is known bytes by construction. Other heap values, including
+/// carried slots and heap results from loads, need the inline subtype check.
+pub fn bytesGuardInBody(t: *const Trace, slots: []const SlotInfo, slot_id_of_ref: []const i32, ref: u16) bool {
+    if (trace_ir.opSpec(t.instrs[ref].op).result == .bytes) return false;
+    const sid = slot_id_of_ref[ref];
+    return sid < 0 or !slots[@intCast(sid)].is_bytes;
+}
+
 /// True iff a table-rooted op at `ref` cannot rely on entry-time facts: the root
 /// is a per-iteration `.heap` value (VALUE_LANE aload result) or a carried-heap
 /// slot. An href on such a root needs the `resolveHashCell` callout; its
@@ -3055,6 +3075,7 @@ pub fn opMayExitInBody(
         .inline_lane => isInlineGuardLane(kinds, slots, slot_id_of_ref, ins.a),
         .heap_operand => kinds[ins.a] == .heap,
         .loaded_heap_string => prove.isLoadedHeapRef(t, kinds, ins.a),
+        .dynamic_bytes => bytesGuardInBody(t, slots, slot_id_of_ref, ins.a),
         .carried_pin => !pinHoisted(t, slots, slot_id_of_ref, ins.a),
         .dyn_href => isDynHref(t, kinds, slots, slot_id_of_ref, idx),
         .dyn_href_operand => isDynHref(t, kinds, slots, slot_id_of_ref, ins.a),
@@ -3065,13 +3086,15 @@ pub fn opMayExitInBody(
 /// inventory): never, always, or only for the operand shape named. Split out
 /// so the op-level inventory can be checked against the IR's exit sites
 /// (doc 89: every op that can exit natively is a `trace_ir.isExitSiteOp`).
-pub const BodyExit = enum { never, always, int_lane, value_lane, narrow_lane, room, truth_true, truth_false, dyn_table, inline_lane, heap_operand, loaded_heap_string, carried_pin, dyn_href, dyn_href_operand };
+pub const BodyExit = enum { never, always, int_lane, value_lane, narrow_lane, room, truth_true, truth_false, dyn_table, inline_lane, heap_operand, loaded_heap_string, dynamic_bytes, carried_pin, dyn_href, dyn_href_operand };
 
 /// The op-level half of `opMayExitInBody`; see there.
 pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
     return switch (op) {
         .guard_bounds,
         .guard_present,
+        .bload,
+        .bstore,
         .guard_absent,
         .guard_append,
         .int_of_float,
@@ -3188,6 +3211,7 @@ pub fn bodyExitShape(op: trace_ir.IrOp) BodyExit {
         // prologue's and a proven-string producer's guard emits nothing.
         .guard_builtin => .heap_operand,
         .guard_string => .loaded_heap_string,
+        .guard_bytes => .dynamic_bytes,
         // Doc 57: a bool pin on a carried slot or an internal φ compares the
         // value per iteration and side-exits; on an invariant slot it is the
         // prologue check and emits nothing. `guard_is_nil` is always the
@@ -3304,7 +3328,7 @@ pub const BodyCallout = enum {
     sgsub,
     /// `stralloc.sfmtRuntime`: `string.format` into `str_scratch` + single intern (≤1 link).
     sfmt,
-    /// `stralloc.sencodeRuntime`: precise-only `string.encode` table allocation (1 link).
+    /// `stralloc.sencodeRuntime`: precise-only `string.encode` bytes allocation (1 link).
     sencode,
     /// `stralloc.sdecodeRuntime`: `string.decode` byte validation + intern (≤1 link).
     sdecode,

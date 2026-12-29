@@ -477,9 +477,9 @@ pub const RecordedBuiltin = enum(u8) {
     codes = 61,
     /// `string.gmatch(s, pat)` — returns `(@gmatch_iter, state, nil)` (or `@gmatch_iter` for c<=1).
     gmatch = 62,
-    /// `string.encode(s)` — precise-mode UTF-8 byte array table (`sencode`).
+    /// `string.encode(s)` — precise-mode UTF-8 bytes (`sencode`).
     encode = 63,
-    /// `string.decode(t)` — validate byte array table and intern UTF-8 string (`sdecode`).
+    /// `string.decode(t)` — validate bytes and intern UTF-8 string (`sdecode`).
     decode = 64,
     /// `pcall(f, ...)` — inline Lua closure `f` on the non-error path, prepending `true`.
     pcall = 65,

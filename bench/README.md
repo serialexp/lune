@@ -63,6 +63,47 @@ too, without either engine being any faster. Their `jit/lj` ratios shift as well
 so don't compare those rows with a board from before that date. No other program
 prints more than 2 KB.
 
+## Bytes JIT (doc 94 §3)
+
+`bytes_load` and `bytes_store` reuse a fixed-size byte buffer; `bytes_encode`
+measures alternating branch paths before encoding, `bytes_encode_stream`
+encodes a stream of small UTF-8 fields without that branch, and
+`bytes_decode` measures strict decoding of reusable buffers. The two script
+workloads are `bytes_boundary_scanner`, which calls the real
+`tools/check-jit-boundaries.mah` tokenizer on fixed Zig source, and
+`bytes_fuzz_seed_hash`, which preserves the byte loop from the historical
+`tools/fuzz/rng.mah` (the current adapter delegates to `math.rng`). All seven are
+mahina-only and print deterministic integer checksums.
+
+Run from the repository root. Use a ReleaseFast executable from the revision
+immediately before bytes JIT lowering (but after the compact `bytes` type
+landed) for `BASE`; both executables run the same benchmark sources from this
+checkout:
+
+```sh
+BASE=/absolute/path/to/pre-bytes-jit/zig-out/bin/mahina
+just bench --filter bytes_ --no-luajit --reps 7 --no-save --mahina "$BASE"
+just bench --filter bytes_ --no-luajit --reps 7 --no-save
+./zig-out/bin/mahina tools/jit_board.mah --filter bytes_ --reps 5 --mahina "$BASE" --out bench/results/bytes-base.tsv
+./zig-out/bin/mahina tools/jit_board.mah --filter bytes_ --reps 5 --out bench/results/bytes-new.tsv
+./zig-out/bin/mahina tools/jit_board.mah --compare bench/results/bytes-base.tsv bench/results/bytes-new.tsv
+```
+
+The board counts `instructions:u` and `cycles:u` with Linux `perf` in separate
+native-tier runs; the wall-time runner also reports each row's native
+residency. If PMU counters are unavailable, use a host with `perf stat -e
+instructions:u,cycles:u -- true` access before reporting instruction changes.
+To inspect lowering on a specific workload without mixing diagnostics into a
+perf run:
+
+```sh
+./zig-out/bin/mahina --jit-stats --dump-traces --dump-native bench/stdlib/bytes_store.mah 4000000
+```
+
+Check the frozen stdout of just these rows (`just hashgate --filter bytes_`)
+and exercise generated guard/codec changes (`just fuzz 0-49 --shape bytes
+--variants`).
+
 ## Adding a program
 
 Drop a `.lua` file under `bench/` (or `bench/stdlib/`) carrying a single

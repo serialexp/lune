@@ -8,6 +8,7 @@ const io = @import("io.zig");
 const arr = @import("array.zig");
 const function = @import("function.zig");
 const string_mod = @import("string.zig");
+const Bytes = @import("bytes_obj.zig").Bytes;
 const pattern_mod = @import("stdlib/pattern.zig");
 const string_stdlib = @import("stdlib/string.zig");
 const stdbase = @import("stdlib/base.zig");
@@ -2367,6 +2368,10 @@ pub const RecordingSession = struct {
                 const v = regs.get(instr.b);
                 if (v.isHeap() and v.heapType() == .table) {
                     try self.recAlenShape(instr.a, instr.b, .b, regs, false, proto);
+                } else if (Bytes.asBytes(v) != null) {
+                    const r = try self.refOf(instr.b);
+                    try self.guardBytes(r, .b);
+                    self.setReg(instr.a, try self.emit(.{ .op = .blen, .a = r, .ty = .int }));
                 } else if (v.isHeap() and v.heapType() == .string) {
                     const rstr = try self.refOf(instr.b);
                     if (self.konstValueOf(rstr)) |kv| {
@@ -3824,6 +3829,41 @@ pub const RecordingSession = struct {
         return self.abort(.bad_type);
     }
 
+    fn guardBytes(self: *RecordingSession, r: Ref, operand: OperandDesig) !void {
+        self.stampProv(try self.emit(.{ .op = .guard_bytes, .a = r }), .container_type, operand, .neutral);
+    }
+
+    /// Both executors check the index before dereferencing data. Record only
+    /// the successful path: tier 0 supplies nil on a read miss and the located
+    /// error on a failed store. Never accept bytes for rawget/rawset.
+    fn bytesGet(self: *RecordingSession, f: GetFrame, buf: *Bytes, key: Value) RecordError!void {
+        if (f.raw) return self.abort(.bad_type);
+        const i = keyIndexOf(key) orelse return self.abort(.bad_type);
+        if (i < 1 or i > buf.len) return self.abort(.bad_type);
+        const r = try self.frameTabRef(f.tab, f.tab_in);
+        try self.guardBytes(r, f.tab_od);
+        const k = f.key_ref orelse try self.keyRefNarrowed(f.key.reg, f.key_od, key);
+        const load = try self.emit(.{ .op = .bload, .a = r, .b = k, .ty = .int });
+        self.stampProv(load, .bounds, f.key_od, .neutral);
+        self.landGet(f, load);
+    }
+
+    fn bytesSet(self: *RecordingSession, f: SetFrame, buf: *Bytes, key: Value, val: Value) RecordError!void {
+        if (f.raw or self.kind == .glue) return self.abort(.bad_type);
+        const i = keyIndexOf(key) orelse return self.abort(.bad_type);
+        const byte = keyIndexOf(val) orelse return self.abort(.bad_type);
+        if (i < 1 or i > buf.len or byte < 0 or byte > 255) return self.abort(.bad_type);
+        // No store sinking: subsequent alias reads and decodes observe this
+        // mutation. Later exits resume after it rather than replaying it.
+        if (!self.precise) return self.abort(if (self.canPromotePrecise()) .needs_precise else .host_barrier);
+        const r = try self.frameTabRef(f.tab, f.tab_in);
+        try self.guardBytes(r, f.tab_od);
+        const k = try self.keyRefNarrowed(f.key.reg, f.key_od, key);
+        const v = try self.keyRefNarrowed(f.val, f.val_od, val);
+        const store = try self.emit(.{ .op = .bstore, .a = r, .b = k, .aux = @intCast(v) });
+        self.stampProv(store, .bounds, f.key_od, .neutral);
+    }
+
     /// Record `t[k]` (`get_index`, `dst=a b=table c=key`) as an array read.
     ///
     /// **Narrow lanes** (i8–i64/f64/u8/boolean): emits `guard_table` + `guard_lane`
@@ -3843,6 +3883,7 @@ pub const RecordingSession = struct {
     ///     store (or vice versa): `widenFor` has no cross-family rung, so the array
     ///     erases to `.value` permanently.
     ///   * a **string** (doc 85 §5, `names[i]`) — pinned by `guard_string`.
+    ///   * a **bytes** buffer (doc 94 §3) — pinned by `guard_bytes`.
     ///   * a **closure** — pinned by `guard_func` (its proto id), as a function
     ///     field is (doc 43 P2).
     ///   * a **native** — no pin at the load: its consumer pins it, as for a
@@ -3862,6 +3903,7 @@ pub const RecordingSession = struct {
     pub fn arrayGetShape(self: *RecordingSession, regs: RegWindow, f: GetFrame) RecordError!void {
         const vtab = frameTabValue(regs, f.tab, f.tab_in);
         const vkey = frameKeyValue(regs, f);
+        if (Bytes.asBytes(vtab)) |buf| return self.bytesGet(f, buf, vkey);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
         const idx = keyIndexOf(vkey) orelse {
             self.dbg("bad_type arrayGet key: isInt={} isFloat={} pc={d}", .{ vkey.isInt(), vkey.isFloat(), self.cur_pc });
@@ -3901,10 +3943,11 @@ pub const RecordingSession = struct {
             const elem_heap: ?object.ObjectType = if (loaded.isHeap()) loaded.heapType() else null;
             const elem_is_table = elem_heap == .table;
             const elem_is_num = loaded.isInt() or loaded.isFloat();
+            const elem_is_bytes = elem_heap == .bytes;
             const elem_is_str = elem_heap == .string;
             const elem_is_fn = elem_heap == .function;
             const elem_is_native = elem_heap == .native;
-            if (!(elem_is_table or elem_is_num or elem_is_str or elem_is_fn or elem_is_native or loaded.isBool())) return self.abort(.nyi_opcode);
+            if (!(elem_is_table or elem_is_num or elem_is_bytes or elem_is_str or elem_is_fn or elem_is_native or loaded.isBool())) return self.abort(.nyi_opcode);
             // Loading an element consults none of its metatable; whatever
             // the trace does with it next guards its own needs.
             const elem_aux: i32 = if (elem_is_table) metaAux(table_mod.Table.fromHeader(loaded.asHeap())) else 0;
@@ -3932,6 +3975,8 @@ pub const RecordingSession = struct {
             // Pin the element's subtype so a later iteration changing it side-exits.
             if (elem_is_table) {
                 self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = elem_aux | GUARD_TABLE_ALLOW_GRID }), .element_type, .loaded, .neutral);
+            } else if (elem_is_bytes) {
+                try self.guardBytes(rload, .loaded);
             } else if (elem_is_str) {
                 self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .element_type, .loaded, .neutral);
             } else if (elem_is_fn) {
@@ -4234,6 +4279,7 @@ pub const RecordingSession = struct {
         const vtab = frameTabValue(regs, f.tab, f.tab_in);
         const vkey = operandValue(regs, f.key);
         const vval = regs.get(f.val);
+        if (Bytes.asBytes(vtab)) |buf| return self.bytesSet(f, buf, vkey, vval);
         if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
         if (!f.own_global and self.globalsStoreBars(vtab)) return self.abort(.aliased_input); // doc 43 P0b
         const idx = keyIndexOf(vkey) orelse {
@@ -4699,9 +4745,9 @@ pub const RecordingSession = struct {
         const val_reg: u16 = @intCast(instr.aux);
         const observed = try self.observedIndex(vtab, regs.get(instr.b));
         if (observed) |mid| {
-            if (!isTableValue(mid)) return self.abort(.bad_type);
+            if (!isTableValue(mid) and Bytes.asBytes(mid) == null) return self.abort(.bad_type);
             // A grid row stored to by one key would deflate its grid.
-            if (table_mod.Table.fromHeader(mid.asHeap()).array.isGrid()) return self.abort(.nyi_opcode);
+            if (isTableValue(mid) and table_mod.Table.fromHeader(mid.asHeap()).array.isGrid()) return self.abort(.nyi_opcode);
         }
         const rtab = try self.refOf(instr.a);
         self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_NO_GRID | GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID }), .container_type, .a, .neutral);
@@ -5167,9 +5213,10 @@ pub const RecordingSession = struct {
         const fv = cell.*;
         const is_fn_field = fv.isHeap() and fv.heapType() == .function;
         const is_tbl_field = fv.isHeap() and fv.heapType() == .table;
+        const is_bytes_field = Bytes.asBytes(fv) != null;
         const is_str_field = fv.isHeap() and fv.heapType() == .string;
         const is_native_field = fv.isHeap() and fv.heapType() == .native;
-        if (!(fv.isInt() or fv.isFloat() or fv.isBool() or is_fn_field or is_tbl_field or is_str_field or is_native_field)) return self.abort(.nyi_opcode);
+        if (!(fv.isInt() or fv.isFloat() or fv.isBool() or is_fn_field or is_tbl_field or is_bytes_field or is_str_field or is_native_field)) return self.abort(.nyi_opcode);
         // Loading a table field consults none of its metatable (the element
         // precedent in `arrayGetShape`).
         const field_aux: i32 = if (is_tbl_field) metaAux(table_mod.Table.fromHeader(fv.asHeap())) else 0;
@@ -5234,6 +5281,8 @@ pub const RecordingSession = struct {
             // P3: pin "table, metatable-free" at run time — the mirror of the
             // `.value`-lane element pin. Downstream accesses chain off `rload`.
             self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = field_aux | GUARD_TABLE_ALLOW_GRID }), .field_type, .loaded, .neutral);
+        } else if (is_bytes_field) {
+            try self.guardBytes(rload, .loaded);
         } else if (is_str_field) {
             self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .field_type, .loaded, .neutral);
         } else if (is_native_field) {
@@ -6114,6 +6163,7 @@ pub const RecordingSession = struct {
             .number => .{ .op = if (v.isInt()) .guard_int else .guard_float },
             .table => .{ .op = .guard_table, .aux = GUARD_TABLE_ANY_META | GUARD_TABLE_ALLOW_GRID },
             .string => .{ .op = .guard_string },
+            .bytes => .{ .op = .guard_bytes },
             .nil => .{ .op = .guard_is_nil },
             .false_ => .{ .op = .guard_is_false },
             .true_ => .{ .op = .guard_is_true },
@@ -6136,13 +6186,13 @@ pub const RecordingSession = struct {
             .number => if (ins.ty == .int or ins.ty == .float) .holds else .refuse,
             .boolean => if (bool_typed) .holds else .refuse,
             .true_, .false_ => if (bool_typed) .pin else .refuse,
-            .table, .string, .nil => .refuse,
+            .table, .string, .bytes, .nil => .refuse,
         };
     }
 
     fn isContractGuardOp(op: IrOp) bool {
         return switch (op) {
-            .guard_int, .guard_float, .guard_number, .guard_is_true, .guard_is_false, .guard_is_nil, .guard_bool, .guard_table, .guard_string => true,
+            .guard_int, .guard_float, .guard_number, .guard_is_true, .guard_is_false, .guard_is_nil, .guard_bool, .guard_table, .guard_string, .guard_bytes => true,
             else => false,
         };
     }
@@ -6159,6 +6209,7 @@ pub const RecordingSession = struct {
             .guard_is_nil => ty == .nil,
             .guard_table => ty == .table,
             .guard_string => ty == .string,
+            .guard_bytes => ty == .bytes,
             else => false,
         };
     }
@@ -7661,7 +7712,7 @@ pub const RecordingSession = struct {
     }
 
     /// `type(v)` — the result is a constant type-name string once the argument's
-    /// runtime type is pinned (doc 23 D2 table). Number/table/string/recorded-
+    /// runtime type is pinned (doc 23 D2 table). Number/table/string/bytes/recorded-
     /// native/closure observations pin with existing guards (`pinHeapTypeOf`
     /// for the heap kinds); a nil/bool is value-specialized (doc 57). The
     /// number, table and closure pins are deliberately *stronger* than `type()` needs
@@ -7698,6 +7749,7 @@ pub const RecordingSession = struct {
     /// and the remaining heap kinds abort — check `active` after the call.
     fn pinHeapTypeOf(self: *RecordingSession, arg_slot: u16, arg_ref: Ref, argv: Value) !void {
         switch (argv.heapType()) {
+            .bytes => try self.guardBytes(arg_ref, .a1),
             .table => self.stampProv(try self.emit(.{ .op = .guard_table, .a = arg_ref, .aux = metaAux(table_mod.Table.fromHeader(argv.asHeap())) | GUARD_TABLE_ALLOW_GRID }), .operand_type, .a1, .neutral),
             // A proven producer needs no pin, and tropt's GuardKey dedup
             // drops the duplicate behind a string load's own pin.
@@ -9745,7 +9797,7 @@ pub const RecordingSession = struct {
         while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
     }
 
-    /// Record `string.encode(s)` via precise-only `IrOp.sencode` (allocates 1 table).
+    /// Record `string.encode(s)` via precise-only `IrOp.sencode` (allocates 1 bytes object).
     pub fn recBSEncode(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
         if (instr.b < 1) return self.abort(.cross_frame);
         if (self.kind == .glue) return self.abort(.nyi_opcode);
@@ -9763,22 +9815,28 @@ pub const RecordingSession = struct {
         while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
     }
 
-    /// Record `string.decode(t)` via `IrOp.sdecode` (validates byte array + interns UTF-8 string).
+    /// Pin a supplied mode by interned identity (or a nil guard), so a
+    /// dynamic change cannot dispatch to the wrong UTF-8 validation policy.
     pub fn recBSDecode(self: *RecordingSession, instr: Instr, regs: RegWindow) !void {
         if (instr.b < 1) return self.abort(.cross_frame);
-        // Never read stale pre-flush table entries from a pending store.
-        for (self.pending_stores.items) |ps| {
-            if (ps.op != .ustore) return self.abort(.store_after_load);
-        }
-        const tab_slot: u16 = @intCast(@as(usize, instr.a) + 1);
-        const vtab = regs.get(tab_slot);
-        if (!vtab.isHeap() or vtab.heapType() != .table) return self.abort(.bad_type);
-        const tbl = table_mod.Table.fromHeader(vtab.asHeap());
-        if (tbl.array.isGrid()) return self.abort(.bad_type);
+        const slot: u16 = @intCast(@as(usize, instr.a) + 1);
+        if (Bytes.asBytes(regs.get(slot)) == null) return self.abort(.bad_type);
         try self.guardBuiltinCallee(instr.a, .decode);
-        const rtab = try self.refOf(tab_slot);
-        self.stampProv(try self.emit(.{ .op = .guard_table, .a = rtab, .aux = GUARD_TABLE_ANY_META }), .container_type, .a1, .neutral);
-        const r = try self.emitAlloc(.{ .op = .sdecode, .a = rtab, .ty = .heap });
+        const buf = try self.refOf(slot);
+        try self.guardBytes(buf, .a1);
+        var replace = false;
+        if (instr.b >= 2) {
+            const mode_slot = slot + 1;
+            const mode = regs.get(mode_slot);
+            if (mode.isNil()) {
+                _ = (try self.pinPrim(try self.refOf(mode_slot), mode, .a2)) orelse return self.abort(.bad_type);
+            } else {
+                const pin = (try self.patternArgPin(mode_slot, regs, .a2)) orelse return;
+                replace = std.mem.eql(u8, pin.str.bytes(), "replace");
+                if (!replace and !std.mem.eql(u8, pin.str.bytes(), "strict")) return self.abort(.bad_type);
+            }
+        }
+        const r = try self.emitAlloc(.{ .op = .sdecode, .a = buf, .aux = @intFromBool(replace), .ty = .heap });
         if (instr.c >= 1) self.setReg(instr.a, r);
         var k: u16 = 1;
         while (k < instr.c) : (k += 1) self.setReg(instr.a + k, try self.konst(Value.nil()));
@@ -11135,7 +11193,7 @@ pub const RecordingSession = struct {
         }
         const heap_type: ?object.ObjectType = if (resolved.isHeap()) resolved.heapType() else null;
         if (heap_type) |ht| switch (ht) {
-            .function, .table, .string, .native => {},
+            .function, .table, .string, .bytes, .native => {},
             else => return self.abort(.bad_type),
         } else if (!(resolved.isInt() or resolved.isFloat() or resolved.isBool())) return self.abort(.bad_type);
         const aux: trace_ir.UvloadAux = .{ .index = source, .window = @intCast(self.anchor_num_registers) };
@@ -11153,6 +11211,7 @@ pub const RecordingSession = struct {
                 const tbl = table_mod.Table.fromHeader(resolved.asHeap());
                 self.stampProv(try self.emit(.{ .op = .guard_table, .a = rload, .aux = metaAux(tbl) | GUARD_TABLE_ALLOW_GRID }), .field_type, .loaded, .neutral);
             },
+            .bytes => try self.guardBytes(rload, .loaded),
             .string => self.stampProv(try self.emit(.{ .op = .guard_string, .a = rload }), .field_type, .loaded, .neutral),
             // Pinned by its consumer, as for an `hload`ed native.
             .native => {},
@@ -11478,6 +11537,9 @@ pub const RecordingSession = struct {
             .guard_bounds,
             .guard_present,
             .guard_hash,
+            .blen,
+            .bload,
+            .guard_bytes,
             .slen,
             .guard_string,
             .scp,
@@ -11662,6 +11724,7 @@ pub const RecordingSession = struct {
                 const op: IrOp = switch (v.heapType()) {
                     .table => if (table_mod.Table.fromHeader(v.asHeap()).metatable == null) .guard_table else continue,
                     .string => .guard_string,
+                    .bytes => .guard_bytes,
                     else => continue,
                 };
                 // The body's own heap guards are emitted raw, not through

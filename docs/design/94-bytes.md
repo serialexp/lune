@@ -1,8 +1,8 @@
 # 94 — Compact `bytes`, SHA-256, lossy UTF-8, and `json.encode` — Design
 
-Status: implemented (Phases 1–6 done 2026-12-28; native JIT lowering tracked as pre-release blocker)
+Status: complete — Phases 1–6 and native JIT lowering implemented
 Owner: Bart
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 ## Implementation status
 
@@ -60,13 +60,15 @@ and build, and `just fuzz 0-49 --variants`.
   land); replaced manual `u32_le`/`u64_le` helpers in `tools/fuzz/`. Recorded
   the release-blocking JIT follow-up in `TODO.md`. 2026-12-28.
 
+- [x] **Native JIT lowering for `bytes` indexing, `string.encode`, and
+  `string.decode`** (§3). Subtype guards, fixed length, checked loads and
+  precise stores, fresh bytes allocation and both UTF-8 modes in the IR
+  interpreter and native backend. Includes fuzz and benchmark coverage.
+  2026-12-29.
+
 ### Outstanding
-- [ ] **Release blocker before the next release containing doc 94 — native JIT
-  lowering for `bytes` indexing, `string.encode`, and `string.decode`** (§3).
-  `IrOp.sencode`/`sdecode` and their direct IR/lowering tests stay intact in
-  the tree while JIT work is on hold, and must be updated alongside native
-  `bytes` indexing (`guard_bytes`, `blen`, `bload`, `bstore`) before shipping a
-  release that includes this doc.
+
+_(none)_
 
 ## 1. Why this exists
 
@@ -278,7 +280,64 @@ Policy:
   `h:update(chunk)`) naturally hits a VM safepoint every 64 KiB for both
   interrupts and debugger pauses.
 
-## 3. How the JIT meets `bytes` (JIT work is on hold)
+## 3. How the JIT meets `bytes`
+
+### Release design (hold lifted 2026-12-29)
+
+`guard_bytes` proves the heap subtype, never a table or a string. `blen`
+reads the fixed length. `bload` and `bstore` take a 1-based integer index
+(exact integral floats narrow as in tier 0). Guard bounds before accessing
+storage, including the empty/null case. `bstore` additionally guards the
+integer value in 0..255 before writing. Misses resume in tier 0 for nil or
+a located error. Stores are ordered precise effects, never deferred: a
+following alias read or decode must see the write, and a later exit must not
+replay it. Indexing uses constant space, no allocation or helper calls.
+
+`sencode` is a precise fresh **bytes** allocation, not a fresh table fact.
+`sdecode` reads guarded bytes; the original single-argument builtin is strict.
+Explicit modes are pinned by string identity or a nil guard; `aux` selects
+strict (0) or replace (1). A mode change exits before decoding. Codec
+helpers share tier-0 validation, copying, interning and byte debt; a decline
+returns to tier 0 before any observable mutation. The wire gains four appended
+ordinals, not a new record layout. The original audit below describes the
+pre-release baseline, not the post-hold contract.
+
+### Measurements (2026-12-29)
+
+Exodus x86-64 ReleaseFast, same inputs at `52f9171f` (compact buffers,
+recording disabled) and with lowering. Millions of retired user instructions,
+minimum of two `perf stat` runs, including startup and trace compilation:
+
+| `@bench` | Before JIT | After tier 0 | After JIT |
+|---|---:|---:|---:|
+| `bytes_load` | 1186.7 | 1020.4 | 69.7 |
+| `bytes_store` | 1024.0 | 857.5 | 110.1 |
+| `bytes_encode_stream` | 449.4 | 432.7 | 204.9 |
+| `bytes_decode` | 360.2 | 355.8 | 194.9 |
+| `bytes_boundary_scanner` | 9556.3 | 8669.4 | 8348.0 |
+| `bytes_fuzz_seed_hash` | 875.3 | 752.1 | 244.8 |
+| `bytes_encode` (alternating branch) | 455.7 | 439.0 | 528.8 |
+
+The 78 existing rows had identical trace counts and machine-code sizes;
+their summed JIT instructions changed by +0.00052%. The board measured
+187,681 → 185,864 native compilation kilocycles across those rows. The new
+traces cost compilation work: scanner 1,936 → 2,824 kilocycles, seed hash
+309 → 521, load 0 → 291, store 0 → 551, decode 0 → 643 and alternating
+encode 0 → 385. `just bench` (best of
+five, ms, before JIT → after JIT; after tier 0 in parentheses) measured
+load 64.5 → 3.7 (56.9), store 57.5 → 4.9 (50.1), stream encode 28.7 → 13.4
+(27.4), decode 22.4 → 11.3 (22.6), seed hash 50.4 → 17.7 (45.9), scanner
+649.8 → 672.5 (559.7), alternating encode 29.5 → 34.2 (28.7). The scanner
+retires fewer instructions but does not show a wall-clock improvement.
+
+The scanner invokes `tools/check-jit-boundaries.mah`'s tokenizer on fixed
+source; the seed hash uses the real byte loop from before `tools/fuzz/rng.mah`
+switched to `math.rng`. The last row exposes the precise-loop branch limit:
+199,972 pre-encode guard exits in 400,000 iterations. Doc 89 §6.17 keeps
+inline-effect loops out of exit-side linking; see `TODO.md`. The workload
+stays in the suite alongside branch-free encoding.
+
+### Original implementation (2026-12-28)
 
 JIT feature work is on hold, so traces must stay **100% correct and
 8-mode-identical** without adding new IR ops or nativegen lowerings.

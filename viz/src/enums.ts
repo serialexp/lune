@@ -160,11 +160,15 @@ export const IR_OP_NAMES = [
   "tsort", // 138 table.sort(t) — precise-only default-comparator heapsort
   "sconcat", // 139 a .. b — string/number concatenation
   "tsetmt", // 140 setmetatable(t, mt) — precise-only metatable store
-  "sencode", // 141 string.encode(s) — precise-only UTF-8 byte array table
-  "sdecode", // 142 string.decode(t) — validate byte array table and intern UTF-8 string
+  "sencode", // 141 string.encode(s) — precise-only UTF-8 bytes
+  "sdecode", // 142 string.decode(t) — validate bytes and intern UTF-8 string
   "tlen", // 143 general #t / rawlen(t) via Table.length()
   "guard_room", // 144 frame-room guard before an inlined push — aux=RoomAux (frames, extent)
   "tset_run", // 145 positional constructor run store (set_list) — a=table, b=count, aux=k0
+  "guard_bytes", // 146 heap subtype pin
+  "blen", // 147 fixed byte length
+  "bload", // 148 a[b] (1-based)
+  "bstore", // 149 a[b] = aux (ref)
 ] as const;
 
 export type IrOpName = (typeof IR_OP_NAMES)[number];
@@ -272,6 +276,8 @@ export const UNARY_OR_GUARD_OPS: ReadonlySet<IrOpName> = new Set([
   "alen",
   "tostr_int",
   "tostr_num",
+  "blen",
+  "guard_bytes",
   "slen",
   "guard_string",
   "srev",
@@ -292,7 +298,7 @@ export const UNARY_OR_GUARD_OPS: ReadonlySet<IrOpName> = new Set([
 /** Three-operand ops whose third operand rides `aux` as a ref (mirrors
  * `writeIrInstr`'s `%a  %b  %aux` arm): `ssub` (doc 24 codex #4) and `scp`
  * (doc 26 D3). */
-export const TERNARY_AUX_OPS: ReadonlySet<IrOpName> = new Set(["ssub", "scp", "sfindp", "smatch", "tconcat", "sgsub", "tset", "tinsert", "tmove"]);
+export const TERNARY_AUX_OPS: ReadonlySet<IrOpName> = new Set(["ssub", "scp", "sfindp", "smatch", "tconcat", "sgsub", "tset", "tinsert", "tmove", "bstore"]);
 
 /** Map a raw wire ordinal to a name, falling back to `op:N` if out of range. */
 export function irOpName(op: number): string {

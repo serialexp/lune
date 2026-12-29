@@ -171,9 +171,9 @@ pub const GlueContract = struct {
     }
 
     /// Whether the wall proved slot `slot` holds an object of type `ty`
-    /// (`.table` or `.string`): the prologue's `header.type` check on it.
+    /// (`.table`, `.string` or `.bytes`): the prologue's `header.type` check on it.
     pub fn coversObject(self: GlueContract, slot: u16, ty: trace_code.EntryGuardType) bool {
-        std.debug.assert(ty == .table or ty == .string);
+        std.debug.assert(ty == .table or ty == .string or ty == .bytes);
         for (self.t.entry_guards) |g| {
             if (g.slot == slot and g.ty == ty and self.checks(g)) return true;
         }
@@ -186,7 +186,7 @@ pub const GlueContract = struct {
         return switch (ty) {
             .int => layout.TAG_INT,
             .float => layout.TAG_FLOAT,
-            .table, .string => layout.TAG_HEAP,
+            .table, .string, .bytes => layout.TAG_HEAP,
             .nil => layout.TAG_NIL,
             .false_, .true_, .boolean => layout.TAG_BOOL,
             .number => null,

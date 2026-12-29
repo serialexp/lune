@@ -852,7 +852,7 @@ end
 function M:build_frozen(alias_kind, ctrl, regime, sw, n)
     local ns = tostring(n)
     local lifetime = self.r:choice({ "per_iter_fresh", "per_iter_fresh", "persistent" })
-    local fresh_src = self.r:choice({ "tnew", "tclone", "sencode" })
+    local fresh_src = self.r:choice({ "tnew", "tclone", "tnew_small_ints" })
     local write_op = self.r:choice({ "astore", "hstore", "tinsert", "tremove", "tsort" })
 
     self:emit_selector(n, sw, regime, false)
@@ -994,7 +994,7 @@ function M:build_metatable(alias_kind, ctrl, regime, sw, n)
         return
     end
 
-    local fresh_src = self.r:choice({ "tnew", "tclone", "sencode" })
+    local fresh_src = self.r:choice({ "tnew", "tclone", "tnew_small_ints" })
     self:emit_selector(n, sw, regime, false)
     self:add("local hst = { hits = 0 }")
     self:add("local acc, err_cnt = 0, 0")

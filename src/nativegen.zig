@@ -1280,6 +1280,15 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         try a.jcc(.ne, prologue_fail);
     }
 
+    // Doc 94: invariant bytes inputs need only one subtype check per entry.
+    for (alloc.slots) |s| {
+        if (s.class.homeless() or !s.is_bytes) continue;
+        if (contract.coversObject(s.slot, .bytes)) continue;
+        const preg = try refHomeBaseReg(a, s, .rax);
+        try a.cmpByteMemImm(preg, HEADER_TYPE_OFF, layout.BYTES_TYPE);
+        try a.jcc(.ne, prologue_fail);
+    }
+
     // Phase E1/E2: with a preheader marker the run-once region (instructions before
     // it) is emitted by the body loop below but lands physically *before* loop_top —
     // so the bind is deferred to the `.preheader` arm. Without a marker the whole
@@ -1342,6 +1351,13 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     const sreg = try refBaseReg(a, alloc, ins.a, .rax);
                     try a.cmpByteMemImm(sreg, HEADER_TYPE_OFF, STRING_TYPE);
                     try jccNativeExit(a, exit_labels, i, .ne); // not a string → side-exit
+                }
+            },
+            .guard_bytes => {
+                if (ngalloc.bytesGuardInBody(t, alloc.slots, alloc.slot_id_of_ref, ins.a)) {
+                    const preg = try refBaseReg(a, alloc, ins.a, .rax);
+                    try a.cmpByteMemImm(preg, HEADER_TYPE_OFF, layout.BYTES_TYPE);
+                    try jccNativeExit(a, exit_labels, i, .ne);
                 }
             },
             // guard_lane: hoisted no-op for an invariant `.ptr` root (the prologue
@@ -1722,6 +1738,32 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                 const sreg = try refBaseReg(a, alloc, ins.a, .rcx);
                 try a.movRegMem(.rax, sreg, @offsetOf(string_mod.String, "cp_len"));
                 try regToPlace(a, placeOfRef(alloc, i), .rax);
+            },
+            .blen => {
+                const preg = try refBaseReg(a, alloc, ins.a, .rcx);
+                try a.movRegMem(.rax, preg, layout.BYTES_LEN_OFF);
+                try regToPlace(a, placeOfRef(alloc, i), .rax);
+            },
+            .bload, .bstore => {
+                const preg = try refBaseReg(a, alloc, ins.a, .rax);
+                try placeToReg(a, .rcx, placeOfRef(alloc, ins.b));
+                // Unsigned (index - 1) < len rejects zero, every negative
+                // index (including minInt), and past-end. Empty buffers
+                // exit before loading their null data pointer.
+                try a.subRegImm32(.rcx, 1);
+                try a.cmpRegMem(.rcx, preg, layout.BYTES_LEN_OFF);
+                try jccNativeExit(a, exit_labels, i, .ae);
+                try a.movRegMem(.rax, preg, layout.BYTES_DATA_OFF);
+                if (ins.op == .bload) {
+                    try a.loadRegMemSib(.rax, .rax, .rcx, 1, false, 0);
+                    try regToPlace(a, placeOfRef(alloc, i), .rax);
+                } else {
+                    try a.addRegReg(.rcx, .rax);
+                    const vreg = try refBaseReg(a, alloc, @intCast(ins.aux), .rax);
+                    try a.cmpRegImm32(vreg, 255);
+                    try jccNativeExit(a, exit_labels, i, .a); // unsigned: negatives fail too
+                    try a.storeMemReg(.rcx, 1, 0, vreg);
+                }
             },
             // Doc 24 D3: the allocation-budget entry guard —
             //   passes ⇔ !gc_stress ∧ object_count + A < next_gc.

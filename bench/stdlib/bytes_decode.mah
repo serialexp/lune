@@ -1,0 +1,14 @@
+-- @bench args="400000" luajit=skip
+-- Strict UTF-8 decode of two reusable buffers (no encode in the hot loop).
+local n = tonumber(arg[1]) or 400000
+local a, b = string.encode("path/café"), string.encode("path/東京")
+local sum = 0
+for i = 1, n do
+    local raw = a
+    if i % 2 == 0 then
+        raw = b
+    end
+    local s = string.decode(raw)
+    sum = sum + #s
+end
+print(sum)

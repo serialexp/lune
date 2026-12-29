@@ -183,7 +183,9 @@ fn kindOf(op: IrOp) OpKind {
         // `astore_append`/`hstore`/`gstore` all mutate what it reads), DCE'd only
         // when dead (a dead border read's side-exit protects nothing — deopt
         // replay recomputes `#t` in tier-0). Reads the table value (`a`).
-        .alen, .tlen => .aload,
+        .alen, .tlen, .blen => .aload,
+        // Two live refs, no CSE or motion: the bounds exit is observable.
+        .bload => .astore,
         // `astore_append` is the grow analogue of `astore`: an effectful, never-DCE'd
         // alias/CSE barrier. Same `.astore` kind (reads `a`=aref + `b`=value).
         // `hstore` is the hash-field store — same effectful never-DCE'd treatment.
@@ -220,7 +222,7 @@ fn kindOf(op: IrOp) OpKind {
         // contract (ordered effect roots, no CSE/DCE/hoist/sink) is "the
         // optimizer must not touch me". Doc 63's host-call ops are
         // precise-only for the same reason.
-        .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode => unreachable,
+        .tnew, .tset, .tset_run, .tclone, .tfreeze, .tinsert, .tremove, .tmove, .tsort, .tsetmt, .sencode, .bstore => unreachable,
         .guard_native, .call_host, .guard_host_epoch, .host_result => unreachable,
         // Doc 24 D4: allocating interned-string producers. `.alloc` is a
         // side-effecting VALUE-PRODUCING root class: allocation events are
@@ -265,7 +267,7 @@ fn kindOf(op: IrOp) OpKind {
         .slen => .unary,
         // `guard_string`: the string-type pin — an ordinary side-effecting
         // guard root, deduped by (op, operand ref) like `guard_table`.
-        .guard_string => .guard,
+        .guard_string, .guard_bytes => .guard,
         // `guard_gc` (doc 24 D3): the allocation-budget entry guard. Its OWN
         // kind, NOT `.guard`: it is operand-free (`a` is unused — the `.guard`
         // machinery would misread instr 0 as its operand), never deduped (one
@@ -345,8 +347,8 @@ fn tableWriteOf(op: IrOp) TableWrite {
             .hstore => .hash,
             .astore, .astore_append, .gstore => .array,
             .ustore => .upvalue,
-            // Three read-only memory guards.
-            .guard_absent, .guard_gcol => .none,
+            // Read-only memory guards (including the fused byte load).
+            .guard_absent, .guard_gcol, .bload => .none,
             else => unreachable,
         },
         else => .none,
@@ -433,7 +435,7 @@ fn hoistableRead(
             break :blk string_key or !writes.array;
         },
         .uvload => hoist[canon[ins.a]] and !writes.upvalue,
-        .guard_table, .guard_func, .guard_int, .guard_float, .guard_number, .guard_bool, .guard_string, .guard_builtin => hoist[canon[ins.a]],
+        .guard_table, .guard_func, .guard_int, .guard_float, .guard_number, .guard_bool, .guard_string, .guard_bytes, .guard_builtin => hoist[canon[ins.a]],
         // Doc 77 §6.6: a cell open over an anchor slot at entry stays that
         // slot for the run: no trace op closes or moves a cell (closing one
         // needs a closure made inside the loop, which no recording admits).
@@ -1325,7 +1327,7 @@ pub fn optimize(
 
 /// Facts known about a table SSA ref at the current program point.
 ///
-/// Single rule shared across fresh (`tnew`/`tclone`/`sencode`) and non-fresh
+/// Single rule shared across fresh (`tnew`/`tclone`) and non-fresh
 /// tables: birth facts hold only until an op that can mutate the property
 /// directly or through an alias (`tfreeze`, `tsetmt`, `call_host`). A table
 /// carried across a back-edge enters via `slot_load`, which starts empty and
@@ -1373,7 +1375,7 @@ fn remapInstrRefs(ins: IrInstr, new_index: []const Ref) IrInstr {
 
         .neg, .not, .bnot, .iabs, .fabs, .int_of_float,
         .fsqrt, .fsin, .fcos, .fexp, .flog, .ftan, .fasin, .facos, .ffloor, .fceil, .ftrunc, .fmodf_frac,
-        .alen, .tlen, .slen,
+        .alen, .tlen, .slen, .blen, .guard_bytes,
         .tostr_int, .tostr_num, .srev, .schar1, .supper, .slower, .sdecode, .str2num_i, .str2num_f,
         .guard_int, .guard_float, .guard_number, .guard_true, .guard_false,
         .guard_is_nil, .guard_is_false, .guard_is_true, .guard_bool,
@@ -1389,7 +1391,7 @@ fn remapInstrRefs(ins: IrInstr, new_index: []const Ref) IrInstr {
         .add, .sub, .mul, .div, .idiv, .mod, .rem, .pow, .flogb, .fatan2,
         .band, .bor, .bxor, .shl, .shr, .sar,
         .eq, .ne, .lt, .le, .ult, .imin, .imax, .fmin, .fmax,
-        .guard_for_nov, .guard_absent, .guard_gcol,
+        .guard_for_nov, .guard_absent, .guard_gcol, .bload,
         .aref, .astore, .astore_append, .href, .hstore, .ustore,
         .garow, .gcell, .gstore, .sgm_setpos,
         .srep2, .sjpart, .sjoin, .sconcat, .sfmt, .scodes_step, .tbounds, .tnext, .tremove, .tsetmt,
@@ -1398,7 +1400,7 @@ fn remapInstrRefs(ins: IrInstr, new_index: []const Ref) IrInstr {
             out.b = new_index[ins.b];
         },
 
-        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove => {
+        .ssub, .scp, .sfindp, .smatch, .tconcat, .sgsub, .tset, .tinsert, .tmove, .bstore => {
             out.a = new_index[ins.a];
             out.b = new_index[ins.b];
             out.aux = @intCast(new_index[@intCast(ins.aux)]);
@@ -1416,7 +1418,7 @@ fn remapInstrRefs(ins: IrInstr, new_index: []const Ref) IrInstr {
 /// `TableFacts` and alias/escape tracking, preserving every effect, snapshot,
 /// and non-redundant guard in exact order.
 ///
-/// A fresh table (`tnew`, `sencode`, `tclone`) starts unescaped with its birth
+/// A fresh table (`tnew`, `tclone`) starts unescaped with its birth
 /// facts (`tclone` inherits `no_meta`/`no_grid` from its source). Any store
 /// into a table/upvalue/host/stage buffer marks the stored ref escaped; a
 /// `slot_load` (including loop-carried back-edge values) and any loaded heap
@@ -1447,7 +1449,7 @@ pub fn elideTableGuards(
     var dropped: usize = 0;
     for (instrs, 0..) |ins, i| {
         switch (ins.op) {
-            .tnew, .sencode => {
+            .tnew => {
                 facts[i] = .{ .is_table = true, .writable = true, .no_meta = true, .not_grid = true };
                 escaped[i] = false;
             },
@@ -1786,6 +1788,30 @@ test "tropt: the guard_rooms of a trace fold into the first, which holds every o
     try testing.expectEqual(@as(usize, 1), countOp(one.instrs, .guard_room));
     for (one.instrs) |ins| {
         if (ins.op == .guard_room) try testing.expectEqual(aux[0].encode(), ins.aux);
+    }
+}
+
+test "doc 94: byte load bounds exits remain ordered roots and both operands remap" {
+    const instrs = [_]IrInstr{
+        .{ .op = .konst, .aux = 0 }, // dead, forces compaction
+        .{ .op = .slot_load, .aux = 0 },
+        .{ .op = .guard_bytes, .a = 1 },
+        .{ .op = .slot_load, .aux = 1 },
+        .{ .op = .guard_int, .a = 3 },
+        .{ .op = .bload, .a = 1, .b = 3, .ty = .int }, // unused but can exit
+        .{ .op = .bload, .a = 1, .b = 3, .ty = .int },
+        .{ .op = .phi, .b = 6, .aux = 2 },
+        .{ .op = .loop },
+    };
+    var opt = try optimize(testing.allocator, &instrs, &.{Value.int(42)}, .{});
+    defer freeOpt(testing.allocator, &opt);
+    try testing.expectEqual(@as(usize, 2), countOp(opt.instrs, .bload));
+    for (opt.instrs) |ins| {
+        if (ins.op != .bload) continue;
+        try testing.expectEqual(IrOp.slot_load, opt.instrs[ins.a].op);
+        try testing.expectEqual(@as(i32, 0), opt.instrs[ins.a].aux);
+        try testing.expectEqual(IrOp.slot_load, opt.instrs[ins.b].op);
+        try testing.expectEqual(@as(i32, 1), opt.instrs[ins.b].aux);
     }
 }
 
@@ -2558,7 +2584,7 @@ test "doc 77 §5.5: a hash read is hoisted only over stores that cannot name its
     try testing.expect(try hashReadHoisted(null, null));
 }
 
-test "elideTableGuards: fresh tnew/sencode drop redundant guards, even across unaliased tfreeze/tsetmt" {
+test "elideTableGuards: fresh tnew drops redundant guards, even across unaliased tfreeze/tsetmt" {
     const gpa = testing.allocator;
     const consts = [_]Value{ Value.int(1), Value.int(99) };
     // %0 = slot_load 0 (other), %1 = tnew (unescaped), %2 = guard_table %1 (WRITABLE),
