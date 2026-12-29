@@ -13,6 +13,7 @@ test {
     _ = @import("aot/whole/dense_loop_test.zig");
     _ = @import("aot/whole/record_shape_test.zig");
     _ = @import("aot/whole/call_closure_test.zig");
+    _ = @import("aot/whole/table_fallback_test.zig");
     _ = @import("aot/whole/dense_alloc_test.zig");
     _ = @import("aot/whole/power.zig");
     _ = @import("aot/whole/roots.zig");

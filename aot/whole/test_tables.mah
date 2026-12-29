@@ -1,0 +1,709 @@
+-- Phase 2C table-fallback-v1 end-to-end VM differential, RSS, strace, and refusal checks.
+return function(root, compiler, invoke)
+    local F = require("aot.blind.files")
+    local created = {}
+
+    local function check(name, text, inputs)
+        local exe = root .. "/tf-" .. name
+        local source = exe .. ".lua"
+        created[#created + 1] = exe
+        created[#created + 1] = source
+        F.write(source, text)
+        proc.run({ "rm", "-f", exe, check = false })
+        local map = invoke({ compiler, "--code-map", source })
+        assert(
+            not map:find("leaves", 1, true),
+            "table_fallback fell back to legacy leaves on " .. name
+        )
+        for _, argv in ipairs(inputs) do
+            local vm_cmd = {
+                check = false,
+                timeout = 15,
+                max_bytes = 1048576,
+                "./zig-out/bin/mahina",
+                source,
+            }
+            local aot_cmd = { check = false, timeout = 15, max_bytes = 1048576, exe }
+            for _, a in ipairs(argv) do
+                vm_cmd[#vm_cmd + 1] = a
+                aot_cmd[#aot_cmd + 1] = a
+            end
+            local want = proc.run(vm_cmd)
+            local got = proc.run(aot_cmd)
+            assert(
+                not want.signal and not want.timed_out and not want.truncated,
+                "vm failed abnormally on " .. name
+            )
+            assert(
+                not got.signal and not got.timed_out and not got.truncated,
+                "aot failed abnormally on " .. name .. " (sig=" .. tostring(got.signal) .. ")"
+            )
+            assert(
+                got.code == want.code
+                    and string.decode(got.stdout) == string.decode(want.stdout)
+                    and string.decode(got.stderr) == string.decode(want.stderr),
+                string.format(
+                    "parity mismatch on %s: vm=(%s, %q, %q) aot=(%s, %q, %q)",
+                    name,
+                    tostring(want.code),
+                    string.decode(want.stdout),
+                    string.decode(want.stderr),
+                    tostring(got.code),
+                    string.decode(got.stdout),
+                    string.decode(got.stderr)
+                )
+            )
+        end
+        return exe
+    end
+
+    local function check_vma_balance(name, exe, argv, expect_code)
+        local cmd = {
+            check = false,
+            timeout = 15,
+            max_bytes = 4194304,
+            "strace",
+            "-e",
+            "trace=mmap,munmap",
+            exe,
+        }
+        for _, a in ipairs(argv) do
+            cmd[#cmd + 1] = a
+        end
+        local r = proc.run(cmd)
+        assert(not r.signal and not r.timed_out, "strace failed on " .. name)
+        assert(
+            r.code == expect_code,
+            name .. ": expected exit " .. expect_code .. ", got " .. tostring(r.code)
+        )
+        local mmaps, munmaps = 0, 0
+        for line in string.decode(r.stderr):gmatch("[^\n]+") do
+            if line:match("^mmap%(") then
+                mmaps = mmaps + 1
+            elseif line:match("^munmap%(") then
+                munmaps = munmaps + 1
+            end
+        end
+        assert(
+            mmaps == munmaps,
+            string.format("VMA imbalance on %s: mmap=%d munmap=%d", name, mmaps, munmaps)
+        )
+    end
+
+    -- 1. Key canonicalization boundaries: -0.0, 0.0, integral floats, non-integral floats,
+    --    2^53, -2^63, +2^63, +/-inf, bool vs int vs string, nil/NaN reads.
+    check("key-canon", [[
+local t = {}
+t[-0.0] = 10
+t[3.0] = 20
+t[3.5] = 30
+t[9007199254740992.0] = 40
+t[-9223372036854775808.0] = 50
+t[9223372036854775808.0] = 60
+t[1 / 0] = 70
+t[-1 / 0] = 80
+t[true] = 90
+t[false] = 100
+t[1] = 110
+t["1"] = 120
+t["true"] = 130
+print(
+    t[0],
+    t[0.0],
+    t[-0.0],
+    t[3],
+    t[3.0],
+    t[3.5],
+    t[9007199254740992],
+    t[-9223372036854775808],
+    t[9223372036854775808.0],
+    t[1 / 0],
+    t[-1 / 0],
+    t[true],
+    t[false],
+    t[1],
+    t["1"],
+    t["true"],
+    t[nil],
+    t[0 / 0]
+)
+]], {
+        {},
+    })
+
+    -- 2. Stable table handle identity across dense & SwissTable growth/rehash, plus tables as keys.
+    check("handle-identity", [[
+local n = tonumber(arg[1]) or 2000
+local a = {}
+local b = {}
+local map = {}
+map[a] = 111
+map[b] = 222
+for i = 1, n do
+    a[i] = i * 3
+    b[i * 10007] = i
+    map[i * 97] = i
+end
+print(a == a, a == b, a ~= b, map[a], map[b], a[n], b[n * 10007], map[n * 97])
+]], {
+        { "2000" },
+        { "50" },
+    })
+
+    -- 3. Multi-wave delete + reinsert churn across cap=8 (backward shift) and SwissTable (was_never_full + compaction).
+    local churn_exe = check("delete-churn", [[
+local n = tonumber(arg[1]) or 1024
+local waves = tonumber(arg[2]) or 6
+local t = {}
+local acc = 0
+for w = 1, waves do
+    for i = 1, n do
+        local k = w * 100003 + i * 37
+        t[k] = i + w
+    end
+    for i = 1, n, 2 do
+        local k = w * 100003 + i * 37
+        acc = acc + (t[k] or 0)
+        t[k] = nil
+    end
+    for i = 1, n do
+        local k = w * 100003 + i * 37
+        acc = acc + (t[k] or 0)
+        t[k] = nil
+    end
+end
+-- Also exercise small cap=8 backward-shift delete heavily
+local s = {}
+for w = 1, 200 do
+    s[w * 10 + 1] = 1
+    s[w * 10 + 2] = 2
+    s[w * 10 + 3] = 3
+    s[w * 10 + 4] = 4
+    s[w * 10 + 2] = nil
+    s[w * 10 + 1] = nil
+    acc = acc + (s[w * 10 + 3] or 0) + (s[w * 10 + 4] or 0) + (s[w * 10 + 2] or 0)
+    s[w * 10 + 3] = nil
+    s[w * 10 + 4] = nil
+end
+print(acc, #t, #s)
+]], {
+        { "1024", "6" },
+        { "64", "4" },
+    })
+    check_vma_balance("delete-churn", churn_exe, { "2048", "4" }, 0)
+
+    -- 4. Exact `#t` border semantics: empty, key 0 ignored, dense power-of-2, deletion, hash overflow.
+    check("len-borders", [[
+local a = {}
+local b = {}
+b[0] = 99
+local c = { 10, 20, 30, 40 }
+local d = {}
+for i = 1, 64 do
+    d[i] = i
+end
+local l1 = #d
+d[64] = nil
+local l2 = #d
+for i = 33, 63 do
+    d[i] = nil
+end
+local l3 = #d
+-- Sparse keys 1..20 filled in reverse so hash overflow feeds into #e
+local e = {}
+for i = 20, 1, -1 do
+    e[i] = i * 2
+end
+print(#a, #b, #c, l1, l2, l3, #e)
+]], {
+        {},
+    })
+
+    -- 5. Numeric `for` with float limit & int init/step (Lua 5.4 / Mahina semantics).
+    check("for-float-limit", [[
+local t = {}
+local s1, s2 = 0, 0
+for i = 1, 10.5 do
+    t[i] = i
+    s1 = s1 + i
+end
+for i = 10, 1.5, -1 do
+    s2 = s2 + i
+end
+local s3 = 0
+for i = 1, 0 / 0 do
+    s3 = s3 + 1
+end
+print(s1, s2, s3, #t, type(t[1]))
+]], {
+        {},
+    })
+
+    -- 6. CLI arg string canonicalization (literal & non-literal equal CLI args as keys).
+    check("arg-str-keys", [=[
+local t = { alpha = 10 }
+t[arg[1]] = (t[arg[1]] or 0) + 5
+t[arg[2]] = (t[arg[2]] or 0) + 7
+t[arg[3]] = 100
+print(t.alpha, t[arg[1]], t[arg[4]], arg[3] == arg[4], arg[1] == arg[3])
+]=], {
+        { "alpha", "alpha", "dyn_key", "dyn_key" },
+    })
+
+    -- 7. Closures + dynamic tables + sibling upvalues + close_upvalues.
+    check("closures-tables", [[
+local n = tonumber(arg[1]) or 20
+local fns = {}
+local shared = { count = 0 }
+for i = 1, n do
+    local k = i * 3
+    fns[i] = function(x)
+        shared.count = shared.count + 1
+        shared[k] = (shared[k] or 0) + x
+        return shared[k]
+    end
+end
+local sum = 0
+for i = 1, n do
+    sum = sum + fns[i](i)
+end
+print(sum, shared.count, shared[3], shared[n * 3])
+]], {
+        { "20" },
+        { "5" },
+    })
+
+    -- 8. Multi-dimensional `get_index2` / `set_index2` + `set_list`.
+    check("index2-setlist", [=[
+local n = tonumber(arg[1]) or 16
+local m = {}
+for i = 1, n do
+    m[i] = { i, i * 2, i * 3, i * 4 }
+end
+local s = 0
+for i = 1, n do
+    for j = 1, 4 do
+        m[i][j] = m[i][j] + j
+        s = s + m[i][j]
+    end
+end
+print(s, m[n][4])
+]=], {
+        { "16" },
+    })
+
+    -- 9. Error parity: nil/NaN keys (including nil write), stdout flush, traceback, VMA cleanup on error.
+    local err_nil_exe = check("err-nil-key", [[
+local t = {}
+for i = 1, 10000 do
+    t[i] = i
+end
+print("before-nil-key")
+local k = nil
+t[k] = nil
+print("unreachable")
+]], {
+        {},
+    })
+    check_vma_balance("err-nil-key", err_nil_exe, {}, 1)
+
+    local err_nan_exe = check("err-nan-key", [[
+local t = {}
+for i = 1, 10000 do
+    t[i] = i
+end
+print("before-nan-key")
+local k = 0 / 0
+t[k] = 1
+]], {
+        {},
+    })
+    check_vma_balance("err-nan-key", err_nan_exe, {}, 1)
+
+    check("err-traceback", [[
+local function inner(t, k)
+    t[k] = 1
+end
+local function outer(t)
+    inner(t, nil)
+end
+local tbl = { a = 1 }
+print("before-tb")
+outer(tbl)
+]], {
+        {},
+    })
+
+    -- 10. Bounded RSS on loop-scratch churn, repeated replacement (`transfer_drop_dst`), and owned children (`short_lived_values`).
+    local scratch_exe = check("loop-scratch-rss", [[
+local reps = tonumber(arg[1]) or 4000
+local acc = 0
+for r = 1, reps do
+    local tmp = {}
+    for i = 1, 32 do
+        tmp[i] = r + i
+    end
+    acc = acc + tmp[1] + tmp[32]
+end
+print(acc)
+]], {
+        { "4000" },
+    })
+    check_vma_balance("loop-scratch-rss", scratch_exe, { "8000" }, 0)
+
+    local rep_exe = check("replaced-table-rss", [[
+local n = tonumber(arg[1]) or 4096
+local cur = {}
+for r = 1, 120 do
+    local nxt = {}
+    for i = 1, n do
+        nxt[i] = i + r
+    end
+    cur = nxt
+end
+print(cur[1], cur[n])
+]], {
+        { "4096" },
+    })
+    check_vma_balance("replaced-table-rss", rep_exe, { "4096" }, 0)
+    local rss_r = proc.run({
+        "/usr/bin/time",
+        "-v",
+        rep_exe,
+        "8192",
+        check = false,
+        timeout = 15,
+    })
+    assert(rss_r.ok, "replaced-table-rss failed")
+    local rss_kb = tonumber(
+        string.decode(rss_r.stderr):match("Maximum resident set size %(kbytes%): (%d+)")
+    )
+    assert(
+        rss_kb and rss_kb < 4096,
+        "replaced-table-rss grew unboundedly: " .. tostring(rss_kb) .. " KiB"
+    )
+
+    -- 11. Explicit refusals (Doc 93: cyclic table lifetimes, metatables, pairs, coroutines, pcall).
+    local cyc_file = root .. "/tf-refuse-cycle.lua"
+    created[#created + 1] = cyc_file
+    F.write(cyc_file, [[
+local a = {}
+local b = {}
+a.next = b
+b.next = a
+print(a.next == b)
+]])
+    local cyc_diag = invoke({ compiler, cyc_file }, true)
+    assert(
+        cyc_diag:find("UnprovedTableLifetime", 1, true) and cyc_diag:find("cyclic_table_lifetime", 1, true),
+        "expected UnprovedTableLifetime on cycle, got: " .. cyc_diag
+    )
+    assert(not proc.run({ "test", "-e", root .. "/tf-refuse-cycle", check = false }).ok)
+
+    for i, bad in ipairs({
+        "local t = {} setmetatable(t, {}) print(t)",
+        "local n = tonumber(arg[1]) or 1 local t = {} t[n] = 1 print(rawget(t, n))",
+        "local t = { 1, 2 } local ok, v = pcall(function() return t[1] end) print(ok, v)",
+        "local co = coroutine.create(function() return {} end) print(co)",
+    }) do
+        local rf = root .. "/tf-refuse-" .. i .. ".lua"
+        created[#created + 1] = rf
+        F.write(rf, bad)
+        local diag = invoke({ compiler, rf }, true)
+        assert(diag:find(rf .. ":", 1, true), "missing path:line in refusal: " .. diag)
+        assert(not proc.run({ "test", "-e", root .. "/tf-refuse-" .. i, check = false }).ok)
+    end
+
+    -- 12. Float print r12/rbx preservation before table alloc & UTF-8 codepoint #s
+    local fp_exe = check("float-print-then-alloc", [=[
+local t = { label = "東京💡", val = 1.5 }
+print(t.val, #t.label)
+local big = {}
+for i = 1, 2000 do
+    big[i] = i * 0.5
+end
+print(#big, big[1], big[2000])
+]=], {})
+    check_vma_balance("float-print-then-alloc", fp_exe, {}, 0)
+
+    -- 13. Hybrid dense+sparse + int_spec loop versioning + branchless const/hoisted mod & idiv + deopt + break + fault.
+    check("hybrid-intspec-edge", [[
+local n = tonumber(arg[1]) or 64
+local passes = tonumber(arg[2]) or 8
+local seed = tonumber(arg[3]) or 12345
+
+local dense = {}
+for i = 1, n do
+    dense[i] = ((i * 37 + seed) % 997) - 400
+end
+
+local sparse = { alpha = 11, beta = 23 }
+sparse[1000003] = 7
+
+local total = 0
+for p = 1, passes do
+    local acc = 0
+    local step = (p % 13) + 1
+    for i = 1, n do
+        local j = ((i * 17 + p) % n) + 1
+        local v = dense[i] + dense[j]
+        local r = (v * 3 + step) % 997
+        local q = (v * 3 + step) // 997
+        dense[i] = r - 400
+        acc = acc + r + q
+        if p == 2 and i == 5 and n > 10 then
+            break
+        end
+    end
+    sparse[p * 10007] = acc % 251
+    total = total + (acc % 1000003) + sparse["alpha"] + (sparse[p * 10007] or 0)
+end
+
+-- Verify exact Lua floor mod/idiv at minInt(i64) for both constant & runtime divisors
+local min_i = -9223372036854775808
+local m_const, q_const = min_i % 997, min_i // 997
+local m_dyn, q_dyn = 0, 0
+for k = 1, 1 do
+    m_dyn = min_i % n
+    q_dyn = min_i // n
+end
+-- Verify dst == key (j = dense[j]) in specialized loop
+local j = 1
+local jsum = 0
+for i = 1, 10 do
+    local idx = ((j % n) + n) % n + 1
+    j = dense[idx]
+    jsum = jsum + j
+end
+print(total, dense[1], dense[n], sparse["beta"], m_const, q_const, m_dyn, q_dyn, jsum)
+]], {
+        { "64", "8", "12345" }, -- power-of-2 n
+        { "61", "8", "12345" }, -- prime non-pow2 n
+        { "63", "8", "-777" }, -- negative seed + non-pow2
+        { "1", "4", "12345" }, -- n = 1
+        { "10", "4", "1.5" }, -- float seed -> mid-loop deopt to exact IEEE-754!
+        { "10.5", "3", "12345" }, -- float limit -> nil fault parity + stdout flush!
+    })
+
+    check("hybrid-divzero-fault", [[
+local n = tonumber(arg[1]) or 0
+local t = { 1, 2, 3 }
+print("before-divzero")
+local s = 0
+for i = 1, 3 do
+    s = s + (t[i] % n)
+end
+print(s)
+]], {
+        { "0" },
+        { "2" },
+    })
+
+    -- 14. Uniquely-owned parent overwrite reclamation (direct + factory) + aliasing soundness.
+    local ow_direct_exe = check("parent-overwrite-direct", [[
+local n = tonumber(arg[1]) or 1024
+local passes = tonumber(arg[2]) or 64
+local parent = {}
+for i = 1, n do
+    local c = {}
+    parent[i] = c
+    c.tag = i
+    c.val = i * 3
+end
+local acc = 0
+for p = 1, passes do
+    for i = 1, n do
+        local idx = ((i * 13 + p) % n) + 1
+        local old = parent[idx]
+        local old_val = old.val
+        acc = acc + old.tag + old_val
+        local fresh = {}
+        parent[idx] = fresh
+        fresh.tag = p + i
+        fresh.val = (old_val + p) % 10007
+    end
+end
+print(acc, parent[1].tag, parent[n].val)
+]], {
+        { "1024", "64" },
+    })
+    check_vma_balance("parent-overwrite-direct", ow_direct_exe, { "1024", "64" }, 0)
+    local ow_d_rss = proc.run({
+        "/usr/bin/time",
+        "-v",
+        ow_direct_exe,
+        "1024",
+        "64",
+        check = false,
+        timeout = 15,
+    })
+    assert(ow_d_rss.ok, "parent-overwrite-direct rss run failed")
+    local ow_d_kb = tonumber(
+        string.decode(ow_d_rss.stderr):match("Maximum resident set size %(kbytes%): (%d+)")
+    )
+    assert(
+        ow_d_kb and ow_d_kb < 2048,
+        "parent-overwrite-direct RSS too high: " .. tostring(ow_d_kb) .. " KiB"
+    )
+
+    local ow_fac_exe = check("parent-overwrite-factory", [[
+local n = tonumber(arg[1]) or 1024
+local passes = tonumber(arg[2]) or 64
+local function make_child(tag, val)
+    return { tag = tag, val = val }
+end
+local parent = {}
+for i = 1, n do
+    parent[i] = make_child(i, i * 5)
+end
+local acc = 0
+for p = 1, passes do
+    for i = 1, n do
+        local idx = ((i * 7 + p) % n) + 1
+        local old = parent[idx]
+        local old_val = old.val
+        acc = acc + old.tag + old_val
+        parent[idx] = make_child(p + i, (old_val + p) % 9973)
+    end
+end
+print(acc, parent[1].tag, parent[n].val)
+]], {
+        { "1024", "64" },
+    })
+    check_vma_balance("parent-overwrite-factory", ow_fac_exe, { "1024", "64" }, 0)
+    local ow_f_rss = proc.run({
+        "/usr/bin/time",
+        "-v",
+        ow_fac_exe,
+        "1024",
+        "64",
+        check = false,
+        timeout = 15,
+    })
+    assert(ow_f_rss.ok, "parent-overwrite-factory rss run failed")
+    local ow_f_kb = tonumber(
+        string.decode(ow_f_rss.stderr):match("Maximum resident set size %(kbytes%): (%d+)")
+    )
+    assert(
+        ow_f_kb and ow_f_kb < 2048,
+        "parent-overwrite-factory RSS too high: " .. tostring(ow_f_kb) .. " KiB"
+    )
+
+    -- Soundness: surviving alias, multi-slot alias, self-overwrite, and captured child MUST NOT use-after-free.
+    check("parent-overwrite-alias-sound", [[
+local p1 = {}
+p1[1] = { x = 100 }
+local keep = p1[1]
+p1[1] = { x = 999 }
+local p2 = {}
+local shared = { x = 42 }
+p2[1] = shared
+p2[2] = shared
+p2[1] = { x = 7 }
+local p3 = {}
+p3[1] = { x = 55 }
+p3[1] = p3[1]
+local p4 = {}
+local cap = { x = 10 }
+p4[1] = cap
+local function read_cap()
+    return cap.x
+end
+p4[1] = { x = 20 }
+local p5 = {}
+p5[1] = { x = 33 }
+local old5 = p5[1]
+local fresh5 = {}
+p5[1] = fresh5
+fresh5.x = old5.x + 1
+print(keep.x, p1[1].x, p2[1].x, p2[2].x, p3[1].x, read_cap(), p4[1].x, p5[1].x)
+]], {
+        {},
+    })
+
+    -- 15. Nested-loop & helper identity-compared scratch (O(1) RSS) + loop-carried identity soundness.
+    local id_scr_exe = check("identity-scratch-rss", [[
+local outer = tonumber(arg[1]) or 200
+local inner = tonumber(arg[2]) or 2000
+local function probe_helper(a, x, y)
+    local tmp = { tag = x, val = y }
+    if a ~= tmp then
+        return tmp.tag + tmp.val
+    end
+    return 0
+end
+local anchor = { tag = 0, val = 0 }
+local acc = 0
+for o = 1, outer do
+    for i = 1, inner do
+        local probe = { tag = o, val = i }
+        if anchor ~= probe and probe == probe then
+            acc = acc + probe.tag + probe.val
+        end
+        acc = acc + probe_helper(anchor, o, i)
+    end
+end
+print(acc, anchor.tag)
+]], {
+        { "200", "2000" },
+    })
+    check_vma_balance("identity-scratch-rss", id_scr_exe, { "200", "2000" }, 0)
+    local id_rss = proc.run({
+        "/usr/bin/time",
+        "-v",
+        id_scr_exe,
+        "200",
+        "2000",
+        check = false,
+        timeout = 15,
+    })
+    assert(id_rss.ok, "identity-scratch-rss run failed")
+    local id_kb = tonumber(
+        string.decode(id_rss.stderr):match("Maximum resident set size %(kbytes%): (%d+)")
+    )
+    assert(
+        id_kb and id_kb < 2048,
+        "identity-scratch-rss RSS too high: " .. tostring(id_kb) .. " KiB"
+    )
+
+    -- Soundness: loop-carried `prev ~= p`, two simultaneous probes `p1 ~= p2`, sibling `do ... end` blocks.
+    check("identity-scratch-sound", [[
+local prev = nil
+local distinct = 0
+for i = 1, 200 do
+    local p = { x = i }
+    if prev ~= p then
+        distinct = distinct + 1
+    end
+    prev = p
+end
+local pair_diff = 0
+for i = 1, 50 do
+    local p1 = { x = i }
+    local p2 = { x = i }
+    if p1 ~= p2 and p1 == p1 and p2 == p2 then
+        pair_diff = pair_diff + 1
+    end
+end
+local keep = nil
+do
+    local t = { v = 1 }
+    keep = t
+end
+local sib_ok = false
+do
+    local t = { v = 2 }
+    sib_ok = (keep ~= t and keep.v == 1 and t.v == 2)
+end
+print(distinct, prev.x, pair_diff, sib_ok)
+]], {
+        {},
+    })
+
+    for _, p in ipairs(created) do
+        os.remove(p)
+    end
+    print(
+        "table_fallback: canon/identity/churn/len/for/arg/closures/index2/errors/rss/strace/refusals/hybrid/overwrite/scratch: OK"
+    )
+end

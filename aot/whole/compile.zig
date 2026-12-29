@@ -47,6 +47,14 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         if (try @import("dense_loop.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
         if (try @import("record_shape.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
         if (try @import("call_closure.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
+        {
+            var tf_fail = @import("table_fallback_proof.zig").FailureInfo{};
+            const tf_res = @import("table_fallback.zig").compile(gpa, chunk.proto, path, options, &tf_fail) catch |err| {
+                if (err == error.UnprovedTableLifetime) failure.* = .{ .line = tf_fail.line, .operation = tf_fail.op };
+                return err;
+            };
+            if (tf_res) |image| return image;
+        }
     }
     var out = Output{ .gpa = gpa };
     defer out.deinit();
