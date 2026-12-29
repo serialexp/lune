@@ -1,8 +1,8 @@
 # 93 — Whole-program inference before representation selection
 
-Status: partial — Phase 1 + Phase 2 (2A, 2B, 2C) sealed; Phase 3 outstanding
+Status: implemented — Phases 1, 2 (2A, 2B, 2C) and 3 sealed (93 legacy operations/leaves remain untrialed)
 Owner: Bart + AOT team
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 ## Implementation status
 
@@ -16,9 +16,12 @@ Last updated: 2026-12-29
 - [x] **Phase 2B (`call-closure-v1`).** Sealed in `abf9b897` (414 covers, 50/50 unseen private pass, 0 JIT losses, 0 private regressions; lifetime-only capture cells & flat AoS slabs, guarded <=8-target dispatch, register-packed multi-returns, tail-call jumps, bounded inlining with tracebacks, preheader all-int loop versioning, inline tagged `%`/`//` magic-multiply).
 - [x] **Phase 2C (`table-fallback-v1`).** Sealed in `644bdd2e` (324 covers, 43/43 unseen private pass, 0 JIT losses, 0 private regressions; `1.25×–4.66×` warm, `1.26×–4.83×` cold, `1.7×–407.7×` smaller RSS, `5–42` vs `59–1,419` syscalls; 100% lifetime-based dynamic tables with zero tracing GC — 64 B stable headers, 9 B/entry split dense integer arrays, 18 B/slot AVX2 SwissTable hash parts with 6-slot inline micro-tables, stack-promoted loop/helper reset-in-place scratch, monotonic TableArena slabs with unique-owner overwrite drop, GP-only LoopRegCache + hoisted dense arrays, integer-specialized loop versioning, branchless exact floor `%`/`//`, and explicit refusal of unproved cycles/lifetimes).
 
+- [x] **Phase 3 (`cross-call-loop-v1`).** Sealed in `c8473d53` (674 covers, 53/53 unseen private pass across all 6 regimes + 43/43 boundary/semantic/error-parity checks including 6/6 `error_traceback_exact`, 0 JIT losses, `1.16×–13.43×` warm, `1.24×–13.45×` cold, `9/10` beating Phase 2C `previous`, Peak RSS `192–1,728 KiB` vs JIT `5,904–15,888 KiB`, 0 `tier0`/`jit` regressions; cross-call effect/alias hoisting, scalar replacement, loop-invariant field/array caching, exact-bit AVX2 IEEE-754 float reductions without FMA/reassociation, branchless exact floor `%`/`//` & selective `cmov`, bounded all-int loop versioning with flat-frame inlining & register caching; Gate 6 adversarial/determinism audit `GATE6_AUDIT_OK`; determinism/replay-safe JIT transfer candidates documented in `aot/trials/records/cross-call-loop-v1/rule.md`).
+- [x] **Outside validation.** All 10 cohorts across Phases 1–3 (`cli-startup-v1`, `cli-print-v1`, `cli-number-v1`, `cli-arith-v1`, `dense-alloc-v1`, `dense-loop-v1`, `record-shape-v1`, `call-closure-v1`, `table-fallback-v1`, `cross-call-loop-v1`) independently scored on unseen private holdouts, bound to candidate manifests, and attested in `aot-open-corpus` (latest `d1f4a4cb`).
+
 ### Outstanding
-- [ ] **Phase 3.** Trial loop and instruction selection across calls; measure compile time to the same image and document JIT candidates.
-- [ ] **Outside validation.** At every phase bind unseen results and non-wins to the candidate manifest; never promote a fixture-specific win.
+
+None for Doc 93 Phases 1–3 (93 legacy operations/leaves remain untrialed in `aot/trials/ledger.tsv`; 3 pre-existing sealed-module follow-up bugs are tracked in `TODO.md`).
 
 ## Why this exists
 
