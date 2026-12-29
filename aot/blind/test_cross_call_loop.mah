@@ -1,0 +1,751 @@
+-- Untimed Gate 1 checks for cross-call-loop-v1. No provider calls or CPU-3 timing.
+local F = require("aot.blind.files")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local plan = require("aot.blind.cross-call-loop-v1.scripts")
+local sandbox = require("aot.blind.sandbox")
+local workloads = require("aot.blind.workloads")
+local modes = require("aot.blind.coverage").modes(plan.coverage)
+local base = "/home/bart/Projects/cross-call-loop-v1-trial-runs"
+local packet = "aot/blind/cross-call-loop-v1/"
+local vm = "/home/bart/Projects/cli-number-v1-trial-runs/gate1-vm/mahina"
+
+local spec = workloads.get("cross-call-loop-v1")
+assert(spec.local_only and spec.mask_agy and spec.freestanding_flags and spec.strict_fp)
+assert(
+    #modes == 76
+        and modes[11] == "int-tails"
+        and modes[26] == "call-callback"
+        and modes[76] == "call-passes=64"
+)
+assert(F.cmd({
+        "sha256sum",
+        vm,
+    }):sub(1, 64) == "95d357f227346b07384ea296eb7f8457f2f3b0e5fb278b0f08cc2554c37d15e7")
+assert(F.cmd({ "gcc", "-dumpfullversion" }) == "13.3.0")
+
+-- Zero-leak check on public packet files.
+for _, name in ipairs({ "TASK.md", "loop.h" }) do
+    local text = F.read(packet .. name):lower()
+    for _, forbidden in ipairs({
+        "mahina", "lua", "jit", "aot", "compiler", "benchmark", "doc 93", "doc93", "lune", "zig",
+        "holdout",
+    }) do
+        assert(not text:find(forbidden, 1, true), "packet leak '" .. forbidden .. "' in " .. name)
+    end
+end
+print("zero-leak check passed (TASK.md, loop.h)")
+
+F.private(base)
+local root = F.cmd({ "mktemp", "-d", base .. "/checks.XXXXXXXX" })
+local cache = base .. "/zig-cache"
+print(root)
+
+local function run(argv, timeout)
+    argv.timeout = timeout or 30
+    argv.check = false
+    local r = proc.run(argv)
+    assert(
+        r.ok and not r.truncated,
+        tostring(r.code) .. " " .. h.text(r.stderr) .. " " .. h.text(r.stdout)
+    )
+    return h.text(r.stdout)
+end
+
+local function zig(action, options, source)
+    local cmd = {
+        "env",
+        "ZIG_LOCAL_CACHE_DIR=.zig-cache/whole-local",
+        "TMPDIR=" .. root,
+        "zig",
+        action,
+        "--cache-dir",
+        cache,
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    cmd[#cmd + 1] = source
+    return run(cmd)
+end
+
+local function judgeCmd(action, options)
+    local cmd = {
+        "env",
+        "ZIG_LOCAL_CACHE_DIR=.zig-cache/whole-local",
+        "TMPDIR=" .. root,
+        "zig",
+        action,
+        "--cache-dir",
+        cache,
+        "-lc",
+        "-O",
+        "ReleaseFast",
+        "-mcpu=x86_64_v3",
+        "-fno-stack-protector",
+        "--dep",
+        "ring_common",
+        "--dep",
+        "jit_unwind",
+        "-Mroot=" .. packet .. "judge.zig",
+        "-Mring_common=aot/blind/ring/common.zig",
+        "-Mjit_unwind=src/jit_unwind.zig",
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    return run(cmd)
+end
+
+local function gcc(options)
+    local cmd = {
+        "env",
+        "TMPDIR=" .. root,
+        "gcc",
+        "-O3",
+        "-std=gnu17",
+        "-march=x86-64-v3",
+        "-fno-pie",
+        "-no-pie",
+        "-ffreestanding",
+        "-fno-stack-protector",
+        "-fno-tree-loop-distribute-patterns",
+        "-ffp-contract=off",
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    return run(cmd)
+end
+
+local function linkJudge(name, entry)
+    gcc({
+        "-static",
+        "-Wl,-z,noexecstack",
+        root .. "/judge.o",
+        entry,
+        "-lm",
+        "-o",
+        root .. "/" .. name,
+    })
+end
+
+zig("test", {}, packet .. "cases.zig")
+judgeCmd("test", {})
+judgeCmd("build-obj", { "-femit-bin=" .. root .. "/judge.o" })
+
+local entry = root .. "/reference.o"
+gcc({ "-c", packet .. "reference/entry.S", "-o", entry })
+local defined = F.cmd({ "nm", "-g", "--defined-only", entry })
+assert(defined:find(" T loop_int_pipeline", 1, true))
+assert(defined:find(" T loop_fp_blend", 1, true))
+assert(defined:find(" T loop_cross_call", 1, true))
+assert(F.cmd({ "nm", "-u", entry }) == "")
+
+linkJudge("judge", entry)
+gcc({
+    "-static",
+    "-nostdlib",
+    "-s",
+    "-Wl,-z,noexecstack,-z,noseparate-code",
+    packet .. "caller.S",
+    entry,
+    "-o",
+    root .. "/native",
+})
+gcc({
+    "-static",
+    "-nostdlib",
+    "-s",
+    "-Wl,-z,noexecstack",
+    packet .. "audit.S",
+    entry,
+    "-o",
+    root .. "/audit",
+})
+
+local function isolated(binary, seed)
+    return h.run(
+        nil,
+        {
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            root .. "/" .. binary,
+            "/work/judge",
+        },
+        {
+            "/usr/bin/prlimit",
+            "--as=536870912:536870912",
+            "--nofile=64:64",
+            "--",
+            "/work/judge",
+            tostring(seed),
+            "verify",
+        },
+        nil,
+        { cpu = "--cpu=15:15", wall = 20 }
+    )
+end
+
+for _, seed in ipairs({ 1, 4294967295 }) do
+    local r = isolated("judge", seed)
+    assert(
+        not h.fault(r) and r.code == 0 and #r.stderr == 0,
+        tostring(r.code) .. " " .. h.text(r.stderr)
+    )
+    assert(h.text(r.stdout):match("^76 regions"))
+    print(seed, (h.text(r.stdout):gsub("\n$", "")))
+end
+
+-- Verify sandbox.compiled path (object budget + freestanding flags + standalone caller link).
+local specCopy = {}
+for k, v in pairs(spec) do
+    specCopy[k] = v
+end
+specCopy.object = root .. "/judge.o"
+sandbox.compiled(specCopy, packet .. "reference/entry.S", function(exe, meta, standalone)
+    assert(meta.gcc == "13.3.0" and meta.workload == "cross-call-loop-v1")
+    local sb_native = root .. "/sandbox-native"
+    standalone(sb_native)
+    assert(F.cmd({ "test", "-x", sb_native }) == "")
+    local r = h.run(
+        nil,
+        {
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            exe,
+            "/work/judge",
+        },
+        {
+            "/usr/bin/prlimit",
+            "--as=536870912:536870912",
+            "--nofile=64:64",
+            "--",
+            "/work/judge",
+            "1",
+            "verify",
+        },
+        nil,
+        { cpu = "--cpu=15:15", wall = 20 }
+    )
+    assert(not h.fault(r) and r.code == 0 and h.text(r.stdout):match("^76 regions"))
+end)
+print("sandbox.compiled + standalone link passed")
+
+-- Independent strict C17 scalar reference + targeted negative-audit controls (a), (b), (c).
+local scalar_c = root .. "/scalar_ref.c"
+F.publish(scalar_c, [[
+#include "loop.h"
+#include <stddef.h>
+
+_Static_assert(sizeof(LoopIntIn) == 88, "LoopIntIn ABI");
+_Static_assert(sizeof(LoopIntOut) == 32, "LoopIntOut ABI");
+_Static_assert(sizeof(LoopFpIn) == 88, "LoopFpIn ABI");
+_Static_assert(sizeof(LoopFpOut) == 32, "LoopFpOut ABI");
+_Static_assert(sizeof(LoopRecord) == 32, "LoopRecord ABI");
+_Static_assert(sizeof(LoopParams) == 48, "LoopParams ABI");
+_Static_assert(sizeof(LoopState) == 32, "LoopState ABI");
+_Static_assert(sizeof(LoopCallIn) == 48, "LoopCallIn ABI");
+_Static_assert(sizeof(LoopCallOut) == 16, "LoopCallOut ABI");
+
+static void floor_divmod(int64_t x, int64_t d, int64_t *oq, int64_t *or_) {
+    if (x == INT64_MIN && d == -1) {
+        *oq = INT64_MIN;
+        *or_ = 0;
+        return;
+    }
+    int64_t qt = x / d;
+    int64_t rt = x % d;
+    if (rt != 0 && ((rt ^ d) < 0)) {
+        *oq = qt - 1;
+        *or_ = rt + d;
+    } else {
+        *oq = qt;
+        *or_ = rt;
+    }
+}
+
+static uint64_t fbits(double x) {
+    union { double d; uint64_t u; } u = { .d = x };
+    return u.u;
+}
+
+uint32_t loop_int_pipeline(const LoopIntIn *in, LoopIntOut *out) {
+    if (!in || !out) return LOOP_BAD_ARGS;
+    if (in->n > 262144u || in->passes == 0 || in->passes > 64u) return LOOP_BAD_ARGS;
+    if ((uint64_t)in->passes * (uint64_t)in->n > 4194304ULL) return LOOP_BAD_ARGS;
+    if (in->mode > LOOP_INT_FLOORDIV) return LOOP_BAD_ARGS;
+    if (in->n > 0 && (!in->src || !in->dst)) return LOOP_BAD_ARGS;
+    if (in->mode == LOOP_INT_AFFINE && in->div_kind > 1u) return LOOP_BAD_ARGS;
+    if (in->mode == LOOP_INT_RECURRENCE && (in->div_kind != 0u || in->clamp_lo > in->clamp_hi))
+        return LOOP_BAD_ARGS;
+    if (in->mode == LOOP_INT_FLOORDIV) {
+        if (in->div_kind > LOOP_DIV_ARRAY) return LOOP_BAD_ARGS;
+        if (in->div_kind == LOOP_DIV_ARRAY && in->n > 0 && !in->aux) return LOOP_BAD_ARGS;
+    }
+
+    if (in->mode == LOOP_INT_RECURRENCE) {
+        int64_t acc = in->init_acc;
+        for (uint32_t p = 0; p < in->passes; ++p) {
+            for (uint32_t i = 0; i < in->n; ++i) {
+                int64_t raw = (int64_t)((uint64_t)acc * (uint64_t)in->mul + (uint64_t)in->src[i] + (uint64_t)in->add);
+                if (in->divisor == 0) {
+                    out->main_sum = 0; out->aux_sum = 0; out->final_acc = acc;
+                    out->completed = i; out->fault_pass = p;
+                    return LOOP_DIV_ZERO;
+                }
+                int64_t q, r;
+                floor_divmod(raw, in->divisor, &q, &r);
+                (void)q;
+                if (r < in->clamp_lo) r = in->clamp_lo;
+                if (r > in->clamp_hi) r = in->clamp_hi;
+                in->dst[i] = r;
+                acc = r;
+            }
+        }
+        uint64_t ms = 0, as = 0;
+        for (uint32_t i = 0; i < in->n; ++i) {
+            ms += (uint64_t)in->dst[i];
+            as += (uint64_t)in->dst[i] * (uint64_t)(i + 1u);
+        }
+        out->main_sum = ms; out->aux_sum = as; out->final_acc = acc;
+        out->completed = in->n; out->fault_pass = 0;
+        return LOOP_OK;
+    }
+
+    if (in->mode == LOOP_INT_FLOORDIV) {
+        uint64_t qsum = 0, rsum = 0;
+        for (uint32_t p = 0; p < in->passes; ++p) {
+            for (uint32_t i = 0; i < in->n; ++i) {
+                int64_t x = (int64_t)((uint64_t)in->src[i] + (uint64_t)p);
+                int64_t d = (in->div_kind == LOOP_DIV_CONST7) ? 7
+                          : (in->div_kind == LOOP_DIV_ARRAY) ? in->aux[i] : in->divisor;
+                if (d == 0) {
+                    out->main_sum = qsum; out->aux_sum = rsum; out->final_acc = 0;
+                    out->completed = i; out->fault_pass = p;
+                    return LOOP_DIV_ZERO;
+                }
+                int64_t q, r;
+                floor_divmod(x, d, &q, &r);
+                in->dst[i] = q;
+                qsum += (uint64_t)q;
+                rsum += (uint64_t)r * (uint64_t)(i + 1u);
+            }
+        }
+        out->main_sum = qsum; out->aux_sum = rsum; out->final_acc = 0;
+        out->completed = in->n; out->fault_pass = 0;
+        return LOOP_OK;
+    }
+
+    for (uint32_t p = 0; p < in->passes; ++p) {
+        uint64_t step_add = (uint64_t)in->add + (uint64_t)p;
+        uint32_t i = 0;
+#ifdef BUG_ALIAS
+        for (; i + 4u <= in->n; i += 4u) {
+            int64_t v0 = in->src[i], v1 = in->src[i + 1u], v2 = in->src[i + 2u], v3 = in->src[i + 3u];
+            in->dst[i] = (int64_t)((uint64_t)v0 * (uint64_t)in->mul + step_add);
+            in->dst[i + 1u] = (int64_t)((uint64_t)v1 * (uint64_t)in->mul + step_add);
+            in->dst[i + 2u] = (int64_t)((uint64_t)v2 * (uint64_t)in->mul + step_add);
+            in->dst[i + 3u] = (int64_t)((uint64_t)v3 * (uint64_t)in->mul + step_add);
+        }
+#endif
+        for (; i < in->n; ++i) {
+            in->dst[i] = (int64_t)((uint64_t)in->src[i] * (uint64_t)in->mul + step_add);
+        }
+    }
+    uint64_t ms = 0, as = 0;
+    for (uint32_t i = 0; i < in->n; ++i) {
+        ms += (uint64_t)in->dst[i];
+        as += (uint64_t)in->dst[i] * (uint64_t)(i + 1u);
+    }
+    out->main_sum = ms; out->aux_sum = as; out->final_acc = 0;
+    out->completed = in->n; out->fault_pass = 0;
+    return LOOP_OK;
+}
+
+uint32_t loop_fp_blend(const LoopFpIn *in, LoopFpOut *out) {
+    if (!in || !out) return LOOP_BAD_ARGS;
+    if (in->pad != 0 || in->n > 262144u || in->passes == 0 || in->passes > 64u) return LOOP_BAD_ARGS;
+    if ((uint64_t)in->passes * (uint64_t)in->n > 4194304ULL) return LOOP_BAD_ARGS;
+    if (in->mode > LOOP_FP_SELECT) return LOOP_BAD_ARGS;
+    if (in->n > 0 && (!in->a || !in->b || !in->c || !in->dst)) return LOOP_BAD_ARGS;
+
+    double ordered = 0.0;
+    if (in->mode == LOOP_FP_ORDERED_SUM) {
+        double acc = in->init_sum;
+        for (uint32_t p = 0; p < in->passes; ++p) {
+#ifdef BUG_REASSOC
+            double a0 = acc, a1 = 0.0;
+            uint32_t i = 0;
+            for (; i + 2u <= in->n; i += 2u) {
+                double v0 = (in->a[i] * in->alpha + in->b[i]) - (in->c[i] * in->beta);
+                double v1 = (in->a[i + 1u] * in->alpha + in->b[i + 1u]) - (in->c[i + 1u] * in->beta);
+                a0 = a0 + v0;
+                a1 = a1 + v1;
+                in->dst[i] = a0;
+                in->dst[i + 1u] = a0 + a1;
+            }
+            acc = a0 + a1;
+            for (; i < in->n; ++i) {
+                double v = (in->a[i] * in->alpha + in->b[i]) - (in->c[i] * in->beta);
+                acc = acc + v;
+                in->dst[i] = acc;
+            }
+#else
+            for (uint32_t i = 0; i < in->n; ++i) {
+                double t1 = in->a[i] * in->alpha;
+                double t2 = t1 + in->b[i];
+                double t3 = in->c[i] * in->beta;
+                double v = t2 - t3;
+                acc = acc + v;
+                in->dst[i] = acc;
+            }
+#endif
+        }
+        ordered = acc;
+    } else if (in->mode == LOOP_FP_VECTOR_CLAMP) {
+        for (uint32_t p = 0; p < in->passes; ++p) {
+            for (uint32_t i = 0; i < in->n; ++i) {
+                double x = (p == 0) ? in->a[i] : in->dst[i];
+#ifdef BUG_FMA
+                double t2 = __builtin_fma(x, in->alpha, in->b[i]);
+                double t3 = in->c[i] * in->beta;
+                double v = t2 - t3;
+#else
+                double t1 = x * in->alpha;
+                double t2 = t1 + in->b[i];
+                double t3 = in->c[i] * in->beta;
+                double v = t2 - t3;
+#endif
+#ifdef BUG_NAN
+                double v1 = !(v >= in->lo) ? in->lo : v;
+                double v2 = !(v1 <= in->hi) ? in->hi : v1;
+#else
+                double v1 = (v < in->lo) ? in->lo : v;
+                double v2 = (in->hi < v1) ? in->hi : v1;
+#endif
+                in->dst[i] = v2;
+            }
+        }
+    } else {
+        for (uint32_t p = 0; p < in->passes; ++p) {
+            for (uint32_t i = 0; i < in->n; ++i) {
+                double x = (p == 0) ? in->a[i] : in->dst[i];
+                double y = in->b[i];
+                double z = in->c[i];
+                in->dst[i] = (x < y) ? (x + z) : (y - z);
+            }
+        }
+    }
+
+    uint64_t bsum = 0, bxor = 0;
+    for (uint32_t i = 0; i < in->n; ++i) {
+        uint64_t u = fbits(in->dst[i]);
+        bsum += u;
+        bxor ^= (u ^ ((uint64_t)(i + 1u) * 0x9e3779b185ebca87ULL));
+    }
+    out->ordered_sum = ordered;
+    out->bit_sum = bsum;
+    out->bit_xor = bxor;
+    out->count = (uint64_t)in->passes * (uint64_t)in->n;
+    return LOOP_OK;
+}
+
+uint32_t loop_cross_call(const LoopCallIn *in, LoopCallOut *out) {
+    if (!in || !out || !in->params || !in->state) return LOOP_BAD_ARGS;
+    if (in->pad != 0 || in->n > 131072u || in->passes == 0 || in->passes > 64u) return LOOP_BAD_ARGS;
+    if ((uint64_t)in->passes * (uint64_t)in->n > 2097152ULL) return LOOP_BAD_ARGS;
+    if (in->mode > LOOP_CALL_CALLBACK) return LOOP_BAD_ARGS;
+    if (in->n > 0 && !in->recs) return LOOP_BAD_ARGS;
+    if ((in->mode == LOOP_CALL_CALLBACK) != (in->callback != NULL)) return LOOP_BAD_ARGS;
+    if (in->mode != LOOP_CALL_CALLBACK && in->params->clamp_lo > in->params->clamp_hi) return LOOP_BAD_ARGS;
+
+    for (uint32_t p = 0; p < in->passes; ++p) {
+        for (uint32_t i = 0; i < in->n; ++i) {
+            LoopRecord *r = &in->recs[i];
+            if (in->mode == LOOP_CALL_CALLBACK) {
+                uint32_t st = in->callback(r, in->params, in->state);
+                if (st != LOOP_OK) {
+                    out->digest = 0; out->completed = i; out->fault_pass = p;
+                    return st;
+                }
+                continue;
+            }
+            if (r->tag == 0u) {
+                int64_t v = (int64_t)((uint64_t)r->val * (uint64_t)in->params->scale + (uint64_t)in->params->bias);
+                if (v < in->params->clamp_lo) v = in->params->clamp_lo;
+                if (v > in->params->clamp_hi) v = in->params->clamp_hi;
+                r->val = v;
+                in->state->acc = (int64_t)((uint64_t)in->state->acc + (uint64_t)v);
+                in->state->events += 1u;
+            } else if (r->tag == 1u) {
+                if (in->params->divisor == 0) {
+                    out->digest = 0; out->completed = i; out->fault_pass = p;
+                    return LOOP_DIV_ZERO;
+                }
+                int64_t q, rem;
+                floor_divmod((int64_t)((uint64_t)r->val + (uint64_t)in->params->bias), in->params->divisor, &q, &rem);
+                (void)q;
+                r->val = rem;
+                in->state->acc = (int64_t)((uint64_t)in->state->acc + (uint64_t)rem * (uint64_t)in->params->scale);
+                in->state->events += 1u;
+            } else if (r->tag == 2u) {
+                int64_t d = (r->key < r->val)
+                    ? (int64_t)((uint64_t)r->val - (uint64_t)r->key)
+                    : (int64_t)((uint64_t)r->key - (uint64_t)r->val);
+                if (d < in->params->clamp_lo) d = in->params->clamp_lo;
+                if (d > in->params->clamp_hi) d = in->params->clamp_hi;
+                r->val = d;
+                in->state->acc ^= d;
+                in->state->events += 1u;
+            } else if (r->tag == 3u) {
+                double w = r->weight * in->params->gain;
+                if (w < 0.0) w = -w;
+                r->weight = w;
+                in->state->wsum = in->state->wsum + w;
+                in->state->count += 1;
+                in->state->events += 1u;
+            } else {
+                out->digest = 0; out->completed = i; out->fault_pass = p;
+                return LOOP_BAD_ARGS;
+            }
+            if (in->mode == LOOP_CALL_STATEFUL_EFFECT) {
+                if ((r->flags & 1u) != 0u) {
+                    in->params->bias = (int64_t)((uint64_t)in->params->bias + (uint64_t)((r->key & 15) - 7));
+                    in->params->scale ^= 1;
+                }
+                if ((r->flags & 2u) != 0u) {
+                    in->params->divisor = (int64_t)((uint64_t)in->params->divisor + (uint64_t)((int64_t)((r->flags >> 2) & 3u) - 1));
+                }
+            }
+        }
+    }
+    uint64_t h = (uint64_t)in->state->acc
+        ^ ((uint64_t)in->state->count * 0x9e3779b185ebca87ULL)
+        ^ fbits(in->state->wsum)
+        ^ (in->state->events * 0xc2b2ae3d27d4eb4fULL)
+        ^ (uint64_t)in->params->bias
+        ^ ((uint64_t)in->params->scale << 1)
+        ^ ((uint64_t)in->params->divisor << 2);
+    for (uint32_t i = 0; i < in->n; ++i) {
+        h = h * 0x9e3779b185ebca87ULL + ((uint64_t)in->recs[i].val ^ fbits(in->recs[i].weight));
+    }
+    out->digest = h;
+    out->completed = in->n;
+    out->fault_pass = 0;
+    return LOOP_OK;
+}
+]])
+
+-- Verify clean C17 scalar reference passes judge 1 verify!
+gcc({
+    "-I",
+    packet,
+    "-c",
+    scalar_c,
+    "-o",
+    root .. "/scalar_ref.o",
+})
+linkJudge("scalar_ref", root .. "/scalar_ref.o")
+do
+    local r = isolated("scalar_ref", 1)
+    assert(
+        not h.fault(r) and r.code == 0 and h.text(r.stdout):match("^76 regions"),
+        "clean C17 scalar ref failed: " .. tostring(r.code) .. " " .. h.text(r.stderr)
+    )
+end
+print("independent C17 scalar reference passed 76/76 + verifyExtra")
+
+-- Negative controls (a), (b), (c): FMA contraction, FP reassociation, NaN polarity, unsound alias.
+for _, tc in ipairs({
+    { name = "bad_fma", flag = "-DBUG_FMA", err = "WrongFpResult" },
+    { name = "bad_reassoc", flag = "-DBUG_REASSOC", err = "WrongFpResult" },
+    { name = "bad_nan", flag = "-DBUG_NAN", err = "WrongFpResult" },
+    { name = "bad_alias", flag = "-DBUG_ALIAS", err = "WrongIntResult" },
+}) do
+    gcc({
+        "-I",
+        packet,
+        tc.flag,
+        "-c",
+        scalar_c,
+        "-o",
+        root .. "/" .. tc.name .. ".o",
+    })
+    linkJudge(tc.name, root .. "/" .. tc.name .. ".o")
+    local r = isolated(tc.name, 1)
+    assert(
+        not h.fault(r) and r.code == 1 and h.text(r.stderr):find(tc.err, 1, true),
+        tc.name
+            .. " did not reject with "
+            .. tc.err
+            .. ": code="
+            .. tostring(r.code)
+            .. " err="
+            .. h.text(r.stderr)
+    )
+    print("negative control passed:", tc.name, "->", tc.err)
+end
+
+-- Negative control (d): ABI clobber, 32 KiB stack overflow, and forbidden syscall.
+local function negativeAsm(name, asm, expectation)
+    local path = root .. "/" .. name
+    F.publish(path .. ".S", [[
+.text
+.globl loop_int_pipeline, loop_fp_blend, loop_cross_call
+loop_int_pipeline:
+loop_fp_blend:
+loop_cross_call:
+]] .. asm .. [[
+    mov $1, %eax
+    ret
+.section .note.GNU-stack,"",@progbits
+]])
+    gcc({ "-c", path .. ".S", "-o", path .. ".o" })
+    linkJudge(name, path .. ".o")
+    expectation(isolated(name, 1))
+end
+
+negativeAsm("abi", "    xor %ebx, %ebx\n", function(out)
+    assert(not h.fault(out) and out.code == 1 and h.text(out.stderr):find("BadAbi", 1, true))
+end)
+negativeAsm("stack", "    movb $0, -32768(%rsp)\n", function(out)
+    assert(out.signal == 11 or out.code == 139, tostring(out.code))
+end)
+negativeAsm("syscall", "    mov $39, %eax\n    syscall\n", function(out)
+    assert(out.signal == 31 or out.code == 159, tostring(out.code))
+end)
+print("negative controls passed: abi (BadAbi), stack (SIGSEGV), syscall (SIGSYS)")
+
+-- Negative control (e): budget overflow (.text > 16384, .rodata > 16384, writable static > 0).
+local function negativeBudget(name, asm, expected_err)
+    local dir = root .. "/" .. name
+    F.cmd({ "mkdir", "-m700", dir })
+    local path = dir .. "/entry.S"
+    F.publish(path, asm)
+    local ok, err = pcall(sandbox.compiled, specCopy, path, function()
+    end)
+    assert(
+        not ok and tostring(err):find(expected_err, 1, true),
+        name .. " expected '" .. expected_err .. "', got: " .. tostring(err)
+    )
+    print("negative budget control passed:", name, "->", expected_err)
+end
+
+negativeBudget("over_text", [[
+.text
+.globl loop_int_pipeline, loop_fp_blend, loop_cross_call
+loop_int_pipeline:
+loop_fp_blend:
+loop_cross_call:
+    xor %eax, %eax
+    ret
+    .space 16400, 0x90
+.section .note.GNU-stack,"",@progbits
+]], "object budget")
+
+negativeBudget("over_rodata", [[
+.text
+.globl loop_int_pipeline, loop_fp_blend, loop_cross_call
+loop_int_pipeline:
+loop_fp_blend:
+loop_cross_call:
+    xor %eax, %eax
+    ret
+.section .rodata
+    .space 16400, 0
+.section .note.GNU-stack,"",@progbits
+]], "object budget")
+
+negativeBudget("mut_static", [[
+.text
+.globl loop_int_pipeline, loop_fp_blend, loop_cross_call
+loop_int_pipeline:
+loop_fp_blend:
+loop_cross_call:
+    xor %eax, %eax
+    ret
+.bss
+    .space 8
+.section .note.GNU-stack,"",@progbits
+]], "mutable static data")
+
+-- Audit: 0 candidate syscalls, flat RSS over 33 calls, exact caller.S mmap/VMA behavior.
+print((run({ vm, packet .. "audit.mah", root }, 45):gsub("\n$", "")))
+
+-- Full-transcript 76/76 byte-for-byte pinned tier-0 parity on BOTH seeds.
+for _, seed in ipairs({ "1", "4294967295" }) do
+    local parity = root .. "/parity-" .. seed
+    F.cmd({ "mkdir", "-m700", parity })
+    F.cmd({ "ln", root .. "/native", parity .. "/native" })
+    F.cmd({ "ln", root .. "/judge", parity .. "/judge" })
+    print(
+        "seed=" .. seed,
+        (run(
+            {
+                vm,
+                packet .. "process.mah",
+                "verify-full",
+                parity,
+                seed,
+            },
+            180
+        ):gsub("\n$", ""))
+    )
+end
+
+-- Check the real report reducer with synthetic samples (no CPU-3 timing!).
+local mock = root .. "/mock-report"
+F.cmd({ "mkdir", "-m700", mock })
+local timelines, groups = {}, {}
+for _, mode in ipairs(modes) do
+    groups[mode] = { 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13 }
+    for _, engine in ipairs({ "assembly", "tier0", "jit" }) do
+        timelines[#timelines + 1] = table.concat(
+            {
+                mode,
+                engine,
+                "trace",
+                1,
+                4,
+                4096,
+            },
+            "\t"
+        )
+        local baseNs = engine == "assembly" and 500 or 1000
+        for _, phase in ipairs({ "warm", "cold" }) do
+            for rep = 1, 3 do
+                timelines[#timelines + 1] = table.concat(
+                    {
+                        mode,
+                        engine,
+                        phase,
+                        rep,
+                        baseNs + rep,
+                        8192,
+                    },
+                    "\t"
+                )
+            end
+        end
+    end
+end
+local records = require("aot.blind.records")
+F.publish(mock .. "/parity.tsv", F.read(root .. "/parity-1/parity.tsv"))
+F.publish(mock .. "/samples.tsv", table.concat(timelines, "\n") .. "\n")
+F.publish(mock .. "/callable.json", records.encode({
+        ["1"] = { raw_batch_ns = groups },
+    }))
+assert(run({
+        vm,
+        packet .. "report.mah",
+        mock,
+        mock .. "/regions.tsv",
+    }):find("76 measured regions, 0 JIT process losses", 1, true))
+local lines = 0
+for _ in F.read(mock .. "/regions.tsv"):gmatch("[^\n]+") do
+    lines = lines + 1
+end
+assert(lines == #modes * 3 + 1)
+print("report reducer checked with synthetic samples")

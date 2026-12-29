@@ -1,0 +1,105 @@
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local plan = require("aot.blind.cross-call-loop-v1.scripts")
+local modes = require("aot.blind.coverage").modes(plan.coverage)
+local root = F.cmd({ "realpath", "-e", assert(arg[1]) })
+assert(root:match("^/home/bart/Projects/cross%-call%-loop%-v1%-trial%-runs/"), root)
+assert(#arg == 2)
+
+local function checkedParity()
+    local passed = 0
+    for line in F.read(root .. "/parity.tsv"):gmatch("[^\n]+") do
+        local index, name, bytes = line:match("^(%d+)\t([^\t]+)\t(%d+)$")
+        assert(
+            tonumber(index) == passed + 1 and name == modes[passed + 1] and tonumber(bytes) >= 40,
+            line
+        )
+        passed = passed + 1
+    end
+    assert(passed == #modes, "incomplete parity")
+end
+
+checkedParity()
+
+local spec = {
+    sizes = { 1 },
+    modes = modes,
+}
+local scores = require("aot.blind.scores").reduce(spec, R.read(root .. "/callable.json"))["1"]
+local engines = { "assembly", "tier0", "jit" }
+local rows = {}
+for _, name in ipairs(modes) do
+    rows[name] = {}
+    for _, engine in ipairs(engines) do
+        rows[name][engine] = {
+            warm = {},
+            cold = {},
+            peak = 0,
+        }
+    end
+end
+for line in F.read(root .. "/samples.tsv"):gmatch("[^\n]+") do
+    local mode, engine, phase, rep, count, bytes = line:match(
+        "^([^\t]+)\t([^\t]+)\t(%w+)\t(%d+)\t(%d+)\t(%d+)$"
+    )
+    local row = assert(assert(rows[mode], line)[engine], line)
+    rep, count, bytes = tonumber(rep), tonumber(count), tonumber(bytes)
+    assert(count > 0 and bytes > 0, line)
+    if phase == "trace" then
+        assert(rep == 1 and not row.calls, line)
+        row.calls, row.image = count, bytes
+    else
+        local values = assert(row[phase], line)
+        assert(rep == #values + 1 and rep <= 3, line)
+        values[rep] = count
+        row.peak = math.max(row.peak, bytes)
+    end
+end
+
+local report = {
+    "region\tengine\twarm_ns\tcold_ns\tpeak_bytes\timage_bytes\tsyscalls\twarm_n\twarm_spread_ns\tcold_n\tcold_spread_ns\tcallable_ns\tcallable_min_ns\tcallable_max_ns\n",
+}
+local failed = 0
+for _, name in ipairs(modes) do
+    local group = rows[name]
+    for _, engine in ipairs(engines) do
+        local row = group[engine]
+        assert(#row.warm == 3 and #row.cold == 3 and row.calls and row.image, name .. " " .. engine)
+        table.sort(row.warm)
+        table.sort(row.cold)
+        local callable, lo, hi = "-", "-", "-"
+        if engine == "assembly" then
+            callable = scores.median_ns[name]
+            lo, hi = table.unpack(scores.range_ns[name])
+        end
+        report[#report + 1] = table.concat(
+            {
+                name,
+                engine,
+                row.warm[2],
+                row.cold[2],
+                row.peak,
+                row.image,
+                row.calls,
+                3,
+                row.warm[3] - row.warm[1],
+                3,
+                row.cold[3] - row.cold[1],
+                callable,
+                lo,
+                hi,
+            },
+            "\t"
+        )
+            .. "\n"
+    end
+    for _, phase in ipairs({ "warm", "cold" }) do
+        if group.assembly[phase][2] > group.jit[phase][2] then
+            print("JIT PROCESS FAILURE", name, phase)
+            failed = failed + 1
+        end
+    end
+end
+F.publish(arg[2], table.concat(report))
+print(string.format("%d measured regions, %d JIT process losses", #modes, failed))
+assert(failed == 0)

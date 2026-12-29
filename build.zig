@@ -336,7 +336,7 @@ pub fn build(b: *std.Build) void {
             trial_tools.dependOn(&b.addInstallFile(launch.getEmittedBin(), name).step);
         }
         const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
-        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "dense-loop-v1", "dense-alloc-v1", "record-shape-v1", "call-closure-v1", "table-fallback-v1", "cli-print-v1", "cli-startup-v1", "cli-number-v1", "int-arith-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
+        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "dense-loop-v1", "dense-alloc-v1", "record-shape-v1", "call-closure-v1", "table-fallback-v1", "cross-call-loop-v1", "cli-print-v1", "cli-startup-v1", "cli-number-v1", "int-arith-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
             const judge_module = b.createModule(.{
                 .root_source_file = b.path("aot/blind/" ++ id ++ "/judge.zig"),
                 .target = target,

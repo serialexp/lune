@@ -1,0 +1,478 @@
+local coverage = {
+    axes = {
+        { "int-affine-n", 0, 262144 },
+        { "int-floordiv-n", 0, 131072 },
+        { "fp-clamp-n", 0, 262144 },
+        { "fp-sum-n", 0, 131072 },
+        { "call-hoist-n", 0, 65536 },
+        { "call-passes", 1, 64 },
+    },
+    mixed = {
+        "int-tails",
+        "int-narrow-simd",
+        "int-wide-wrap",
+        "int-alias-inplace",
+        "int-alias-overlap1",
+        "int-alias-overlap3",
+        "int-recurrence",
+        "int-floordiv-const7",
+        "int-floordiv-array",
+        "int-floordiv-fault",
+        "fp-ieee-traps",
+        "fp-cancel-order",
+        "fp-select-alias",
+        "call-stateful",
+        "call-stateful-fault",
+        "call-callback",
+    },
+}
+
+-- Pure Mahina whole-process reference matching the exact binary wire format of caller.S.
+local source = [==[
+local file = assert(io.open(arg[1], "rb"))
+local data = file:read("a")
+file:close()
+local stdout = assert(io.open(arg[2] or "/proc/self/fd/1", "wb"))
+
+local out_buf = {}
+local out_n = 0
+local function put32(v)
+    out_buf[out_n + 1] = v & 255
+    out_buf[out_n + 2] = (v >> 8) & 255
+    out_buf[out_n + 3] = (v >> 16) & 255
+    out_buf[out_n + 4] = (v >> 24) & 255
+    out_n = out_n + 4
+end
+local function put64(v)
+    out_buf[out_n + 1] = v & 255
+    out_buf[out_n + 2] = (v >> 8) & 255
+    out_buf[out_n + 3] = (v >> 16) & 255
+    out_buf[out_n + 4] = (v >> 24) & 255
+    out_buf[out_n + 5] = (v >> 32) & 255
+    out_buf[out_n + 6] = (v >> 40) & 255
+    out_buf[out_n + 7] = (v >> 48) & 255
+    out_buf[out_n + 8] = (v >> 56) & 255
+    out_n = out_n + 8
+end
+local function get32(at)
+    return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24)
+end
+local function get64(at)
+    return get32(at) | (get32(at + 4) << 32)
+end
+
+local function fromBits(bits)
+    local negative = bits < 0
+    local exponent = (bits >> 52) & 2047
+    local mantissa = bits & 0xfffffffffffff
+    local f
+    if exponent == 0 then
+        f = mantissa * 0x1p-1074
+    elseif exponent == 2047 then
+        if mantissa ~= 0 then
+            return 0.0 / 0.0
+        end
+        f = math.huge
+    else
+        f = (1.0 + mantissa * 0x1p-52) * (2.0 ^ (exponent - 1023))
+    end
+    if negative then
+        return -f
+    end
+    return f
+end
+
+local function toBits(f)
+    if f ~= f then
+        return 0x7ff8000000000000
+    end
+    local sign = 0
+    if f < 0 or (f == 0.0 and 1.0 / f < 0) then
+        sign, f = 0x8000000000000000, -f
+    end
+    if f == math.huge then
+        return sign | 0x7ff0000000000000
+    end
+    if f == 0.0 then
+        return sign
+    end
+    if f < 0x1p-1022 then
+        return sign | math.tointeger(f / 0x1p-1074)
+    end
+    local e = math.floor(math.log(f, 2))
+    if e > 1023 then
+        e = 1023
+    end
+    local scaled = f / (2.0 ^ e)
+    if scaled < 1.0 then
+        scaled, e = scaled * 2.0, e - 1
+    end
+    if scaled >= 2.0 then
+        scaled, e = scaled * 0.5, e + 1
+    end
+    return sign | ((e + 1023) << 52) | math.tointeger((scaled - 1.0) * 0x1p52)
+end
+
+local function aliasExtra(ak)
+    if ak == 2 or ak == 4 then
+        return 1
+    elseif ak == 3 then
+        return 3
+    end
+    return 0
+end
+
+local function clamp(v, lo, hi)
+    if v < lo then
+        return lo
+    end
+    if v > hi then
+        return hi
+    end
+    return v
+end
+
+local kind = get32(1)
+local n = get32(5)
+local passes = get32(9)
+local mode = get32(13)
+local extra = get32(17)
+local ak = get32(21)
+local full = get32(25) == 1
+
+local w = {}
+for i = 0, 7 do
+    w[i] = get64(33 + i * 8)
+end
+
+if kind == 0 then
+    local mul, add, divisor, lo, hi, init_acc = w[0], w[1], w[2], w[3], w[4], w[5]
+    local total = n + aliasExtra(ak)
+    local buf = {}
+    local pos = 97
+    for i = 1, total do
+        buf[i] = get64(pos)
+        pos = pos + 8
+    end
+    local aux = {}
+    if mode == 2 and extra == 2 then
+        for i = 1, n do
+            aux[i] = get64(pos)
+            pos = pos + 8
+        end
+    end
+    local src_off, dst_off = 0, 0
+    local dst_buf = buf
+    if ak == 0 then
+        dst_buf = {}
+        local sent = 0x55aa55aa13572468
+        for i = 1, n do
+            dst_buf[i] = sent
+        end
+    elseif ak == 2 then
+        dst_off = 1
+    elseif ak == 3 then
+        dst_off = 3
+    elseif ak == 4 then
+        src_off = 1
+    end
+
+    local status, completed, fault_pass = 0, n, 0
+    local main_sum, aux_sum, final_acc = 0, 0, 0
+
+    if mode == 0 then
+        for p = 0, passes - 1 do
+            local step_add = add + p
+            for i = 1, n do
+                dst_buf[dst_off + i] = buf[src_off + i] * mul + step_add
+            end
+        end
+        for i = 1, n do
+            local u = dst_buf[dst_off + i]
+            main_sum = main_sum + u
+            aux_sum = aux_sum + u * i
+        end
+    elseif mode == 1 then
+        local acc = init_acc
+        local fault = false
+        for p = 0, passes - 1 do
+            for i = 1, n do
+                local raw = acc * mul + buf[src_off + i] + add
+                if divisor == 0 then
+                    status, completed, fault_pass, final_acc = 2, i - 1, p, acc
+                    fault = true
+                    break
+                end
+                local r = clamp(raw % divisor, lo, hi)
+                dst_buf[dst_off + i] = r
+                acc = r
+            end
+            if fault then
+                break
+            end
+        end
+        if not fault then
+            final_acc = acc
+            for i = 1, n do
+                local u = dst_buf[dst_off + i]
+                main_sum = main_sum + u
+                aux_sum = aux_sum + u * i
+            end
+        end
+    else
+        local qsum, rsum = 0, 0
+        local fault = false
+        for p = 0, passes - 1 do
+            for i = 1, n do
+                local x = buf[src_off + i] + p
+                local d = extra == 0 and divisor or (extra == 1 and 7 or aux[i])
+                if d == 0 then
+                    status, completed, fault_pass, main_sum, aux_sum = 2, i - 1, p, qsum, rsum
+                    fault = true
+                    break
+                end
+                local q, r = x // d, x % d
+                dst_buf[dst_off + i] = q
+                qsum = qsum + q
+                rsum = rsum + r * i
+            end
+            if fault then
+                break
+            end
+        end
+        if not fault then
+            main_sum, aux_sum = qsum, rsum
+        end
+    end
+
+    put64(main_sum)
+    put64(aux_sum)
+    put64(final_acc)
+    put32(completed)
+    put32(fault_pass)
+    put64(status)
+    if full then
+        for i = 1, n do
+            put64(dst_buf[dst_off + i])
+        end
+    end
+elseif kind == 1 then
+    local alpha, beta, lo, hi, init_sum =
+        fromBits(w[0]), fromBits(w[1]), fromBits(w[2]), fromBits(w[3]), fromBits(w[4])
+    local total = n + aliasExtra(ak)
+    local a_buf, b_buf, c_buf = {}, {}, {}
+    local pos = 97
+    for i = 1, total do
+        a_buf[i] = fromBits(get64(pos))
+        pos = pos + 8
+    end
+    for i = 1, n do
+        b_buf[i] = fromBits(get64(pos))
+        pos = pos + 8
+    end
+    for i = 1, n do
+        c_buf[i] = fromBits(get64(pos))
+        pos = pos + 8
+    end
+    local a_off, dst_off = 0, 0
+    local dst_buf = a_buf
+    if ak == 0 then
+        dst_buf = {}
+    elseif ak == 2 then
+        dst_off = 1
+    elseif ak == 3 then
+        dst_off = 3
+    elseif ak == 4 then
+        a_off = 1
+    end
+
+    local ordered = 0.0
+    if mode == 0 then
+        for p = 0, passes - 1 do
+            for i = 1, n do
+                local x = p == 0 and a_buf[a_off + i] or dst_buf[dst_off + i]
+                local t1 = x * alpha
+                local t2 = t1 + b_buf[i]
+                local t3 = c_buf[i] * beta
+                local v = t2 - t3
+                local v1 = v < lo and lo or v
+                local v2 = hi < v1 and hi or v1
+                dst_buf[dst_off + i] = v2
+            end
+        end
+    elseif mode == 1 then
+        local acc = init_sum
+        for _ = 0, passes - 1 do
+            for i = 1, n do
+                local t1 = a_buf[a_off + i] * alpha
+                local t2 = t1 + b_buf[i]
+                local t3 = c_buf[i] * beta
+                local v = t2 - t3
+                acc = acc + v
+                dst_buf[dst_off + i] = acc
+            end
+        end
+        ordered = acc
+    else
+        for p = 0, passes - 1 do
+            for i = 1, n do
+                local x = p == 0 and a_buf[a_off + i] or dst_buf[dst_off + i]
+                local y, z = b_buf[i], c_buf[i]
+                if x < y then
+                    dst_buf[dst_off + i] = x + z
+                else
+                    dst_buf[dst_off + i] = y - z
+                end
+            end
+        end
+    end
+
+    local bsum, bxor = 0, 0
+    local gold = 0x9e3779b185ebca87
+    for i = 1, n do
+        local u = toBits(dst_buf[dst_off + i])
+        bsum = bsum + u
+        bxor = bxor ~ (u ~ (i * gold))
+    end
+    put64(toBits(ordered))
+    put64(bsum)
+    put64(bxor)
+    put64(passes * n)
+    put64(0)
+    if full then
+        for i = 1, n do
+            put64(toBits(dst_buf[dst_off + i]))
+        end
+    end
+else
+    local scale, bias, divisor, lo, hi, gain = w[0], w[1], w[2], w[3], w[4], fromBits(w[5])
+    local acc = get64(97)
+    local count = get64(105)
+    local wsum = fromBits(get64(113))
+    local events = get64(121)
+    local keys, vals, weights, tags, flags = {}, {}, {}, {}, {}
+    local pos = 129
+    for i = 1, n do
+        keys[i] = get64(pos)
+        vals[i] = get64(pos + 8)
+        weights[i] = fromBits(get64(pos + 16))
+        tags[i] = get32(pos + 24)
+        flags[i] = get32(pos + 28)
+        pos = pos + 32
+    end
+
+    local status, completed, fault_pass = 0, n, 0
+    local fault = false
+    for p = 0, passes - 1 do
+        for i = 1, n do
+            if mode == 2 then
+                local v = clamp(vals[i] * scale + bias, lo, hi)
+                vals[i] = v
+                acc = acc + v
+                events = events + 1
+                if (flags[i] & 1) ~= 0 then
+                    bias = bias + ((keys[i] & 15) - 7)
+                    scale = scale ~ 1
+                end
+            else
+                local t = tags[i]
+                if t == 0 then
+                    local v = clamp(vals[i] * scale + bias, lo, hi)
+                    vals[i] = v
+                    acc = acc + v
+                    events = events + 1
+                elseif t == 1 then
+                    if divisor == 0 then
+                        status, completed, fault_pass = 2, i - 1, p
+                        fault = true
+                        break
+                    end
+                    local r = (vals[i] + bias) % divisor
+                    vals[i] = r
+                    acc = acc + r * scale
+                    events = events + 1
+                elseif t == 2 then
+                    local k, v = keys[i], vals[i]
+                    local d = clamp(k < v and (v - k) or (k - v), lo, hi)
+                    vals[i] = d
+                    acc = acc ~ d
+                    events = events + 1
+                elseif t == 3 then
+                    local wt = weights[i] * gain
+                    if wt < 0.0 then
+                        wt = -wt
+                    end
+                    weights[i] = wt
+                    wsum = wsum + wt
+                    count = count + 1
+                    events = events + 1
+                else
+                    status, completed, fault_pass = 1, i - 1, p
+                    fault = true
+                    break
+                end
+                if mode == 1 then
+                    local fl = flags[i]
+                    if (fl & 1) ~= 0 then
+                        bias = bias + ((keys[i] & 15) - 7)
+                        scale = scale ~ 1
+                    end
+                    if (fl & 2) ~= 0 then
+                        divisor = divisor + (((fl >> 2) & 3) - 1)
+                    end
+                end
+            end
+        end
+        if fault then
+            break
+        end
+    end
+
+    local digest = 0
+    if not fault then
+        local gold = 0x9e3779b185ebca87
+        local h = acc
+            ~ (count * gold)
+            ~ toBits(wsum)
+            ~ (events * 0xc2b2ae3d27d4eb4f)
+            ~ bias
+            ~ (scale << 1)
+            ~ (divisor << 2)
+        for i = 1, n do
+            h = h * gold + (vals[i] ~ toBits(weights[i]))
+        end
+        digest = h
+    end
+
+    put64(digest)
+    put64(acc)
+    put64(toBits(wsum))
+    put32(completed)
+    put32(fault_pass)
+    put64(status)
+    if full then
+        put64(scale)
+        put64(bias)
+        put64(divisor)
+        put64(lo)
+        put64(hi)
+        put64(toBits(gain))
+        put64(acc)
+        put64(count)
+        put64(toBits(wsum))
+        put64(events)
+        for i = 1, n do
+            put64(keys[i])
+            put64(vals[i])
+            put64(toBits(weights[i]))
+            put32(tags[i])
+            put32(flags[i])
+        end
+    end
+end
+
+stdout:write(out_buf)
+stdout:close()
+]==]
+
+return { coverage = coverage, source = source }

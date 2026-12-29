@@ -1,0 +1,109 @@
+local F = require("aot.blind.files")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local root = F.cmd({ "realpath", "-e", assert(arg[1]) })
+assert(root:match("^/home/bart/Projects/cross%-call%-loop%-v1%-trial%-runs/"), root)
+
+local function audit(mode, expected_samples)
+    local trace = "trace-" .. mode
+    local cmd = {
+        "/usr/bin/prlimit",
+        "--as=134217728:134217728",
+        "--nofile=32:32",
+        "--",
+        "/usr/bin/strace",
+        "-qq",
+        "-e",
+        "trace=mmap,munmap,madvise,brk,mremap",
+        "-o",
+        "/work/" .. trace,
+        "/work/audit",
+        mode,
+    }
+    local r = h.run(
+        root,
+        { "--unshare-user", "--disable-userns", "--proc", "/proc" },
+        cmd,
+        nil,
+        { wall = 20 }
+    )
+    assert(
+        not h.fault(r) and r.code == 0 and #r.stderr == 0,
+        mode .. " " .. tostring(r.code) .. " " .. h.text(r.stderr)
+    )
+    local out = h.text(r.stdout)
+    local pages, seen = nil, 0
+    for amount in out:gmatch("Anonymous:%s+(%d+) kB") do
+        assert(
+            not pages or amount == pages,
+            mode .. " leaked anonymous memory: " .. tostring(pages) .. " -> " .. amount
+        )
+        pages, seen = amount, seen + 1
+    end
+    assert(seen == expected_samples, mode .. " samples " .. seen)
+    local tr = h.text(h.read(root .. "/" .. trace))
+    assert(tr == "", mode .. " unexpected memory syscalls:\n" .. tr)
+    local hwm = assert(tonumber(out:match("VmHWM:%s+(%d+) kB")), out)
+    print(
+        string.format(
+            "%s: 0 memory syscalls, %d KiB peak RSS, %d KiB anonymous constant across %d samples",
+            mode,
+            hwm,
+            tonumber(pages),
+            seen
+        )
+    )
+end
+
+audit("i", 33)
+audit("f", 33)
+audit("c", 33)
+audit("k", 33)
+
+-- Also trace standalone native caller on a small region (n=17 -> 0 mmap syscalls)
+-- and a large region (n=262144 -> exactly 1 balanced caller mmap + 1 munmap, 0 from entry!)
+for _, spec in ipairs({
+    { id = 11, expect_maps = 0, label = "small" },
+    { id = 10, expect_maps = 1, label = "large" },
+}) do
+    local inp = root .. "/audit-in-" .. spec.label
+    F.cmd({
+        root .. "/judge",
+        "1",
+        "input",
+        tostring(spec.id),
+        inp,
+    })
+    local r = h.run(
+        root,
+        { "--unshare-user", "--disable-userns" },
+        {
+            "/usr/bin/strace",
+            "-qq",
+            "-e",
+            "trace=mmap,munmap,madvise,brk,mremap",
+            "-o",
+            "/work/trace-native-" .. spec.label,
+            "/work/native",
+        },
+        { file = inp }
+    )
+    assert(not h.fault(r) and r.code == 0 and #r.stderr == 0, spec.label .. " " .. h.text(r.stderr))
+    local tr = h.text(h.read(root .. "/trace-native-" .. spec.label))
+    local maps, unmaps = 0, 0
+    for line in tr:gmatch("[^\n]+") do
+        if line:match("^mmap%(") then
+            maps = maps + 1
+        elseif line:match("^munmap%(") then
+            unmaps = unmaps + 1
+        else
+            error("unexpected syscall in " .. spec.label .. ": " .. line)
+        end
+    end
+    assert(
+        maps == spec.expect_maps and unmaps == spec.expect_maps,
+        spec.label .. " maps=" .. maps .. " unmaps=" .. unmaps
+    )
+    print(
+        string.format("native-%s: %d mmap, %d munmap (0 entry syscalls)", spec.label, maps, unmaps)
+    )
+end

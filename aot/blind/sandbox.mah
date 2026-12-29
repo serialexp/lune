@@ -372,7 +372,7 @@ local function prepare(spec, source, callback, inspectOnly)
         "expected regular entry.c or entry.S for GCC, entry.zig for Zig"
     )
     local prev_scratch = scratch_parent
-    if spec.id == "table-fallback-v1" then
+    if spec.id == "table-fallback-v1" or spec.id == "cross-call-loop-v1" then
         local base = "/home/bart/Projects/" .. spec.archive
         host({
             "/usr/bin/mkdir",
@@ -401,6 +401,8 @@ local function prepare(spec, source, callback, inspectOnly)
         local version = sandbox({ gcc, "-dumpfullversion" }, {}, true):match("^%s*(%S+)%s*$")
         assert(version == "13.3.0", "wrong trial toolchain")
         local table_fallback = spec.id == "table-fallback-v1"
+        local cross_call_loop = spec.id == "cross-call-loop-v1"
+        local freestanding_v3 = table_fallback or cross_call_loop
         local gccFlags = { table.unpack(flags) }
         if spec.freestanding_flags then
             assert(not spec.zig)
@@ -409,12 +411,12 @@ local function prepare(spec, source, callback, inspectOnly)
         if spec.strict_fp then
             append(gccFlags, { "-ffp-contract=off" })
         end
-        if table_fallback then
+        if freestanding_v3 then
             append(gccFlags, { "-fno-pie", "-no-pie", "-ffreestanding" })
         end
         local compile = { gcc }
         append(compile, gccFlags)
-        if table_fallback then
+        if freestanding_v3 then
             compile[#compile + 1] = "-nostdlib"
         end
         append(compile, { "-c", "/" .. name, "-o", "/product" })
@@ -437,7 +439,7 @@ local function prepare(spec, source, callback, inspectOnly)
             or allocation
             or record_shape
             or call_closure
-            or table_fallback
+            or freestanding_v3
             or spec.id == "int-arith-v1"
             or spec.id == "cli-number-v1"
             or spec.id == "cli-print-v1"
@@ -463,9 +465,9 @@ local function prepare(spec, source, callback, inspectOnly)
                 end
             end
             local max_code = startup and 4096
-                or ((record_shape or call_closure or table_fallback) and 16384 or 8192)
+                or ((record_shape or call_closure or freestanding_v3) and 16384 or 8192)
             local max_data = startup and 4096
-                or ((record_shape or call_closure or table_fallback) and 16384 or 12288)
+                or ((record_shape or call_closure or freestanding_v3) and 16384 or 12288)
             assert(code > 0 and code <= max_code and data <= max_data, "object budget")
         end
         local link = { gcc }
@@ -493,8 +495,8 @@ local function prepare(spec, source, callback, inspectOnly)
         end
         append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
-            if table_fallback then
-                assert(not descriptor, "table input is supplied at runtime")
+            if freestanding_v3 then
+                assert(not descriptor, "wire input is supplied at runtime")
                 sandbox(
                     {
                         gcc,

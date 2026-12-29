@@ -762,6 +762,28 @@ specs["table-fallback-v1"] = {
     archive = "table-fallback-v1-trial-runs",
     coverage = require("aot.blind.table-fallback-v1.scripts").coverage,
 }
+specs["cross-call-loop-v1"] = {
+    packet = root .. "cross-call-loop-v1",
+    header = "loop.h",
+    local_only = true,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    strict_fp = true,
+    hashes = {
+        ["TASK.md"] = "c1bde2c5360ca52b1f5d85a08dbb29859c95224ac2aaf32619d00b610415d412",
+        ["loop.h"] = "1f3e5c2b9e787eb251d6ff7b3cce5c475a0127599994b4530827b54f2be08e7e",
+    },
+    reference = root .. "cross-call-loop-v1/reference/entry.S",
+    judge = root .. "cross-call-loop-v1/judge.zig",
+    object = ".zig-cache/trial-cross-call-loop-v1.o",
+    exports = { "loop_int_pipeline", "loop_fp_blend", "loop_cross_call" },
+    sizes = { 1 },
+    unit = "session",
+    archive = "cross-call-loop-v1-trial-runs",
+    coverage = require("aot.blind.cross-call-loop-v1.scripts").coverage,
+}
 local M = {}
 
 function M.get(id)
