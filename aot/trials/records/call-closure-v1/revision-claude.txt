@@ -1,0 +1,900 @@
+041346ff6f6f351bfb145f40f3b7f3f04f928e728c4a96de63620eed4be1d43d
+entry.c
+#include "closure.h"
+
+#define K 0x5851f42d4c957f2dULL
+#define MASK63 0x7fffffffffffffffULL
+#define AINL static inline __attribute__((always_inline))
+#define NOINL static __attribute__((noinline))
+/* Make a value opaque, so that adds are not reassociated around it. */
+#define HIDE(x) __asm__("" : "+r"(x))
+
+typedef double v2d __attribute__((vector_size(16)));
+typedef int64_t v4i __attribute__((vector_size(32)));
+typedef uint64_t v4u __attribute__((vector_size(32)));
+typedef uint64_t v4uu __attribute__((vector_size(32), aligned(8), may_alias));
+typedef double v4d __attribute__((vector_size(32)));
+typedef double v4du __attribute__((vector_size(32), aligned(8), may_alias));
+typedef int v8i __attribute__((vector_size(32)));
+typedef int v8iu __attribute__((vector_size(32), aligned(4), may_alias));
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+AINL uint64_t mul3(uint64_t x)
+{
+    uint64_t t;
+    __asm__("leaq (%1,%1,2), %0" : "=r"(t) : "r"(x));
+    return t;
+}
+
+/* x * 131 + b, with b joined off the longest path */
+AINL uint64_t mix131(uint64_t x, uint64_t b)
+{
+    uint64_t t = (x << 7) + b;
+    HIDE(t);
+    return t + mul3(x);
+}
+
+AINL uint64_t mulhi(uint64_t a, uint64_t b)
+{
+    return (uint64_t)(((unsigned __int128)a * b) >> 64);
+}
+
+AINL void *sys_mmap(uint64_t len)
+{
+    uint64_t ret;
+    register uint64_t r10 __asm__("r10") = 0x22; /* MAP_PRIVATE|MAP_ANONYMOUS */
+    register uint64_t r8 __asm__("r8") = ~0ULL;
+    register uint64_t r9 __asm__("r9") = 0;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(9ULL), "D"(0ULL), "S"(len), "d"(3ULL),
+                       "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory", "cc");
+    return ret > (uint64_t)-4096LL ? (void *)0 : (void *)ret;
+}
+
+AINL void sys_munmap(void *p, uint64_t len)
+{
+    uint64_t ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(11ULL), "D"(p), "S"(len)
+                     : "rcx", "r11", "memory", "cc");
+    (void)ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* closure_dispatch                                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t m, seed, last, rounds, probe0;
+    double factor;
+    uint64_t sum_acc;
+    double sum_scale;
+    uint64_t probe_acc, probe_hits;
+    double probe_scale;
+} Ctx;
+
+typedef struct {
+    uint64_t a0, l0, a1, l1, last;
+    v2d scale;
+} Pair;
+
+/* Branch-free dispatch. Returns the faulting step, or 0. */
+AINL uint64_t phase_a(Pair *p, uint64_t steps, uint64_t seed, uint64_t bad,
+                      const v2d *tab, int alt)
+{
+    uint64_t a0 = p->a0, l0 = p->l0, a1 = p->a1, l1 = p->l1;
+    uint64_t last = p->last, h1 = 0;
+    uint64_t b = (seed << 1) + 1; /* 2 * seed + s */
+    v2d scale = p->scale;
+
+    for (uint64_t s = 1; s <= steps; s++) {
+        uint64_t mix = mix131(last, b);
+        b++;
+        HIDE(b);
+        uint64_t T = alt ? (mix >> 1) + s : mix; /* only low 2 bits matter */
+        if (__builtin_expect((T & 3) == bad, 0))
+            return s;
+        uint64_t d8 = (mix >> 2) & 255; /* delta + 128 */
+
+        /* Both factories' step bases, computed while mix is in flight. */
+        uint64_t q = a0 + (l0 & 63) - 128;
+        uint64_t q1 = a1 + (l1 & 63) - 128;
+
+        /* select the factory */
+        uint64_t acc = a0, lim = l0, hh = s - h1, u1 = h1 + 1;
+        __asm__("testb $2, %b[T]\n\t"
+                "cmovneq %[q1], %[q]\n\t"
+                "cmovneq %[l1], %[lim]\n\t"
+                "cmovneq %[a1], %[acc]\n\t"
+                "cmovneq %[u1], %[hh]"
+                : [acc] "+&r"(acc), [lim] "+&r"(lim), [hh] "+&r"(hh),
+                  [q] "+&r"(q)
+                : [T] "q"(T), [a1] "rm"(a1), [l1] "rm"(l1), [u1] "rm"(u1),
+                  [q1] "rm"(q1)
+                : "cc");
+
+        /* step_fn */
+        uint64_t t = q + d8;
+        uint64_t sa = t - lim, over = 0;
+        __asm__("cmpq %[l], %[t]\n\t"
+                "cmovleq %[t], %[d]\n\t"
+                "setg %b[o]"
+                : [d] "+&r"(sa), [o] "+&q"(over)
+                : [t] "r"(t), [l] "rm"(lim)
+                : "cc");
+
+        /* adjust_fn; limit >= 64 always holds, so nl >= 32 and
+         * 64 + (nl & 63) == nl + 64 whenever nl < 64 */
+        uint64_t nl = lim + (d8 & 127) - 32;
+        uint64_t nl2 = nl + 64;
+        __asm__("cmpq $64, %[n]\n\t"
+                "cmovlq %[n2], %[n]"
+                : [n] "+&r"(nl)
+                : [n2] "rm"(nl2)
+                : "cc");
+        uint64_t na = acc ^ (((d8 - 128) << 3) + hh);
+        uint64_t ret = na + nl;
+
+        scale += tab[(T & 3) * 2 + over];
+
+        /* select the operation */
+        __asm__("testb $1, %b[T]\n\t"
+                "cmoveq %[sa], %[ret]\n\t"
+                "cmoveq %[sa], %[na]\n\t"
+                "cmoveq %[lim], %[nl]"
+                : [na] "+&r"(na), [nl] "+&r"(nl), [ret] "+&r"(ret)
+                : [T] "q"(T), [sa] "rm"(sa), [lim] "rm"(lim)
+                : "cc");
+
+        /* write back */
+        __asm__("testb $2, %b[T]\n\t"
+                "cmoveq %[na], %[a0]\n\t"
+                "cmovneq %[na], %[a1]\n\t"
+                "cmoveq %[nl], %[l0]\n\t"
+                "cmovneq %[nl], %[l1]"
+                : [a0] "+&r"(a0), [a1] "+&r"(a1),
+                  [l0] "+&r"(l0), [l1] "+&r"(l1)
+                : [T] "q"(T), [na] "rm"(na), [nl] "rm"(nl)
+                : "cc");
+        h1 += (T >> 1) & 1;
+        last = ret;
+    }
+    p->a0 = a0;
+    p->l0 = l0;
+    p->a1 = a1;
+    p->l1 = l1;
+    p->last = last;
+    p->scale = scale;
+    return 0;
+}
+
+/* Cells are split into w[] and s[] (scale).
+ * w = acc << 9 | (hits & 1) << 8 | step.  |acc| < 2^54 for any m that can
+ * be mapped, since each call moves acc by at most 315. */
+AINL uint64_t call_cell(uint64_t *w, double *s, uint64_t idx, uint64_t r,
+                        uint64_t last, const double *add)
+{
+    uint64_t v = w[idx];
+    uint64_t d = ((last >> 3) & 127) - 64 + (uint64_t)(uint8_t)v * r;
+    last = (uint64_t)((int64_t)v >> 9) + d;
+    v = (v + (d << 9)) ^ 256;
+    w[idx] = v;
+    s[idx] += add[((v ^ (v >> 1)) >> 8) & 1];
+    return last;
+}
+
+/* One round, m a power of two. */
+AINL uint64_t round_pow2(uint64_t *w, double *s, uint64_t m, uint64_t last,
+                         uint64_t S, uint64_t r, const double *add,
+                         uint64_t probe0, uint64_t *cnt)
+{
+    const uint64_t mask = m - 1, end = S + 1 + m;
+    uint64_t n = 0;
+    for (uint64_t b = S + 1; b != end; b++) {
+        uint64_t idx = mix131(last, b) & mask;
+        last = call_cell(w, s, idx, r, last, add);
+        n += idx == probe0;
+    }
+    *cnt += n;
+    return last;
+}
+
+/* One round from index i0, 3 <= m <= 2^22, m not a power of two, and last
+ * already a cell value.  Then y = 131*last + i satisfies |y| < 2^18 * m, so
+ * u mod m == Y mod m for a nonnegative Y < 2^20 * m, and the direct
+ * remainder mulhi(M * Y, m) with M = ceil(2^64 / m) is exact.  M * Y is
+ * linear in last and i. The 63-bit wrap of u is a rare, predicted branch. */
+AINL uint64_t round_mod(uint64_t *w, double *s, uint64_t m, uint64_t last,
+                        uint64_t S, uint64_t i0, uint64_t r,
+                        const double *add, uint64_t probe0, uint64_t *cnt,
+                        uint64_t M, uint64_t c63)
+{
+    const uint64_t S63 = S & MASK63, end = S + 1 + m;
+    const uint64_t M131 = M * 131;
+    const uint64_t corr = M * (S63 < (1ULL << 62) ? c63 : m - c63);
+    uint64_t bi = M * (S63 % m + (m << 18) + i0);
+    uint64_t n = 0;
+    for (uint64_t b = S + i0; b != end; b++) {
+        uint64_t x = mix131(last, b);
+        uint64_t L = last * M131 + bi;
+        bi += M;
+        if (__builtin_expect((int64_t)(x ^ S) < 0, 0)) {
+            L += corr;
+            __asm__ volatile("" : "+r"(L)); /* keep this a branch */
+        }
+        uint64_t idx = mulhi(L, m);
+        last = call_cell(w, s, idx, r, last, add);
+        n += idx == probe0;
+    }
+    *cnt += n;
+    return last;
+}
+
+/* Requires x->m > 0; w and s have room for m rounded up to 4. */
+NOINL void phase_b(uint64_t *w, double *s, Ctx *x)
+{
+    const uint64_t m = x->m, seed = x->seed, probe0 = x->probe0;
+    const double f = x->factor;
+    uint64_t last = x->last;
+
+    double init[16]; /* by (i - 1) & 15 */
+    for (uint32_t j = 0; j < 16; j++)
+        init[j] = (double)(int32_t)(((j + 1) & 15) + 1) * f;
+
+    {
+        /* Four lanes of nonneg(h) and nonneg(h) % 61, both incremental. */
+        const uint64_t K4 = (K * 4) & MASK63;
+        const uint64_t KR = K4 % 61;
+        const uint64_t KW = (KR + 61 - (1ULL << 63) % 61) % 61;
+        const uint64_t h = seed + last;
+        const uint64_t n0 = (h + K) & MASK63, n1 = (h + K * 2) & MASK63;
+        const uint64_t n2 = (h + K * 3) & MASK63, n3 = (h + K * 4) & MASK63;
+        const v4u vk = { K4, K4, K4, K4 };
+        const v4u vm = { MASK63, MASK63, MASK63, MASK63 };
+        const v4u vr = { KR, KR, KR, KR };
+        const v4u vx = { KR ^ KW, KR ^ KW, KR ^ KW, KR ^ KW };
+        const v4u c511 = { 511, 511, 511, 511 };
+        const v4u c61 = { 61, 61, 61, 61 };
+        const v4u c3 = { 3, 3, 3, 3 };
+        const v4u c4 = { 4, 4, 4, 4 };
+        const v4i c60 = { 60, 60, 60, 60 };
+        const v4i zero = { 0, 0, 0, 0 };
+        v4u n = { n0, n1, n2, n3 };
+        v4u r = { n0 % 61, n1 % 61, n2 % 61, n3 % 61 };
+        v4u iv = { 1ULL - 256, 2ULL - 256, 3ULL - 256, 4ULL - 256 };
+        for (uint64_t i = 0; i < m; i += 4) {
+            v4u acc = iv + (n & c511);
+            *(v4uu *)&w[i] = (v4uu)((acc << 9) | (r + c3));
+            *(v4du *)&s[i] = *(const v4du *)&init[i & 15];
+            n += vk;
+            v4u wr = (v4u)(zero > (v4i)n); /* carried past 2^63 */
+            n &= vm;
+            r += vr ^ (wr & vx);
+            v4u g = (v4u)((v4i)r > c60);
+            r -= g & c61;
+            iv += c4;
+        }
+    }
+
+    const double add[2] = { f, -(f * 0.5) };
+    const uint64_t rounds = x->rounds;
+    uint64_t cnt = 0;
+
+    if ((m & (m - 1)) == 0) {
+        for (uint64_t r = 1; r <= rounds; r++) {
+            const uint64_t S = seed + r;
+            switch (r) {
+            case 1:
+                last = round_pow2(w, s, m, last, S, 1, add, probe0, &cnt);
+                break;
+            case 2:
+                last = round_pow2(w, s, m, last, S, 2, add, probe0, &cnt);
+                break;
+            case 3:
+                last = round_pow2(w, s, m, last, S, 3, add, probe0, &cnt);
+                break;
+            default:
+                last = round_pow2(w, s, m, last, S, 4, add, probe0, &cnt);
+                break;
+            }
+        }
+    } else if (m <= (1ULL << 22)) {
+        const uint64_t M = ~0ULL / m + 1;
+        const uint64_t c63 = (1ULL << 63) % m;
+        /* The incoming last is arbitrary: do the first call directly. */
+        uint64_t idx = (mix131(last, seed + 2) & MASK63) % m;
+        last = call_cell(w, s, idx, 1, last, add);
+        cnt += idx == probe0;
+        for (uint64_t r = 1; r <= rounds; r++) {
+            const uint64_t S = seed + r;
+            switch (r) {
+            case 1:
+                last = round_mod(w, s, m, last, S, 2, 1, add, probe0, &cnt,
+                                 M, c63);
+                break;
+            case 2:
+                last = round_mod(w, s, m, last, S, 1, 2, add, probe0, &cnt,
+                                 M, c63);
+                break;
+            case 3:
+                last = round_mod(w, s, m, last, S, 1, 3, add, probe0, &cnt,
+                                 M, c63);
+                break;
+            default:
+                last = round_mod(w, s, m, last, S, 1, 4, add, probe0, &cnt,
+                                 M, c63);
+                break;
+            }
+        }
+    } else {
+        for (uint64_t r = 1; r <= rounds; r++) {
+            const uint64_t S = seed + r;
+            for (uint64_t i = 1; i <= m; i++) {
+                uint64_t idx = (mix131(last, S + i) & MASK63) % m;
+                last = call_cell(w, s, idx, r, last, add);
+                cnt += idx == probe0;
+            }
+        }
+    }
+
+    uint64_t sum = x->sum_acc;
+    double sc = x->sum_scale;
+    for (uint64_t i = 0; i < m; i++) {
+        sum += (uint64_t)((int64_t)w[i] >> 9);
+        sc += s[i];
+    }
+    x->sum_acc = sum;
+    x->sum_scale = sc;
+    x->last = last;
+    if (probe0 < m) {
+        x->probe_acc = (uint64_t)((int64_t)w[probe0] >> 9);
+        x->probe_scale = s[probe0];
+        x->probe_hits = cnt;
+    }
+}
+
+#define STACK_CELLS 2048
+
+NOINL void phase_b_stack(Ctx *x)
+{
+    struct {
+        uint64_t w[STACK_CELLS];
+        double s[STACK_CELLS];
+    } buf; /* 32 KiB */
+    phase_b(buf.w, buf.s, x);
+    __asm__ volatile("" : : "r"(&buf) : "memory");
+}
+
+uint32_t closure_dispatch(const DispatchIn *in, DispatchOut *out)
+{
+    if (!in || !out || in->rounds < 1 || in->rounds > 4 || (in->flags & ~3u))
+        return CLOSURE_BAD_ARGS;
+    const uint64_t m = in->m, steps = in->steps;
+    if (m >= (1ULL << 58) || steps >= (1ULL << 58))
+        return CLOSURE_OVERFLOW;
+
+    const uint64_t seed = (uint64_t)in->seed;
+    const double f = in->factor;
+    const uint32_t flags = in->flags;
+    const uint64_t probe = (uint64_t)in->probe;
+
+    Pair p;
+    p.a0 = seed;
+    p.l0 = ((seed * K + 1) & 4095) + 256;
+    p.a1 = seed ^ K;
+    p.l1 = ((seed * K + 2) & 4095) + 256;
+    p.last = seed;
+    p.scale = (v2d){ f, -f };
+
+    if (steps) {
+        /* Adding -0.0 is the identity, so the idle factory is unchanged. */
+        const double dn = -(f * 0.5), qr = f * 0.25;
+        const v2d tab[8] = {
+            { dn, -0.0 }, { f, -0.0 }, { qr, -0.0 }, { qr, -0.0 },
+            { -0.0, dn }, { -0.0, f }, { -0.0, qr }, { -0.0, qr },
+        };
+        const uint64_t bad = (flags & 1u) ? 3 : 4;
+        uint64_t fault;
+        if (flags & 2u)
+            fault = phase_a(&p, steps, seed, bad, tab, 1);
+        else
+            fault = phase_a(&p, steps, seed, bad, tab, 0);
+        if (fault) {
+            *out = (DispatchOut){ 0 };
+            out->fault_step = fault;
+            return CLOSURE_CALL_ERR;
+        }
+    }
+
+    Ctx x;
+    x.m = m;
+    x.seed = seed;
+    x.last = p.last;
+    x.rounds = in->rounds;
+    /* probe == 0 and negative probes wrap to values >= m */
+    x.probe0 = probe - 1;
+    x.factor = f;
+    x.sum_acc = p.a0 + p.a1;
+    x.sum_scale = (0.0 + p.scale[0]) + p.scale[1];
+    x.probe_acc = 0;
+    x.probe_hits = 0;
+    x.probe_scale = 0.0;
+
+    if (m) {
+        if (m <= STACK_CELLS) {
+            phase_b_stack(&x);
+        } else {
+            const uint64_t m4 = (m + 3) & ~3ULL;
+            const uint64_t len = m4 * 16;
+            uint64_t *c = (uint64_t *)sys_mmap(len);
+            if (!c)
+                return CLOSURE_OOM;
+            phase_b(c, (double *)(void *)(c + m4), &x);
+            sys_munmap(c, len);
+        }
+    }
+
+    const uint64_t hits = steps + m * x.rounds;
+    *out = (DispatchOut){ 0 };
+    out->sum_acc = (int64_t)x.sum_acc;
+    out->sum_limit = (int64_t)(p.l0 + p.l1 + x.last);
+    out->total_hits = hits;
+    out->sum_scale = x.sum_scale;
+    out->probe_acc = (int64_t)x.probe_acc;
+    out->probe_scale = x.probe_scale;
+    out->probe_hits = x.probe_hits;
+    out->probe_present = x.probe0 < m;
+    return CLOSURE_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* closure_recurse, part 1                                            */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t rem, sum, st;
+    int64_t peak;
+    double scale;
+} Tail;
+
+/* Run cnt <= rem steps. States a, b, c = 0, 1, 2; the next state is
+ * (st + 1 + bit st of the new sum) mod 3. */
+AINL void tail_run(Tail *t, uint64_t cnt, const double *add, uint32_t mode,
+                   uint8_t *h, int rec)
+{
+    uint64_t rem = t->rem, sum = t->sum, st = t->st;
+    int64_t peak = t->peak;
+    double scale = t->scale;
+    const uint64_t end = rem - cnt;
+    const uint64_t neg = 0 - (uint64_t)mode, one = 1 - (uint64_t)mode;
+
+    for (; rem != end; rem--) {
+        if (rec)
+            *h++ = (uint8_t)st;
+        uint64_t am = sum - 120;
+        HIDE(am);
+        uint64_t A = am + ((sum * 5 + rem) & 255);
+        uint64_t B = (sum + 60) - ((sum * 3 - rem) & 127);
+        uint64_t C = (sum + one) + (((sum ^ rem) & 63) ^ neg);
+        uint64_t s1 = (9ULL >> (2 * st)) & 3;  /* st + 1 mod 3 */
+        uint64_t s2 = (18ULL >> (2 * st)) & 3; /* st + 2 mod 3 */
+        scale += add[st];
+        __asm__("cmpq $1, %[st]\n\t"
+                "cmoveq %[B], %[C]\n\t"
+                "cmovbq %[A], %[C]"
+                : [C] "+&r"(C)
+                : [st] "r"(st), [A] "rm"(A), [B] "rm"(B)
+                : "cc");
+        sum = C;
+        peak = (int64_t)sum > peak ? (int64_t)sum : peak;
+        __asm__("btq %[st], %[sum]\n\t"
+                "cmovcq %[s2], %[s1]"
+                : [s1] "+&r"(s1)
+                : [st] "r"(st), [sum] "r"(sum), [s2] "rm"(s2)
+                : "cc");
+        st = s1;
+    }
+    t->rem = rem;
+    t->sum = sum;
+    t->st = st;
+    t->peak = peak;
+    t->scale = scale;
+}
+
+#define BLK 256
+#define HIST 64
+
+AINL void clear_seen(uint8_t *seen)
+{
+    const v4uu z = { 0, 0, 0, 0 };
+    for (uint32_t i = 0; i < 768; i += 32)
+        *(v4uu *)(seen + i) = z;
+}
+
+/* Is every partial sum of steps terms from {f, -f/2, +-f/4}, started at f,
+ * exactly representable? */
+AINL int sums_exact(double f, uint64_t steps)
+{
+    union { double d; uint64_t u; } v = { f };
+    const uint64_t man = v.u & ((1ULL << 52) - 1);
+    const uint64_t ex = (v.u >> 52) & 2047;
+    const uint32_t tz = man ? (uint32_t)__builtin_ctzll(man) : 52;
+    return ex >= 64 && ex <= 1900 && (steps + 1) * 4 <= (1ULL << tz);
+}
+
+/* All control flow depends only on (st, sum mod 256, rem mod 256). Sampled
+ * every 256 steps that is a map on 768 states, so it soon cycles. Once it
+ * does, sum and peak follow arithmetically; scale is replayed in order from
+ * the recorded states, or jumped when all partial sums are exact.
+ * Requires that sum cannot overflow int64 during the run. */
+NOINL void tail_long(Tail *t, const double *add, uint32_t mode, double f)
+{
+    uint8_t hist[HIST * BLK];
+    uint8_t seen[768] __attribute__((aligned(32)));
+    uint64_t S[HIST + 1];
+    double Z[HIST + 1];
+    int64_t mx[HIST];
+    const int exact = sums_exact(f, t->rem);
+    int64_t gpeak = t->peak;
+    uint64_t cur = 0;
+
+    clear_seen(seen);
+    while (t->rem >= BLK) {
+        const uint64_t key = t->st * 256 + (t->sum & 255);
+        uint64_t b0 = seen[key];
+        S[cur] = t->sum;
+        Z[cur] = t->scale;
+        if (b0) {
+            b0--;
+            const uint64_t P = cur - b0, Q = t->rem / BLK;
+            const uint64_t q = Q / P, e = Q % P;
+            const uint64_t S0 = S[b0], now = t->sum, D = now - S0;
+            const uint64_t base = now + q * D;
+            if (q) {
+                int64_t top = mx[b0];
+                for (uint64_t b = b0 + 1; b < cur; b++)
+                    top = mx[b] > top ? mx[b] : top;
+                uint64_t c = now + ((uint64_t)top - S0);
+                if ((int64_t)D > 0)
+                    c += (q - 1) * D;
+                gpeak = (int64_t)c > gpeak ? (int64_t)c : gpeak;
+            }
+            for (uint64_t b = b0; b < b0 + e; b++) {
+                int64_t c = (int64_t)(base + ((uint64_t)mx[b] - S0));
+                gpeak = c > gpeak ? c : gpeak;
+            }
+            t->sum = base + (S[b0 + e] - S0);
+            t->st = hist[(b0 + e) * BLK];
+            t->rem -= Q * BLK;
+
+            double sc = t->scale;
+            if (exact) {
+                const double dz = Z[cur] - Z[b0], ez = Z[b0 + e] - Z[b0];
+                sc = sc + ((double)(int64_t)q * dz + ez);
+            } else {
+                uint64_t b = b0;
+                for (uint64_t c = Q; c; c--) {
+                    const uint8_t *h = hist + b * BLK;
+                    for (uint32_t i = 0; i < BLK; i++) {
+                        uint64_t k = h[i];
+                        HIDE(k);
+                        sc += add[k];
+                    }
+                    if (++b == cur)
+                        b = b0;
+                }
+            }
+            t->scale = sc;
+            break;
+        }
+        if (cur == HIST) { /* history full: start again from here */
+            clear_seen(seen);
+            cur = 0;
+            S[0] = t->sum;
+            Z[0] = t->scale;
+        }
+        seen[key] = (uint8_t)(cur + 1);
+        t->peak = INT64_MIN;
+        tail_run(t, BLK, add, mode, hist + cur * BLK, 1);
+        mx[cur] = t->peak;
+        gpeak = t->peak > gpeak ? t->peak : gpeak;
+        cur++;
+    }
+    t->peak = gpeak;
+    tail_run(t, t->rem, add, mode, 0, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* closure_recurse, part 2                                            */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int64_t sum, peak;
+    double scale;
+} Node;
+
+typedef struct {
+    uint64_t c0;   /* base + seed */
+    double eighth; /* factor * 0.125 */
+    uint32_t mode;
+    double leaf[16]; /* leaf scale by lo & 15 */
+} TreeCtx;
+
+AINL int64_t leaf_w(uint64_t lo, uint64_t c0)
+{
+    return (int64_t)((lo * K + c0) & 511) - 256;
+}
+
+AINL double join_scale(double l, double r, uint32_t mode, double e)
+{
+    return mode ? (l - r) + e : l + r;
+}
+
+AINL void join_int(int64_t ls, int64_t lp, int64_t rs, int64_t rp,
+                   int64_t *s, int64_t *p)
+{
+    int64_t mix = (int64_t)((uint64_t)(ls ^ rs) & 31) - 16;
+    int64_t cand = lp > rp ? lp : rp;
+    int64_t sum = ls + rs + mix;
+    *s = sum;
+    *p = sum > cand ? sum : cand;
+}
+
+AINL Node join(Node l, Node r, uint32_t mode, double e)
+{
+    Node o;
+    join_int(l.sum, l.peak, r.sum, r.peak, &o.sum, &o.peak);
+    o.scale = join_scale(l.scale, r.scale, mode, e);
+    return o;
+}
+
+/* At depth k node j has size (n >> k) + (bitrev_k(j) < (n mod 2^k)).
+ * Step the reversed counter from j to j + 1, N = 2^k. */
+AINL uint64_t next_rev(uint64_t rev, uint64_t j, uint64_t N)
+{
+    return rev ^ (N - (N >> (__builtin_ctzll(j + 1) + 1)));
+}
+
+/* 1 <= n < 256: leaves in ones and twos, then a perfect tree. */
+NOINL void tree_small(uint64_t n, const TreeCtx *t, Node *res)
+{
+    Node a[128];
+    const uint64_t N = 1ULL << (63 - __builtin_clzll(n));
+    const uint64_t extra = n - N, c0 = t->c0;
+    const uint32_t mode = t->mode;
+    const double e = t->eighth;
+    uint64_t rev = 0, lo = 1;
+
+    for (uint64_t j = 0; j < N; j++) {
+        Node x;
+        x.sum = x.peak = leaf_w(lo, c0);
+        x.scale = t->leaf[lo & 15];
+        lo++;
+        if (rev < extra) {
+            Node y;
+            y.sum = y.peak = leaf_w(lo, c0);
+            y.scale = t->leaf[lo & 15];
+            lo++;
+            x = join(x, y, mode, e);
+        }
+        a[j] = x;
+        rev = next_rev(rev, j, N);
+    }
+    for (uint64_t w = N >> 1; w; w >>= 1)
+        for (uint64_t i = 0; i < w; i++)
+            a[i] = join(a[2 * i], a[2 * i + 1], mode, e);
+    *res = a[0];
+}
+
+/* A subtree's (sum, peak) depends only on its size and lo mod 512, and its
+ * scale only on its size and lo mod 16. Each depth has just two sizes, f and
+ * f+1. Deep levels are residue tables; the few nodes near the root are
+ * evaluated individually. Table subtrees have at most 2^21 + 1 leaves, so
+ * their sums fit in 32 bits. */
+typedef struct {
+    int32_t s[520]; /* the last 8 entries mirror the first 8 */
+    int32_t p[520];
+} __attribute__((aligned(32))) ITab;
+
+NOINL void merge_int(ITab *restrict d, const ITab *l, const ITab *r,
+                     uint64_t off)
+{
+    const v8i c31 = { 31, 31, 31, 31, 31, 31, 31, 31 };
+    const v8i c16 = { 16, 16, 16, 16, 16, 16, 16, 16 };
+    for (uint64_t i = 0; i < 512; i += 8) {
+        uint64_t j = (i + off) & 511;
+        v8i ls = (v8i)*(const v8iu *)&l->s[i];
+        v8i lp = (v8i)*(const v8iu *)&l->p[i];
+        v8i rs = (v8i)*(const v8iu *)&r->s[j];
+        v8i rp = (v8i)*(const v8iu *)&r->p[j];
+        v8i sum = (ls + rs) + (((ls ^ rs) & c31) - c16);
+        v8i cand = (v8i)__builtin_ia32_pmaxsd256(lp, rp);
+        *(v8iu *)&d->s[i] = (v8iu)sum;
+        *(v8iu *)&d->p[i] = (v8iu)__builtin_ia32_pmaxsd256(sum, cand);
+    }
+    *(v8iu *)&d->s[512] = *(const v8iu *)&d->s[0];
+    *(v8iu *)&d->p[512] = *(const v8iu *)&d->p[0];
+}
+
+#define TOP 7
+
+/* n >= 256 */
+NOINL void tree_int(uint64_t n, uint64_t c0, Node *res)
+{
+    ITab tab[4]; /* about 17 KiB */
+    int64_t s[1 << TOP], p[1 << TOP];
+    ITab *a = &tab[0], *b = &tab[1], *na = &tab[2], *nb = &tab[3];
+    const uint32_t k32 = (uint32_t)K, c32 = (uint32_t)c0;
+
+    for (uint32_t r = 0; r < 520; r++) {
+        int32_t v = (int32_t)((r * k32 + c32) & 511) - 256;
+        a->s[r] = v;
+        a->p[r] = v;
+    }
+
+    /* The f+1 table is needed at depth d only if n mod 2^d != 0. */
+    int d = 63 - __builtin_clzll(n);
+    if (n & ((1ULL << d) - 1))
+        merge_int(b, a, a, 1);
+    while (d-- > TOP) {
+        const uint64_t f = n >> (d + 1);
+        const uint64_t need = n & ((1ULL << d) - 1);
+        if ((n >> d) & 1) {
+            merge_int(na, b, a, f + 1);     /* 2f+1 */
+            if (need)
+                merge_int(nb, b, b, f + 1); /* 2f+2 */
+        } else {
+            merge_int(na, a, a, f);         /* 2f   */
+            if (need)
+                merge_int(nb, b, a, f + 1); /* 2f+1 */
+        }
+        ITab *x = a, *y = b;
+        a = na;
+        b = nb;
+        na = x;
+        nb = y;
+    }
+
+    const uint64_t N = 1ULL << TOP, f = n >> TOP, extra = n & (N - 1);
+    const ITab *const pick[2] = { a, b };
+    uint64_t rev = 0, lo = 1;
+    for (uint64_t j = 0; j < N; j++) {
+        const uint64_t big = rev < extra;
+        const ITab *q = pick[big];
+        s[j] = q->s[lo & 511];
+        p[j] = q->p[lo & 511];
+        lo += f + big;
+        rev = next_rev(rev, j, N);
+    }
+    for (uint64_t w = N >> 1; w; w >>= 1)
+        for (uint64_t i = 0; i < w; i++)
+            join_int(s[2 * i], p[2 * i], s[2 * i + 1], p[2 * i + 1],
+                     &s[i], &p[i]);
+    res->sum = s[0];
+    res->peak = p[0];
+}
+
+/* z[16..19] mirror z[0..3] */
+AINL void merge_z(double *restrict d, const double *l, const double *r,
+                  uint64_t off, uint32_t mode, double e)
+{
+    const v4d ve = { e, e, e, e };
+    for (uint64_t i = 0; i < 16; i += 4) {
+        v4d x = (v4d)*(const v4du *)&l[i];
+        v4d y = (v4d)*(const v4du *)&r[(i + off) & 15];
+        v4d o;
+        if (mode)
+            o = (x - y) + ve;
+        else
+            o = x + y;
+        *(v4du *)&d[i] = (v4du)o;
+    }
+    *(v4du *)&d[16] = *(const v4du *)&d[0];
+}
+
+/* n >= 16 */
+NOINL double tree_scale(uint64_t n, const TreeCtx *t)
+{
+    double tab[4][20] __attribute__((aligned(32)));
+    double z[16];
+    double *a = tab[0], *b = tab[1], *na = tab[2], *nb = tab[3];
+    const uint32_t mode = t->mode;
+    const double e = t->eighth;
+
+    for (uint32_t i = 0; i < 20; i++)
+        a[i] = t->leaf[i & 15];
+    merge_z(b, a, a, 1, mode, e);
+
+    for (int d = 63 - __builtin_clzll(n); d-- > 4;) {
+        const uint64_t f = n >> (d + 1);
+        const uint64_t odd = (n >> d) & 1;
+        /* odd: 2f+1 = (f+1)+f, 2f+2 = (f+1)+(f+1)
+         * even: 2f = f+f,      2f+1 = (f+1)+f */
+        merge_z(na, odd ? b : a, a, f + odd, mode, e);
+        merge_z(nb, b, odd ? b : a, f + 1, mode, e);
+        double *x = a, *y = b;
+        a = na;
+        b = nb;
+        na = x;
+        nb = y;
+    }
+
+    const uint64_t f = n >> 4, extra = n & 15;
+    uint64_t rev = 0, lo = 1;
+    for (uint64_t j = 0; j < 16; j++) {
+        const uint64_t big = rev < extra;
+        z[j] = (big ? b : a)[lo & 15];
+        lo += f + big;
+        rev = next_rev(rev, j, 16);
+    }
+    for (uint64_t w = 8; w; w >>= 1)
+        for (uint64_t i = 0; i < w; i++)
+            z[i] = join_scale(z[2 * i], z[2 * i + 1], mode, e);
+    return z[0];
+}
+
+uint32_t closure_recurse(const RecurseIn *in, RecurseOut *out)
+{
+    if (!in || !out || in->mode > 1 || in->pad != 0)
+        return CLOSURE_BAD_ARGS;
+    const uint64_t steps = in->tail_steps;
+    const uint64_t n = in->n;
+    if (steps >= (1ULL << 58) || n > (1ULL << 28))
+        return CLOSURE_OVERFLOW;
+
+    const uint64_t seed = (uint64_t)in->seed;
+    const double f = in->factor;
+    const uint32_t mode = in->mode;
+
+    Tail tl;
+    tl.rem = steps;
+    tl.sum = seed;
+    tl.st = 0;
+    tl.peak = (int64_t)seed;
+    tl.scale = f;
+    if (steps) {
+        const double add[3] = { f, -(f * 0.5),
+                                mode ? -(f * 0.25) : f * 0.25 };
+        /* The cycle jump needs |sum| to stay clear of the int64 limits. */
+        if (steps >= 4096 && steps <= (1ULL << 50) &&
+            seed + (1ULL << 62) < (1ULL << 63))
+            tail_long(&tl, add, mode, f);
+        else
+            tail_run(&tl, steps, add, mode, 0, 0);
+    }
+
+    Node root;
+    root.sum = 0;
+    root.peak = 0;
+    root.scale = 0.0;
+    if (n) {
+        TreeCtx t;
+        t.c0 = tl.sum + seed;
+        t.eighth = f * 0.125;
+        t.mode = mode;
+        for (uint32_t j = 0; j < 16; j++) {
+            double s = (double)(int32_t)(j + 1) * f;
+            t.leaf[j] = (mode && !(j & 1)) ? -s : s;
+        }
+        if (n < 256) {
+            tree_small(n, &t, &root);
+        } else {
+            tree_int(n, t.c0, &root);
+            root.scale = tree_scale(n, &t);
+        }
+    }
+
+    out->tail_sum = (int64_t)tl.sum;
+    out->tail_peak = tl.peak;
+    out->tail_scale = tl.scale;
+    out->tree_sum = root.sum;
+    out->tree_peak = root.peak;
+    out->tree_scale = root.scale;
+    return CLOSURE_OK;
+}

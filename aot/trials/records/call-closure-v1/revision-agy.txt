@@ -1,0 +1,3 @@
+d03ca3410c20c9a6308a980e86f6a99408148def0e9ddff357714d4444444c59
+failed
+Round 2 truncated at 4971 bytes (unclosed code fence) at 12m (--print-timeout) over stream-json stdin; no retry.

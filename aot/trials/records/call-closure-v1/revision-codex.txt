@@ -1,0 +1,1182 @@
+bba416835f0a7c3b75cf2fce8aea70e4e5ebf33dd39b7932001f02b917a228ac
+entry.c
+#include "closure.h"
+
+typedef uint64_t U;
+typedef int64_t I;
+typedef uint32_t W;
+
+#define K UINT64_C(6364136223846793005)
+#define MASK63 UINT64_C(0x7fffffffffffffff)
+#define LIMIT58 (UINT64_C(1) << 58)
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline))
+#define SMALL_MAX 262144u
+#define LOCAL_BYTES 49152u
+
+INLINE U nonneg(U x)
+{
+    return x & MASK63;
+}
+
+INLINE U signed_max(U a, U b)
+{
+    return (I)a > (I)b ? a : b;
+}
+
+INLINE U double_bits(double x)
+{
+    union {
+        double d;
+        U u;
+    } v = { .d = x };
+    return v.u;
+}
+
+INLINE void *map_cells(U bytes)
+{
+    register long r10 __asm__("r10") = 0x22;
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(9L), "D"(0L), "S"(bytes), "d"(3L),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory", "cc"
+    );
+
+    if ((U)result >= (U)-4095)
+        return (void *)0;
+
+    return (void *)(uintptr_t)result;
+}
+
+INLINE void unmap_cells(void *ptr, U bytes)
+{
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(11L), "D"(ptr), "S"(bytes)
+        : "rcx", "r11", "memory", "cc"
+    );
+}
+
+/*
+ * A nonzero normal factor can be represented as an integer significand
+ * times a power of two. Require enough trailing zero bits that every
+ * intermediate coefficient in the selected fast path is exact.
+ *
+ * The exponent checks also keep the smallest unit normal and the
+ * largest possible intermediate finite.
+ */
+INLINE int exact_units(double factor, unsigned unit_shift,
+                       unsigned coefficient_bits)
+{
+    U bits = double_bits(factor);
+    unsigned exponent = (unsigned)((bits >> 52) & 2047);
+    U significand = (bits & ((UINT64_C(1) << 52) - 1))
+                    | (UINT64_C(1) << 52);
+
+    return exponent > unit_shift
+        && exponent + coefficient_bits < 2047
+        && (unsigned)__builtin_ctzll(significand) >= coefficient_bits;
+}
+
+typedef struct {
+    U acc;
+    U limit;
+    U hits;
+    double scale;
+} Pair;
+
+INLINE U pair_step(Pair *p, U delta, double factor, double half)
+{
+    U acc = p->acc + delta + (p->limit & 63);
+    ++p->hits;
+
+    if ((I)acc > (I)p->limit) {
+        acc -= p->limit;
+        p->scale += factor;
+    } else {
+        p->scale -= half;
+    }
+
+    p->acc = acc;
+    return acc;
+}
+
+INLINE U pair_adjust(Pair *p, U delta, double quarter)
+{
+    U limit = p->limit + (delta & 127) - 32;
+    U hits = p->hits + 1;
+
+    if (__builtin_expect((I)limit < 64, 0))
+        limit = 64 + (limit & 63);
+
+    p->limit = limit;
+    p->hits = hits;
+    p->acc ^= (delta << 3) + hits;
+    p->scale += quarter;
+
+    return p->acc + limit;
+}
+
+/*
+ * Only the low ten bits of mix are consumed. The tag can be
+ * calculated independently of the full delta multiplication.
+ */
+INLINE U run_pairs(Pair *a, Pair *b, U seed, U steps,
+                   double factor, unsigned flags, U *fault,
+                   int shifted)
+{
+    U last = seed;
+    W seed2 = (W)seed << 1;
+    double half = factor * 0.5;
+    double quarter = factor * 0.25;
+
+    for (U s = 1; s <= steps; ++s) {
+        W x = (W)last;
+        W add = seed2 + (W)s;
+        W mix = x * 131u + add;
+        W tag;
+
+        if (shifted)
+            tag = ((x * 3u + add + ((W)s << 1)) >> 1) & 3u;
+        else
+            tag = (add - x) & 3u;
+
+        U delta = (U)((mix >> 2) & 255u) - 128;
+
+        switch (tag) {
+        case 0:
+            last = pair_step(a, delta, factor, half);
+            break;
+        case 1:
+            last = pair_adjust(a, delta, quarter);
+            break;
+        case 2:
+            last = pair_step(b, delta, factor, half);
+            break;
+        default:
+            if (__builtin_expect((flags & 1u) != 0, 0)) {
+                *fault = s;
+                return 0;
+            }
+            last = pair_adjust(b, delta, quarter);
+            break;
+        }
+    }
+
+    return last;
+}
+
+/*
+ * Compact cells use an exact signed coefficient in units of factor/2.
+ *
+ *   acc       signed 32-bit accumulator
+ *   meta 0:7  fixed step
+ *        8    hit parity
+ *        9:31 signed coefficient
+ *
+ * At most 4 * SMALL_MAX invocations can reach any one cell.
+ * The coefficient has magnitude at most 32 + 8 * SMALL_MAX.
+ * The accumulator has magnitude below 2^29.
+ */
+typedef struct {
+    int32_t acc;
+    W meta;
+} CompactCell;
+
+/*
+ * The general representation carries a binary64 scale directly.
+ * The upper 56 bits of packed hold the signed accumulator, and
+ * the low byte holds the step and hit parity.
+ *
+ * RLIMIT_AS bounds the number of successfully mapped cells below
+ * 2^25, leaving ample signed accumulator range.
+ */
+typedef struct {
+    U packed;
+    double scale;
+} FullCell;
+
+typedef union {
+    CompactCell compact[LOCAL_BYTES / sizeof(CompactCell)];
+    FullCell full[LOCAL_BYTES / sizeof(FullCell)];
+} LocalCells;
+
+INLINE U full_acc(U packed)
+{
+    return (U)((I)(packed & ~UINT64_C(255)) / 256);
+}
+
+INLINE double compact_scale(W meta, double half)
+{
+    int32_t coefficient = (int32_t)(meta & ~511u) / 512;
+
+    if (coefficient == 0)
+        return 0.0;
+
+    return (double)coefficient * half;
+}
+
+/*
+ * With a 63-bit numerator, ceil(2^69 / 61) gives the exact
+ * quotient after multiplication and a 69-bit right shift.
+ */
+INLINE W initial_step(U h)
+{
+    const U reciprocal =
+        (U)((((__uint128_t)1 << 69) + 60) / 61);
+    U x = nonneg(h);
+    U q = (U)(((__uint128_t)x * reciprocal) >> 69);
+    return (W)(x - q * 61) + 3u;
+}
+
+INLINE U invoke_compact(CompactCell *cell, U last, W round)
+{
+    W meta = cell->meta;
+    W acc = (W)cell->acc;
+    W arg = ((W)last >> 3) & 127u;
+
+    acc += arg + (meta & 255u) * round - 64u;
+    meta ^= 256u;
+
+    W odd = (acc ^ (meta >> 8)) & 1u;
+    meta += (2u - odd * 3u) << 9;
+
+    cell->acc = (int32_t)acc;
+    cell->meta = meta;
+
+    return (U)(I)(int32_t)acc;
+}
+
+INLINE U invoke_full(FullCell *cell, U last, W round,
+                     const double increments[2])
+{
+    U packed = cell->packed;
+    U arg = ((last >> 3) & 127) - 64;
+    U inc = arg + (packed & 63) * round;
+
+    packed = (packed ^ 128) + (inc << 8);
+    cell->packed = packed;
+
+    unsigned odd = (unsigned)((packed >> 8) ^ (packed >> 7)) & 1u;
+    cell->scale += increments[odd];
+
+    return full_acc(packed);
+}
+
+/*
+ * For bounded cells, replace the 63-bit dividend by a congruent
+ * positive dividend below 2^37. Its remainder can be recovered
+ * directly from the low half of a reciprocal product.
+ *
+ * The centered seed representation places the only possible
+ * 63-bit wrap boundary at zero.
+ */
+typedef struct {
+    U multiplier;
+    U seed_term;
+    U correction;
+    U centered;
+    U stride;
+} IndexParams;
+
+INLINE IndexParams make_index_params(U seed, U m)
+{
+    const U middle = UINT64_C(1) << 62;
+    U centered = ((seed & MASK63) ^ middle) - middle;
+    U reciprocal = UINT64_MAX / m + 1;
+    U residue;
+
+    if ((I)centered < 0) {
+        U t = (0 - centered) % m;
+        residue = t ? m - t : 0;
+    } else {
+        residue = centered % m;
+    }
+
+    U bias = m * UINT64_C(131072) + residue;
+    U correction = (UINT64_C(1) << 63) % m;
+
+    return (IndexParams){
+        reciprocal * 131,
+        reciprocal * bias,
+        reciprocal * correction,
+        centered,
+        reciprocal
+    };
+}
+
+INLINE U bounded_index(U last, U add, U term, U m,
+                       const IndexParams *p, int boundary)
+{
+    U product = last * p->multiplier + term;
+
+    if (boundary) {
+        U raw = last * 131 + p->centered + add;
+        U mask = 0 - (raw >> 63);
+        product += mask & p->correction;
+    }
+
+    return (U)(((__uint128_t)product * m) >> 64);
+}
+
+INLINE U direct_index(U last, U seed, U add, U m)
+{
+    return nonneg(last * 131 + seed + add) % m;
+}
+
+/*
+ * Specialize the two cell layouts and the power-of-two index path.
+ * The first invocation accepts an unrestricted 64-bit last value.
+ * Every subsequent last comes from a bounded cell accumulator.
+ */
+INLINE U run_bounded(void *storage, U m, W rounds, U seed, U last,
+                     U probe, U *probe_hits, const double increments[2],
+                     int compact, int power, int boundary,
+                     const IndexParams *params)
+{
+    CompactCell *small = (CompactCell *)storage;
+    FullCell *full = (FullCell *)storage;
+    U count = 0;
+    U mask = m - 1;
+
+    for (W r = 1; r <= rounds; ++r) {
+        U add = (U)r + 1;
+        U end = add + m;
+        U term = 0;
+
+        if (!power)
+            term = params->seed_term + add * params->stride;
+
+        if (r == 1 && !power) {
+            U idx = direct_index(last, seed, add, m);
+            count += idx == probe;
+
+            if (compact)
+                last = invoke_compact(small + idx, last, r);
+            else
+                last = invoke_full(full + idx, last, r, increments);
+
+            ++add;
+            term += params->stride;
+        }
+
+        for (; add < end; ++add) {
+            U idx;
+
+            if (power) {
+                idx = (last * 131 + seed + add) & mask;
+            } else {
+                idx = bounded_index(last, add, term, m, params, boundary);
+                term += params->stride;
+            }
+
+            count += idx == probe;
+
+            if (compact)
+                last = invoke_compact(small + idx, last, r);
+            else
+                last = invoke_full(full + idx, last, r, increments);
+        }
+    }
+
+    *probe_hits = count;
+    return last;
+}
+
+INLINE U run_large(FullCell *cells, U m, W rounds, U seed, U last,
+                   U probe, U *probe_hits, const double increments[2])
+{
+    U count = 0;
+    U reciprocal = UINT64_MAX / m;
+
+    for (W r = 1; r <= rounds; ++r) {
+        U add = seed + r + 1;
+
+        for (U j = 0; j < m; ++j, ++add) {
+            U x = nonneg(last * 131 + add);
+            U q = (U)(((__uint128_t)x * reciprocal) >> 64);
+            U idx = x - q * m;
+
+            if (idx >= m)
+                idx -= m;
+
+            count += idx == probe;
+            last = invoke_full(cells + idx, last, r, increments);
+        }
+    }
+
+    *probe_hits = count;
+    return last;
+}
+
+NOINLINE uint32_t dispatch_cells(U m, W rounds, U seed, U last,
+                                 U probe, double factor,
+                                 DispatchOut *result)
+{
+    int compact = m <= SMALL_MAX && exact_units(factor, 1, 22);
+    U bytes = m * (compact ? sizeof(CompactCell) : sizeof(FullCell));
+    LocalCells local;
+    void *storage;
+
+    if (bytes <= LOCAL_BYTES) {
+        storage = compact ? (void *)local.compact : (void *)local.full;
+    } else {
+        storage = map_cells(bytes);
+        if (!storage)
+            return CLOSURE_OOM;
+    }
+
+    CompactCell *small = (CompactCell *)storage;
+    FullCell *full = (FullCell *)storage;
+    double half = factor * 0.5;
+    const double increments[2] = { factor, -half };
+    U h = seed + last + K;
+
+    if (compact) {
+        for (U j = 0; j < m; ++j) {
+            W i = (W)j + 1;
+            W acc = i + ((W)h & 511u) - 256u;
+            W coefficient = ((i & 15u) + 1u) * 2u;
+
+            small[j].acc = (int32_t)acc;
+            small[j].meta = initial_step(h) | (coefficient << 9);
+            h += K;
+        }
+    } else {
+        double initial[16];
+
+        for (unsigned j = 0; j < 16; ++j)
+            initial[j] = (double)(j + 1) * factor;
+
+        for (U j = 0; j < m; ++j) {
+            U i = j + 1;
+            U acc = i + (h & 511) - 256;
+
+            full[j].packed = (acc << 8) | initial_step(h);
+            full[j].scale = initial[i & 15];
+            h += K;
+        }
+    }
+
+    U probe_hits;
+    IndexParams params = {0};
+
+    if (m > SMALL_MAX) {
+        last = run_large(full, m, rounds, seed, last,
+                         probe, &probe_hits, increments);
+    } else if ((m & (m - 1)) == 0) {
+        if (compact)
+            last = run_bounded(storage, m, rounds, seed, last,
+                               probe, &probe_hits, increments,
+                               1, 1, 0, &params);
+        else
+            last = run_bounded(storage, m, rounds, seed, last,
+                               probe, &probe_hits, increments,
+                               0, 1, 0, &params);
+    } else {
+        params = make_index_params(seed, m);
+
+        /*
+         * Conservative bound on |131*acc + i + r| for every
+         * accumulator reachable after the initial invocation.
+         */
+        U bound = m * UINT64_C(166000) + UINT64_C(35000);
+        U distance = (I)params.centered < 0
+                     ? 0 - params.centered : params.centered;
+
+        if (distance > bound) {
+            if ((I)params.centered < 0)
+                params.seed_term += params.correction;
+
+            if (compact)
+                last = run_bounded(storage, m, rounds, seed, last,
+                                   probe, &probe_hits, increments,
+                                   1, 0, 0, &params);
+            else
+                last = run_bounded(storage, m, rounds, seed, last,
+                                   probe, &probe_hits, increments,
+                                   0, 0, 0, &params);
+        } else {
+            if (compact)
+                last = run_bounded(storage, m, rounds, seed, last,
+                                   probe, &probe_hits, increments,
+                                   1, 0, 1, &params);
+            else
+                last = run_bounded(storage, m, rounds, seed, last,
+                                   probe, &probe_hits, increments,
+                                   0, 0, 1, &params);
+        }
+    }
+
+    U sum = (U)result->sum_acc;
+    double scale = result->sum_scale;
+
+    if (compact) {
+        for (U j = 0; j < m; ++j) {
+            sum += (U)(I)small[j].acc;
+            scale += compact_scale(small[j].meta, half);
+        }
+
+        if (probe < m) {
+            result->probe_present = 1;
+            result->probe_acc = small[probe].acc;
+            result->probe_scale = compact_scale(small[probe].meta, half);
+            result->probe_hits = probe_hits;
+        }
+    } else {
+        for (U j = 0; j < m; ++j) {
+            sum += full_acc(full[j].packed);
+            scale += full[j].scale;
+        }
+
+        if (probe < m) {
+            result->probe_present = 1;
+            result->probe_acc = (I)full_acc(full[probe].packed);
+            result->probe_scale = full[probe].scale;
+            result->probe_hits = probe_hits;
+        }
+    }
+
+    result->sum_acc = (I)sum;
+    result->sum_limit = (I)((U)result->sum_limit + last);
+    result->total_hits += m * rounds;
+    result->sum_scale = scale;
+
+    if (bytes > LOCAL_BYTES)
+        unmap_cells(storage, bytes);
+
+    return CLOSURE_OK;
+}
+
+uint32_t closure_dispatch(const DispatchIn *in, DispatchOut *out)
+{
+    if (!in || !out)
+        return CLOSURE_BAD_ARGS;
+
+    W rounds = in->rounds;
+    W flags = in->flags;
+
+    if (rounds - 1u >= 4u || flags > 3u)
+        return CLOSURE_BAD_ARGS;
+
+    U steps = in->steps;
+    U m = in->m;
+
+    if ((steps | m) >= LIMIT58)
+        return CLOSURE_OVERFLOW;
+
+    U seed = (U)in->seed;
+    U probe = (U)in->probe - 1;
+    double factor = in->factor;
+    U z = seed * K;
+
+    Pair a = {seed, ((z + 1) & 4095) + 256, 0, factor};
+    Pair b = {seed ^ K, ((z + 2) & 4095) + 256, 0, -factor};
+    U last = seed;
+    U fault = 0;
+
+    if (steps) {
+        if (flags & 2u)
+            last = run_pairs(&a, &b, seed, steps, factor, flags,
+                             &fault, 1);
+        else
+            last = run_pairs(&a, &b, seed, steps, factor, flags,
+                             &fault, 0);
+
+        if (__builtin_expect(fault != 0, 0)) {
+            DispatchOut error = {0};
+            error.fault_step = fault;
+            *out = error;
+            return CLOSURE_CALL_ERR;
+        }
+    }
+
+    DispatchOut result = {0};
+    result.sum_acc = (I)(a.acc + b.acc);
+    result.sum_limit = (I)(a.limit + b.limit);
+    result.total_hits = steps;
+    result.sum_scale = (0.0 + a.scale) + b.scale;
+
+    if (m) {
+        uint32_t status = dispatch_cells(m, rounds, seed, last,
+                                         probe, factor, &result);
+        if (status)
+            return status;
+    } else {
+        result.sum_limit = (I)((U)result.sum_limit + last);
+    }
+
+    *out = result;
+    return CLOSURE_OK;
+}
+
+typedef struct {
+    U sum;
+    U peak;
+    double scale;
+} Tuple;
+
+/*
+ * Tail transitions depend only on the low eight bits of the sum,
+ * the low eight bits of rem, the state, and the mode.
+ */
+typedef struct {
+    U sum;
+    U peak;
+    double scale;
+    unsigned state;
+} Tail;
+
+INLINE Tail tail_direct(Tail t, U rem, U count, double factor,
+                        unsigned mode)
+{
+    U sum = t.sum;
+    U peak = t.peak;
+    double scale = t.scale;
+    double half = factor * 0.5;
+    double quarter = factor * 0.25;
+    U stop = rem - count;
+    U v;
+    unsigned state = t.state;
+
+    if (!count)
+        return t;
+
+    if (state == 1)
+        goto state_b;
+    if (state == 2)
+        goto state_c;
+
+state_a:
+    v = ((sum * 5 + rem) & 255) - 120;
+    sum += v;
+    peak = signed_max(peak, sum);
+    scale += factor;
+    state = (sum & 1) ? 2u : 1u;
+
+    if (--rem == stop)
+        goto done;
+    if (state == 1)
+        goto state_b;
+    goto state_c;
+
+state_b:
+    v = ((sum * 3 - rem) & 127) - 60;
+    sum -= v;
+    peak = signed_max(peak, sum);
+    scale -= half;
+    state = (sum & 2) ? 0u : 2u;
+
+    if (--rem == stop)
+        goto done;
+    if (state == 0)
+        goto state_a;
+
+state_c:
+    v = ((sum ^ rem) & 63) + 1;
+
+    if (mode) {
+        sum -= v;
+        scale -= quarter;
+    } else {
+        sum += v;
+        scale += quarter;
+    }
+
+    peak = signed_max(peak, sum);
+    state = (sum & 4) ? 1u : 0u;
+
+    if (--rem == stop)
+        goto done;
+    if (state == 0)
+        goto state_a;
+    goto state_b;
+
+done:
+    return (Tail){sum, peak, scale, state};
+}
+
+/*
+ * For exact quarter-unit factors, detect a repeated low-bit state
+ * at 256-step boundaries. One period determines the integer drift,
+ * peak displacement, and quarter-unit scale drift.
+ *
+ * Skip only when the entire skipped interval is safely inside the
+ * signed range. Otherwise use the ordinary transition machine.
+ */
+NOINLINE Tail tail_exact(U rem, U seed, double factor, unsigned mode)
+{
+    Tail t = {seed, seed, factor, 0};
+    U units = 4;
+    U original = rem;
+
+    /*
+     * A small warmup lets the low-bit machine reach its cycle.
+     */
+    for (unsigned warm = 0; warm < 256; ++warm) {
+        U v;
+
+        switch (t.state) {
+        case 0:
+            v = ((t.sum * 5 + rem) & 255) - 120;
+            t.sum += v;
+            units += 4;
+            t.state = (t.sum & 1) ? 2u : 1u;
+            break;
+        case 1:
+            v = ((t.sum * 3 - rem) & 127) - 60;
+            t.sum -= v;
+            units -= 2;
+            t.state = (t.sum & 2) ? 0u : 2u;
+            break;
+        default:
+            v = ((t.sum ^ rem) & 63) + 1;
+            if (mode) {
+                t.sum -= v;
+                --units;
+            } else {
+                t.sum += v;
+                ++units;
+            }
+            t.state = (t.sum & 4) ? 1u : 0u;
+            break;
+        }
+
+        t.peak = signed_max(t.peak, t.sum);
+        --rem;
+    }
+
+    U anchor_sum = t.sum;
+    U anchor_units = units;
+    unsigned anchor_state = t.state;
+    U period = 0;
+    U relative_peak = 0;
+
+    while (rem && period < 4096) {
+        U v;
+
+        switch (t.state) {
+        case 0:
+            v = ((t.sum * 5 + rem) & 255) - 120;
+            t.sum += v;
+            units += 4;
+            t.state = (t.sum & 1) ? 2u : 1u;
+            break;
+        case 1:
+            v = ((t.sum * 3 - rem) & 127) - 60;
+            t.sum -= v;
+            units -= 2;
+            t.state = (t.sum & 2) ? 0u : 2u;
+            break;
+        default:
+            v = ((t.sum ^ rem) & 63) + 1;
+            if (mode) {
+                t.sum -= v;
+                --units;
+            } else {
+                t.sum += v;
+                ++units;
+            }
+            t.state = (t.sum & 4) ? 1u : 0u;
+            break;
+        }
+
+        t.peak = signed_max(t.peak, t.sum);
+        relative_peak = signed_max(relative_peak, t.sum - anchor_sum);
+        ++period;
+        --rem;
+
+        if ((period & 255) == 0
+            && t.state == anchor_state
+            && ((t.sum ^ anchor_sum) & 255) == 0) {
+            U copies = rem / period;
+            U guard = original * 136 + 256;
+            U biased = t.sum ^ (UINT64_C(1) << 63);
+
+            if (copies && biased >= guard && biased <= UINT64_MAX - guard) {
+                U drift = t.sum - anchor_sum;
+                U best_start = t.sum;
+
+                if ((I)drift > 0)
+                    best_start += drift * (copies - 1);
+
+                t.peak = signed_max(t.peak, best_start + relative_peak);
+                t.sum += drift * copies;
+                units += (units - anchor_units) * copies;
+                rem -= period * copies;
+            }
+
+            break;
+        }
+    }
+
+    if (units == 0)
+        t.scale = 0.0;
+    else
+        t.scale = (double)(I)units * (factor * 0.25);
+
+    if (rem)
+        t = tail_direct(t, rem, rem, factor, mode);
+
+    return t;
+}
+
+INLINE Tuple tail_chain(U rem, U seed, double factor, unsigned mode)
+{
+    Tail t = {seed, seed, factor, 0};
+
+    if (rem >= 2048 && rem <= (UINT64_C(1) << 30)) {
+        unsigned bits = 64u - (unsigned)__builtin_clzll(rem * 4 + 4);
+
+        if (exact_units(factor, 2, bits)) {
+            t = tail_exact(rem, seed, factor, mode);
+            return (Tuple){t.sum, t.peak, t.scale};
+        }
+    }
+
+    if (rem)
+        t = tail_direct(t, rem, rem, factor, mode);
+
+    return (Tuple){t.sum, t.peak, t.scale};
+}
+
+/*
+ * Small reductions and the upper levels of large reductions use
+ * ordinary scalar joins. The integer and floating-point recurrences
+ * are independent.
+ */
+typedef struct {
+    unsigned offset;
+    unsigned mode;
+    double factor;
+    double eighth;
+} TreeParams;
+
+INLINE Tuple tree_leaf(unsigned lo, const TreeParams *p)
+{
+    unsigned h = lo * (unsigned)K + p->offset;
+    U w = (U)(h & 511u) - 256;
+    double scale = (double)((lo & 15u) + 1u) * p->factor;
+
+    if (p->mode && !(lo & 1u))
+        scale = -scale;
+
+    return (Tuple){w, w, scale};
+}
+
+INLINE Tuple tree_join(Tuple a, Tuple b, const TreeParams *p)
+{
+    U mix = ((a.sum ^ b.sum) & 31) - 16;
+    U sum = a.sum + b.sum + mix;
+    U peak = signed_max(sum, signed_max(a.peak, b.peak));
+    double scale = p->mode
+                   ? (a.scale - b.scale) + p->eighth
+                   : a.scale + b.scale;
+
+    return (Tuple){sum, peak, scale};
+}
+
+NOINLINE Tuple reduce_small(unsigned lo, unsigned len,
+                            const TreeParams *p)
+{
+    if (len == 1)
+        return tree_leaf(lo, p);
+
+    if (len <= 4) {
+        Tuple a = tree_leaf(lo, p);
+        Tuple b = tree_leaf(lo + 1, p);
+        Tuple left = tree_join(a, b, p);
+
+        if (len == 2)
+            return left;
+
+        Tuple c = tree_leaf(lo + 2, p);
+        if (len == 3)
+            return tree_join(left, c, p);
+
+        Tuple d = tree_leaf(lo + 3, p);
+        return tree_join(left, tree_join(c, d, p), p);
+    }
+
+    unsigned left_len = (len + 1) >> 1;
+    Tuple a = reduce_small(lo, left_len, p);
+    Tuple b = reduce_small(lo + left_len, len >> 1, p);
+
+    return tree_join(a, b, p);
+}
+
+/*
+ * Every tree level has at most two adjacent subtree lengths.
+ * Integer leaf values repeat every 512 positions, while floating
+ * leaf values repeat every 16. Build both periodic tables bottom-up.
+ *
+ * Eight extra integer entries and four extra floating entries make
+ * unaligned vector reads across the period boundary safe.
+ */
+typedef int32_t V8I __attribute__((vector_size(32)));
+typedef double V4D __attribute__((vector_size(32)));
+
+typedef struct {
+    int32_t sum[520];
+    int32_t peak[520];
+    double scale[20];
+} TreeRow;
+
+typedef struct {
+    TreeRow row[2];
+} TreeLevel;
+
+INLINE V8I load_i8(const int32_t *p)
+{
+    V8I v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+INLINE void store_i8(int32_t *p, V8I v)
+{
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+
+INLINE V4D load_d4(const double *p)
+{
+    V4D v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+INLINE void store_d4(double *p, V4D v)
+{
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+
+INLINE V8I max_i8(V8I a, V8I b)
+{
+    V8I mask = a > b;
+    return (mask & a) | (~mask & b);
+}
+
+INLINE void extend_row(TreeRow *row)
+{
+    store_i8(row->sum + 512, load_i8(row->sum));
+    store_i8(row->peak + 512, load_i8(row->peak));
+    store_d4(row->scale + 16, load_d4(row->scale));
+}
+
+NOINLINE void build_row(TreeRow *dst, const TreeRow *left,
+                        const TreeRow *right, unsigned left_len,
+                        const TreeParams *p)
+{
+    const V8I mask = {31,31,31,31,31,31,31,31};
+    const V8I sixteen = {16,16,16,16,16,16,16,16};
+    unsigned shift = left_len & 511u;
+
+    /*
+     * All table lengths are at most 2^22. Even the loose bound
+     * of 272 times the length fits in a signed 32-bit lane.
+     */
+    for (unsigned j = 0; j < 512; j += 8) {
+        unsigned k = (j + shift) & 511u;
+        V8I a = load_i8(left->sum + j);
+        V8I b = load_i8(right->sum + k);
+        V8I ap = load_i8(left->peak + j);
+        V8I bp = load_i8(right->peak + k);
+        V8I sum = a + b + ((a ^ b) & mask) - sixteen;
+        V8I peak = max_i8(sum, max_i8(ap, bp));
+
+        store_i8(dst->sum + j, sum);
+        store_i8(dst->peak + j, peak);
+    }
+
+    if (p->mode) {
+        V4D eighth = {p->eighth, p->eighth, p->eighth, p->eighth};
+
+        for (unsigned j = 0; j < 16; j += 4) {
+            unsigned k = (j + shift) & 15u;
+            V4D a = load_d4(left->scale + j);
+            V4D b = load_d4(right->scale + k);
+            store_d4(dst->scale + j, (a - b) + eighth);
+        }
+    } else {
+        for (unsigned j = 0; j < 16; j += 4) {
+            unsigned k = (j + shift) & 15u;
+            V4D a = load_d4(left->scale + j);
+            V4D b = load_d4(right->scale + k);
+            store_d4(dst->scale + j, a + b);
+        }
+    }
+
+    extend_row(dst);
+}
+
+INLINE Tuple row_value(const TreeRow *row, unsigned lo)
+{
+    unsigned j = lo & 511u;
+
+    return (Tuple){
+        (U)(I)row->sum[j],
+        (U)(I)row->peak[j],
+        row->scale[j & 15u]
+    };
+}
+
+NOINLINE Tuple reduce_top(unsigned lo, unsigned len,
+                          unsigned depth, unsigned shortest,
+                          const TreeLevel *level, const TreeParams *p)
+{
+    if (!depth)
+        return row_value(&level->row[len - shortest], lo);
+
+    unsigned left_len = (len + 1) >> 1;
+    Tuple a = reduce_top(lo, left_len, depth - 1, shortest, level, p);
+    Tuple b;
+
+    if (!(len & 1u) && !(left_len & 511u))
+        b = a;
+    else
+        b = reduce_top(lo + left_len, len >> 1,
+                       depth - 1, shortest, level, p);
+
+    return tree_join(a, b, p);
+}
+
+NOINLINE Tuple reduce_periodic(unsigned n, const TreeParams *p)
+{
+    TreeLevel levels[2];
+    TreeLevel *src = levels;
+    TreeLevel *dst = levels + 1;
+    unsigned depth = 31u - (unsigned)__builtin_clz(n);
+    unsigned top = 0;
+
+    while ((n >> top) > (1u << 21))
+        ++top;
+
+    /*
+     * At depth floor(log2(n)), the lengths are one and possibly
+     * two. Initialize the two-element row directly from the leaf row.
+     */
+    TreeRow *leaves = &src->row[0];
+
+    for (unsigned j = 0; j < 512; ++j) {
+        int32_t w = (int32_t)((j * (unsigned)K + p->offset) & 511u)
+                    - 256;
+        leaves->sum[j] = w;
+        leaves->peak[j] = w;
+    }
+
+    for (unsigned j = 0; j < 16; ++j) {
+        double s = (double)(j + 1) * p->factor;
+        leaves->scale[j] = p->mode && !(j & 1u) ? -s : s;
+    }
+
+    extend_row(leaves);
+
+    if (n & ((1u << depth) - 1u))
+        build_row(&src->row[1], leaves, leaves, 1, p);
+
+    while (depth > top) {
+        unsigned child_short = n >> depth;
+        --depth;
+
+        unsigned shortest = n >> depth;
+        unsigned extra = (n & ((1u << depth) - 1u)) != 0;
+
+        for (unsigned which = 0; which <= extra; ++which) {
+            unsigned len = shortest + which;
+            unsigned left_len = (len + 1) >> 1;
+            unsigned right_len = len >> 1;
+
+            build_row(&dst->row[which],
+                      &src->row[left_len - child_short],
+                      &src->row[right_len - child_short],
+                      left_len, p);
+        }
+
+        TreeLevel *swap = src;
+        src = dst;
+        dst = swap;
+    }
+
+    if (!top)
+        return row_value(&src->row[0], 1);
+
+    return reduce_top(1, n, top, n >> top, src, p);
+}
+
+/*
+ * A power-of-two reduction can collapse identical siblings above
+ * length 512. Evaluate the first period once, preserving every join.
+ */
+NOINLINE Tuple reduce_power(unsigned n, const TreeParams *p)
+{
+    unsigned len = n < 512 ? n : 512;
+    Tuple t = reduce_small(1, len, p);
+
+    while (len < n) {
+        t = tree_join(t, t, p);
+        len <<= 1;
+    }
+
+    return t;
+}
+
+uint32_t closure_recurse(const RecurseIn *in, RecurseOut *out)
+{
+    if (!in || !out)
+        return CLOSURE_BAD_ARGS;
+
+    unsigned mode = in->mode;
+
+    if (mode > 1 || in->pad)
+        return CLOSURE_BAD_ARGS;
+
+    U rem = in->tail_steps;
+    U n = in->n;
+
+    if (rem >= LIMIT58 || n > (UINT64_C(1) << 28))
+        return CLOSURE_OVERFLOW;
+
+    U seed = (U)in->seed;
+    double factor = in->factor;
+    Tuple tail = tail_chain(rem, seed, factor, mode);
+    Tuple tree = {0, 0, 0.0};
+
+    if (n) {
+        TreeParams p = {
+            (unsigned)(tail.sum + seed),
+            mode,
+            factor,
+            factor * 0.125
+        };
+
+        if (n == 1)
+            tree = tree_leaf(1, &p);
+        else if (n < 1024)
+            tree = reduce_small(1, (unsigned)n, &p);
+        else if (!(n & (n - 1)))
+            tree = reduce_power((unsigned)n, &p);
+        else
+            tree = reduce_periodic((unsigned)n, &p);
+    }
+
+    RecurseOut result = {
+        (I)tail.sum,
+        (I)tail.peak,
+        tail.scale,
+        (I)tree.sum,
+        (I)tree.peak,
+        tree.scale
+    };
+
+    *out = result;
+    return CLOSURE_OK;
+}
