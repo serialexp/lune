@@ -50,12 +50,13 @@ land; move whole phases to Done once everything inside them is checked.
   ETag-cached registry client with `<= 16` concurrency (`src/pkg_registry.zig`),
   and CLI commands (`src/pkg_cli.zig`, `src/main.zig`, `mahina ./add` verified).
 
+- [x] **Phase 5 — `publish`** (§9): `mahina publish [--check]`, deterministic
+  packer (`src/pkg_pack.zig`), shared 14-archive fixture corpus
+  (`tests/archive/`), CI job-token resolution, no-redirect `PUT`. First real
+  publish 2026-12-29: `serialexp/hello-smoke@0.1.1` on gothab.io, then added,
+  installed and required anonymously.
+
 ### Outstanding
-- [ ] **Phase 5 — `publish`** and the first real package (§9).
-  `mahina publish [--check]`, deterministic packer (`src/pkg_pack.zig`),
-  shared 14-archive fixture corpus (`tests/archive/`), CI job-token
-  resolution, and HTTPS no-redirect `PUT` are implemented; waiting on the
-  first real publish on `gothab.io`.
 - [ ] **Phase 6 — compiled packages** (§10). Waits for AOT to support
   `require`.
 - [ ] **Q1 — TLS (macOS/Windows runtime checks).** Direct HTTPS and
