@@ -5352,4 +5352,9 @@ The first two review items are fixed (doc 86 §14); these remain.
       allocates for the whole run before writing any. Only a failing
       allocator shows it, and only to code that catches the error and
       reads the table.
+- [ ] **Path-prefixed self-hosted gothab (`GOTHAB_HOST` with a path):**
+      `credentials.resolvePublishToken` and `manifest.validateRegistryOrigin`
+      currently fail closed on origins with a path component (doc 92 Phase 5
+      review, 2026-12-29). Revisit only if path-prefixed registries are ever
+      supported.
 

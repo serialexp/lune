@@ -6,6 +6,7 @@
 //! core nor `libmahina` nor wasm imports this file.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mahina = @import("mahina");
 const pkg_http = @import("pkg_http.zig");
 
@@ -465,6 +466,200 @@ pub const Registry = struct {
         if (shared.first_err) |e| return e;
     }
 };
+
+// ---------------------------------------------------------------------------
+// Publishing (`PUT /api/v1/mahina/<namespace>/<name>/<version>`, doc 92 §9)
+// ---------------------------------------------------------------------------
+
+pub const PublishOutcome = enum {
+    /// HTTP 201 Created — new version stored.
+    created,
+    /// HTTP 200 OK — byte-identical archive already published; nothing changed.
+    unchanged,
+};
+
+pub const PublishFailureKind = enum {
+    bad_request, // 400
+    unauthorized, // 401
+    forbidden, // 403
+    not_found, // 404
+    conflict, // 409
+    payload_too_large, // 413
+    unprocessable_entity, // 422
+    service_unavailable, // 503
+    redirect_refused, // 3xx (never followed)
+    auth_origin_mismatch,
+    insecure_origin,
+    timed_out,
+    http_error,
+    unexpected_status,
+};
+
+pub const PublishResponse = union(enum) {
+    ok: struct {
+        outcome: PublishOutcome,
+        status_code: u16,
+    },
+    err: struct {
+        kind: PublishFailureKind,
+        status_code: u16 = 0,
+        detail: []u8,
+    },
+
+    pub fn deinit(self: *PublishResponse, gpa: Allocator) void {
+        switch (self.*) {
+            .ok => {},
+            .err => |e| gpa.free(e.detail),
+        }
+    }
+};
+
+pub const PublishOptions = struct {
+    /// Logical target registry origin (e.g. `"https://gothab.io"`).
+    origin: []const u8,
+    namespace: []const u8,
+    name: []const u8,
+    version: []const u8,
+    archive_bytes: []const u8,
+    /// CI job bearer token (already origin-verified by `credentials.resolvePublishToken`).
+    auth_bearer: []const u8,
+    http_opts: pkg_http.InitOptions = .{},
+    origin_rewrite: ?OriginRewrite = null,
+    timeout_ms: u64 = 60_000,
+};
+
+/// Upload a packed `.tar.gz` archive via `PUT /api/v1/mahina/<ns>/<name>/<ver>`.
+/// Does not require a package cache directory (works in minimal CI environments).
+pub fn publishArchive(gpa: Allocator, io: Io, opts: PublishOptions) Allocator.Error!PublishResponse {
+    var eff_origin = opts.origin;
+    var used_rewrite = false;
+    if (opts.origin_rewrite) |rw| {
+        if (std.mem.eql(u8, opts.origin, rw.from)) {
+            eff_origin = rw.to;
+            used_rewrite = true;
+        }
+    }
+
+    const url = try std.fmt.allocPrint(
+        gpa,
+        "{s}/api/v1/mahina/{s}/{s}/{s}",
+        .{ eff_origin, opts.namespace, opts.name, opts.version },
+    );
+    defer gpa.free(url);
+
+    var client = pkg_http.Client.init(gpa, io, opts.http_opts) catch |err| {
+        return .{ .err = .{
+            .kind = .http_error,
+            .detail = try std.fmt.allocPrint(gpa, "failed to initialize HTTP client: {s}", .{@errorName(err)}),
+        } };
+    };
+    defer client.deinit();
+
+    var resp_body: Io.Writer.Allocating = .init(gpa);
+    defer resp_body.deinit();
+
+    var put_opts: pkg_http.Client.PutOptions = .{
+        .url = url,
+        .body = opts.archive_bytes,
+        .content_type = "application/gzip",
+        .auth_origin = eff_origin,
+        .auth_bearer = opts.auth_bearer,
+        .max_response_bytes = 64 * 1024,
+        .timeout_ms = opts.timeout_ms,
+    };
+    if (comptime builtin.is_test) {
+        // Only enable loopback HTTP auth in tests when an explicit `origin_rewrite`
+        // points a logical `https://` origin at a local HTTP test server.
+        put_opts.test_allow_http_loopback_auth = used_rewrite and std.mem.startsWith(u8, opts.origin, "https://");
+    } else if (used_rewrite) {}
+
+    var meta = client.putBytes(&resp_body.writer, put_opts) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RedirectNotAllowed => return .{ .err = .{
+            .kind = .redirect_refused,
+            .detail = try gpa.dupe(u8, "server responded with a redirect; credentials are never sent through redirects"),
+        } },
+        error.AuthOriginMismatch => return .{ .err = .{
+            .kind = .auth_origin_mismatch,
+            .detail = try gpa.dupe(u8, "credential origin does not match upload target origin"),
+        } },
+        error.InsecureAuthOrigin => return .{ .err = .{
+            .kind = .insecure_origin,
+            .detail = try gpa.dupe(u8, "refusing to send publish credential over non-https origin"),
+        } },
+        error.TimedOut => return .{ .err = .{
+            .kind = .timed_out,
+            .detail = try gpa.dupe(u8, "upload timed out"),
+        } },
+        else => return .{ .err = .{
+            .kind = .http_error,
+            .detail = try std.fmt.allocPrint(gpa, "{s}", .{@errorName(err)}),
+        } },
+    };
+    defer meta.deinit(gpa);
+
+    const code: u16 = @backingInt(meta.status);
+    switch (meta.status) {
+        .created => return .{ .ok = .{ .outcome = .created, .status_code = code } },
+        .ok => return .{ .ok = .{ .outcome = .unchanged, .status_code = code } },
+        else => {},
+    }
+
+    const detail = try extractServerMessage(gpa, resp_body.written(), meta.status);
+    const kind: PublishFailureKind = switch (meta.status) {
+        .bad_request => .bad_request,
+        .unauthorized => .unauthorized,
+        .forbidden => .forbidden,
+        .not_found => .not_found,
+        .conflict => .conflict,
+        .payload_too_large => .payload_too_large,
+        .unprocessable_entity => .unprocessable_entity,
+        .service_unavailable => .service_unavailable,
+        else => .unexpected_status,
+    };
+    return .{ .err = .{
+        .kind = kind,
+        .status_code = code,
+        .detail = detail,
+    } };
+}
+
+/// Extract the human-readable error message from a gothab JSON error envelope
+/// (`{"message":"..."}`), falling back to a trimmed plain-text snippet or the
+/// HTTP reason phrase.
+fn extractServerMessage(gpa: Allocator, body: []const u8, status: std.http.Status) Allocator.Error![]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (parsed.value.object.get("message")) |mv| {
+                    if (mv == .string and mv.string.len > 0) {
+                        const capped = mv.string[0..@min(mv.string.len, 512)];
+                        return gpa.dupe(u8, capped);
+                    }
+                }
+            }
+        } else |_| {}
+
+        // Non-JSON body: keep a short printable single-line snippet.
+        var snippet: std.ArrayList(u8) = .empty;
+        defer snippet.deinit(gpa);
+        const cap = @min(trimmed.len, 256);
+        for (trimmed[0..cap]) |b| {
+            if (b == '\r' or b == '\n') {
+                if (snippet.items.len > 0 and snippet.items[snippet.items.len - 1] != ' ') {
+                    try snippet.append(gpa, ' ');
+                }
+            } else if (b >= 0x20 and b < 0x7f) {
+                try snippet.append(gpa, b);
+            }
+        }
+        const s = std.mem.trim(u8, snippet.items, " ");
+        if (s.len > 0) return gpa.dupe(u8, s);
+    }
+    return gpa.dupe(u8, status.phrase() orelse "request failed");
+}
 
 const index_cache_magic = "mahina-index-cache-v1\netag:";
 const max_cached_etag_bytes: usize = 4096;

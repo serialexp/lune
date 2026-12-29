@@ -190,6 +190,137 @@ fn mapLexError(e: toml_lex.Error) Error {
     };
 }
 
+/// Which environment variable supplied the publish credential.
+pub const PublishTokenSource = enum {
+    mahina_token,
+    gothab_token,
+    github_token,
+};
+
+/// Result of resolving a CI publish credential for a target registry origin.
+///
+/// Publishing is CI-only via trusted publishing (doc 92 §9, gothab
+/// `mahina-registry.md`): this NEVER reads personal access tokens from
+/// `credentials.toml`, NEVER sends a credential over non-`https://`, and NEVER
+/// sends a credential to an origin other than the one it is bound to.
+pub const PublishTokenResolution = union(enum) {
+    ok: struct {
+        token: []u8,
+        origin: []const u8,
+        source: PublishTokenSource,
+    },
+    /// No publish credential env var is set (`MAHINA_TOKEN`, `GOTHAB_TOKEN`, `GITHUB_TOKEN`).
+    missing,
+    /// Target registry origin is not `https://`.
+    non_https_target,
+    /// `GOTHAB_TOKEN` or `GITHUB_TOKEN` is set, but neither `GOTHAB_HOST` nor
+    /// `GITHUB_SERVER_URL` identifies which origin owns it.
+    missing_ci_origin: PublishTokenSource,
+    /// The origin env var is syntactically invalid (e.g. contains a path or bad scheme).
+    invalid_origin: []const u8,
+    /// The credential's origin is `http://` rather than `https://`.
+    non_https_token_origin: []const u8,
+    /// The credential belongs to a different origin than `target_origin`.
+    origin_mismatch: struct {
+        token_origin: []const u8,
+        source: PublishTokenSource,
+    },
+
+    pub fn deinit(self: *PublishTokenResolution, gpa: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |v| {
+                std.crypto.secureZero(u8, v.token);
+                gpa.free(v.token);
+                gpa.free(v.origin);
+            },
+            .invalid_origin => |s| gpa.free(s),
+            .non_https_token_origin => |s| gpa.free(s),
+            .origin_mismatch => |m| gpa.free(m.token_origin),
+            .missing, .non_https_target, .missing_ci_origin => {},
+        }
+        self.* = .missing;
+    }
+};
+
+/// Resolve the CI publish credential for `target_origin` from `env_map`.
+///
+/// Precedence:
+/// 1. `MAHINA_TOKEN` bound to `MAHINA_TOKEN_ORIGIN` (default `https://gothab.io`).
+/// 2. `GOTHAB_TOKEN`, else `GITHUB_TOKEN` (injected automatically by gothab CI
+///    jobs in `gothab-ci/src/runtime/orchestrator.rs`), bound to
+///    `{GOTHAB_PROTOCOL:-https}://{GOTHAB_HOST}` when `GOTHAB_HOST` is set,
+///    else `GITHUB_SERVER_URL`.
+pub fn resolvePublishToken(
+    gpa: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+    target_origin: []const u8,
+) std.mem.Allocator.Error!PublishTokenResolution {
+    if (!std.mem.startsWith(u8, target_origin, "https://")) {
+        return .non_https_target;
+    }
+
+    // 1. Explicit MAHINA_TOKEN override (doc 92 §8).
+    if (nonEmptyEnv(env_map, "MAHINA_TOKEN")) |tok| {
+        const raw_origin = nonEmptyEnv(env_map, "MAHINA_TOKEN_ORIGIN") orelse manifest.default_registry_origin;
+        return checkBoundToken(gpa, tok, raw_origin, .mahina_token, target_origin);
+    }
+
+    // 2. Gothab CI job token (`GOTHAB_TOKEN`, or `GITHUB_TOKEN` fallback).
+    const ci_tok: struct { token: []const u8, source: PublishTokenSource } = if (nonEmptyEnv(env_map, "GOTHAB_TOKEN")) |t|
+        .{ .token = t, .source = .gothab_token }
+    else if (nonEmptyEnv(env_map, "GITHUB_TOKEN")) |t|
+        .{ .token = t, .source = .github_token }
+    else
+        return .missing;
+
+    var raw_origin_owned: ?[]u8 = null;
+    defer if (raw_origin_owned) |o| gpa.free(o);
+
+    const raw_origin: []const u8 = if (nonEmptyEnv(env_map, "GOTHAB_HOST")) |host| blk: {
+        const proto = nonEmptyEnv(env_map, "GOTHAB_PROTOCOL") orelse "https";
+        const trimmed_host = std.mem.trimEnd(u8, host, "/");
+        raw_origin_owned = try std.fmt.allocPrint(gpa, "{s}://{s}", .{ proto, trimmed_host });
+        break :blk raw_origin_owned.?;
+    } else if (nonEmptyEnv(env_map, "GITHUB_SERVER_URL")) |srv| blk: {
+        break :blk std.mem.trimEnd(u8, srv, "/");
+    } else {
+        return .{ .missing_ci_origin = ci_tok.source };
+    };
+
+    return checkBoundToken(gpa, ci_tok.token, raw_origin, ci_tok.source, target_origin);
+}
+
+fn nonEmptyEnv(env_map: *const std.process.Environ.Map, key: []const u8) ?[]const u8 {
+    const v = env_map.get(key) orelse return null;
+    if (v.len == 0) return null;
+    return v;
+}
+
+fn checkBoundToken(
+    gpa: std.mem.Allocator,
+    token: []const u8,
+    raw_origin: []const u8,
+    source: PublishTokenSource,
+    target_origin: []const u8,
+) std.mem.Allocator.Error!PublishTokenResolution {
+    const canon = switch (try manifest.validateRegistryOrigin(gpa, raw_origin)) {
+        .ok => try gpa.dupe(u8, raw_origin),
+        .non_canonical => |c| c,
+        .invalid => return .{ .invalid_origin = try gpa.dupe(u8, raw_origin) },
+    };
+    errdefer gpa.free(canon);
+
+    if (!std.mem.startsWith(u8, canon, "https://")) {
+        return .{ .non_https_token_origin = canon };
+    }
+    if (!std.mem.eql(u8, canon, target_origin)) {
+        return .{ .origin_mismatch = .{ .token_origin = canon, .source = source } };
+    }
+
+    const tok_copy = try gpa.dupe(u8, token);
+    return .{ .ok = .{ .token = tok_copy, .origin = canon, .source = source } };
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -263,4 +394,96 @@ test "credentials: enforces 0600 permissions on POSIX" {
     var store = try Store.load(gpa, io, &env);
     defer store.deinit();
     try std.testing.expectEqualStrings("sec", store.tokenForOrigin("https://gothab.io").?);
+}
+
+test "credentials: resolvePublishToken binds MAHINA_TOKEN, GOTHAB_TOKEN, and GITHUB_TOKEN strictly by https origin" {
+    const gpa = std.testing.allocator;
+
+    // Empty env -> missing
+    {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        var res = try resolvePublishToken(gpa, &env, "https://gothab.io");
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .missing);
+    }
+
+    // Non-https target -> refused even with a token
+    {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try env.put("MAHINA_TOKEN", "tok");
+        var res = try resolvePublishToken(gpa, &env, "http://gothab.io");
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .non_https_target);
+    }
+
+    // GOTHAB_TOKEN + GOTHAB_HOST + GOTHAB_PROTOCOL=https -> accepted for matching origin
+    {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try env.put("GOTHAB_TOKEN", "ci-job-jwt");
+        try env.put("GOTHAB_HOST", "GOTHAB.IO");
+        try env.put("GOTHAB_PROTOCOL", "https");
+        var res = try resolvePublishToken(gpa, &env, "https://gothab.io");
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqualStrings("ci-job-jwt", res.ok.token);
+        try std.testing.expectEqualStrings("https://gothab.io", res.ok.origin);
+        try std.testing.expectEqual(PublishTokenSource.gothab_token, res.ok.source);
+    }
+
+    // GOTHAB_TOKEN with GOTHAB_PROTOCOL=http -> refused
+    {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try env.put("GOTHAB_TOKEN", "ci-job-jwt");
+        try env.put("GOTHAB_HOST", "gothab.io");
+        try env.put("GOTHAB_PROTOCOL", "http");
+        var res = try resolvePublishToken(gpa, &env, "https://gothab.io");
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .non_https_token_origin);
+    }
+
+    // GITHUB_TOKEN + GITHUB_SERVER_URL -> accepted only for that exact origin
+    {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try env.put("GITHUB_TOKEN", "gh-job-jwt");
+        try env.put("GITHUB_SERVER_URL", "https://git.acme.dev/");
+        var ok_res = try resolvePublishToken(gpa, &env, "https://git.acme.dev");
+        defer ok_res.deinit(gpa);
+        try std.testing.expect(ok_res == .ok);
+        try std.testing.expectEqualStrings("gh-job-jwt", ok_res.ok.token);
+        try std.testing.expectEqual(PublishTokenSource.github_token, ok_res.ok.source);
+
+        var bad_res = try resolvePublishToken(gpa, &env, "https://gothab.io");
+        defer bad_res.deinit(gpa);
+        try std.testing.expect(bad_res == .origin_mismatch);
+        try std.testing.expectEqualStrings("https://git.acme.dev", bad_res.origin_mismatch.token_origin);
+    }
+
+    // GITHUB_TOKEN without GOTHAB_HOST or GITHUB_SERVER_URL -> refused (never leaks GitHub token to gothab.io)
+    {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try env.put("GITHUB_TOKEN", "gh-unrelated");
+        var res = try resolvePublishToken(gpa, &env, "https://gothab.io");
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .missing_ci_origin);
+    }
+
+    // MAHINA_TOKEN takes precedence over GOTHAB_TOKEN and defaults origin to gothab.io
+    {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try env.put("MAHINA_TOKEN", "explicit-tok");
+        try env.put("GOTHAB_TOKEN", "ci-tok");
+        try env.put("GOTHAB_HOST", "other.example");
+        var res = try resolvePublishToken(gpa, &env, "https://gothab.io");
+        defer res.deinit(gpa);
+        try std.testing.expect(res == .ok);
+        try std.testing.expectEqualStrings("explicit-tok", res.ok.token);
+        try std.testing.expectEqual(PublishTokenSource.mahina_token, res.ok.source);
+    }
 }

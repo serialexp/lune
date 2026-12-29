@@ -31,6 +31,10 @@ pub const version = 1;
 /// The canonical default registry origin (`std/...` always comes from here).
 pub const default_registry_origin = "https://gothab.io";
 
+/// Maximum `[dependencies]` count accepted by the registry when publishing
+/// (gothab `docs/design/mahina-registry.md` "Publishing").
+pub const max_publish_dependencies: usize = 256;
+
 /// Lua's default searchers, as `package.path` (`stdlib/package.zig`).
 pub const default_package_path = [_][]const u8{ "./?.mah", "./?/init.mah", "./?.lua", "./?/init.lua" };
 
@@ -59,6 +63,10 @@ pub const PackageId = struct {
 pub const PackageInfo = struct {
     name: ?PackageId = null,
     version: ?Version = null,
+    /// Raw `[package].version` string from `mahina.toml`, preserved so
+    /// `mahina publish` can require full SemVer (`X.Y.Z` / `X.Y.Z-pre`)
+    /// matching the registry's `parse_package_version`.
+    raw_version: ?[]const u8 = null,
     mahina: ?Version = null,
     description: ?[]const u8 = null,
     license: ?[]const u8 = null,
@@ -762,7 +770,7 @@ fn parseInto(l: *Lexer, scratch: std.mem.Allocator, mode: Mode) Error!ParsedWith
     defer dep_keys.deinit(scratch);
 
     var seen_tables: [@typeInfo(Table).@"enum".field_names.len]bool = @splat(false);
-    seen_tables[@intFromEnum(Table.root)] = true;
+    seen_tables[@backingInt(Table.root)] = true;
     var seen_version = false;
     var table: Table = .root;
 
@@ -773,10 +781,10 @@ fn parseInto(l: *Lexer, scratch: std.mem.Allocator, mode: Mode) Error!ParsedWith
             '#' => _ = try l.endOfLine(),
             '[' => {
                 const hdr = try parseHeader(l);
-                if (seen_tables[@intFromEnum(hdr.table)]) {
+                if (seen_tables[@backingInt(hdr.table)]) {
                     return l.failAt(l.line, hdr.col, "table [{s}] is repeated", .{hdr.name});
                 }
-                seen_tables[@intFromEnum(hdr.table)] = true;
+                seen_tables[@backingInt(hdr.table)] = true;
                 table = hdr.table;
                 seen.clearRetainingCapacity();
                 if (table == .package) {
@@ -854,6 +862,7 @@ fn parseInto(l: *Lexer, scratch: std.mem.Allocator, mode: Mode) Error!ParsedWith
                             pkg_info.version = ver.parse(raw) orelse {
                                 return l.failAt(val_line, val_at, "invalid version '{s}' (expected X.Y, X.Y.Z, or X.Y.Z-pre without build metadata)", .{raw});
                             };
+                            pkg_info.raw_version = raw;
                         } else if (std.mem.eql(u8, key, "mahina")) {
                             const raw = try l.string();
                             pkg_info.mahina = ver.parse(raw) orelse {

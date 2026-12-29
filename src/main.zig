@@ -30,6 +30,7 @@ const fmt_cli = @import("fmt_cli.zig");
 const test_cli = @import("test_cli.zig");
 const pkg_http = @import("pkg_http.zig");
 const pkg_registry = @import("pkg_registry.zig");
+const pkg_pack = @import("pkg_pack.zig");
 const pkg_cli = @import("pkg_cli.zig");
 
 /// std's `SelfInfo` with JIT code kept out of its unwinder: in Debug and
@@ -77,6 +78,7 @@ const usage =
     \\  mahina update [name]            raise dependency versions on their line
     \\  mahina show <name>              show version, dependents, and cache folder
     \\  mahina cache verify|clean       verify or clean the shared package cache
+    \\  mahina publish [--check]        validate, pack, and publish package from CI
     \\                                  (a script named like a command runs as `./add`)
     \\
     \\options:
@@ -1532,6 +1534,8 @@ test {
     _ = test_cli;
     _ = pkg_http;
     _ = pkg_registry;
+    _ = pkg_pack;
     _ = pkg_cli;
     _ = @import("pkg_cli_test.zig");
+    _ = @import("pkg_publish_test.zig");
 }

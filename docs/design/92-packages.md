@@ -2,7 +2,7 @@
 
 Status: in progress (Phases 0–4 done; Phases 5–6 outstanding)
 Owner: Bart
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 The registry's side is `docs/design/mahina-registry.md` in the gothab
 repository. (90 and 91 are taken on `experiment/aot`.)
@@ -51,8 +51,11 @@ land; move whole phases to Done once everything inside them is checked.
   and CLI commands (`src/pkg_cli.zig`, `src/main.zig`, `mahina ./add` verified).
 
 ### Outstanding
-- [ ] **Phase 5 — `publish`** and the first real package, needing the gothab
-  side (§9).
+- [ ] **Phase 5 — `publish`** and the first real package (§9).
+  `mahina publish [--check]`, deterministic packer (`src/pkg_pack.zig`),
+  shared 14-archive fixture corpus (`tests/archive/`), CI job-token
+  resolution, and HTTPS no-redirect `PUT` are implemented; waiting on the
+  first real publish on `gothab.io`.
 - [ ] **Phase 6 — compiled packages** (§10). Waits for AOT to support
   `require`.
 - [ ] **Q1 — TLS (macOS/Windows runtime checks).** Direct HTTPS and
@@ -735,6 +738,32 @@ Phase 4 implementation decisions (doc 92 vs gothab `mahina-registry.md`):
 - **Kept archive & stamp placement (§7):** `<ver>-<sha256>.tar.gz` (`0400`) and
   `<ver>-<sha256>.used` (`0600`) sit beside `<ver>-<sha256>/` in
   `<cache_root>/<origin_dir>/<ns>/<name>/`, keeping the unpacked directory pure.
+
+Phase 5 implementation decisions (2026-12-29):
+
+- **Shared archive fixture corpus (`tests/archive/`):** all 14 `.tar.gz`
+  fixtures (`accepted/` ×2, `refused/` ×12) copied verbatim from
+  `gothab/crates/gothab-packages/tests/fixtures/mahina/archives/` and gated
+  by `tests/archive_corpus_test.zig`.
+- **Deterministic packer (`src/pkg_pack.zig`):** enforces every §9 and gothab
+  archive/manifest rule before uploading — strict 3-part SemVer `[package].version`
+  (`raw_version`), non-blank `license`, `<= 256` deps, no `path:` or
+  foreign-registry deps (other than own registry or `std`), `git check-ignore
+  --stdin -z` with `.gitignore` fallback outside git, regular files only,
+  parse+compile check (`vararg_root = true`, `builtin_global_names`) +
+  formatter check (`mahina fmt --check`), caps (`2,000` files / `32 MiB`
+  unpacked / `4 MiB` packed), fixed ustar headers (`0644`, uid/gid `0`,
+  mtime `0`) + single-member `.default` gzip (`mtime = 0`, `os = Unix`),
+  self-checked through `archive.validateSlice`.
+- **CI-only credential resolution & `PUT` transport (`credentials.resolvePublishToken`,
+  `pkg_http.Client.putBytes`, `pkg_registry.publishArchive`):** precedence
+  `MAHINA_TOKEN` (bound to `MAHINA_TOKEN_ORIGIN`, default `https://gothab.io`)
+  > `GOTHAB_TOKEN` > `GITHUB_TOKEN` (bound to `{GOTHAB_PROTOCOL:-https}://{GOTHAB_HOST}`
+  or `GITHUB_SERVER_URL`, refused if neither is set). Never reads PATs from
+  `credentials.toml`, refuses non-`https://` or mismatched origins before
+  connecting, never follows redirects on `PUT`, treats `201 Created` and
+  idempotent `200 OK` as success, and surfaces gothab's JSON `{"message":...}`
+  body for every error status (`400`/`401`/`403`/`404`/`409`/`413`/`422`/`503`).
 
 ## Review
 

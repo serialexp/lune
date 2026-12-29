@@ -310,6 +310,26 @@ pub fn build(b: *std.Build) void {
     junitReport(run_manifest_corpus_tests, test_junit);
     test_step.dependOn(&run_manifest_corpus_tests.step);
 
+    // Shared `.tar.gz` archive corpus (tests/archive, doc 92 §7/§9).
+    const archive_corpus_opts = b.addOptions();
+    archive_corpus_opts.addOption([]const u8, "dir", b.root.joinString(b.allocator, "tests/archive") catch @panic("OOM"));
+    const archive_corpus_mod = b.createModule(.{
+        .root_source_file = b.path("tests/archive_corpus_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "mahina", .module = mod },
+            .{ .name = "archive_corpus_options", .module = archive_corpus_opts.createModule() },
+        },
+    });
+    runner.addImports(archive_corpus_mod);
+    const archive_corpus_tests = b.addTest(.{ .root_module = archive_corpus_mod, .filters = test_filters, .test_runner = runner.config() });
+    archive_corpus_tests.use_llvm = true;
+    const run_archive_corpus_tests = b.addRunArtifact(archive_corpus_tests);
+    run_archive_corpus_tests.has_side_effects = true;
+    junitReport(run_archive_corpus_tests, test_junit);
+    test_step.dependOn(&run_archive_corpus_tests.step);
+
     // --- embedding C ABI (doc 59) -------------------------------------------
     //
     // `zig build lib` — `libmahina.a` + `include/mahina.h`: the C-ABI embedding

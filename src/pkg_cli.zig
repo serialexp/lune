@@ -5,6 +5,7 @@
 //!   mahina update [name]
 //!   mahina show <name>
 //!   mahina cache verify | clean
+//!   mahina publish [--check]
 //!
 //! CLI-only module (never imported by `src/root.zig`, `libmahina`, or `wasm`).
 //! Network I/O stays confined to `pkg_http.zig` via `pkg_registry.zig` (Rule Z-2).
@@ -14,6 +15,7 @@ const builtin = @import("builtin");
 const mahina = @import("mahina");
 const pkg_http = @import("pkg_http.zig");
 const pkg_registry = @import("pkg_registry.zig");
+const pkg_pack = @import("pkg_pack.zig");
 
 const pkg = mahina.pkg;
 const manifest = pkg.manifest;
@@ -38,7 +40,8 @@ pub fn isSubcommand(arg: []const u8) bool {
         std.mem.eql(u8, arg, "remove") or
         std.mem.eql(u8, arg, "update") or
         std.mem.eql(u8, arg, "show") or
-        std.mem.eql(u8, arg, "cache");
+        std.mem.eql(u8, arg, "cache") or
+        std.mem.eql(u8, arg, "publish");
 }
 
 pub const RunContext = struct {
@@ -116,6 +119,16 @@ const cache_usage =
     \\
 ;
 
+const publish_usage =
+    \\usage: mahina publish [--check]
+    \\
+    \\Validate and pack the current package into a deterministic .tar.gz archive,
+    \\and upload it to its registry using a CI job credential (trusted publishing).
+    \\
+    \\  --check  run all local checks and print what would be packed, without uploading
+    \\
+;
+
 pub fn run(ctx: *const RunContext, subcmd: []const u8, args: []const []const u8) u8 {
     if (std.mem.eql(u8, subcmd, "install")) return cmdInstall(ctx, args);
     if (std.mem.eql(u8, subcmd, "add")) return cmdAdd(ctx, args);
@@ -123,6 +136,7 @@ pub fn run(ctx: *const RunContext, subcmd: []const u8, args: []const []const u8)
     if (std.mem.eql(u8, subcmd, "update")) return cmdUpdate(ctx, args);
     if (std.mem.eql(u8, subcmd, "show")) return cmdShow(ctx, args);
     if (std.mem.eql(u8, subcmd, "cache")) return cmdCache(ctx, args);
+    if (std.mem.eql(u8, subcmd, "publish")) return cmdPublish(ctx, args);
     eprint(ctx, "mahina: unknown package command '{s}'\n", .{subcmd});
     return 2;
 }
@@ -1908,4 +1922,164 @@ fn cmdCache(ctx: *const RunContext, args: []const []const u8) u8 {
 
     eprint(ctx, "mahina cache: error: unknown subcommand '{s}'\n{s}", .{ args[0], cache_usage });
     return 2;
+}
+
+// ---------------------------------------------------------------------------
+// 7. mahina publish [--check]
+// ---------------------------------------------------------------------------
+
+fn tokenSourceEnvName(src: credentials.PublishTokenSource) []const u8 {
+    return switch (src) {
+        .mahina_token => "MAHINA_TOKEN",
+        .gothab_token => "GOTHAB_TOKEN",
+        .github_token => "GITHUB_TOKEN",
+    };
+}
+
+fn cmdPublish(ctx: *const RunContext, args: []const []const u8) u8 {
+    var check_only = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            print(ctx, "{s}", .{publish_usage});
+            return 0;
+        } else if (std.mem.eql(u8, arg, "--check")) {
+            check_only = true;
+        } else {
+            eprint(ctx, "mahina publish: error: unknown argument '{s}'\n{s}", .{ arg, publish_usage });
+            return 2;
+        }
+    }
+
+    var proj = discoverProject(ctx, "publish") orelse return 1;
+    defer proj.deinit(ctx.gpa);
+
+    const outcome = pkg_pack.packProjectWithOptions(ctx.gpa, ctx.io, proj.root, ctx.stderr, .{
+        .environ_map = ctx.environ_map,
+    }) catch |err| {
+        eprint(ctx, "mahina publish: error packing package: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    var pkg_arc = switch (outcome) {
+        .ok => |p| p,
+        .refused => return 1,
+    };
+    defer pkg_arc.deinit(ctx.gpa);
+
+    if (check_only) {
+        print(ctx, "mahina publish --check: ok: {s}/{s}@{s}\n", .{
+            pkg_arc.namespace, pkg_arc.name, pkg_arc.version,
+        });
+        print(ctx, "  registry: {s}\n", .{pkg_arc.origin});
+        print(ctx, "  files:    {d}\n", .{pkg_arc.files.len});
+        print(ctx, "  unpacked: {d} bytes\n", .{pkg_arc.unpacked_bytes});
+        print(ctx, "  packed:   {d} bytes\n", .{pkg_arc.tar_gz.len});
+        print(ctx, "  sha256:   {s}\n", .{pkg_arc.sha256});
+        for (pkg_arc.files) |f| {
+            print(ctx, "  {s} ({d} bytes)\n", .{ f.path, f.size });
+        }
+        return 0;
+    }
+
+    var tok_res = credentials.resolvePublishToken(ctx.gpa, ctx.environ_map, pkg_arc.origin) catch {
+        eprint(ctx, "mahina publish: out of memory\n", .{});
+        return 1;
+    };
+    defer tok_res.deinit(ctx.gpa);
+
+    const auth_bearer: []const u8 = switch (tok_res) {
+        .ok => |v| v.token,
+        .missing => {
+            eprint(
+                ctx,
+                "mahina publish: error: no CI publish credential found; publishing requires a CI job token " ++
+                    "(GOTHAB_TOKEN / GITHUB_TOKEN with GOTHAB_HOST or GITHUB_SERVER_URL, or MAHINA_TOKEN) and " ++
+                    "does not use personal access tokens from credentials.toml " ++
+                    "(run `mahina publish --check` to validate locally)\n",
+                .{},
+            );
+            return 1;
+        },
+        .non_https_target => {
+            eprint(ctx, "mahina publish: error: refusing to publish to non-https registry '{s}'\n", .{pkg_arc.origin});
+            return 1;
+        },
+        .missing_ci_origin => |src| {
+            eprint(
+                ctx,
+                "mahina publish: error: {s} is set, but neither GOTHAB_HOST nor GITHUB_SERVER_URL identifies its origin; " ++
+                    "refusing to send it to '{s}'\n",
+                .{ tokenSourceEnvName(src), pkg_arc.origin },
+            );
+            return 1;
+        },
+        .invalid_origin => |bad| {
+            eprint(ctx, "mahina publish: error: invalid credential origin '{s}'\n", .{bad});
+            return 1;
+        },
+        .non_https_token_origin => |bad| {
+            eprint(ctx, "mahina publish: error: refusing to send publish credential bound to non-https origin '{s}'\n", .{bad});
+            return 1;
+        },
+        .origin_mismatch => |m| {
+            eprint(
+                ctx,
+                "mahina publish: error: refusing to send {s} (bound to '{s}') to registry '{s}'\n",
+                .{ tokenSourceEnvName(m.source), m.token_origin, pkg_arc.origin },
+            );
+            return 1;
+        },
+    };
+
+    var resp = pkg_registry.publishArchive(ctx.gpa, ctx.io, .{
+        .origin = pkg_arc.origin,
+        .namespace = pkg_arc.namespace,
+        .name = pkg_arc.name,
+        .version = pkg_arc.version,
+        .archive_bytes = pkg_arc.tar_gz,
+        .auth_bearer = auth_bearer,
+        .http_opts = ctx.http_opts,
+        .origin_rewrite = ctx.origin_rewrite,
+        .timeout_ms = ctx.timeout_ms,
+    }) catch {
+        eprint(ctx, "mahina publish: out of memory\n", .{});
+        return 1;
+    };
+    defer resp.deinit(ctx.gpa);
+
+    switch (resp) {
+        .ok => |ok| {
+            switch (ok.outcome) {
+                .created => print(ctx, "published {s}/{s}@{s} to {s} ({d} bytes, sha256:{s})\n", .{
+                    pkg_arc.namespace, pkg_arc.name, pkg_arc.version, pkg_arc.origin, pkg_arc.tar_gz.len, pkg_arc.sha256,
+                }),
+                .unchanged => print(ctx, "{s}/{s}@{s} is already published on {s} with identical archive (sha256:{s})\n", .{
+                    pkg_arc.namespace, pkg_arc.name, pkg_arc.version, pkg_arc.origin, pkg_arc.sha256,
+                }),
+            }
+            return 0;
+        },
+        .err => |e| {
+            switch (e.kind) {
+                .bad_request => eprint(ctx, "mahina publish: error (HTTP 400): registry rejected package: {s}\n", .{e.detail}),
+                .unauthorized => eprint(ctx, "mahina publish: error (HTTP 401): unauthorized: {s}\n", .{e.detail}),
+                .forbidden => eprint(
+                    ctx,
+                    "mahina publish: error (HTTP 403): forbidden (check trusted publisher registration, workflow path, ref/tag policy, and `publishes: registry: mahina`): {s}\n",
+                    .{e.detail},
+                ),
+                .not_found => eprint(ctx, "mahina publish: error (HTTP 404): namespace '{s}' not found on {s}: {s}\n", .{
+                    pkg_arc.namespace, pkg_arc.origin, e.detail,
+                }),
+                .conflict => eprint(ctx, "mahina publish: error (HTTP 409): {s}/{s}@{s} conflict (already published with different bytes or deleted): {s}\n", .{
+                    pkg_arc.namespace, pkg_arc.name, pkg_arc.version, e.detail,
+                }),
+                .payload_too_large => eprint(ctx, "mahina publish: error (HTTP 413): payload too large or namespace storage quota exceeded: {s}\n", .{e.detail}),
+                .unprocessable_entity => eprint(ctx, "mahina publish: error (HTTP 422): provenance rejected: {s}\n", .{e.detail}),
+                .service_unavailable => eprint(ctx, "mahina publish: error (HTTP 503): registry signing service unavailable (retry later): {s}\n", .{e.detail}),
+                .redirect_refused, .auth_origin_mismatch, .insecure_origin, .timed_out, .http_error => eprint(ctx, "mahina publish: error: {s}\n", .{e.detail}),
+                .unexpected_status => eprint(ctx, "mahina publish: error (HTTP {d}): {s}\n", .{ e.status_code, e.detail }),
+            }
+            return 1;
+        },
+    }
 }

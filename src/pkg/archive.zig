@@ -600,7 +600,7 @@ pub fn validateArchivePath(path: []const u8) Error!void {
     if (!allowed) return error.DisallowedFile;
 }
 
-fn isAllowedRootDoc(name: []const u8) bool {
+pub fn isAllowedRootDoc(name: []const u8) bool {
     for (allowed_root_docs) |doc| {
         if (std.mem.eql(u8, name, doc)) return true;
     }
@@ -632,9 +632,22 @@ pub const BuildEntry = struct {
     content: []const u8,
 };
 
-/// Build a canonical POSIX.1-1988 ustar `.tar.gz` archive containing `entries`.
-/// Caller owns the returned slice.
+/// Build a canonical POSIX.1-1988 ustar `.tar.gz` archive containing `entries`
+/// using fast compression (convenient for tests). Caller owns the returned slice.
 pub fn buildTarGz(gpa: std.mem.Allocator, entries: []const BuildEntry) (std.mem.Allocator.Error || error{ InvalidPath, WriteFailed })![]u8 {
+    return buildTarGzWithOptions(gpa, entries, .fastest);
+}
+
+/// Build a canonical POSIX.1-1988 ustar `.tar.gz` archive containing `entries`
+/// with explicit deflate options (e.g. `.default` for `mahina publish`).
+/// Uses fixed ustar metadata (mode 0644, uid/gid 0, mtime 0, no uname/gname)
+/// and a deterministic single-member gzip header (mtime 0, os=Unix).
+/// Caller owns the returned slice.
+pub fn buildTarGzWithOptions(
+    gpa: std.mem.Allocator,
+    entries: []const BuildEntry,
+    compress_opts: std.compress.flate.Compress.Options,
+) (std.mem.Allocator.Error || error{ InvalidPath, WriteFailed })![]u8 {
     var out: std.Io.Writer.Allocating = try .initCapacity(gpa, 256);
     errdefer out.deinit();
 
@@ -643,7 +656,7 @@ pub fn buildTarGz(gpa: std.mem.Allocator, entries: []const BuildEntry) (std.mem.
     const comp_buf = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(comp_buf);
 
-    comp.* = std.compress.flate.Compress.init(&out.writer, comp_buf, .gzip, .fastest) catch |err| switch (err) {
+    comp.* = std.compress.flate.Compress.init(&out.writer, comp_buf, .gzip, compress_opts) catch |err| switch (err) {
         error.WriteFailed => return error.WriteFailed,
     };
 
