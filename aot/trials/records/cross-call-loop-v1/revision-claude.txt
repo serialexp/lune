@@ -1,0 +1,846 @@
+217c0b1fb9c45193c5c609cc0f9a10ef3e1b2edff2c375b0e446a5b78464eabd
+entry.c
+#include "loop.h"
+
+typedef uint64_t u64;
+typedef int64_t i64;
+typedef unsigned __int128 u128;
+
+typedef u64 v4u __attribute__((vector_size(32)));
+typedef i64 v4i __attribute__((vector_size(32)));
+typedef long long v4q __attribute__((vector_size(32)));
+typedef int v8s __attribute__((vector_size(32)));
+typedef double v4d __attribute__((vector_size(32)));
+typedef u64 v4uu __attribute__((vector_size(32), aligned(8), may_alias));
+typedef double v4du __attribute__((vector_size(32), aligned(8), may_alias));
+
+#define AI static inline __attribute__((always_inline))
+#define NOINL static __attribute__((noinline))
+#define LDU(p) ((v4u)*(const v4uu *)(p))
+#define STU(p, v) (*(v4uu *)(p) = (v4uu)(v))
+#define LDD(p) ((v4d)*(const v4du *)(p))
+#define STD(p, v) (*(v4du *)(p) = (v4du)(v))
+/* Opaque barriers: keep the scalar loops scalar (and small). */
+#define NOVEC(v) __asm__("" : "+r"(v))
+#define NOVECD(v) __asm__("" : "+x"(v))
+
+#define K1 0x9e3779b185ebca87ULL
+#define BLOCK 512u
+
+typedef struct { u64 s, t; } Sum;        /* sum v, sum v*(i+1) */
+typedef struct { u64 m, a; u64 l; } Mag; /* magic, |d|, ceil(log2 |d|) */
+
+AI v4u bc(u64 x) { return (v4u){x, x, x, x}; }
+AI v4d bcd(double x) { return (v4d){x, x, x, x}; }
+AI v4u mulu(v4u a, v4u b)
+{
+    return (v4u)__builtin_ia32_pmuludq256((v8s)a, (v8s)b);
+}
+AI u64 dbits(double d)
+{
+    union { double d; u64 u; } x;
+    x.d = d;
+    return x.u;
+}
+AI double bitsd(u64 u)
+{
+    union { double d; u64 u; } x;
+    x.u = u;
+    return x.d;
+}
+AI u64 mulhi(u64 a, u64 b) { return (u64)(((u128)a * b) >> 64); }
+
+/* acc is the first source operand, so its NaN payload has priority */
+AI double add_ord(double acc, double v)
+{
+    __asm__("vaddsd %1, %0, %0" : "+x"(acc) : "x"(v));
+    return acc;
+}
+
+/* No forward dependency at a distance shorter than one vector. */
+AI int vsafe(const void *s, const void *d)
+{
+    return (u64)d - (u64)s - 1 >= 31;
+}
+AI int disjoint(const void *s, const void *d, u64 n)
+{
+    u64 k = (u64)d - (u64)s;
+    return k >= 8 * n && (0 - k) >= 8 * n;
+}
+
+/* m = floor(2^(63+l)/a) + 1; exact for dividends below 2^63 */
+AI Mag mag(i64 d)
+{
+    Mag g;
+    g.a = d < 0 ? 0 - (u64)d : (u64)d;
+    if (g.a == 1) {
+        g.l = 0;
+        g.m = (1ULL << 63) + 1;
+    } else {
+        g.l = 64 - (u64)__builtin_clzll(g.a - 1);
+        u64 h = 1ULL << (g.l - 1), q = 0;
+        __asm__("divq %2" : "+d"(h), "+a"(q) : "r"(g.a) : "cc");
+        g.m = q + 1;
+    }
+    return g;
+}
+
+/* ------------------------------------------------------------------ */
+/* Integer pipelines                                                  */
+/* ------------------------------------------------------------------ */
+
+AI void fold(Sum *o, v4u S, v4u T, u64 i0, u64 blocks)
+{
+    u64 s0 = S[0], s1 = S[1], s2 = S[2], s3 = S[3];
+    u64 s = s0 + s1 + s2 + s3;
+    u64 t = T[0] + T[1] + T[2] + T[3];
+    o->s += s;
+    o->t += s * i0 + s0 + 2 * s1 + 3 * s2 + 4 * s3
+          + 4 * ((blocks - 1) * s - t);
+}
+
+/* dst[i] = src[i]*A + C; vec: 0 scalar, 1 full multiply, 2 narrow */
+NOINL void affine_seg(i64 *dst, const i64 *src, u64 i, u64 e,
+                      u64 A, u64 C, int vec, Sum *o)
+{
+    if (vec) {
+        v4u S = {0}, T = {0}, vA = bc(A), vC = bc(C);
+        u64 i0 = i;
+        if (vec == 2) {
+            for (; i + 4 <= e; i += 4) {
+                v4u v = (v4u)__builtin_ia32_pmuldq256((v8s)LDU(src + i),
+                                                      (v8s)vA) + vC;
+                STU(dst + i, v);
+                T += S;
+                S += v;
+            }
+        } else {
+            for (; i + 4 <= e; i += 4) {
+                v4u v = LDU(src + i) * vA + vC;
+                STU(dst + i, v);
+                T += S;
+                S += v;
+            }
+        }
+        fold(o, S, T, i0, (i - i0) / 4);
+    }
+    u64 s = o->s, t = o->t;
+    for (; i < e; i++) {
+        u64 v = (u64)src[i] * A + C;
+        NOVEC(v);
+        dst[i] = (i64)v;
+        s += v;
+        t += v * (i + 1);
+    }
+    o->s = s;
+    o->t = t;
+}
+
+NOINL void run_affine(const LoopIntIn *in, Sum *o)
+{
+    const i64 *src = in->src;
+    i64 *dst = in->dst;
+    u64 n = in->n, P = in->passes;
+    u64 mul = (u64)in->mul, add = (u64)in->add;
+    int nv = in->div_kind ? 2 : 1;
+    u64 fwd = (u64)dst - (u64)src;
+
+    if (n == 0)
+        return;
+
+    if ((u64)dst > (u64)src) {
+        /* The last pass depends only on never-modified source elements. */
+        u64 k = fwd / 8, C1 = add + P - 1;
+        k += !k;
+        if (k >= n || k >= 64) {
+            affine_seg(dst, src, 0, n, mul, C1, nv, o);
+            return;
+        }
+        /* dst[i] = f(dst[i-k]) = f^m(dst[i-m*k]) */
+        u64 m = ((64 + k - 1) / k + 3) & ~3ULL;
+        u64 seed = m * k;
+        if (seed >= n) {
+            affine_seg(dst, src, 0, n, mul, C1, 0, o);
+            return;
+        }
+        affine_seg(dst, src, 0, seed, mul, C1, 0, o);
+        u64 A = 1, C = 0;
+        for (u64 j = 0; j < m; j++) {
+            C = C * mul + C1;
+            NOVEC(C);
+            A *= mul;
+        }
+        affine_seg(dst, dst - seed, seed, n, A, C, 1, o);
+        return;
+    }
+
+    /* dst <= src: compose the passes, reading only original values. */
+    u64 k = (0 - fwd) / 8, tm = P;
+    if (k) {
+        u64 lim = (n - 1) / k + 1;
+        if (lim < tm)
+            tm = lim;
+    }
+    u64 A[65], C[65];
+    A[0] = 1;
+    C[0] = 0;
+    for (u64 t = 0; t < tm; t++) {
+        u64 a = A[t];
+        NOVEC(a);
+        C[t + 1] = a * (add + P - 1 - t) + C[t];
+        A[t + 1] = a * mul;
+    }
+    u64 i = 0;
+    for (u64 t = tm; t >= 1; t--) {
+        u64 off = (t - 1) * k;
+        u64 e = off >= n ? 0 : n - off;
+        if (e > i) {
+            affine_seg(dst, src + off, i, e, A[t], C[t],
+                       t == 1 ? nv : 1, o);
+            i = e;
+        }
+    }
+}
+
+/* Returns 1 if this pass merged with the previous pass's trajectory. */
+AI int rec_pass(i64 *dst, const i64 *src, u64 n, u64 *pacc, u64 mul,
+                u64 add, u64 m, u64 a, u64 sh, i64 lo, i64 hi,
+                const int neg, const int chk)
+{
+    u64 acc = *pacc;
+    for (u64 i = 0; i < n; i++) {
+        u64 x = acc * mul + ((u64)src[i] + add);
+        u64 s = (u64)((i64)x >> 63);
+        u64 q = mulhi(m, x ^ s) >> sh;
+        u64 r = x - (q ^ s) * a;
+        if (neg)
+            r -= r ? a : 0;
+        i64 c = (i64)r;
+        c = c < lo ? lo : c;
+        c = c > hi ? hi : c;
+        if (chk && c == dst[i])
+            return 1;
+        dst[i] = c;
+        acc = (u64)c;
+    }
+    *pacc = acc;
+    return 0;
+}
+
+NOINL i64 run_rec(const LoopIntIn *in)
+{
+    const i64 *src = in->src;
+    i64 *dst = in->dst;
+    u64 n = in->n, mul = (u64)in->mul, add = (u64)in->add;
+    u64 acc = (u64)in->init_acc;
+    i64 lo = in->clamp_lo, hi = in->clamp_hi, d = in->divisor;
+    uint32_t P = in->passes;
+
+    if (n == 0)
+        return (i64)acc;
+    Mag g = mag(d);
+    if (g.a == 1) {
+        i64 c = 0 < lo ? lo : (0 > hi ? hi : 0);
+        for (u64 i = 0; i < n; i++) {
+            NOVEC(c);
+            dst[i] = c;
+        }
+        return c;
+    }
+    u64 sh = g.l - 1;
+    int dj = disjoint(src, dst, n);
+    for (uint32_t p = 0; p < P; p++) {
+        int done;
+        if (p && dj)
+            done = d < 0
+                ? rec_pass(dst, src, n, &acc, mul, add, g.m, g.a, sh, lo, hi, 1, 1)
+                : rec_pass(dst, src, n, &acc, mul, add, g.m, g.a, sh, lo, hi, 0, 1);
+        else
+            done = d < 0
+                ? rec_pass(dst, src, n, &acc, mul, add, g.m, g.a, sh, lo, hi, 1, 0)
+                : rec_pass(dst, src, n, &acc, mul, add, g.m, g.a, sh, lo, hi, 0, 0);
+        if (done)
+            break;
+    }
+    return (i64)acc;
+}
+
+AI v4u mulhiv(v4u u, v4u m, v4u mh, v4u M)
+{
+    v4u uh = u >> 32;
+    v4u ll = mulu(u, m), hl = mulu(uh, m);
+    v4u lh = mulu(u, mh), hh = mulu(uh, mh);
+    v4u t = hl + (ll >> 32);
+    v4u w = lh + (t & M);
+    return hh + (t >> 32) + (w >> 32);
+}
+
+/* Floor division by an invariant with |d| >= 2 */
+AI void fd_seg(i64 *dst, const i64 *src, u64 i, u64 e, u64 p, u64 m,
+               u64 sh, int vec, Sum *oq, Sum *ox, const int neg)
+{
+    if (vec) {
+        const v4i z = {0};
+        v4u Sq = {0}, Tq = {0}, Sx = {0}, Tx = {0};
+        v4u vm = bc(m), vh = bc(m >> 32), M = bc(0xffffffffULL);
+        v4u vp = bc(p), vs = bc(sh);
+        u64 i0 = i;
+        for (; i + 4 <= e; i += 4) {
+            v4u x = LDU(src + i) + vp, s, y;
+            if (neg) {
+                s = (v4u)((v4i)x > z);
+                y = (v4u)z - x;
+            } else {
+                s = (v4u)(z > (v4i)x);
+                y = x;
+            }
+            v4u q = (mulhiv(y ^ s, vm, vh, M) >> vs) ^ s;
+            STU(dst + i, q);
+            Tq += Sq;
+            Sq += q;
+            Tx += Sx;
+            Sx += x;
+        }
+        fold(oq, Sq, Tq, i0, (i - i0) / 4);
+        fold(ox, Sx, Tx, i0, (i - i0) / 4);
+    }
+    for (; i < e; i++) {
+        u64 x = (u64)src[i] + p, s, y;
+        NOVEC(x);
+        if (neg) {
+            s = 0 - (u64)((i64)x > 0);
+            y = 0 - x;
+        } else {
+            s = (u64)((i64)x >> 63);
+            y = x;
+        }
+        u64 q = (mulhi(m, y ^ s) >> sh) ^ s;
+        dst[i] = (i64)q;
+        oq->s += q;
+        oq->t += q * (i + 1);
+        ox->t += x * (i + 1);
+    }
+}
+
+NOINL void fd_pos(i64 *dst, const i64 *src, u64 i, u64 e, u64 p, u64 m,
+                  u64 sh, int vec, Sum *oq, Sum *ox)
+{
+    fd_seg(dst, src, i, e, p, m, sh, vec, oq, ox, 0);
+}
+NOINL void fd_neg(i64 *dst, const i64 *src, u64 i, u64 e, u64 p, u64 m,
+                  u64 sh, int vec, Sum *oq, Sum *ox)
+{
+    fd_seg(dst, src, i, e, p, m, sh, vec, oq, ox, 1);
+}
+
+/* o->s = quotient sum, o->t = weighted remainder sum */
+NOINL void run_fdinv(const LoopIntIn *in, i64 d, Sum *o)
+{
+    const i64 *src = in->src;
+    i64 *dst = in->dst;
+    u64 n = in->n, P = in->passes;
+    int vec = vsafe(src, dst);
+    u64 bl = (src == dst || disjoint(src, dst, n)) ? BLOCK : n;
+    Mag g = mag(d);
+    Sum oq = {0, 0}, ox = {0, 0};
+
+    for (u64 b = 0; b < n; b += bl) {
+        u64 e = n - b < bl ? n : b + bl;
+        for (u64 p = 0; p < P; p++) {
+            if (g.a == 1)
+                affine_seg(dst, src, b, e, (u64)d, d < 0 ? 0 - p : p,
+                           vec, &oq);
+            else if (d < 0)
+                fd_neg(dst, src, b, e, p, g.m, g.l - 1, vec, &oq, &ox);
+            else
+                fd_pos(dst, src, b, e, p, g.m, g.l - 1, vec, &oq, &ox);
+        }
+    }
+    o->s = oq.s;
+    /* sum (i+1)*r = sum (i+1)*x - d * sum (i+1)*q (mod 2^64) */
+    o->t = g.a == 1 ? 0 : ox.t - (u64)d * oq.t;
+}
+
+/* One pass with per-element divisors; returns the completed count. */
+NOINL u64 fd_arr(i64 *dst, const i64 *src, const i64 *aux, u64 n, u64 p,
+                 int vec, Sum *o)
+{
+    const v4u z = {0};
+    const v4u B = bc(1ULL << 50), MG = bc(0x4338000000000000ULL);
+    const v4d MD = bcd(0x1.8p52);
+    v4u Q = {0}, R = {0}, iv = {1, 2, 3, 4}, vp = bc(p);
+    u64 qs = 0, rs = 0, i = 0;
+
+    while (i < n) {
+        u64 e = n;
+        if (vec && n - i >= 4) {
+            v4u x = LDU(src + i) + vp, d = LDU(aux + i);
+            v4u bad = ((x + B) >> 51) | ((d + B) >> 51) | (v4u)(d == z);
+            if (__builtin_ia32_ptestz256((v4q)bad, (v4q)bad)) {
+                /* |x|,|d| <= 2^50: floor of the rounded quotient is exact */
+                v4d xd = (v4d)(x + MG) - MD;
+                v4d dd = (v4d)(d + MG) - MD;
+                v4d qd = __builtin_ia32_roundpd256(xd / dd, 9);
+                v4d pd = qd * dd;
+                v4d rd = xd - pd;
+                v4u q = (v4u)(qd + MD) - MG;
+                v4u r = (v4u)(rd + MD) - MG;
+                STU(dst + i, q);
+                Q += q;
+                R += mulu(r, iv) + (mulu(r >> 32, iv) << 32);
+                iv += bc(4);
+                i += 4;
+                continue;
+            }
+            e = i + 4;
+            iv += bc(4);
+        }
+        for (; i < e; i++) {
+            i64 x = (i64)((u64)src[i] + p), d = aux[i], q, r;
+            if ((u64)d + 1 <= 1) {
+                if (d == 0)
+                    goto out;
+                q = (i64)(0 - (u64)x);
+                r = 0;
+            } else {
+                q = x / d;
+                r = x % d;
+                u64 adj = (u64)((r != 0) & ((r ^ d) < 0));
+                q = (i64)((u64)q - adj);
+                r = (i64)((u64)r + ((u64)d & (0 - adj)));
+            }
+            dst[i] = q;
+            qs += (u64)q;
+            rs += (u64)r * (i + 1);
+        }
+    }
+out:
+    o->s += qs + Q[0] + Q[1] + Q[2] + Q[3];
+    o->t += rs + R[0] + R[1] + R[2] + R[3];
+    return i;
+}
+
+/* Weighted sums of an existing array */
+NOINL void sum_arr(const i64 *d, u64 n, Sum *o)
+{
+    v4u S = {0}, T = {0};
+    u64 i = 0;
+    for (; i + 4 <= n; i += 4) {
+        T += S;
+        S += LDU(d + i);
+    }
+    fold(o, S, T, 0, i / 4);
+    for (; i < n; i++) {
+        u64 v = (u64)d[i];
+        NOVEC(v);
+        o->s += v;
+        o->t += v * (i + 1);
+    }
+}
+
+uint32_t loop_int_pipeline(const LoopIntIn *in, LoopIntOut *out)
+{
+    if (!in || !out)
+        return LOOP_BAD_ARGS;
+    uint32_t n = in->n, P = in->passes, mode = in->mode, dk = in->div_kind;
+    if (n > 262144 || P == 0 || P > 64 || (u64)P * n > 4194304 ||
+        mode > LOOP_INT_FLOORDIV || (n && (!in->src || !in->dst)))
+        return LOOP_BAD_ARGS;
+
+    Sum o = {0, 0};
+    i64 acc = 0;
+    uint32_t done = n, fp = 0, rc = LOOP_OK;
+
+    if (mode == LOOP_INT_AFFINE) {
+        if (dk > 1)
+            return LOOP_BAD_ARGS;
+        run_affine(in, &o);
+    } else if (mode == LOOP_INT_RECURRENCE) {
+        if (dk != 0 || in->clamp_lo > in->clamp_hi)
+            return LOOP_BAD_ARGS;
+        if (n && in->divisor == 0) {
+            acc = in->init_acc;
+            done = 0;
+            rc = LOOP_DIV_ZERO;
+        } else if (n == 0) {
+            acc = in->init_acc;
+        } else {
+            const i64 *dst = in->dst;
+            acc = run_rec(in);
+            sum_arr(dst, n, &o);
+        }
+    } else {
+        if (dk > LOOP_DIV_ARRAY ||
+            (dk == LOOP_DIV_ARRAY && n && !in->aux))
+            return LOOP_BAD_ARGS;
+        if (n == 0) {
+            /* nothing to do */
+        } else if (dk == LOOP_DIV_ARRAY) {
+            const i64 *src = in->src, *aux = in->aux;
+            i64 *dst = in->dst;
+            int vec = vsafe(src, dst) && vsafe(aux, dst);
+            for (uint32_t p = 0; p < P; p++) {
+                u64 c = fd_arr(dst, src, aux, n, p, vec, &o);
+                if (c != n) {
+                    done = (uint32_t)c;
+                    fp = p;
+                    rc = LOOP_DIV_ZERO;
+                    break;
+                }
+            }
+        } else {
+            i64 d = dk == LOOP_DIV_CONST7 ? 7 : in->divisor;
+            if (d == 0) {
+                done = 0;
+                rc = LOOP_DIV_ZERO;
+            } else {
+                run_fdinv(in, d, &o);
+            }
+        }
+    }
+    out->main_sum = o.s;
+    out->aux_sum = o.t;
+    out->final_acc = acc;
+    out->completed = done;
+    out->fault_pass = fp;
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Floating point                                                     */
+/* ------------------------------------------------------------------ */
+
+NOINL void fp_clamp(const LoopFpIn *in, const double *x, u64 i, u64 e,
+                    int vec)
+{
+    const double *b = in->b, *c = in->c;
+    double *dst = in->dst;
+    double al = in->alpha, be = in->beta, lo = in->lo, hi = in->hi;
+    if (vec) {
+        v4d va = bcd(al), vb = bcd(be), vl = bcd(lo), vh = bcd(hi);
+        for (; i + 4 <= e; i += 4) {
+            v4d t1 = LDD(x + i) * va;
+            v4d t2 = t1 + LDD(b + i);
+            v4d t3 = LDD(c + i) * vb;
+            v4d v = t2 - t3;
+            v = __builtin_ia32_maxpd256(vl, v); /* v < lo ? lo : v */
+            v = __builtin_ia32_minpd256(vh, v); /* hi < v ? hi : v */
+            STD(dst + i, v);
+        }
+    }
+    for (; i < e; i++) {
+        double t1 = x[i] * al;
+        double t2 = t1 + b[i];
+        double t3 = c[i] * be;
+        double v = t2 - t3;
+        NOVECD(v);
+        double v1 = (v < lo) ? lo : v;
+        dst[i] = (hi < v1) ? hi : v1;
+    }
+}
+
+NOINL void fp_select(const LoopFpIn *in, const double *x, u64 i, u64 e,
+                     int vec)
+{
+    const double *b = in->b, *c = in->c;
+    double *dst = in->dst;
+    if (vec) {
+        for (; i + 4 <= e; i += 4) {
+            v4d vx = LDD(x + i), y = LDD(b + i), z = LDD(c + i);
+            v4d m = (v4d)(vx < y);
+            STD(dst + i, __builtin_ia32_blendvpd256(y - z, vx + z, m));
+        }
+    }
+    for (; i < e; i++) {
+        double vx = x[i], y = b[i], z = c[i];
+        NOVECD(vx);
+        dst[i] = (vx < y) ? (vx + z) : (y - z);
+    }
+}
+
+NOINL double fp_ordered(const LoopFpIn *in)
+{
+    const double *a = in->a, *b = in->b, *c = in->c;
+    double *dst = in->dst;
+    double al = in->alpha, be = in->beta, acc = in->init_sum;
+    u64 n = in->n;
+    uint32_t P = in->passes;
+    for (uint32_t p = 0; p < P; p++) {
+        for (u64 i = 0; i < n; i++) {
+            double t1 = a[i] * al;
+            double t2 = t1 + b[i];
+            double t3 = c[i] * be;
+            acc = add_ord(acc, t2 - t3);
+            dst[i] = acc;
+        }
+    }
+    return acc;
+}
+
+NOINL void fp_digest(const double *d, u64 i, u64 e, Sum *o)
+{
+    v4u S = {0}, X = {0}, st = bc(4 * K1);
+    v4u iv = {(i + 1) * K1, (i + 2) * K1, (i + 3) * K1, (i + 4) * K1};
+    for (; i + 4 <= e; i += 4) {
+        v4u u = LDU(d + i);
+        S += u;
+        X ^= u ^ iv;
+        iv += st;
+    }
+    u64 s = S[0] + S[1] + S[2] + S[3];
+    u64 x = X[0] ^ X[1] ^ X[2] ^ X[3];
+    for (; i < e; i++) {
+        u64 u = dbits(d[i]);
+        NOVEC(u);
+        s += u;
+        x ^= u ^ ((i + 1) * K1);
+    }
+    o->s += s;
+    o->t ^= x;
+}
+
+uint32_t loop_fp_blend(const LoopFpIn *in, LoopFpOut *out)
+{
+    if (!in || !out)
+        return LOOP_BAD_ARGS;
+    u64 n = in->n;
+    uint32_t P = in->passes, mode = in->mode;
+    const double *a = in->a, *b = in->b, *c = in->c;
+    double *dst = in->dst;
+    if (in->pad != 0 || n > 262144 || P == 0 || P > 64 ||
+        (u64)P * n > 4194304 || mode > LOOP_FP_SELECT ||
+        (n && (!a || !b || !c || !dst)))
+        return LOOP_BAD_ARGS;
+
+    Sum o = {0, 0};
+    double sum = 0.0;
+
+    if (mode == LOOP_FP_ORDERED_SUM) {
+        sum = fp_ordered(in);
+        fp_digest(dst, 0, n, &o);
+    } else if (n) {
+        int vb = vsafe(b, dst) && vsafe(c, dst);
+        int va = vb && vsafe(a, dst);
+        /* Elements independent across passes: run all passes per block. */
+        int tile = (b == dst || disjoint(b, dst, n)) &&
+                   (c == dst || disjoint(c, dst, n)) &&
+                   ((u64)dst <= (u64)a || disjoint(a, dst, n));
+        u64 bl = tile ? BLOCK : n;
+        for (u64 s = 0; s < n; s += bl) {
+            u64 e = n - s < bl ? n : s + bl;
+            for (uint32_t p = 0; p < P; p++) {
+                const double *x = p ? dst : a;
+                int v = p ? vb : va;
+                if (mode == LOOP_FP_VECTOR_CLAMP)
+                    fp_clamp(in, x, s, e, v);
+                else
+                    fp_select(in, x, s, e, v);
+            }
+            fp_digest(dst, s, e, &o);
+        }
+    }
+    out->ordered_sum = sum;
+    out->bit_sum = o.s;
+    out->bit_xor = o.t;
+    out->count = (u64)P * n;
+    return LOOP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cross-call records                                                 */
+/* ------------------------------------------------------------------ */
+
+AI i64 clamp64(i64 v, i64 lo, i64 hi)
+{
+    v = v < lo ? lo : v;
+    return v > hi ? hi : v;
+}
+
+AI uint32_t rec_run(LoopRecord *recs, LoopParams *P, LoopState *S, u64 n,
+                    uint32_t passes, uint32_t *ci, uint32_t *cp,
+                    const int st)
+{
+    u64 scale = (u64)P->scale, bias = (u64)P->bias;
+    i64 dv = P->divisor;
+    const i64 lo = P->clamp_lo, hi = P->clamp_hi;
+    const double gain = P->gain;
+    u64 acc = (u64)S->acc, count = (u64)S->count;
+    double wsum = S->wsum;
+    Mag g = {0, 0, 0};
+    u64 neg = dv < 0 ? ~0ULL : 0;
+    uint32_t rc = LOOP_OK, p;
+    u64 i = 0;
+
+    if (!st && dv != 0)
+        g = mag(dv);
+
+    for (p = 0; p < passes; p++) {
+        for (i = 0; i < n; i++) {
+            LoopRecord *q = recs + i;
+            switch (q->tag) {
+            case 0: {
+                i64 v = clamp64((i64)((u64)q->val * scale + bias), lo, hi);
+                q->val = v;
+                acc += (u64)v;
+                break;
+            }
+            case 1: {
+                if (dv == 0) {
+                    rc = LOOP_DIV_ZERO;
+                    goto done;
+                }
+                u64 x = (u64)q->val + bias, r;
+                if (st) {
+                    if (dv == -1) {
+                        r = 0;
+                    } else {
+                        i64 t = (i64)x % dv;
+                        u64 adj = (u64)((t != 0) & ((t ^ dv) < 0));
+                        r = (u64)t + ((u64)dv & (0 - adj));
+                    }
+                } else {
+                    u64 s = (u64)((i64)x >> 63);
+                    u64 k = mulhi(g.m, (x ^ s) << 1) >> g.l;
+                    r = x - (k ^ s) * g.a;
+                    r -= r ? (g.a & neg) : 0;
+                }
+                q->val = (i64)r;
+                acc += r * scale;
+                break;
+            }
+            case 2: {
+                i64 k = q->key, v = q->val;
+                u64 f = (u64)k - (u64)v;
+                i64 d = clamp64((i64)(k < v ? 0 - f : f), lo, hi);
+                q->val = d;
+                acc ^= (u64)d;
+                break;
+            }
+            case 3: {
+                double w = q->weight * gain;
+                w = bitsd(dbits(w) ^ ((u64)(w < 0.0) << 63));
+                q->weight = w;
+                wsum = add_ord(wsum, w);
+                count++;
+                break;
+            }
+            default:
+                rc = LOOP_BAD_ARGS;
+                goto done;
+            }
+            if (st) {
+                uint32_t f = q->flags;
+                if (f & 1u) {
+                    bias += (u64)((q->key & 15) - 7);
+                    scale ^= 1;
+                }
+                if (f & 2u)
+                    dv = (i64)((u64)dv + (u64)((i64)((f >> 2) & 3u) - 1));
+            }
+        }
+    }
+done:
+    S->acc = (i64)acc;
+    S->count = (i64)count;
+    S->wsum = wsum;
+    S->events += (u64)p * n + (rc ? i : 0);
+    if (st) {
+        P->scale = (i64)scale;
+        P->bias = (i64)bias;
+        P->divisor = dv;
+    }
+    *ci = (uint32_t)i;
+    *cp = p;
+    return rc;
+}
+
+NOINL uint32_t run_pure(LoopRecord *r, LoopParams *P, LoopState *S, u64 n,
+                        uint32_t passes, uint32_t *ci, uint32_t *cp)
+{
+    return rec_run(r, P, S, n, passes, ci, cp, 0);
+}
+NOINL uint32_t run_stateful(LoopRecord *r, LoopParams *P, LoopState *S,
+                            u64 n, uint32_t passes, uint32_t *ci,
+                            uint32_t *cp)
+{
+    return rec_run(r, P, S, n, passes, ci, cp, 1);
+}
+
+NOINL uint32_t run_cb(LoopRecord *r, LoopParams *P, LoopState *S, u64 n,
+                      uint32_t passes, LoopCallback cb, uint32_t *ci,
+                      uint32_t *cp)
+{
+    for (uint32_t p = 0; p < passes; p++) {
+        for (u64 i = 0; i < n; i++) {
+            uint32_t rc = cb(r + i, P, S);
+            if (__builtin_expect(rc != LOOP_OK, 0)) {
+                *ci = (uint32_t)i;
+                *cp = p;
+                return rc;
+            }
+        }
+    }
+    return LOOP_OK;
+}
+
+AI u64 rmix(const LoopRecord *r)
+{
+    u64 v = (u64)r->val ^ dbits(r->weight);
+    NOVEC(v);
+    return v;
+}
+
+NOINL u64 rec_digest(const LoopRecord *r, const LoopParams *P,
+                     const LoopState *S, u64 n)
+{
+    const u64 K2 = K1 * K1, K3 = K2 * K1, K4 = K2 * K2;
+    u64 h = (u64)S->acc ^ ((u64)S->count * K1) ^ dbits(S->wsum) ^
+            (S->events * 0xc2b2ae3d27d4eb4fULL) ^ (u64)P->bias ^
+            ((u64)P->scale << 1) ^ ((u64)P->divisor << 2);
+    u64 i = 0;
+    for (; i + 4 <= n; i += 4) {
+        u64 t = rmix(r + i) * K3 + rmix(r + i + 1) * K2 +
+                rmix(r + i + 2) * K1 + rmix(r + i + 3);
+        h = h * K4 + t;
+    }
+    for (; i < n; i++)
+        h = h * K1 + rmix(r + i);
+    return h;
+}
+
+uint32_t loop_cross_call(const LoopCallIn *in, LoopCallOut *out)
+{
+    if (!in || !out)
+        return LOOP_BAD_ARGS;
+    LoopRecord *recs = in->recs;
+    LoopParams *P = in->params;
+    LoopState *S = in->state;
+    LoopCallback cb = in->callback;
+    uint32_t n = in->n, passes = in->passes, mode = in->mode;
+
+    if (!P || !S || in->pad != 0 || n > 131072 || passes == 0 ||
+        passes > 64 || (u64)passes * n > 2097152 ||
+        mode > LOOP_CALL_CALLBACK || (n && !recs) ||
+        (mode == LOOP_CALL_CALLBACK) != (cb != 0) ||
+        (mode != LOOP_CALL_CALLBACK && P->clamp_lo > P->clamp_hi))
+        return LOOP_BAD_ARGS;
+
+    uint32_t ci = 0, cp = 0, rc;
+    if (mode == LOOP_CALL_PURE_HOIST)
+        rc = run_pure(recs, P, S, n, passes, &ci, &cp);
+    else if (mode == LOOP_CALL_STATEFUL_EFFECT)
+        rc = run_stateful(recs, P, S, n, passes, &ci, &cp);
+    else
+        rc = run_cb(recs, P, S, n, passes, cb, &ci, &cp);
+
+    if (rc != LOOP_OK) {
+        out->digest = 0;
+        out->completed = ci;
+        out->fault_pass = cp;
+        return rc;
+    }
+    out->digest = rec_digest(recs, P, S, n);
+    out->completed = n;
+    out->fault_pass = 0;
+    return LOOP_OK;
+}

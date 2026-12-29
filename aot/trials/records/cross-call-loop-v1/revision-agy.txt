@@ -1,0 +1,968 @@
+1e4fc6d0992543ae8ea8b5a9c86da1fa6f05c973f5160be3c0ef63aa312e64d4
+entry.c
+#include "loop.h"
+
+#include <immintrin.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("no-tree-vectorize,no-peel-loops,no-unswitch-loops")
+#endif
+
+#define HASH_K1 0x9e3779b185ebca87ULL
+#define HASH_K2 0xc2b2ae3d27d4eb4fULL
+
+typedef struct {
+    uint64_t u;
+    uint64_t m;
+    uint64_t q0;
+    uint64_t r0;
+    uint64_t neg_mask;
+    uint64_t x_xor;
+    uint32_t shift;
+} FloorDiv;
+
+static inline uint64_t dbl_to_u64(double d) {
+    uint64_t u;
+    __builtin_memcpy(&u, &d, sizeof(u));
+    return u;
+}
+
+static inline int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+
+static inline int vec4_safe_ptr(uintptr_t dst, uintptr_t src) {
+    if (dst == src) return 1;
+    if (dst > src) return (dst - src) >= 32u;
+    return (src - dst) >= 8u;
+}
+
+__attribute__((noinline))
+static void floor_div_prepare(FloorDiv *fd, int64_t d) {
+    uint64_t neg = -(uint64_t)((uint64_t)d >> 63);
+    uint64_t u = ((uint64_t)d ^ neg) - neg;
+    uint64_t bias = (1ULL << 63) + neg;
+    fd->u = u;
+    fd->neg_mask = neg;
+    fd->x_xor = neg ^ (1ULL << 63);
+    if (u == 1ULL) {
+        fd->m = 0;
+        fd->shift = 0;
+        fd->q0 = bias;
+        fd->r0 = 0;
+    } else if ((u & (u - 1ULL)) == 0ULL) {
+        uint32_t k = (uint32_t)__builtin_ctzll(u);
+        fd->m = 0;
+        fd->shift = k - 1u;
+        fd->q0 = bias >> k;
+        fd->r0 = bias & (u - 1ULL);
+    } else {
+        uint32_t l = 63u - (uint32_t)__builtin_clzll(u);
+        uint64_t hi = (1ULL << (l + 1u)) - u;
+        uint64_t q_hi, rem_unused;
+        __asm__("divq %4"
+                : "=a"(q_hi), "=d"(rem_unused)
+                : "a"(0ULL), "d"(hi), "r"(u));
+        fd->m = q_hi + 1ULL;
+        fd->shift = l;
+        fd->q0 = bias / u;
+        fd->r0 = bias % u;
+    }
+}
+
+__attribute__((noinline))
+static int64_t floor_mod_scalar(int64_t x, int64_t d) {
+    uint64_t xu = (uint64_t)x + 0x7fffffffULL;
+    uint64_t du = (uint64_t)d + 0x7fffffffULL;
+    if ((xu | du) <= 0xfffffffeULL) {
+        int32_t rt = (int32_t)x % (int32_t)d;
+        if (rt != 0 && ((rt ^ (int32_t)d) < 0)) {
+            return (int64_t)rt + (int64_t)(int32_t)d;
+        }
+        return (int64_t)rt;
+    }
+    if (__builtin_expect(x == INT64_MIN && d == -1, 0)) {
+        return 0;
+    }
+    int64_t rt = x % d;
+    if (rt != 0 && ((rt ^ d) < 0)) {
+        return (int64_t)((uint64_t)rt + (uint64_t)d);
+    }
+    return rt;
+}
+
+__attribute__((noinline))
+static void int_reduce_sums(const int64_t *dst, uint32_t n, uint64_t *out_main, uint64_t *out_aux) {
+    uint64_t main_sum = 0;
+    uint64_t aux_sum = 0;
+    uint32_t i = 0;
+    uint32_t blocks = n >> 2;
+    if (blocks > 0u) {
+        __m256i vsum = _mm256_setzero_si256();
+        __m256i vtri = _mm256_setzero_si256();
+        for (uint32_t k = 0; k < blocks; k++) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(dst + i));
+            vtri = _mm256_add_epi64(vtri, vsum);
+            vsum = _mm256_add_epi64(vsum, v);
+            i += 4u;
+        }
+        uint64_t s[4], t[4];
+        _mm256_storeu_si256((__m256i *)s, vsum);
+        _mm256_storeu_si256((__m256i *)t, vtri);
+        uint64_t base = 4ULL * (uint64_t)(blocks - 1u);
+        for (uint32_t lane = 0; lane < 4u; lane++) {
+            main_sum += s[lane];
+            aux_sum += (base + (uint64_t)(lane + 1u)) * s[lane] - 4ULL * t[lane];
+        }
+    }
+    for (; i < n; i++) {
+        uint64_t v = (uint64_t)dst[i];
+        main_sum += v;
+        aux_sum += v * (uint64_t)(i + 1u);
+    }
+    *out_main = main_sum;
+    *out_aux = aux_sum;
+}
+
+__attribute__((noinline))
+static void int_affine_fused(const int64_t *src, int64_t *dst, uint32_t n,
+                             uint64_t eff_mul, uint64_t eff_add, int narrow,
+                             uint64_t *out_main, uint64_t *out_aux) {
+    uint64_t main_sum = 0;
+    uint64_t aux_sum = 0;
+    uint32_t i = 0;
+    uint32_t blocks = n >> 2;
+    if (blocks > 0u) {
+        __m256i vsum = _mm256_setzero_si256();
+        __m256i vtri = _mm256_setzero_si256();
+        __m256i vadd = _mm256_set1_epi64x((int64_t)eff_add);
+        if (narrow) {
+            __m256i vmul = _mm256_set1_epi64x((int64_t)eff_mul);
+            for (uint32_t k = 0; k < blocks; k++) {
+                __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
+                __m256i vres = _mm256_add_epi64(_mm256_mul_epi32(vx, vmul), vadd);
+                _mm256_storeu_si256((__m256i *)(dst + i), vres);
+                vtri = _mm256_add_epi64(vtri, vsum);
+                vsum = _mm256_add_epi64(vsum, vres);
+                i += 4u;
+            }
+        } else {
+            __m256i vml = _mm256_set1_epi64x((int64_t)(eff_mul & 0xffffffffULL));
+            __m256i vmh = _mm256_set1_epi64x((int64_t)(eff_mul >> 32));
+            for (uint32_t k = 0; k < blocks; k++) {
+                __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
+                __m256i vxh = _mm256_srli_epi64(vx, 32);
+                __m256i pll = _mm256_mul_epu32(vx, vml);
+                __m256i plh = _mm256_mul_epu32(vx, vmh);
+                __m256i phl = _mm256_mul_epu32(vxh, vml);
+                __m256i phi = _mm256_slli_epi64(_mm256_add_epi64(plh, phl), 32);
+                __m256i vres = _mm256_add_epi64(_mm256_add_epi64(pll, phi), vadd);
+                _mm256_storeu_si256((__m256i *)(dst + i), vres);
+                vtri = _mm256_add_epi64(vtri, vsum);
+                vsum = _mm256_add_epi64(vsum, vres);
+                i += 4u;
+            }
+        }
+        uint64_t s[4], t[4];
+        _mm256_storeu_si256((__m256i *)s, vsum);
+        _mm256_storeu_si256((__m256i *)t, vtri);
+        uint64_t base = 4ULL * (uint64_t)(blocks - 1u);
+        for (uint32_t lane = 0; lane < 4u; lane++) {
+            main_sum += s[lane];
+            aux_sum += (base + (uint64_t)(lane + 1u)) * s[lane] - 4ULL * t[lane];
+        }
+    }
+    for (; i < n; i++) {
+        uint64_t v = (uint64_t)src[i] * eff_mul + eff_add;
+        dst[i] = (int64_t)v;
+        main_sum += v;
+        aux_sum += v * (uint64_t)(i + 1u);
+    }
+    *out_main = main_sum;
+    *out_aux = aux_sum;
+}
+
+__attribute__((noinline))
+static void int_affine_pass_vec(const int64_t *src, int64_t *dst, uint32_t n,
+                                uint64_t umul, uint64_t step_add, int narrow) {
+    uint32_t i = 0;
+    uint32_t lim = n & ~3u;
+    __m256i vadd = _mm256_set1_epi64x((int64_t)step_add);
+    if (narrow) {
+        __m256i vmul = _mm256_set1_epi64x((int64_t)umul);
+        for (; i < lim; i += 4u) {
+            __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
+            __m256i vres = _mm256_add_epi64(_mm256_mul_epi32(vx, vmul), vadd);
+            _mm256_storeu_si256((__m256i *)(dst + i), vres);
+        }
+    } else {
+        __m256i vml = _mm256_set1_epi64x((int64_t)(umul & 0xffffffffULL));
+        __m256i vmh = _mm256_set1_epi64x((int64_t)(umul >> 32));
+        for (; i < lim; i += 4u) {
+            __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
+            __m256i vxh = _mm256_srli_epi64(vx, 32);
+            __m256i pll = _mm256_mul_epu32(vx, vml);
+            __m256i plh = _mm256_mul_epu32(vx, vmh);
+            __m256i phl = _mm256_mul_epu32(vxh, vml);
+            __m256i phi = _mm256_slli_epi64(_mm256_add_epi64(plh, phl), 32);
+            __m256i vres = _mm256_add_epi64(_mm256_add_epi64(pll, phi), vadd);
+            _mm256_storeu_si256((__m256i *)(dst + i), vres);
+        }
+    }
+    for (; i < n; i++) {
+        dst[i] = (int64_t)((uint64_t)src[i] * umul + step_add);
+    }
+}
+
+uint32_t loop_int_pipeline(const LoopIntIn *in, LoopIntOut *out) {
+    if (in == NULL || out == NULL) return LOOP_BAD_ARGS;
+    uint32_t n = in->n;
+    uint32_t passes = in->passes;
+    uint32_t mode = in->mode;
+    uint32_t div_kind = in->div_kind;
+
+    if (n > 262144u || passes == 0u || passes > 64u ||
+        (uint64_t)passes * (uint64_t)n > 4194304ULL ||
+        mode > LOOP_INT_FLOORDIV) {
+        return LOOP_BAD_ARGS;
+    }
+    if (n > 0u && (in->src == NULL || in->dst == NULL)) {
+        return LOOP_BAD_ARGS;
+    }
+
+    if (mode == LOOP_INT_AFFINE) {
+        if (div_kind > 1u) return LOOP_BAD_ARGS;
+        if (n == 0u) {
+            out->main_sum = 0;
+            out->aux_sum = 0;
+            out->final_acc = 0;
+            out->completed = 0;
+            out->fault_pass = 0;
+            return LOOP_OK;
+        }
+        const int64_t *src = in->src;
+        int64_t *dst = in->dst;
+        uint64_t umul = (uint64_t)in->mul;
+        uint64_t uadd = (uint64_t)in->add;
+        uintptr_t sp = (uintptr_t)src;
+        uintptr_t dp = (uintptr_t)dst;
+        uintptr_t bytes = (uintptr_t)n * sizeof(int64_t);
+        int disjoint = (dp >= sp) ? ((dp - sp) >= bytes) : ((sp - dp) >= bytes);
+
+        if (disjoint || dp == sp) {
+            uint64_t eff_mul, eff_add;
+            int narrow;
+            if (disjoint) {
+                eff_mul = umul;
+                eff_add = uadd + (uint64_t)(passes - 1u);
+                narrow = (div_kind == 1u);
+            } else {
+                eff_mul = 1ULL;
+                eff_add = 0ULL;
+                for (uint32_t p = 0; p < passes; p++) {
+                    eff_mul = eff_mul * umul;
+                    eff_add = eff_add * umul + (uadd + (uint64_t)p);
+                }
+                narrow = (div_kind == 1u && passes == 1u);
+            }
+            int_affine_fused(src, dst, n, eff_mul, eff_add, narrow,
+                             &out->main_sum, &out->aux_sum);
+        } else {
+            int vec_safe = vec4_safe_ptr(dp, sp);
+            int narrow = (div_kind == 1u);
+            for (uint32_t p = 0; p < passes; p++) {
+                uint64_t step_add = uadd + (uint64_t)p;
+                if (vec_safe) {
+                    int_affine_pass_vec(src, dst, n, umul, step_add, narrow);
+                } else {
+                    for (uint32_t i = 0; i < n; i++) {
+                        dst[i] = (int64_t)((uint64_t)src[i] * umul + step_add);
+                    }
+                }
+            }
+            int_reduce_sums(dst, n, &out->main_sum, &out->aux_sum);
+        }
+        out->final_acc = 0;
+        out->completed = n;
+        out->fault_pass = 0;
+        _mm256_zeroupper();
+        return LOOP_OK;
+    }
+
+    if (mode == LOOP_INT_RECURRENCE) {
+        if (div_kind != 0u || in->clamp_lo > in->clamp_hi) {
+            return LOOP_BAD_ARGS;
+        }
+        int64_t acc = in->init_acc;
+        if (n == 0u) {
+            out->main_sum = 0;
+            out->aux_sum = 0;
+            out->final_acc = acc;
+            out->completed = 0;
+            out->fault_pass = 0;
+            return LOOP_OK;
+        }
+        int64_t d = in->divisor;
+        if (d == 0) {
+            out->main_sum = 0;
+            out->aux_sum = 0;
+            out->final_acc = acc;
+            out->completed = 0;
+            out->fault_pass = 0;
+            return LOOP_DIV_ZERO;
+        }
+
+        const int64_t *src = in->src;
+        int64_t *dst = in->dst;
+        uint64_t umul = (uint64_t)in->mul;
+        uint64_t uadd = (uint64_t)in->add;
+        int64_t lo = in->clamp_lo;
+        int64_t hi = in->clamp_hi;
+
+        if (d == 1 || d == -1) {
+            int64_t c = clamp_i64(0, lo, hi);
+            for (uint32_t i = 0; i < n; i++) {
+                dst[i] = c;
+            }
+            acc = c;
+        } else if (d > 0 && ((uint64_t)d & ((uint64_t)d - 1ULL)) == 0ULL) {
+            uint64_t mask = (uint64_t)d - 1ULL;
+            for (uint32_t p = 0; p < passes; p++) {
+                for (uint32_t i = 0; i < n; i++) {
+                    uint64_t sa = (uint64_t)src[i] + uadd;
+                    uint64_t raw = (uint64_t)acc * umul + sa;
+                    int64_t r = (int64_t)(raw & mask);
+                    r = clamp_i64(r, lo, hi);
+                    dst[i] = r;
+                    acc = r;
+                }
+            }
+        } else {
+            FloorDiv fd;
+            floor_div_prepare(&fd, d);
+            uint64_t u = fd.u;
+            uint64_t m = fd.m;
+            uint64_t r0 = fd.r0;
+            uint64_t neg = fd.neg_mask;
+            uint64_t x_xor = fd.x_xor;
+            uint32_t shift = fd.shift;
+            for (uint32_t p = 0; p < passes; p++) {
+                for (uint32_t i = 0; i < n; i++) {
+                    uint64_t sa = (uint64_t)src[i] + uadd;
+                    uint64_t ux = ((uint64_t)acc * umul + sa) ^ x_xor;
+                    uint64_t t = (uint64_t)(((__uint128_t)ux * m) >> 64);
+                    uint64_t q_u = (t + ((ux - t) >> 1)) >> shift;
+                    uint64_t r_u = ux - q_u * u;
+                    uint64_t diff = r_u - r0;
+                    uint64_t r_abs = (r_u < r0) ? (diff + u) : diff;
+                    int64_t r = (int64_t)((r_abs ^ neg) - neg);
+                    r = clamp_i64(r, lo, hi);
+                    dst[i] = r;
+                    acc = r;
+                }
+            }
+        }
+
+        int_reduce_sums(dst, n, &out->main_sum, &out->aux_sum);
+        out->final_acc = acc;
+        out->completed = n;
+        out->fault_pass = 0;
+        _mm256_zeroupper();
+        return LOOP_OK;
+    }
+
+    /* mode == LOOP_INT_FLOORDIV */
+    if (div_kind > LOOP_DIV_ARRAY ||
+        (div_kind == LOOP_DIV_ARRAY && n > 0u && in->aux == NULL)) {
+        return LOOP_BAD_ARGS;
+    }
+    if (n == 0u) {
+        out->main_sum = 0;
+        out->aux_sum = 0;
+        out->final_acc = 0;
+        out->completed = 0;
+        out->fault_pass = 0;
+        return LOOP_OK;
+    }
+
+    const int64_t *src = in->src;
+    int64_t *dst = in->dst;
+    uint64_t qsum = 0;
+    uint64_t rsum = 0;
+
+    if (div_kind == LOOP_DIV_CONST7) {
+        const uint64_t m = 0x2492492492492493ULL;
+        const uint64_t q0 = 0x1249249249249249ULL;
+        for (uint32_t p = 0; p < passes; p++) {
+            uint64_t pv = (uint64_t)p;
+            for (uint32_t i = 0; i < n; i++) {
+                uint64_t ux = ((uint64_t)src[i] + pv) ^ (1ULL << 63);
+                uint64_t t = (uint64_t)(((__uint128_t)ux * m) >> 64);
+                uint64_t q_u = (t + ((ux - t) >> 1)) >> 2;
+                uint64_t r_u = ux - q_u * 7ULL;
+                uint64_t borrow = (uint64_t)(r_u == 0ULL);
+                int64_t q = (int64_t)(q_u - q0 - borrow);
+                uint64_t r = borrow ? 6ULL : (r_u - 1ULL);
+                dst[i] = q;
+                qsum += (uint64_t)q;
+                rsum += r * (uint64_t)(i + 1u);
+            }
+        }
+    } else if (div_kind == LOOP_DIV_INVARIANT) {
+        int64_t d = in->divisor;
+        if (d == 0) {
+            out->main_sum = 0;
+            out->aux_sum = 0;
+            out->final_acc = 0;
+            out->completed = 0;
+            out->fault_pass = 0;
+            return LOOP_DIV_ZERO;
+        }
+        if (d == 1 || d == -1) {
+            for (uint32_t p = 0; p < passes; p++) {
+                uint64_t pv = (uint64_t)p;
+                for (uint32_t i = 0; i < n; i++) {
+                    uint64_t x = (uint64_t)src[i] + pv;
+                    int64_t q = (d == 1) ? (int64_t)x : (int64_t)(0ULL - x);
+                    dst[i] = q;
+                    qsum += (uint64_t)q;
+                }
+            }
+        } else {
+            FloorDiv fd;
+            floor_div_prepare(&fd, d);
+            uint64_t u = fd.u;
+            uint64_t m = fd.m;
+            uint64_t q0 = fd.q0;
+            uint64_t r0 = fd.r0;
+            uint64_t neg = fd.neg_mask;
+            uint64_t x_xor = fd.x_xor;
+            uint32_t shift = fd.shift;
+            for (uint32_t p = 0; p < passes; p++) {
+                uint64_t pv = (uint64_t)p;
+                for (uint32_t i = 0; i < n; i++) {
+                    uint64_t ux = ((uint64_t)src[i] + pv) ^ x_xor;
+                    uint64_t t = (uint64_t)(((__uint128_t)ux * m) >> 64);
+                    uint64_t q_u = (t + ((ux - t) >> 1)) >> shift;
+                    uint64_t r_u = ux - q_u * u;
+                    uint64_t borrow = (uint64_t)(r_u < r0);
+                    int64_t q = (int64_t)(q_u - q0 - borrow);
+                    uint64_t diff = r_u - r0;
+                    uint64_t r_abs = (r_u < r0) ? (diff + u) : diff;
+                    int64_t r = (int64_t)((r_abs ^ neg) - neg);
+                    dst[i] = q;
+                    qsum += (uint64_t)q;
+                    rsum += (uint64_t)r * (uint64_t)(i + 1u);
+                }
+            }
+        }
+    } else {
+        /* LOOP_DIV_ARRAY */
+        const int64_t *aux = in->aux;
+        for (uint32_t p = 0; p < passes; p++) {
+            uint64_t pv = (uint64_t)p;
+            for (uint32_t i = 0; i < n; i++) {
+                int64_t d = aux[i];
+                if (__builtin_expect(d == 0, 0)) {
+                    out->main_sum = qsum;
+                    out->aux_sum = rsum;
+                    out->final_acc = 0;
+                    out->completed = i;
+                    out->fault_pass = p;
+                    return LOOP_DIV_ZERO;
+                }
+                int64_t x = (int64_t)((uint64_t)src[i] + pv);
+                int64_t q, r;
+                uint64_t xu = (uint64_t)x + 0x7fffffffULL;
+                uint64_t du = (uint64_t)d + 0x7fffffffULL;
+                if ((xu | du) <= 0xfffffffeULL) {
+                    int32_t x32 = (int32_t)x;
+                    int32_t d32 = (int32_t)d;
+                    int32_t qt = x32 / d32;
+                    int32_t rt = x32 % d32;
+                    if (rt != 0 && ((rt ^ d32) < 0)) {
+                        q = (int64_t)qt - 1;
+                        r = (int64_t)rt + (int64_t)d32;
+                    } else {
+                        q = (int64_t)qt;
+                        r = (int64_t)rt;
+                    }
+                } else if (__builtin_expect(x == INT64_MIN && d == -1, 0)) {
+                    q = INT64_MIN;
+                    r = 0;
+                } else {
+                    int64_t qt = x / d;
+                    int64_t rt = x % d;
+                    if (rt != 0 && ((rt ^ d) < 0)) {
+                        q = (int64_t)((uint64_t)qt - 1ULL);
+                        r = (int64_t)((uint64_t)rt + (uint64_t)d);
+                    } else {
+                        q = qt;
+                        r = rt;
+                    }
+                }
+                dst[i] = q;
+                qsum += (uint64_t)q;
+                rsum += (uint64_t)r * (uint64_t)(i + 1u);
+            }
+        }
+    }
+
+    out->main_sum = qsum;
+    out->aux_sum = rsum;
+    out->final_acc = 0;
+    out->completed = n;
+    out->fault_pass = 0;
+    return LOOP_OK;
+}
+
+__attribute__((noinline))
+static void fp_reduce_bits(const double *dst, uint32_t n, uint64_t *out_sum, uint64_t *out_xor) {
+    uint64_t bit_sum = 0;
+    uint64_t bit_xor = 0;
+    uint32_t i = 0;
+    if (n >= 4u) {
+        __m256i vsum = _mm256_setzero_si256();
+        __m256i vxor = _mm256_setzero_si256();
+        __m256i vidx = _mm256_set_epi64x((int64_t)(4ULL * HASH_K1), (int64_t)(3ULL * HASH_K1),
+                                         (int64_t)(2ULL * HASH_K1), (int64_t)(1ULL * HASH_K1));
+        __m256i vstep = _mm256_set1_epi64x((int64_t)(4ULL * HASH_K1));
+        uint32_t lim = n & ~3u;
+        for (; i < lim; i += 4u) {
+            __m256i vu = _mm256_loadu_si256((const __m256i *)(dst + i));
+            vsum = _mm256_add_epi64(vsum, vu);
+            vxor = _mm256_xor_si256(vxor, _mm256_xor_si256(vu, vidx));
+            vidx = _mm256_add_epi64(vidx, vstep);
+        }
+        uint64_t s[4], x[4];
+        _mm256_storeu_si256((__m256i *)s, vsum);
+        _mm256_storeu_si256((__m256i *)x, vxor);
+        bit_sum = s[0] + s[1] + s[2] + s[3];
+        bit_xor = x[0] ^ x[1] ^ x[2] ^ x[3];
+    }
+    for (; i < n; i++) {
+        uint64_t u = dbl_to_u64(dst[i]);
+        bit_sum += u;
+        bit_xor ^= u ^ ((uint64_t)(i + 1u) * HASH_K1);
+    }
+    *out_sum = bit_sum;
+    *out_xor = bit_xor;
+}
+
+uint32_t loop_fp_blend(const LoopFpIn *in, LoopFpOut *out) {
+    if (in == NULL || out == NULL || in->pad != 0u) return LOOP_BAD_ARGS;
+    uint32_t n = in->n;
+    uint32_t passes = in->passes;
+    uint32_t mode = in->mode;
+
+    if (n > 262144u || passes == 0u || passes > 64u ||
+        (uint64_t)passes * (uint64_t)n > 4194304ULL ||
+        mode > LOOP_FP_SELECT) {
+        return LOOP_BAD_ARGS;
+    }
+    if (n > 0u && (in->a == NULL || in->b == NULL || in->c == NULL || in->dst == NULL)) {
+        return LOOP_BAD_ARGS;
+    }
+
+    if (n == 0u) {
+        out->ordered_sum = (mode == LOOP_FP_ORDERED_SUM) ? in->init_sum : 0.0;
+        out->bit_sum = 0;
+        out->bit_xor = 0;
+        out->count = 0;
+        return LOOP_OK;
+    }
+
+    const double *a = in->a;
+    const double *b = in->b;
+    const double *c = in->c;
+    double *dst = in->dst;
+    uintptr_t ap = (uintptr_t)a;
+    uintptr_t bp = (uintptr_t)b;
+    uintptr_t cp = (uintptr_t)c;
+    uintptr_t dp = (uintptr_t)dst;
+    int bc_safe = vec4_safe_ptr(dp, bp) && vec4_safe_ptr(dp, cp);
+    int abc_safe = bc_safe && vec4_safe_ptr(dp, ap);
+    uint32_t lim = n & ~3u;
+
+    if (mode == LOOP_FP_VECTOR_CLAMP) {
+        double alpha = in->alpha;
+        double beta = in->beta;
+        double lo = in->lo;
+        double hi = in->hi;
+        __m256d valpha = _mm256_set1_pd(alpha);
+        __m256d vbeta = _mm256_set1_pd(beta);
+        __m256d vlo = _mm256_set1_pd(lo);
+        __m256d vhi = _mm256_set1_pd(hi);
+
+        for (uint32_t p = 0; p < passes; p++) {
+            const double *xsrc = (p == 0u) ? a : dst;
+            int vec_ok = (p == 0u) ? abc_safe : bc_safe;
+            uint32_t i = 0;
+            if (vec_ok) {
+                for (; i < lim; i += 4u) {
+                    __m256d vx = _mm256_loadu_pd(xsrc + i);
+                    __m256d vb = _mm256_loadu_pd(b + i);
+                    __m256d vc = _mm256_loadu_pd(c + i);
+                    __m256d t1 = _mm256_mul_pd(vx, valpha);
+                    __m256d t2 = _mm256_add_pd(t1, vb);
+                    __m256d t3 = _mm256_mul_pd(vc, vbeta);
+                    __m256d v = _mm256_sub_pd(t2, t3);
+                    __m256d v1 = _mm256_max_pd(vlo, v);
+                    __m256d v2 = _mm256_min_pd(vhi, v1);
+                    _mm256_storeu_pd(dst + i, v2);
+                }
+            }
+            for (; i < n; i++) {
+                double t1 = xsrc[i] * alpha;
+                double t2 = t1 + b[i];
+                double t3 = c[i] * beta;
+                double v = t2 - t3;
+                double v1 = (v < lo) ? lo : v;
+                double v2 = (hi < v1) ? hi : v1;
+                dst[i] = v2;
+            }
+        }
+        out->ordered_sum = 0.0;
+    } else if (mode == LOOP_FP_ORDERED_SUM) {
+        double alpha = in->alpha;
+        double beta = in->beta;
+        double acc = in->init_sum;
+        __m256d valpha = _mm256_set1_pd(alpha);
+        __m256d vbeta = _mm256_set1_pd(beta);
+
+        for (uint32_t p = 0; p < passes; p++) {
+            uint32_t i = 0;
+            if (abc_safe) {
+                for (; i < lim; i += 4u) {
+                    __m256d va = _mm256_loadu_pd(a + i);
+                    __m256d vb = _mm256_loadu_pd(b + i);
+                    __m256d vc = _mm256_loadu_pd(c + i);
+                    __m256d t1 = _mm256_mul_pd(va, valpha);
+                    __m256d t2 = _mm256_add_pd(t1, vb);
+                    __m256d t3 = _mm256_mul_pd(vc, vbeta);
+                    __m256d vv = _mm256_sub_pd(t2, t3);
+                    __m128d lo2 = _mm256_castpd256_pd128(vv);
+                    __m128d hi2 = _mm256_extractf128_pd(vv, 1);
+                    acc = acc + _mm_cvtsd_f64(lo2);
+                    dst[i] = acc;
+                    acc = acc + _mm_cvtsd_f64(_mm_unpackhi_pd(lo2, lo2));
+                    dst[i + 1u] = acc;
+                    acc = acc + _mm_cvtsd_f64(hi2);
+                    dst[i + 2u] = acc;
+                    acc = acc + _mm_cvtsd_f64(_mm_unpackhi_pd(hi2, hi2));
+                    dst[i + 3u] = acc;
+                }
+            }
+            for (; i < n; i++) {
+                double t1 = a[i] * alpha;
+                double t2 = t1 + b[i];
+                double t3 = c[i] * beta;
+                double v = t2 - t3;
+                acc = acc + v;
+                dst[i] = acc;
+            }
+        }
+        out->ordered_sum = acc;
+    } else {
+        /* LOOP_FP_SELECT */
+        for (uint32_t p = 0; p < passes; p++) {
+            const double *xsrc = (p == 0u) ? a : dst;
+            int vec_ok = (p == 0u) ? abc_safe : bc_safe;
+            uint32_t i = 0;
+            if (vec_ok) {
+                for (; i < lim; i += 4u) {
+                    __m256d vx = _mm256_loadu_pd(xsrc + i);
+                    __m256d vy = _mm256_loadu_pd(b + i);
+                    __m256d vz = _mm256_loadu_pd(c + i);
+                    __m256d mask = _mm256_cmp_pd(vx, vy, _CMP_LT_OQ);
+                    __m256d vadd = _mm256_add_pd(vx, vz);
+                    __m256d vsub = _mm256_sub_pd(vy, vz);
+                    __m256d vres = _mm256_blendv_pd(vsub, vadd, mask);
+                    _mm256_storeu_pd(dst + i, vres);
+                }
+            }
+            for (; i < n; i++) {
+                double x = xsrc[i];
+                double y = b[i];
+                double z = c[i];
+                dst[i] = (x < y) ? (x + z) : (y - z);
+            }
+        }
+        out->ordered_sum = 0.0;
+    }
+
+    fp_reduce_bits(dst, n, &out->bit_sum, &out->bit_xor);
+    out->count = (uint64_t)passes * (uint64_t)n;
+    _mm256_zeroupper();
+    return LOOP_OK;
+}
+
+uint32_t loop_cross_call(const LoopCallIn *in, LoopCallOut *out) {
+    if (in == NULL || out == NULL || in->params == NULL || in->state == NULL ||
+        in->pad != 0u) {
+        return LOOP_BAD_ARGS;
+    }
+    uint32_t n = in->n;
+    uint32_t passes = in->passes;
+    uint32_t mode = in->mode;
+
+    if (n > 131072u || passes == 0u || passes > 64u ||
+        (uint64_t)passes * (uint64_t)n > 2097152ULL ||
+        mode > LOOP_CALL_CALLBACK) {
+        return LOOP_BAD_ARGS;
+    }
+    if (n > 0u && in->recs == NULL) return LOOP_BAD_ARGS;
+    if ((mode == LOOP_CALL_CALLBACK) != (in->callback != NULL)) return LOOP_BAD_ARGS;
+
+    LoopRecord *recs = in->recs;
+    LoopParams *params = in->params;
+    LoopState *state = in->state;
+
+    if (mode != LOOP_CALL_CALLBACK && params->clamp_lo > params->clamp_hi) {
+        return LOOP_BAD_ARGS;
+    }
+
+    if (mode == LOOP_CALL_PURE_HOIST) {
+        int64_t scale = params->scale;
+        int64_t bias = params->bias;
+        int64_t divisor = params->divisor;
+        int64_t clamp_lo = params->clamp_lo;
+        int64_t clamp_hi = params->clamp_hi;
+        double gain = params->gain;
+
+        int64_t acc = state->acc;
+        int64_t count = state->count;
+        double wsum = state->wsum;
+        uint64_t events = state->events;
+
+        FloorDiv fd;
+        if (divisor != 0 && n > 0u) {
+            floor_div_prepare(&fd, divisor);
+        }
+
+        for (uint32_t p = 0; p < passes; p++) {
+            for (uint32_t i = 0; i < n; i++) {
+                LoopRecord *rec = &recs[i];
+                uint32_t tag = rec->tag;
+                if (tag == 0u) {
+                    int64_t v = (int64_t)((uint64_t)rec->val * (uint64_t)scale + (uint64_t)bias);
+                    v = clamp_i64(v, clamp_lo, clamp_hi);
+                    rec->val = v;
+                    acc = (int64_t)((uint64_t)acc + (uint64_t)v);
+                } else if (tag == 1u) {
+                    if (__builtin_expect(divisor == 0, 0)) {
+                        state->acc = acc;
+                        state->count = count;
+                        state->wsum = wsum;
+                        state->events = events + (uint64_t)i;
+                        out->digest = 0;
+                        out->completed = i;
+                        out->fault_pass = p;
+                        return LOOP_DIV_ZERO;
+                    }
+                    int64_t r;
+                    if (fd.u == 1ULL) {
+                        r = 0;
+                    } else {
+                        uint64_t ux = ((uint64_t)rec->val + (uint64_t)bias) ^ fd.x_xor;
+                        uint64_t t = (uint64_t)(((__uint128_t)ux * fd.m) >> 64);
+                        uint64_t q_u = (t + ((ux - t) >> 1)) >> fd.shift;
+                        uint64_t r_u = ux - q_u * fd.u;
+                        uint64_t diff = r_u - fd.r0;
+                        uint64_t r_abs = (r_u < fd.r0) ? (diff + fd.u) : diff;
+                        r = (int64_t)((r_abs ^ fd.neg_mask) - fd.neg_mask);
+                    }
+                    rec->val = r;
+                    acc = (int64_t)((uint64_t)acc + (uint64_t)r * (uint64_t)scale);
+                } else if (tag == 2u) {
+                    int64_t key = rec->key;
+                    int64_t val = rec->val;
+                    int64_t d = (key < val)
+                        ? (int64_t)((uint64_t)val - (uint64_t)key)
+                        : (int64_t)((uint64_t)key - (uint64_t)val);
+                    d = clamp_i64(d, clamp_lo, clamp_hi);
+                    rec->val = d;
+                    acc ^= d;
+                } else if (tag == 3u) {
+                    double w = rec->weight * gain;
+                    if (w < 0.0) w = -w;
+                    rec->weight = w;
+                    wsum = wsum + w;
+                    count = (int64_t)((uint64_t)count + 1ULL);
+                } else {
+                    state->acc = acc;
+                    state->count = count;
+                    state->wsum = wsum;
+                    state->events = events + (uint64_t)i;
+                    out->digest = 0;
+                    out->completed = i;
+                    out->fault_pass = p;
+                    return LOOP_BAD_ARGS;
+                }
+            }
+            events += (uint64_t)n;
+        }
+
+        state->acc = acc;
+        state->count = count;
+        state->wsum = wsum;
+        state->events = events;
+    } else if (mode == LOOP_CALL_STATEFUL_EFFECT) {
+        int64_t scale = params->scale;
+        int64_t bias = params->bias;
+        int64_t divisor = params->divisor;
+        int64_t clamp_lo = params->clamp_lo;
+        int64_t clamp_hi = params->clamp_hi;
+        double gain = params->gain;
+
+        int64_t acc = state->acc;
+        int64_t count = state->count;
+        double wsum = state->wsum;
+        uint64_t events = state->events;
+
+        FloorDiv fd;
+        int64_t cached_div = 0;
+        int64_t prev_div = 0;
+
+        for (uint32_t p = 0; p < passes; p++) {
+            for (uint32_t i = 0; i < n; i++) {
+                LoopRecord *rec = &recs[i];
+                uint32_t tag = rec->tag;
+                if (tag == 0u) {
+                    int64_t v = (int64_t)((uint64_t)rec->val * (uint64_t)scale + (uint64_t)bias);
+                    v = clamp_i64(v, clamp_lo, clamp_hi);
+                    rec->val = v;
+                    acc = (int64_t)((uint64_t)acc + (uint64_t)v);
+                } else if (tag == 1u) {
+                    if (__builtin_expect(divisor == 0, 0)) {
+                        params->scale = scale;
+                        params->bias = bias;
+                        params->divisor = divisor;
+                        state->acc = acc;
+                        state->count = count;
+                        state->wsum = wsum;
+                        state->events = events + (uint64_t)i;
+                        out->digest = 0;
+                        out->completed = i;
+                        out->fault_pass = p;
+                        return LOOP_DIV_ZERO;
+                    }
+                    int64_t raw = (int64_t)((uint64_t)rec->val + (uint64_t)bias);
+                    int64_t r;
+                    if (divisor == cached_div) {
+                        if (fd.u == 1ULL) {
+                            r = 0;
+                        } else {
+                            uint64_t ux = (uint64_t)raw ^ fd.x_xor;
+                            uint64_t t = (uint64_t)(((__uint128_t)ux * fd.m) >> 64);
+                            uint64_t q_u = (t + ((ux - t) >> 1)) >> fd.shift;
+                            uint64_t r_u = ux - q_u * fd.u;
+                            uint64_t diff = r_u - fd.r0;
+                            uint64_t r_abs = (r_u < fd.r0) ? (diff + fd.u) : diff;
+                            r = (int64_t)((r_abs ^ fd.neg_mask) - fd.neg_mask);
+                        }
+                    } else if (divisor == prev_div) {
+                        floor_div_prepare(&fd, divisor);
+                        cached_div = divisor;
+                        if (fd.u == 1ULL) {
+                            r = 0;
+                        } else {
+                            uint64_t ux = (uint64_t)raw ^ fd.x_xor;
+                            uint64_t t = (uint64_t)(((__uint128_t)ux * fd.m) >> 64);
+                            uint64_t q_u = (t + ((ux - t) >> 1)) >> fd.shift;
+                            uint64_t r_u = ux - q_u * fd.u;
+                            uint64_t diff = r_u - fd.r0;
+                            uint64_t r_abs = (r_u < fd.r0) ? (diff + fd.u) : diff;
+                            r = (int64_t)((r_abs ^ fd.neg_mask) - fd.neg_mask);
+                        }
+                    } else {
+                        prev_div = divisor;
+                        r = floor_mod_scalar(raw, divisor);
+                    }
+                    rec->val = r;
+                    acc = (int64_t)((uint64_t)acc + (uint64_t)r * (uint64_t)scale);
+                } else if (tag == 2u) {
+                    int64_t key = rec->key;
+                    int64_t val = rec->val;
+                    int64_t d = (key < val)
+                        ? (int64_t)((uint64_t)val - (uint64_t)key)
+                        : (int64_t)((uint64_t)key - (uint64_t)val);
+                    d = clamp_i64(d, clamp_lo, clamp_hi);
+                    rec->val = d;
+                    acc ^= d;
+                } else if (tag == 3u) {
+                    double w = rec->weight * gain;
+                    if (w < 0.0) w = -w;
+                    rec->weight = w;
+                    wsum = wsum + w;
+                    count = (int64_t)((uint64_t)count + 1ULL);
+                } else {
+                    params->scale = scale;
+                    params->bias = bias;
+                    params->divisor = divisor;
+                    state->acc = acc;
+                    state->count = count;
+                    state->wsum = wsum;
+                    state->events = events + (uint64_t)i;
+                    out->digest = 0;
+                    out->completed = i;
+                    out->fault_pass = p;
+                    return LOOP_BAD_ARGS;
+                }
+
+                uint32_t fl = rec->flags;
+                if ((fl & 1u) != 0u) {
+                    int64_t delta = (int64_t)((uint64_t)rec->key & 15ULL) - 7;
+                    bias = (int64_t)((uint64_t)bias + (uint64_t)delta);
+                    scale = (int64_t)((uint64_t)scale ^ 1ULL);
+                }
+                if ((fl & 2u) != 0u) {
+                    int64_t ddelta = (int64_t)((fl >> 2) & 3u) - 1;
+                    divisor = (int64_t)((uint64_t)divisor + (uint64_t)ddelta);
+                }
+            }
+            events += (uint64_t)n;
+        }
+
+        params->scale = scale;
+        params->bias = bias;
+        params->divisor = divisor;
+        state->acc = acc;
+        state->count = count;
+        state->wsum = wsum;
+        state->events = events;
+    } else {
+        /* LOOP_CALL_CALLBACK */
+        LoopCallback cb = in->callback;
+        for (uint32_t p = 0; p < passes; p++) {
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t st = cb(&recs[i], params, state);
+                if (__builtin_expect(st != LOOP_OK, 0)) {
+                    out->digest = 0;
+                    out->completed = i;
+                    out->fault_pass = p;
+                    return st;
+                }
+            }
+        }
+    }
+
+    uint64_t h = (uint64_t)state->acc
+               ^ ((uint64_t)state->count * HASH_K1)
+               ^ dbl_to_u64(state->wsum)
+               ^ (state->events * HASH_K2)
+               ^ (uint64_t)params->bias
+               ^ ((uint64_t)params->scale << 1)
+               ^ ((uint64_t)params->divisor << 2);
+    for (uint32_t i = 0; i < n; i++) {
+        h = h * HASH_K1 + ((uint64_t)recs[i].val ^ dbl_to_u64(recs[i].weight));
+    }
+    out->digest = h;
+    out->completed = n;
+    out->fault_pass = 0;
+    return LOOP_OK;
+}
