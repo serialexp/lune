@@ -1,0 +1,570 @@
+-- Operator controlled-swap generator for record-shape-v1.
+-- Never edits a provider entry or its recorded evidence.
+local F = require("aot.blind.files")
+local root = "aot/trials/records/record-shape-v1/"
+local mode, path = arg[1], arg[2]
+assert(#arg == 2, "usage: swap.mah <mode> <out_path>")
+
+local function swap(src, from, to)
+    local a, b = src:find(from, 1, true)
+    assert(a and not src:find(from, b + 1, true), "unique match failed for: " .. from:sub(1, 60))
+    return src:sub(1, a - 1) .. to .. src:sub(b + 1)
+end
+
+if mode == "stack1024" or mode == "nostack" or mode == "prefault" or mode == "churn_stack" then
+    local src = F.read(root .. "entry.S")
+    assert(F.digest(src) == "f45f3a960947733705abedbe5764819f64d8754667978e6be8ae4da1b67fbab7")
+    if mode == "stack1024" then
+        src = swap(src, "    cmp r12, 512\n    ja .Lr_mmap", "    cmp r12, 1024\n    ja .Lr_mmap")
+    elseif mode == "nostack" then
+        src = swap(src, "    cmp r12, 512\n    ja .Lr_mmap", "    jmp .Lr_mmap")
+    elseif mode == "prefault" then
+        src = swap(
+            src,
+            "    mov [rbp-72], r14               # map_len\n    mov rcx, rbx                    # restore ctrl_bytes",
+            [[    mov [rbp-72], r14               # map_len
+    cmp r14, 2097152
+    jb .Lr_madv_pop
+    mov rdi, r13
+    mov rsi, r14
+    mov edx, 14                     # MADV_HUGEPAGE
+    mov eax, 28
+    syscall
+.Lr_madv_pop:
+    mov rdi, r13
+    mov rsi, r14
+    mov edx, 23                     # MADV_POPULATE_WRITE
+    mov eax, 28
+    syscall
+    mov rcx, rbx                    # restore ctrl_bytes]]
+        )
+    elseif mode == "churn_stack" then
+        -- Materialize the short-lived 40-byte record on the stack on every iteration
+        -- (zero heap/syscalls) and read every field back from stack memory.
+        src = swap(
+            src,
+            "    push r15\n\n    mov r12, rax",
+            "    push r15\n    sub rsp, 48                     # 40-byte stack record {id,w,scale,bonus,act,bp}\n\n    mov r12, rax"
+        )
+        src = swap(src, [[    test cl, 64                     # active == 1?
+    jz .Lc_m0_acc
+    addsd xmm2, xmm1                # scale += factor
+    inc r11                         # active_count += 1
+    test edx, edx
+    jz .Lc_m0_no_b
+    add rax, rsi                    # bonus += weight
+    jmp .Lc_m0_acc
+.Lc_m0_no_b:
+    test sil, 3                     # (weight & 3) == 0?
+    jnz .Lc_m0_acc
+    mov edx, 1                      # bonus_present = 1
+    lea rax, [rsi+rsi*4]            # bonus = weight * 5
+.Lc_m0_acc:
+    add r10, rdx                    # bonus_count += bonus_present
+    xor ecx, ecx
+    test edx, edx
+    cmovz rax, rcx                  # bval = bonus_present ? bonus : 0
+    imul rdx, rsi, 7                # weight * 7
+    add rdi, rdx
+    add rdi, rax                    # contrib = id + weight*7 + bval
+    add r9, rdi                     # sum_int += contrib
+    add rbp, rdi                    # prev += contrib
+    addsd xmm0, xmm2                # sum_scale += scale]], [[    mov [rsp], rdi
+    mov [rsp+8], rsi
+    movsd [rsp+16], xmm2
+    mov [rsp+24], rax
+    shr cl, 6
+    and cl, 1
+    mov [rsp+32], cl
+    mov [rsp+33], dl
+    cmp byte ptr [rsp+32], 0
+    je .Lc_m0_acc
+    movsd xmm2, [rsp+16]
+    addsd xmm2, xmm1
+    movsd [rsp+16], xmm2
+    cmp byte ptr [rsp+33], 0
+    je .Lc_m0_no_b
+    mov rax, [rsp+24]
+    add rax, [rsp+8]
+    mov [rsp+24], rax
+    jmp .Lc_m0_acc
+.Lc_m0_no_b:
+    mov rsi, [rsp+8]
+    test sil, 3
+    jnz .Lc_m0_acc
+    mov byte ptr [rsp+33], 1
+    lea rax, [rsi+rsi*4]
+    mov [rsp+24], rax
+.Lc_m0_acc:
+    movzx eax, byte ptr [rsp+32]
+    add r11, rax
+    movzx edx, byte ptr [rsp+33]
+    add r10, rdx
+    xor eax, eax
+    test edx, edx
+    cmovnz rax, [rsp+24]
+    mov rdi, [rsp]
+    mov rsi, [rsp+8]
+    imul rdx, rsi, 7
+    add rdi, rdx
+    add rdi, rax
+    add r9, rdi
+    add rbp, rdi
+    movsd xmm2, [rsp+16]
+    addsd xmm0, xmm2]])
+        src = swap(src, [[    test cl, 64                     # active == 1?
+    jz .Lc_m1_inact
+    addsd xmm2, xmm1                # scale += factor
+    inc r11                         # active_count += 1
+    xor edx, 1                      # toggle bonus_present
+    jz .Lc_m1_acc                   # was 1 -> now 0 (cleared)
+    mov rax, rdi
+    sub rax, rsi                    # bonus = id - weight
+    jmp .Lc_m1_acc
+.Lc_m1_inact:
+    subsd xmm2, xmm1                # scale -= factor
+    test sil, 1                     # active = ((weight & 1) == 0)
+    sete cl
+    movzx ecx, cl
+    add r11, rcx
+.Lc_m1_acc:
+    add r10, rdx                    # bonus_count += bonus_present
+    xor ecx, ecx
+    test edx, edx
+    cmovz rax, rcx                  # bval
+    imul rdx, rsi, 7
+    add rdi, rdx
+    add rdi, rax                    # contrib
+    add r9, rdi
+    add rbp, rdi
+    addsd xmm0, xmm2]], [[    mov [rsp], rdi
+    mov [rsp+8], rsi
+    movsd [rsp+16], xmm2
+    mov [rsp+24], rax
+    shr cl, 6
+    and cl, 1
+    mov [rsp+32], cl
+    mov [rsp+33], dl
+    cmp byte ptr [rsp+32], 0
+    je .Lc_m1_inact
+    movsd xmm2, [rsp+16]
+    addsd xmm2, xmm1
+    movsd [rsp+16], xmm2
+    xor byte ptr [rsp+33], 1
+    jz .Lc_m1_acc
+    mov rax, [rsp]
+    sub rax, [rsp+8]
+    mov [rsp+24], rax
+    jmp .Lc_m1_acc
+.Lc_m1_inact:
+    movsd xmm2, [rsp+16]
+    subsd xmm2, xmm1
+    movsd [rsp+16], xmm2
+    mov rsi, [rsp+8]
+    test sil, 1
+    sete cl
+    mov [rsp+32], cl
+.Lc_m1_acc:
+    movzx eax, byte ptr [rsp+32]
+    add r11, rax
+    movzx edx, byte ptr [rsp+33]
+    add r10, rdx
+    xor eax, eax
+    test edx, edx
+    cmovnz rax, [rsp+24]
+    mov rdi, [rsp]
+    mov rsi, [rsp+8]
+    imul rdx, rsi, 7
+    add rdi, rdx
+    add rdi, rax
+    add r9, rdi
+    add rbp, rdi
+    movsd xmm2, [rsp+16]
+    addsd xmm0, xmm2]])
+        src = swap(
+            src,
+            "    movsd [r15+32], xmm2\n    pop r15",
+            "    movsd [r15+32], xmm2\n    add rsp, 48\n    pop r15"
+        )
+    end
+    F.publish(path, src)
+    return
+end
+
+-- Generic compiler unboxed 64-bit layout controls (no bit-packing, no derived scale):
+-- aos40: single 40 B/rec AoS struct {id, weight, bonus, scale, ctrl+pad} (1 B2 gather line, drags cold scale)
+-- soa33: pure SoA {ctrl[1], id[8], weight[8], bonus[8], scale[8]} = 33 B/rec (4 B2 gather lines, 1 B/rec B1 scan)
+if mode == "aos40" or mode == "soa33" then
+    local common = [=[
+#include "record.h"
+
+#define REC_K 6364136223846793005ULL
+#define REC_NONNEG 0x7fffffffffffffffULL
+#define REC_M31 0x8421084210842109ULL
+
+static inline void *sys_mmap(uint64_t len) {
+    uint64_t ret;
+    register uint64_t r10 __asm__("r10") = 0x22ULL;
+    register int64_t r8 __asm__("r8") = -1LL;
+    register uint64_t r9 __asm__("r9") = 0ULL;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(9ULL), "D"(0ULL), "S"(len), "d"(3ULL), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret >= (uint64_t)-4095ULL ? (void *)0 : (void *)ret;
+}
+
+static inline void sys_munmap(void *p, uint64_t len) {
+    uint64_t ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(11ULL), "D"(p), "S"(len) : "rcx", "r11", "memory");
+    (void)ret;
+}
+
+static inline uint64_t udiv128_hi(uint64_t hi, uint64_t lo, uint64_t d) {
+    uint64_t q, r;
+    __asm__("divq %4" : "=a"(q), "=d"(r) : "a"(lo), "d"(hi), "rm"(d) : "cc");
+    return q;
+}
+
+static inline uint64_t fast_mod(uint64_t x, uint64_t n, uint64_t inv, uint32_t sh) {
+    uint64_t q = (uint64_t)(((__uint128_t)x * inv) >> 64) >> sh;
+    uint64_t r = x - q * n;
+    return r >= n ? r - n : r;
+}
+
+uint32_t record_churn(const ChurnIn *in, ChurnOut *out) {
+    if (in->mode > 1U) return RECORD_BAD_ARGS;
+    if (in->n == 0ULL) {
+        *out = (ChurnOut){0};
+        return RECORD_OK;
+    }
+    const uint64_t n = in->n, seed = (uint64_t)in->seed;
+    const double f = in->factor;
+    const uint32_t mode = in->mode;
+    uint64_t prev = seed, ac = 0, bc = 0;
+    double ss = 0.0, sc = 0.0;
+    for (uint64_t i = 1; i <= n; i++) {
+        uint64_t m = (i ^ prev) * REC_K + seed;
+        uint64_t x = m & REC_NONNEG;
+        uint64_t q = (uint64_t)(((__uint128_t)x * REC_M31) >> 68);
+        uint64_t w = (x - q * 31ULL) + 1ULL;
+        uint64_t id = i + (prev & 255ULL);
+        double rsc = (double)(int64_t)w * f;
+        uint64_t act = (m >> 6) & 1ULL;
+        uint64_t bp = (((m >> 7) & 3ULL) == 0);
+        uint64_t bonus = bp ? (id + w * 3ULL) : 0ULL;
+        if (mode == 0U) {
+            if (act) {
+                rsc = rsc + f;
+                if (bp) bonus += w;
+                else if ((w & 3ULL) == 0) { bp = 1; bonus = w * 5ULL; }
+            }
+        } else {
+            if (act) {
+                rsc = rsc + f;
+                if (bp) bp = 0;
+                else { bp = 1; bonus = id - w; }
+            } else {
+                rsc = rsc - f;
+                act = ((w & 1ULL) == 0);
+            }
+        }
+        uint64_t contrib = id + w * 7ULL + (bp ? bonus : 0ULL);
+        prev += contrib;
+        ss = ss + rsc;
+        sc = rsc;
+        ac += act;
+        bc += bp;
+    }
+    out->sum_int = (int64_t)(prev - seed);
+    out->bonus_count = bc;
+    out->active_count = ac;
+    out->sum_scale = ss;
+    out->last_scale = sc;
+    return RECORD_OK;
+}
+]=]
+    if mode == "aos40" then
+        F.publish(path, common .. [=[
+typedef struct {
+    int64_t id;
+    int64_t weight;
+    int64_t bonus;
+    double scale;
+    uint8_t ctrl;
+    uint8_t pad[7];
+} Row40;
+
+static void run_aos40(Row40 *__restrict rows, const RetainedIn *in, RetainedOut *out) {
+    const uint64_t n = in->n, seed = (uint64_t)in->seed, seed_lo = seed & 255ULL;
+    const uint32_t passes = in->passes, full = in->flags & 1U;
+    const double f = in->factor;
+    double stbl[16];
+    for (int k = 0; k < 16; k++) stbl[k] = (double)(k + 1) * f;
+    uint64_t h = seed;
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint64_t i = idx + 1ULL;
+        h += REC_K;
+        uint64_t w = ((h & REC_NONNEG) % 97ULL) + 1ULL;
+        uint8_t act = (uint8_t)(((h >> 8) & 3ULL) == 0);
+        uint8_t bp = (uint8_t)(((h >> 10) & 3ULL) == 0);
+        rows[idx].id = (int64_t)(i + seed_lo);
+        rows[idx].weight = (int64_t)w;
+        rows[idx].scale = stbl[i & 15ULL];
+        rows[idx].bonus = bp ? (int64_t)(w * 3ULL + (i & 31ULL)) : 0;
+        rows[idx].ctrl = (uint8_t)(act | (bp << 1));
+    }
+    const int is_pow2 = ((n & (n - 1ULL)) == 0);
+    const uint64_t mask = n - 1ULL;
+    uint64_t inv = 0;
+    uint32_t sh = 0;
+    if (!is_pow2) {
+        sh = 63U - (uint32_t)__builtin_clzll(n);
+        inv = udiv128_hi(1ULL << sh, 0ULL, n);
+    }
+    for (uint32_t pass = 1; pass <= passes; pass++) {
+        for (uint64_t idx = 0; idx < n; idx++) {
+            uint8_t c = rows[idx].ctrl;
+            uint64_t act = c & 1U;
+            if (act || full) {
+                rows[idx].scale = act ? (rows[idx].scale + f) : (rows[idx].scale - f);
+                uint64_t t = (idx + 1ULL + pass + seed) & 7ULL;
+                if (t == 0) {
+                    if (c & 2U) {
+                        rows[idx].ctrl = (uint8_t)(c & ~2U);
+                    } else {
+                        rows[idx].ctrl = (uint8_t)(c | 2U);
+                        uint64_t off = act ? ((uint64_t)pass * 11ULL) : (0ULL - (uint64_t)pass * 7ULL);
+                        rows[idx].bonus = (int64_t)((uint64_t)rows[idx].id + off);
+                    }
+                } else if (c & 2U) {
+                    uint64_t d = act ? (uint64_t)pass : (0ULL - (uint64_t)pass);
+                    rows[idx].bonus = (int64_t)((uint64_t)rows[idx].bonus + d);
+                }
+            }
+        }
+        for (uint64_t idx = 0; idx < n; idx++) {
+            uint8_t c = rows[idx].ctrl;
+            if (full || (c & 1U)) {
+                uint64_t mix = (uint64_t)rows[idx].weight * 131ULL + (idx + 1ULL) + seed + pass;
+                uint64_t j0 = is_pow2 ? (mix & mask) : fast_mod(mix & REC_NONNEG, n, inv, sh);
+                Row40 *q = &rows[j0];
+                uint64_t jb = (q->ctrl & 2U) ? (uint64_t)q->bonus : 0ULL;
+                uint64_t dw = ((uint64_t)q->weight & 63ULL) + (jb & 31ULL) + pass;
+                uint64_t did = ((uint64_t)q->id & 255ULL) + jb;
+                rows[idx].weight = (int64_t)((uint64_t)rows[idx].weight + dw);
+                rows[idx].id = (int64_t)((uint64_t)rows[idx].id + did);
+            }
+        }
+    }
+    uint64_t sid = 0, sw = 0, sb = 0, bc = 0, ac = 0;
+    double ss = 0.0;
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint8_t c = rows[idx].ctrl;
+        sid += (uint64_t)rows[idx].id;
+        sw += (uint64_t)rows[idx].weight;
+        ss = ss + rows[idx].scale;
+        ac += c & 1U;
+        if (c & 2U) { bc++; sb += (uint64_t)rows[idx].bonus; }
+    }
+    RetainedOut o = {0};
+    o.sum_id = (int64_t)sid;
+    o.sum_weight = (int64_t)sw;
+    o.sum_bonus = (int64_t)sb;
+    o.bonus_count = bc;
+    o.active_count = ac;
+    o.sum_scale = ss;
+    if (in->probe >= 1 && (uint64_t)in->probe <= n) {
+        Row40 *p = &rows[(uint64_t)in->probe - 1ULL];
+        o.probe_present = 1;
+        o.probe_id = p->id;
+        o.probe_weight = p->weight;
+        o.probe_scale = p->scale;
+        o.probe_active = p->ctrl & 1U;
+        o.probe_bonus_present = (p->ctrl >> 1) & 1U;
+        o.probe_bonus = o.probe_bonus_present ? p->bonus : 0;
+    }
+    *out = o;
+}
+
+static __attribute__((noinline)) void run_aos40_stack(const RetainedIn *in, RetainedOut *out) {
+    Row40 rows[1024] __attribute__((aligned(64)));
+    run_aos40(rows, in, out);
+}
+
+uint32_t record_retained(const RetainedIn *in, RetainedOut *out) {
+    if (in->passes == 0U || in->passes > 4U || (in->flags & ~1U) != 0U) return RECORD_BAD_ARGS;
+    if ((in->n >> 58) != 0ULL) return RECORD_OVERFLOW;
+    if (in->n == 0ULL) { *out = (RetainedOut){0}; return RECORD_OK; }
+    if (in->n <= 1024ULL) { run_aos40_stack(in, out); return RECORD_OK; }
+    uint64_t bytes = (in->n * sizeof(Row40) + 4095ULL) & ~4095ULL;
+    Row40 *rows = (Row40 *)sys_mmap(bytes);
+    if (!rows) return RECORD_OOM;
+    run_aos40(rows, in, out);
+    sys_munmap(rows, bytes);
+    return RECORD_OK;
+}
+]=])
+    else
+        F.publish(path, common .. [=[
+static void run_soa33(uint8_t *__restrict base, uint64_t ctrl_bytes, const RetainedIn *in, RetainedOut *out) {
+    const uint64_t n = in->n, seed = (uint64_t)in->seed, seed_lo = seed & 255ULL;
+    const uint32_t passes = in->passes, full = in->flags & 1U;
+    const double f = in->factor;
+    uint8_t *__restrict ctrl = base;
+    double *__restrict scale = (double *)(base + ctrl_bytes);
+    int64_t *__restrict id = (int64_t *)(base + ctrl_bytes + n * 8ULL);
+    int64_t *__restrict weight = (int64_t *)(base + ctrl_bytes + n * 16ULL);
+    int64_t *__restrict bonus = (int64_t *)(base + ctrl_bytes + n * 24ULL);
+    double stbl[16];
+    for (int k = 0; k < 16; k++) stbl[k] = (double)(k + 1) * f;
+    uint64_t h = seed;
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint64_t i = idx + 1ULL;
+        h += REC_K;
+        uint64_t w = ((h & REC_NONNEG) % 97ULL) + 1ULL;
+        uint8_t act = (uint8_t)(((h >> 8) & 3ULL) == 0);
+        uint8_t bp = (uint8_t)(((h >> 10) & 3ULL) == 0);
+        id[idx] = (int64_t)(i + seed_lo);
+        weight[idx] = (int64_t)w;
+        scale[idx] = stbl[i & 15ULL];
+        bonus[idx] = bp ? (int64_t)(w * 3ULL + (i & 31ULL)) : 0;
+        ctrl[idx] = (uint8_t)(act | (bp << 1));
+    }
+    const int is_pow2 = ((n & (n - 1ULL)) == 0);
+    const uint64_t mask = n - 1ULL;
+    uint64_t inv = 0;
+    uint32_t sh = 0;
+    if (!is_pow2) {
+        sh = 63U - (uint32_t)__builtin_clzll(n);
+        inv = udiv128_hi(1ULL << sh, 0ULL, n);
+    }
+    for (uint32_t pass = 1; pass <= passes; pass++) {
+        for (uint64_t idx = 0; idx < n; idx++) {
+            uint8_t c = ctrl[idx];
+            uint64_t act = c & 1U;
+            if (act || full) {
+                scale[idx] = act ? (scale[idx] + f) : (scale[idx] - f);
+                uint64_t t = (idx + 1ULL + pass + seed) & 7ULL;
+                if (t == 0) {
+                    if (c & 2U) {
+                        ctrl[idx] = (uint8_t)(c & ~2U);
+                    } else {
+                        ctrl[idx] = (uint8_t)(c | 2U);
+                        uint64_t off = act ? ((uint64_t)pass * 11ULL) : (0ULL - (uint64_t)pass * 7ULL);
+                        bonus[idx] = (int64_t)((uint64_t)id[idx] + off);
+                    }
+                } else if (c & 2U) {
+                    uint64_t d = act ? (uint64_t)pass : (0ULL - (uint64_t)pass);
+                    bonus[idx] = (int64_t)((uint64_t)bonus[idx] + d);
+                }
+            }
+        }
+        for (uint64_t idx = 0; idx < n; idx++) {
+            uint8_t c = ctrl[idx];
+            if (full || (c & 1U)) {
+                uint64_t mix = (uint64_t)weight[idx] * 131ULL + (idx + 1ULL) + seed + pass;
+                uint64_t j0 = is_pow2 ? (mix & mask) : fast_mod(mix & REC_NONNEG, n, inv, sh);
+                uint64_t jb = (ctrl[j0] & 2U) ? (uint64_t)bonus[j0] : 0ULL;
+                uint64_t dw = ((uint64_t)weight[j0] & 63ULL) + (jb & 31ULL) + pass;
+                uint64_t did = ((uint64_t)id[j0] & 255ULL) + jb;
+                weight[idx] = (int64_t)((uint64_t)weight[idx] + dw);
+                id[idx] = (int64_t)((uint64_t)id[idx] + did);
+            }
+        }
+    }
+    uint64_t sid = 0, sw = 0, sb = 0, bc = 0, ac = 0;
+    double ss = 0.0;
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint8_t c = ctrl[idx];
+        sid += (uint64_t)id[idx];
+        sw += (uint64_t)weight[idx];
+        ss = ss + scale[idx];
+        ac += c & 1U;
+        if (c & 2U) { bc++; sb += (uint64_t)bonus[idx]; }
+    }
+    RetainedOut o = {0};
+    o.sum_id = (int64_t)sid;
+    o.sum_weight = (int64_t)sw;
+    o.sum_bonus = (int64_t)sb;
+    o.bonus_count = bc;
+    o.active_count = ac;
+    o.sum_scale = ss;
+    if (in->probe >= 1 && (uint64_t)in->probe <= n) {
+        uint64_t p = (uint64_t)in->probe - 1ULL;
+        o.probe_present = 1;
+        o.probe_id = id[p];
+        o.probe_weight = weight[p];
+        o.probe_scale = scale[p];
+        o.probe_active = ctrl[p] & 1U;
+        o.probe_bonus_present = (ctrl[p] >> 1) & 1U;
+        o.probe_bonus = o.probe_bonus_present ? bonus[p] : 0;
+    }
+    *out = o;
+}
+
+static __attribute__((noinline)) void run_soa33_stack(uint64_t ctrl_bytes, const RetainedIn *in, RetainedOut *out) {
+    uint8_t buf[33792] __attribute__((aligned(64)));
+    run_soa33(buf, ctrl_bytes, in, out);
+}
+
+uint32_t record_retained(const RetainedIn *in, RetainedOut *out) {
+    if (in->passes == 0U || in->passes > 4U || (in->flags & ~1U) != 0U) return RECORD_BAD_ARGS;
+    if ((in->n >> 58) != 0ULL) return RECORD_OVERFLOW;
+    if (in->n == 0ULL) { *out = (RetainedOut){0}; return RECORD_OK; }
+    uint64_t ctrl_bytes = (in->n + 63ULL) & ~63ULL;
+    if (in->n <= 1024ULL) { run_soa33_stack(ctrl_bytes, in, out); return RECORD_OK; }
+    uint64_t bytes = (ctrl_bytes + in->n * 32ULL + 4095ULL) & ~4095ULL;
+    uint8_t *base = (uint8_t *)sys_mmap(bytes);
+    if (!base) return RECORD_OOM;
+    run_soa33(base, ctrl_bytes, in, out);
+    sys_munmap(base, bytes);
+    return RECORD_OK;
+}
+]=])
+    end
+    return
+end
+
+if mode == "nohint" or mode == "nosmall" then
+    local raw = F.read(root .. "synthesis.txt")
+    assert(F.digest(raw) == "8f901fb0a2f32aefbcd8da5f258be549e9d4987958fd438993b0bd80a23d18fc")
+    local _, header_end = raw:find("^%x+\nentry%.c\n")
+    assert(header_end, "unexpected synthesis.txt header")
+    local src = raw:sub(header_end + 1)
+    if mode == "nohint" then
+        src = swap(src, [[    /* One huge page is cheaper than well over a hundred small faults. */
+    if (len >= HUGE_MIN && len < HUGE_SZ)
+        len = HUGE_SZ;
+    long mem = sys_mmap(len);
+    if (MAP_BAD(mem))
+        return RECORD_OOM;
+    if (packed) {
+        /* Both calls are hints; failure is harmless. */
+        if (len >= HUGE_SZ)
+            (void)sys3(28, (u64)mem, len, 14); /* MADV_HUGEPAGE */
+        (void)sys3(28, (u64)mem, used, 23);    /* MADV_POPULATE_WRITE */
+        run_packed((u64 *)mem, &a, out);]], [[    long mem = sys_mmap(len);
+    if (MAP_BAD(mem))
+        return RECORD_OOM;
+    if (packed) {
+        run_packed((u64 *)mem, &a, out);]])
+    else
+        src = swap(src, [[    if (a.n <= TINY_ROWS) {
+        run_tiny(&a, out);
+        return RECORD_OK;
+    }
+    if (a.n <= BLK) {
+        run_stack_small(&a, out);
+        return RECORD_OK;
+    }
+    if (a.n <= STK_ROWS) {
+        run_stack(&a, out);
+        return RECORD_OK;
+    }]], [[    /* nosmall control: route all n >= 1 through mmap */]])
+    end
+    F.write(path, src)
+    return
+end
+
+error("unknown swap mode: " .. tostring(mode))
