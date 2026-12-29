@@ -1,0 +1,634 @@
+98636f52dc75d024bb2e0d375a4651d2ddc394f6660a9de68deef33f303c0e43
+entry.c
+#include "closure.h"
+
+#define K UINT64_C(6364136223846793005)
+#define MASK63 UINT64_C(0x7fffffffffffffff)
+#define LIMIT58 (UINT64_C(1) << 58)
+#define LOCAL_COUNT 2048
+
+typedef uint64_t U;
+typedef int64_t I;
+
+static inline U nonneg(U x)
+{
+    return x & MASK63;
+}
+
+static inline void *map_cells(U bytes)
+{
+    register long r10 __asm__("r10") = 0x22;
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(9L), "D"(0L), "S"(bytes), "d"(3L),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory", "cc"
+    );
+
+    if ((U)result >= (U)-4095)
+        return (void *)0;
+
+    return (void *)(uintptr_t)result;
+}
+
+static inline void unmap_cells(void *ptr, U bytes)
+{
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(11L), "D"(ptr), "S"(bytes)
+        : "rcx", "r11", "memory", "cc"
+    );
+}
+
+typedef struct {
+    U acc;
+    U limit;
+    U hits;
+    double scale;
+} Pair;
+
+static inline __attribute__((always_inline))
+U pair_step(Pair *p, U delta, double factor, double half)
+{
+    U a = p->acc + delta + (p->limit & 63);
+    ++p->hits;
+
+    if ((I)a > (I)p->limit) {
+        a -= p->limit;
+        p->scale += factor;
+    } else {
+        p->scale -= half;
+    }
+
+    p->acc = a;
+    return a;
+}
+
+static inline __attribute__((always_inline))
+U pair_adjust(Pair *p, U delta, double quarter)
+{
+    U limit = p->limit + (delta & 127) - 32;
+    U hits = p->hits + 1;
+
+    if ((I)limit < 64)
+        limit = 64 + (limit & 63);
+
+    p->hits = hits;
+    p->limit = limit;
+    p->acc ^= (delta << 3) + hits;
+    p->scale += quarter;
+
+    return p->acc + limit;
+}
+
+/*
+ * The low six bits hold the fixed step, bit six holds hit parity,
+ * and the upper 57 bits hold the accumulator modulo 2^57.
+ *
+ * Under the address-space limit, fewer than 2^25 cells can be
+ * allocated. Even if every invocation selects the same cell,
+ * its accumulator remains well inside the signed 57-bit range.
+ * Only the requested probe needs a full individual hit counter.
+ */
+typedef struct {
+    U packed;
+    double scale;
+} Cell;
+
+static inline U cell_acc(U packed)
+{
+    const U sign = UINT64_C(1) << 56;
+    return ((packed >> 7) ^ sign) - sign;
+}
+
+static inline __attribute__((always_inline))
+U invoke_cell(Cell *cell, U last, U round, double factor, double half)
+{
+    U packed = cell->packed;
+    U arg = ((last >> 3) & 127) - 64;
+    U increment = arg + (packed & 63) * round;
+
+    packed = (packed ^ 64) + (increment << 7);
+    cell->packed = packed;
+
+    if (((packed ^ (packed >> 1)) & 64) == 0)
+        cell->scale += factor;
+    else
+        cell->scale -= half;
+
+    return cell_acc(packed);
+}
+
+/*
+ * reciprocal = floor(2^64 / divisor), for non-power-of-two divisors.
+ * The approximate quotient is either exact or one too small.
+ */
+static inline __attribute__((always_inline))
+U fast_remainder(U x, U divisor, U reciprocal)
+{
+    U q = (U)(((__uint128_t)x * reciprocal) >> 64);
+    U rem = x - q * divisor;
+    return rem >= divisor ? rem - divisor : rem;
+}
+
+static inline __attribute__((always_inline))
+U run_cells(Cell *cells, U m, U rounds, U seed, U last,
+            U probe_index, U *probe_hits, double factor, double half,
+            int power_of_two)
+{
+    U reciprocal = 0;
+    U count = 0;
+
+    if (!power_of_two)
+        reciprocal = UINT64_MAX / m;
+
+    for (U r = 1; r <= rounds; ++r) {
+        U addend = seed + r + 1;
+
+        for (U j = 0; j < m; ++j) {
+            U u = nonneg(last * 131 + addend);
+            U index;
+
+            if (power_of_two)
+                index = u & (m - 1);
+            else
+                index = fast_remainder(u, m, reciprocal);
+
+            ++addend;
+            count += (U)(index == probe_index);
+            last = invoke_cell(cells + index, last, r, factor, half);
+        }
+    }
+
+    *probe_hits = count;
+    return last;
+}
+
+static __attribute__((noinline))
+uint32_t dispatch_cells(U m, U rounds, U seed, U last,
+                        U probe_index, double factor, DispatchOut *result)
+{
+    Cell local[LOCAL_COUNT];
+    Cell *cells;
+    U bytes = m * sizeof(Cell);
+    U probe_hits;
+    double half = factor * 0.5;
+
+    if (m <= LOCAL_COUNT) {
+        cells = local;
+    } else {
+        cells = (Cell *)map_cells(bytes);
+        if (!cells)
+            return CLOSURE_OOM;
+    }
+
+    double initial_scale[16];
+
+    for (unsigned j = 0; j < 16; ++j)
+        initial_scale[j] = (double)(j + 1) * factor;
+
+    U h = seed + last + K;
+
+    for (U j = 0; j < m; ++j) {
+        U i = j + 1;
+        U acc = i + (h & 511) - 256;
+        U step = nonneg(h) % 61 + 3;
+
+        cells[j].packed = (acc << 7) | step;
+        cells[j].scale = initial_scale[i & 15];
+        h += K;
+    }
+
+    if ((m & (m - 1)) == 0) {
+        last = run_cells(cells, m, rounds, seed, last,
+                         probe_index, &probe_hits, factor, half, 1);
+    } else {
+        last = run_cells(cells, m, rounds, seed, last,
+                         probe_index, &probe_hits, factor, half, 0);
+    }
+
+    U sum_acc = (U)result->sum_acc;
+    double sum_scale = result->sum_scale;
+
+    for (U j = 0; j < m; ++j) {
+        sum_acc += cell_acc(cells[j].packed);
+        sum_scale += cells[j].scale;
+    }
+
+    result->sum_acc = (I)sum_acc;
+    result->sum_limit = (I)((U)result->sum_limit + last);
+    result->total_hits += m * rounds;
+    result->sum_scale = sum_scale;
+
+    if (probe_index < m) {
+        result->probe_present = 1;
+        result->probe_acc = (I)cell_acc(cells[probe_index].packed);
+        result->probe_scale = cells[probe_index].scale;
+        result->probe_hits = probe_hits;
+    }
+
+    if (m > LOCAL_COUNT)
+        unmap_cells(cells, bytes);
+
+    return CLOSURE_OK;
+}
+
+uint32_t closure_dispatch(const DispatchIn *in, DispatchOut *out)
+{
+    if (!in || !out)
+        return CLOSURE_BAD_ARGS;
+
+    uint32_t rounds = in->rounds;
+    uint32_t flags = in->flags;
+
+    if (rounds - 1u >= 4u || (flags & ~3u) != 0)
+        return CLOSURE_BAD_ARGS;
+
+    U steps = in->steps;
+    U m = in->m;
+
+    if (steps >= LIMIT58 || m >= LIMIT58)
+        return CLOSURE_OVERFLOW;
+
+    U seed = (U)in->seed;
+    U probe_index = (U)in->probe - 1;
+    double factor = in->factor;
+    double half = factor * 0.5;
+    double quarter = factor * 0.25;
+    U z = seed * K;
+
+    Pair p0 = {
+        seed,
+        ((z + 1) & 4095) + 256,
+        0,
+        factor
+    };
+
+    Pair p1 = {
+        seed ^ K,
+        ((z + 2) & 4095) + 256,
+        0,
+        -factor
+    };
+
+    U last = seed;
+    U seed2 = seed << 1;
+
+    for (U s = 1; s <= steps; ++s) {
+        U mix = last * 131 + s + seed2;
+        unsigned tag;
+
+        if (flags & 2u)
+            tag = (unsigned)(((mix >> 1) + s) & 3);
+        else
+            tag = (unsigned)(mix & 3);
+
+        U delta = ((mix >> 2) & 255) - 128;
+
+        switch (tag) {
+        case 0:
+            last = pair_step(&p0, delta, factor, half);
+            break;
+
+        case 1:
+            last = pair_adjust(&p0, delta, quarter);
+            break;
+
+        case 2:
+            last = pair_step(&p1, delta, factor, half);
+            break;
+
+        default:
+            if (flags & 1u) {
+                DispatchOut error = {0};
+                error.fault_step = s;
+                *out = error;
+                return CLOSURE_CALL_ERR;
+            }
+            last = pair_adjust(&p1, delta, quarter);
+            break;
+        }
+    }
+
+    DispatchOut result = {0};
+
+    result.sum_acc = (I)(p0.acc + p1.acc);
+    result.sum_limit = (I)(p0.limit + p1.limit);
+    result.total_hits = p0.hits + p1.hits;
+    result.sum_scale = (0.0 + p0.scale) + p1.scale;
+
+    if (m != 0) {
+        uint32_t status = dispatch_cells(
+            m, rounds, seed, last, probe_index, factor, &result
+        );
+
+        if (status != CLOSURE_OK)
+            return status;
+    } else {
+        result.sum_limit = (I)((U)result.sum_limit + last);
+    }
+
+    *out = result;
+    return CLOSURE_OK;
+}
+
+typedef struct {
+    U sum;
+    U peak;
+    double scale;
+} Tuple;
+
+static inline __attribute__((always_inline))
+U signed_max(U a, U b)
+{
+    return (I)a > (I)b ? a : b;
+}
+
+static inline __attribute__((always_inline))
+Tuple tail_chain(U rem, U seed, double factor, unsigned mode)
+{
+    U sum = seed;
+    U peak = seed;
+    double scale = factor;
+    double half = factor * 0.5;
+    double quarter = factor * 0.25;
+    U v;
+
+    if (rem == 0)
+        goto finished;
+
+state_a:
+    v = ((sum * 5 + rem) & 255) - 120;
+    sum += v;
+    peak = signed_max(sum, peak);
+    scale += factor;
+
+    if (--rem == 0)
+        goto finished;
+
+    if ((sum & 1) == 0)
+        goto state_b;
+
+    goto state_c;
+
+state_b:
+    v = ((sum * 3 - rem) & 127) - 60;
+    sum -= v;
+    peak = signed_max(sum, peak);
+    scale -= half;
+
+    if (--rem == 0)
+        goto finished;
+
+    if ((sum & 2) == 0)
+        goto state_c;
+
+    goto state_a;
+
+state_c:
+    v = ((sum ^ rem) & 63) + 1;
+
+    if (mode == 0) {
+        sum += v;
+        scale += quarter;
+    } else {
+        sum -= v;
+        scale -= quarter;
+    }
+
+    peak = signed_max(sum, peak);
+
+    if (--rem == 0)
+        goto finished;
+
+    if ((sum & 4) == 0)
+        goto state_a;
+
+    goto state_b;
+
+finished:
+    return (Tuple){sum, peak, scale};
+}
+
+typedef struct {
+    U offset;
+    double factor;
+    double eighth;
+    unsigned mode;
+} TreeParams;
+
+static inline __attribute__((always_inline))
+Tuple tree_leaf(unsigned lo, const TreeParams *p)
+{
+    U h = (U)lo * K + p->offset;
+    U w = (h & 511) - 256;
+    double s = (double)((lo & 15u) + 1u) * p->factor;
+
+    if (p->mode && !(lo & 1u))
+        s = -s;
+
+    return (Tuple){w, w, s};
+}
+
+static inline __attribute__((always_inline))
+Tuple tree_join(Tuple left, Tuple right, const TreeParams *p)
+{
+    U mix = ((left.sum ^ right.sum) & 31) - 16;
+    U sum = left.sum + right.sum + mix;
+    U peak = signed_max(sum, signed_max(left.peak, right.peak));
+    double scale;
+
+    if (p->mode == 0)
+        scale = left.scale + right.scale;
+    else
+        scale = (left.scale - right.scale) + p->eighth;
+
+    return (Tuple){sum, peak, scale};
+}
+
+/*
+ * Each recursive split gives the left child ceil(len / 2)
+ * elements and the right child floor(len / 2) elements.
+ */
+static __attribute__((noinline))
+Tuple reduce_small(unsigned lo, unsigned len, const TreeParams *p)
+{
+    if (len == 1)
+        return tree_leaf(lo, p);
+
+    if (len == 2) {
+        Tuple left = tree_leaf(lo, p);
+        Tuple right = tree_leaf(lo + 1, p);
+        return tree_join(left, right, p);
+    }
+
+    if (len == 3) {
+        Tuple a = tree_leaf(lo, p);
+        Tuple b = tree_leaf(lo + 1, p);
+        Tuple c = tree_leaf(lo + 2, p);
+        Tuple left = tree_join(a, b, p);
+        return tree_join(left, c, p);
+    }
+
+    if (len == 4) {
+        Tuple a = tree_leaf(lo, p);
+        Tuple b = tree_leaf(lo + 1, p);
+        Tuple c = tree_leaf(lo + 2, p);
+        Tuple d = tree_leaf(lo + 3, p);
+        Tuple left = tree_join(a, b, p);
+        Tuple right = tree_join(c, d, p);
+        return tree_join(left, right, p);
+    }
+
+    unsigned left_len = (len + 1) >> 1;
+    Tuple left = reduce_small(lo, left_len, p);
+    Tuple right = reduce_small(lo + left_len, len >> 1, p);
+
+    return tree_join(left, right, p);
+}
+
+/*
+ * Both leaf values and leaf scales repeat every 512 indices.
+ * Subtrees with equal lengths and equal starting residues therefore
+ * have identical ordered reductions, including their FP operations.
+ *
+ * At a fixed depth all subtree lengths differ by at most one.
+ * The cache uses length parity to distinguish those two lengths.
+ */
+typedef struct {
+    int32_t sum;
+    int32_t peak;
+    double scale;
+} CachedTuple;
+
+typedef struct {
+    CachedTuple entries[1024];
+    U valid[16];
+    unsigned cutoff;
+    TreeParams params;
+} TreeCache;
+
+static __attribute__((noinline))
+Tuple reduce_cached(unsigned lo, unsigned len, TreeCache *cache)
+{
+    const TreeParams *p = &cache->params;
+
+    if (len <= cache->cutoff) {
+        unsigned key = (lo & 511u) | ((len & 1u) << 9);
+        unsigned word = key >> 6;
+        U bit = UINT64_C(1) << (key & 63u);
+        CachedTuple *entry = &cache->entries[key];
+
+        if (cache->valid[word] & bit) {
+            return (Tuple){
+                (U)(I)entry->sum,
+                (U)(I)entry->peak,
+                entry->scale
+            };
+        }
+
+        Tuple value = reduce_small(lo, len, p);
+
+        /*
+         * Cached lengths are at most 256. Each leaf contributes
+         * at most 256 in magnitude and each join at most 16.
+         */
+        entry->sum = (int32_t)(I)value.sum;
+        entry->peak = (int32_t)(I)value.peak;
+        entry->scale = value.scale;
+        cache->valid[word] |= bit;
+
+        return value;
+    }
+
+    unsigned left_len = (len + 1) >> 1;
+    Tuple left = reduce_cached(lo, left_len, cache);
+    Tuple right;
+
+    if ((len & 1u) == 0 && (left_len & 511u) == 0)
+        right = left;
+    else
+        right = reduce_cached(lo + left_len, len >> 1, cache);
+
+    return tree_join(left, right, p);
+}
+
+static __attribute__((noinline))
+Tuple reduce_large(unsigned n, const TreeParams *p)
+{
+    TreeCache cache;
+    unsigned shortest = n;
+
+    /*
+     * Select one complete tree depth. Its shortest subtree has
+     * length 128..255, and its longest has length at most 256.
+     * Every node at the preceding depth exceeds the cutoff.
+     */
+    while (shortest >= 256)
+        shortest >>= 1;
+
+    cache.cutoff = shortest + 1;
+    cache.params = *p;
+
+    for (unsigned i = 0; i < 16; ++i)
+        cache.valid[i] = 0;
+
+    return reduce_cached(1, n, &cache);
+}
+
+uint32_t closure_recurse(const RecurseIn *in, RecurseOut *out)
+{
+    if (!in || !out)
+        return CLOSURE_BAD_ARGS;
+
+    unsigned mode = in->mode;
+
+    if (mode > 1 || in->pad != 0)
+        return CLOSURE_BAD_ARGS;
+
+    U tail_steps = in->tail_steps;
+    U n = in->n;
+
+    if (tail_steps >= LIMIT58 || n > (UINT64_C(1) << 28))
+        return CLOSURE_OVERFLOW;
+
+    U seed = (U)in->seed;
+    double factor = in->factor;
+
+    Tuple tail = tail_chain(tail_steps, seed, factor, mode);
+    Tuple tree = {0, 0, 0.0};
+
+    if (n != 0) {
+        TreeParams params = {
+            tail.sum + seed,
+            factor,
+            factor * 0.125,
+            mode
+        };
+
+        if (n < 1024)
+            tree = reduce_small(1, (unsigned)n, &params);
+        else
+            tree = reduce_large((unsigned)n, &params);
+    }
+
+    RecurseOut result = {
+        (I)tail.sum,
+        (I)tail.peak,
+        tail.scale,
+        (I)tree.sum,
+        (I)tree.peak,
+        tree.scale
+    };
+
+    *out = result;
+    return CLOSURE_OK;
+}

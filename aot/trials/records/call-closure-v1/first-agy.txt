@@ -1,0 +1,772 @@
+3a4cb25d67d019194120104c961764252140152f2e795be514570b51b7eacd22
+entry.c
+#include "closure.h"
+
+#define K_CONST 6364136223846793005ULL
+#define STACK_CELL_LIMIT 1024ULL
+#define COMPACT_CELL_LIMIT 1048576ULL
+#define MAX_MMAP_CELLS (1ULL << 40)
+
+typedef struct {
+    int32_t acc;
+    uint32_t step_hits; /* bits 0..5: step (3..63), bits 6..31: hits */
+    double scale;
+} Cell16;
+
+typedef struct {
+    int64_t acc;
+    double scale;
+    uint64_t step_hits; /* bits 0..5: step (3..63), bits 6..63: hits */
+} Cell24;
+
+typedef struct {
+    uint64_t acc0;
+    uint64_t limit0;
+    uint64_t hits0;
+    uint64_t acc1;
+    uint64_t limit1;
+    uint64_t hits1;
+    double scale0;
+    double scale1;
+    uint64_t last;
+    uint64_t fault_step;
+} PhaseARes;
+
+typedef struct {
+    int64_t sum;
+    int64_t peak;
+} IntRes;
+
+typedef uint64_t u64x4 __attribute__((vector_size(32)));
+typedef int32_t  i32x8 __attribute__((vector_size(32)));
+typedef int32_t  i32x4 __attribute__((vector_size(16)));
+
+static inline void *sys_mmap_anon(uint64_t len) {
+    register uint64_t rax __asm__("rax") = 9ULL;    /* SYS_mmap */
+    register uint64_t rdi __asm__("rdi") = 0ULL;    /* addr = NULL */
+    register uint64_t rsi __asm__("rsi") = len;     /* length */
+    register uint64_t rdx __asm__("rdx") = 3ULL;    /* PROT_READ | PROT_WRITE */
+    register uint64_t r10 __asm__("r10") = 0x22ULL; /* MAP_PRIVATE | MAP_ANONYMOUS */
+    register uint64_t r8  __asm__("r8")  = ~0ULL;   /* fd = -1 */
+    register uint64_t r9  __asm__("r9")  = 0ULL;    /* offset = 0 */
+    __asm__ volatile (
+        "syscall"
+        : "+r"(rax)
+        : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "cc", "memory"
+    );
+    if (rax == 0ULL || rax >= (uint64_t)-4095LL) {
+        return (void *)0;
+    }
+    return (void *)(uintptr_t)rax;
+}
+
+static inline void sys_munmap(void *addr, uint64_t len) {
+    register uint64_t rax __asm__("rax") = 11ULL; /* SYS_munmap */
+    register uint64_t rdi __asm__("rdi") = (uint64_t)(uintptr_t)addr;
+    register uint64_t rsi __asm__("rsi") = len;
+    __asm__ volatile (
+        "syscall"
+        : "+r"(rax)
+        : "r"(rdi), "r"(rsi)
+        : "rcx", "r11", "cc", "memory"
+    );
+}
+
+static inline uint64_t udiv128_64(uint64_t hi, uint64_t lo, uint64_t d) {
+    uint64_t q = lo;
+    uint64_t r = hi;
+    __asm__("divq %[div]" : "+a"(q), "+d"(r) : [div]"r"(d));
+    return q;
+}
+
+static inline void zero_dispatch_out(DispatchOut *out, uint64_t fault_step) {
+    out->sum_acc = 0;
+    out->sum_limit = 0;
+    out->total_hits = 0ULL;
+    out->sum_scale = 0.0;
+    out->probe_acc = 0;
+    out->probe_scale = 0.0;
+    out->probe_hits = 0ULL;
+    out->fault_step = fault_step;
+    out->probe_present = 0u;
+    out->pad[0] = 0u;
+    out->pad[1] = 0u;
+    out->pad[2] = 0u;
+    out->pad[3] = 0u;
+    out->pad[4] = 0u;
+    out->pad[5] = 0u;
+    out->pad[6] = 0u;
+}
+
+static inline __attribute__((always_inline)) PhaseARes run_phase_a(
+    uint64_t steps, uint64_t seed, double factor, uint32_t flags, int alt_tag)
+{
+    uint64_t acc0   = seed;
+    uint64_t limit0 = ((seed * K_CONST + 1ULL) & 4095ULL) + 256ULL;
+    uint64_t hits0  = 0ULL;
+
+    uint64_t acc1   = seed ^ K_CONST;
+    uint64_t limit1 = ((seed * K_CONST + 2ULL) & 4095ULL) + 256ULL;
+    uint64_t hits1  = 0ULL;
+
+    double scales[2];
+    scales[0] = factor;
+    scales[1] = -factor;
+
+    double neg_half_factor = -(factor * 0.5);
+    double quarter_factor  = factor * 0.25;
+    double add_lut[4];
+    add_lut[0] = neg_half_factor;
+    add_lut[1] = factor;
+    add_lut[2] = quarter_factor;
+    add_lut[3] = quarter_factor;
+
+    uint64_t last = seed;
+    uint64_t seed_shl1 = seed << 1;
+    uint32_t forbid = (flags & 1u) ? 3u : 4u;
+
+    for (uint64_t s = 1ULL; s <= steps; ++s) {
+        uint64_t mix = last * 131ULL + s + seed_shl1;
+        uint32_t tag = alt_tag
+            ? (uint32_t)(((mix >> 1) + s) & 3ULL)
+            : (uint32_t)(mix & 3ULL);
+        if (__builtin_expect(tag == forbid, 0)) {
+            PhaseARes err;
+            err.acc0 = 0ULL;
+            err.limit0 = 0ULL;
+            err.hits0 = 0ULL;
+            err.acc1 = 0ULL;
+            err.limit1 = 0ULL;
+            err.hits1 = 0ULL;
+            err.scale0 = 0.0;
+            err.scale1 = 0.0;
+            err.last = 0ULL;
+            err.fault_step = s;
+            return err;
+        }
+
+        uint64_t delta = ((mix >> 2) & 255ULL) - 128ULL;
+        uint32_t which = tag >> 1;
+        uint32_t is_adj = tag & 1u;
+
+        uint64_t a = which ? acc1 : acc0;
+        uint64_t l = which ? limit1 : limit0;
+        uint64_t h = (which ? hits1 : hits0) + 1ULL;
+
+        /* step_fn */
+        uint64_t a_step0 = a + delta + (l & 63ULL);
+        uint32_t gt = (uint32_t)((int64_t)a_step0 > (int64_t)l);
+        uint64_t a_step = gt ? (a_step0 - l) : a_step0;
+
+        /* adjust_fn */
+        uint64_t l_adj0 = l + (delta & 127ULL) - 32ULL;
+        uint64_t l_adj = ((int64_t)l_adj0 < 64) ? (64ULL + (l_adj0 & 63ULL)) : l_adj0;
+        uint64_t a_adj = a ^ ((delta << 3) + h);
+        uint64_t last_adj = a_adj + l_adj;
+
+        uint64_t a_new = is_adj ? a_adj : a_step;
+        uint64_t l_new = is_adj ? l_adj : l;
+        last = is_adj ? last_adj : a_step;
+
+        acc0   = which ? acc0 : a_new;
+        acc1   = which ? a_new : acc1;
+        limit0 = which ? limit0 : l_new;
+        limit1 = which ? l_new : limit1;
+        hits0  = which ? hits0 : h;
+        hits1  = which ? h : hits1;
+
+        scales[which] = scales[which] + add_lut[(is_adj << 1) | gt];
+    }
+
+    PhaseARes res;
+    res.acc0 = acc0;
+    res.limit0 = limit0;
+    res.hits0 = hits0;
+    res.acc1 = acc1;
+    res.limit1 = limit1;
+    res.hits1 = hits1;
+    res.scale0 = scales[0];
+    res.scale1 = scales[1];
+    res.last = last;
+    res.fault_step = 0ULL;
+    return res;
+}
+
+static __attribute__((noinline)) void run_phase_bc16(
+    Cell16 *cells,
+    const DispatchIn *in,
+    DispatchOut *out,
+    const PhaseARes *pa)
+{
+    const uint64_t m = in->m;
+    const uint64_t seed = (uint64_t)in->seed;
+    const double factor = in->factor;
+    const uint32_t rounds = in->rounds;
+
+    double init_scale[16];
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        init_scale[k] = (double)(k + 1u) * factor;
+    }
+
+    double delta_scale[2];
+    delta_scale[0] = factor;
+    delta_scale[1] = -(factor * 0.5);
+
+    uint64_t last = pa->last;
+    uint64_t h = K_CONST + seed + last;
+    for (uint64_t i = 1ULL; i <= m; ++i, h += K_CONST) {
+        Cell16 *c = &cells[i - 1ULL];
+        c->acc = (int32_t)(i + (h & 511ULL) - 256ULL);
+        c->step_hits = (uint32_t)(((h & 0x7fffffffffffffffULL) % 61ULL) + 3ULL);
+        c->scale = init_scale[i & 15ULL];
+    }
+
+    if ((m & (m - 1ULL)) == 0ULL) {
+        const uint64_t mask = m - 1ULL;
+        for (uint32_t r = 1u; r <= rounds; ++r) {
+            uint64_t ir = seed + (uint64_t)r + 1ULL;
+            for (uint64_t i = 0ULL; i < m; ++i, ++ir) {
+                uint64_t u = (last * 131ULL + ir) & 0x7fffffffffffffffULL;
+                uint64_t idx0 = u & mask;
+                uint32_t arg_x = (uint32_t)(((last >> 3) & 127ULL) - 64ULL);
+                Cell16 *c = &cells[idx0];
+                uint32_t sh = c->step_hits + 64u;
+                c->step_hits = sh;
+                int32_t new_acc = (int32_t)((uint32_t)c->acc + arg_x + (sh & 63u) * r);
+                c->acc = new_acc;
+                uint32_t parity = ((uint32_t)new_acc ^ (sh >> 6)) & 1u;
+                c->scale = c->scale + delta_scale[parity];
+                last = (uint64_t)(int64_t)new_acc;
+            }
+        }
+    } else {
+        const uint32_t shift = 63u - (uint32_t)__builtin_clzll(m);
+        const uint64_t magic = udiv128_64(1ULL << shift, m - 1ULL, m);
+        for (uint32_t r = 1u; r <= rounds; ++r) {
+            uint64_t ir = seed + (uint64_t)r + 1ULL;
+            for (uint64_t i = 0ULL; i < m; ++i, ++ir) {
+                uint64_t u = (last * 131ULL + ir) & 0x7fffffffffffffffULL;
+                uint64_t q = (uint64_t)(((__uint128_t)u * magic) >> 64) >> shift;
+                uint64_t idx0 = u - q * m;
+                uint32_t arg_x = (uint32_t)(((last >> 3) & 127ULL) - 64ULL);
+                Cell16 *c = &cells[idx0];
+                uint32_t sh = c->step_hits + 64u;
+                c->step_hits = sh;
+                int32_t new_acc = (int32_t)((uint32_t)c->acc + arg_x + (sh & 63u) * r);
+                c->acc = new_acc;
+                uint32_t parity = ((uint32_t)new_acc ^ (sh >> 6)) & 1u;
+                c->scale = c->scale + delta_scale[parity];
+                last = (uint64_t)(int64_t)new_acc;
+            }
+        }
+    }
+
+    uint64_t sum_acc = pa->acc0 + pa->acc1;
+    uint64_t total_hits = pa->hits0 + pa->hits1;
+    double sum_scale = 0.0;
+    sum_scale = sum_scale + pa->scale0;
+    sum_scale = sum_scale + pa->scale1;
+
+    for (uint64_t i = 0ULL; i < m; ++i) {
+        sum_acc += (uint64_t)(int64_t)cells[i].acc;
+        total_hits += (uint64_t)(cells[i].step_hits >> 6);
+        sum_scale = sum_scale + cells[i].scale;
+    }
+
+    out->sum_acc = (int64_t)sum_acc;
+    out->sum_limit = (int64_t)(pa->limit0 + pa->limit1 + last);
+    out->total_hits = total_hits;
+    out->sum_scale = sum_scale;
+    if (in->probe >= 1 && (uint64_t)in->probe <= m) {
+        uint64_t pidx = (uint64_t)in->probe - 1ULL;
+        out->probe_present = 1u;
+        out->probe_acc = (int64_t)cells[pidx].acc;
+        out->probe_scale = cells[pidx].scale;
+        out->probe_hits = (uint64_t)(cells[pidx].step_hits >> 6);
+    } else {
+        out->probe_present = 0u;
+        out->probe_acc = 0;
+        out->probe_scale = 0.0;
+        out->probe_hits = 0ULL;
+    }
+    out->fault_step = 0ULL;
+    out->pad[0] = 0u;
+    out->pad[1] = 0u;
+    out->pad[2] = 0u;
+    out->pad[3] = 0u;
+    out->pad[4] = 0u;
+    out->pad[5] = 0u;
+    out->pad[6] = 0u;
+}
+
+static __attribute__((noinline)) void run_phase_bc16_stack(
+    const DispatchIn *in,
+    DispatchOut *out,
+    const PhaseARes *pa)
+{
+    Cell16 stack_cells[STACK_CELL_LIMIT];
+    run_phase_bc16(stack_cells, in, out, pa);
+}
+
+static __attribute__((noinline)) void run_phase_bc24(
+    Cell24 *cells,
+    const DispatchIn *in,
+    DispatchOut *out,
+    const PhaseARes *pa)
+{
+    const uint64_t m = in->m;
+    const uint64_t seed = (uint64_t)in->seed;
+    const double factor = in->factor;
+    const uint32_t rounds = in->rounds;
+
+    double init_scale[16];
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        init_scale[k] = (double)(k + 1u) * factor;
+    }
+
+    double delta_scale[2];
+    delta_scale[0] = factor;
+    delta_scale[1] = -(factor * 0.5);
+
+    uint64_t last = pa->last;
+    uint64_t h = K_CONST + seed + last;
+    for (uint64_t i = 1ULL; i <= m; ++i, h += K_CONST) {
+        Cell24 *c = &cells[i - 1ULL];
+        c->acc = (int64_t)(i + (h & 511ULL) - 256ULL);
+        c->step_hits = ((h & 0x7fffffffffffffffULL) % 61ULL) + 3ULL;
+        c->scale = init_scale[i & 15ULL];
+    }
+
+    const int is_pow2 = ((m & (m - 1ULL)) == 0ULL);
+    const uint64_t mask = m - 1ULL;
+    const uint32_t shift = is_pow2 ? 0u : (63u - (uint32_t)__builtin_clzll(m));
+    const uint64_t magic = is_pow2 ? 0ULL : udiv128_64(1ULL << shift, m - 1ULL, m);
+
+    for (uint32_t r = 1u; r <= rounds; ++r) {
+        uint64_t ir = seed + (uint64_t)r + 1ULL;
+        for (uint64_t i = 0ULL; i < m; ++i, ++ir) {
+            uint64_t u = (last * 131ULL + ir) & 0x7fffffffffffffffULL;
+            uint64_t idx0 = is_pow2
+                ? (u & mask)
+                : (u - ((uint64_t)(((__uint128_t)u * magic) >> 64) >> shift) * m);
+            uint64_t arg_x = ((last >> 3) & 127ULL) - 64ULL;
+            Cell24 *c = &cells[idx0];
+            uint64_t sh = c->step_hits + 64ULL;
+            c->step_hits = sh;
+            uint64_t new_acc = (uint64_t)c->acc + arg_x + (sh & 63ULL) * (uint64_t)r;
+            c->acc = (int64_t)new_acc;
+            uint32_t parity = (uint32_t)((new_acc ^ (sh >> 6)) & 1ULL);
+            c->scale = c->scale + delta_scale[parity];
+            last = new_acc;
+        }
+    }
+
+    uint64_t sum_acc = pa->acc0 + pa->acc1;
+    uint64_t total_hits = pa->hits0 + pa->hits1;
+    double sum_scale = 0.0;
+    sum_scale = sum_scale + pa->scale0;
+    sum_scale = sum_scale + pa->scale1;
+
+    for (uint64_t i = 0ULL; i < m; ++i) {
+        sum_acc += (uint64_t)cells[i].acc;
+        total_hits += (cells[i].step_hits >> 6);
+        sum_scale = sum_scale + cells[i].scale;
+    }
+
+    out->sum_acc = (int64_t)sum_acc;
+    out->sum_limit = (int64_t)(pa->limit0 + pa->limit1 + last);
+    out->total_hits = total_hits;
+    out->sum_scale = sum_scale;
+    if (in->probe >= 1 && (uint64_t)in->probe <= m) {
+        uint64_t pidx = (uint64_t)in->probe - 1ULL;
+        out->probe_present = 1u;
+        out->probe_acc = cells[pidx].acc;
+        out->probe_scale = cells[pidx].scale;
+        out->probe_hits = cells[pidx].step_hits >> 6;
+    } else {
+        out->probe_present = 0u;
+        out->probe_acc = 0;
+        out->probe_scale = 0.0;
+        out->probe_hits = 0ULL;
+    }
+    out->fault_step = 0ULL;
+    out->pad[0] = 0u;
+    out->pad[1] = 0u;
+    out->pad[2] = 0u;
+    out->pad[3] = 0u;
+    out->pad[4] = 0u;
+    out->pad[5] = 0u;
+    out->pad[6] = 0u;
+}
+
+uint32_t closure_dispatch(const DispatchIn *in, DispatchOut *out) {
+    if (!in || !out || in->rounds < 1u || in->rounds > 4u || (in->flags & ~3u) != 0u) {
+        return CLOSURE_BAD_ARGS;
+    }
+    if (in->m >= (1ULL << 58) || in->steps >= (1ULL << 58)) {
+        return CLOSURE_OVERFLOW;
+    }
+
+    PhaseARes pa = ((in->flags & 2u) == 0u)
+        ? run_phase_a(in->steps, (uint64_t)in->seed, in->factor, in->flags, 0)
+        : run_phase_a(in->steps, (uint64_t)in->seed, in->factor, in->flags, 1);
+
+    if (pa.fault_step != 0ULL) {
+        zero_dispatch_out(out, pa.fault_step);
+        return CLOSURE_CALL_ERR;
+    }
+
+    const uint64_t m = in->m;
+    if (m == 0ULL) {
+        double sum_scale = 0.0;
+        sum_scale = sum_scale + pa.scale0;
+        sum_scale = sum_scale + pa.scale1;
+
+        out->sum_acc = (int64_t)(pa.acc0 + pa.acc1);
+        out->sum_limit = (int64_t)(pa.limit0 + pa.limit1 + pa.last);
+        out->total_hits = pa.hits0 + pa.hits1;
+        out->sum_scale = sum_scale;
+        out->probe_acc = 0;
+        out->probe_scale = 0.0;
+        out->probe_hits = 0ULL;
+        out->fault_step = 0ULL;
+        out->probe_present = 0u;
+        out->pad[0] = 0u;
+        out->pad[1] = 0u;
+        out->pad[2] = 0u;
+        out->pad[3] = 0u;
+        out->pad[4] = 0u;
+        out->pad[5] = 0u;
+        out->pad[6] = 0u;
+        return CLOSURE_OK;
+    }
+
+    if (m <= STACK_CELL_LIMIT) {
+        run_phase_bc16_stack(in, out, &pa);
+        return CLOSURE_OK;
+    }
+
+    if (m <= COMPACT_CELL_LIMIT) {
+        uint64_t map_len = (m * (uint64_t)sizeof(Cell16) + 4095ULL) & ~4095ULL;
+        void *mem = sys_mmap_anon(map_len);
+        if (!mem) {
+            return CLOSURE_OOM;
+        }
+        run_phase_bc16((Cell16 *)mem, in, out, &pa);
+        sys_munmap(mem, map_len);
+        return CLOSURE_OK;
+    }
+
+    if (m > MAX_MMAP_CELLS) {
+        return CLOSURE_OOM;
+    }
+    uint64_t map_len = (m * (uint64_t)sizeof(Cell24) + 4095ULL) & ~4095ULL;
+    void *mem = sys_mmap_anon(map_len);
+    if (!mem) {
+        return CLOSURE_OOM;
+    }
+    run_phase_bc24((Cell24 *)mem, in, out, &pa);
+    sys_munmap(mem, map_len);
+    return CLOSURE_OK;
+}
+
+static inline i32x8 vmax8(i32x8 a, i32x8 b) {
+    i32x8 cmp = (a > b);
+    return (a & cmp) | (b & ~cmp);
+}
+
+static inline i32x4 vmax4(i32x4 a, i32x4 b) {
+    i32x4 cmp = (a > b);
+    return (a & cmp) | (b & ~cmp);
+}
+
+static inline IntRes combine_int(IntRes l, IntRes r) {
+    uint64_t mix = (((uint64_t)l.sum ^ (uint64_t)r.sum) & 31ULL) - 16ULL;
+    int64_t sum = (int64_t)((uint64_t)l.sum + (uint64_t)r.sum + mix);
+    int64_t peak = (l.peak > r.peak) ? l.peak : r.peak;
+    if (sum > peak) {
+        peak = sum;
+    }
+    IntRes res;
+    res.sum = sum;
+    res.peak = peak;
+    return res;
+}
+
+static inline IntRes reduce_int4(uint64_t h) {
+    int64_t w0 = (int64_t)(h & 511ULL) - 256;
+    h += K_CONST;
+    int64_t w1 = (int64_t)(h & 511ULL) - 256;
+    h += K_CONST;
+    int64_t w2 = (int64_t)(h & 511ULL) - 256;
+    h += K_CONST;
+    int64_t w3 = (int64_t)(h & 511ULL) - 256;
+
+    IntRes a = { w0, w0 };
+    IntRes b = { w1, w1 };
+    IntRes c = { w2, w2 };
+    IntRes d = { w3, w3 };
+    return combine_int(combine_int(a, b), combine_int(c, d));
+}
+
+static inline IntRes reduce_int8(uint64_t h) {
+    const u64x4 k0123 = { 0ULL, K_CONST, 2ULL * K_CONST, 3ULL * K_CONST };
+    const u64x4 k4 = { 4ULL * K_CONST, 4ULL * K_CONST, 4ULL * K_CONST, 4ULL * K_CONST };
+    const u64x4 mask511 = { 511ULL, 511ULL, 511ULL, 511ULL };
+    const i32x8 shuf_even8 = { 0, 2, 8, 10, 4, 6, 12, 14 };
+    const i32x4 shuf_even4 = { 0, 2, 4, 6 };
+    const i32x4 shuf_odd4  = { 1, 3, 5, 7 };
+
+    u64x4 h0 = (u64x4){ h, h, h, h } + k0123;
+    u64x4 h1 = h0 + k4;
+
+    union { u64x4 q; i32x8 d; } u0, u1;
+    u0.q = h0 & mask511;
+    u1.q = h1 & mask511;
+
+    union { i32x8 v8; i32x4 v4[2]; } ab;
+    ab.v8 = __builtin_shuffle(u0.d, u1.d, shuf_even8) - 256;
+
+    i32x4 l1 = __builtin_shuffle(ab.v4[0], ab.v4[1], shuf_even4);
+    i32x4 r1 = __builtin_shuffle(ab.v4[0], ab.v4[1], shuf_odd4);
+
+    i32x4 s1 = l1 + r1 + (((l1 ^ r1) & 31) - 16);
+    i32x4 p1 = vmax4(s1, vmax4(l1, r1));
+
+    IntRes n01 = { (int64_t)s1[0], (int64_t)p1[0] };
+    IntRes n45 = { (int64_t)s1[1], (int64_t)p1[1] };
+    IntRes n23 = { (int64_t)s1[2], (int64_t)p1[2] };
+    IntRes n67 = { (int64_t)s1[3], (int64_t)p1[3] };
+    return combine_int(combine_int(n01, n23), combine_int(n45, n67));
+}
+
+static inline IntRes reduce_int16(uint64_t h) {
+    const u64x4 k0123 = { 0ULL, K_CONST, 2ULL * K_CONST, 3ULL * K_CONST };
+    const u64x4 k4 = { 4ULL * K_CONST, 4ULL * K_CONST, 4ULL * K_CONST, 4ULL * K_CONST };
+    const u64x4 mask511 = { 511ULL, 511ULL, 511ULL, 511ULL };
+    const i32x8 shuf_even = { 0, 2, 8, 10, 4, 6, 12, 14 };
+    const i32x8 shuf_odd  = { 1, 3, 9, 11, 5, 7, 13, 15 };
+
+    u64x4 h0 = (u64x4){ h, h, h, h } + k0123;
+    u64x4 h1 = h0 + k4;
+    u64x4 h2 = h1 + k4;
+    u64x4 h3 = h2 + k4;
+
+    union { u64x4 q; i32x8 d; } u0, u1, u2, u3;
+    u0.q = h0 & mask511;
+    u1.q = h1 & mask511;
+    u2.q = h2 & mask511;
+    u3.q = h3 & mask511;
+
+    i32x8 ab = __builtin_shuffle(u0.d, u1.d, shuf_even) - 256;
+    i32x8 cd = __builtin_shuffle(u2.d, u3.d, shuf_even) - 256;
+
+    i32x8 l1 = __builtin_shuffle(ab, cd, shuf_even);
+    i32x8 r1 = __builtin_shuffle(ab, cd, shuf_odd);
+
+    union { i32x8 v8; i32x4 v4[2]; } s1u, p1u;
+    s1u.v8 = l1 + r1 + (((l1 ^ r1) & 31) - 16);
+    p1u.v8 = vmax8(s1u.v8, vmax8(l1, r1));
+
+    i32x4 l2 = s1u.v4[0];
+    i32x4 r2 = s1u.v4[1];
+    i32x4 s2 = l2 + r2 + (((l2 ^ r2) & 31) - 16);
+    i32x4 p2 = vmax4(s2, vmax4(p1u.v4[0], p1u.v4[1]));
+
+    IntRes n0 = { (int64_t)s2[0], (int64_t)p2[0] };
+    IntRes n1 = { (int64_t)s2[1], (int64_t)p2[1] };
+    IntRes n2 = { (int64_t)s2[2], (int64_t)p2[2] };
+    IntRes n3 = { (int64_t)s2[3], (int64_t)p2[3] };
+    return combine_int(combine_int(n0, n1), combine_int(n2, n3));
+}
+
+static IntRes reduce_int(uint64_t h, uint64_t len) {
+    if (len == 16ULL) {
+        return reduce_int16(h);
+    }
+    if (len == 8ULL) {
+        return reduce_int8(h);
+    }
+    if (len <= 4ULL) {
+        if (len == 4ULL) {
+            return reduce_int4(h);
+        }
+        if (len == 3ULL) {
+            int64_t w0 = (int64_t)(h & 511ULL) - 256;
+            int64_t w1 = (int64_t)((h + K_CONST) & 511ULL) - 256;
+            int64_t w2 = (int64_t)((h + 2ULL * K_CONST) & 511ULL) - 256;
+            IntRes a = { w0, w0 };
+            IntRes b = { w1, w1 };
+            IntRes c = { w2, w2 };
+            return combine_int(combine_int(a, b), c);
+        }
+        if (len == 2ULL) {
+            int64_t w0 = (int64_t)(h & 511ULL) - 256;
+            int64_t w1 = (int64_t)((h + K_CONST) & 511ULL) - 256;
+            IntRes a = { w0, w0 };
+            IntRes b = { w1, w1 };
+            return combine_int(a, b);
+        }
+        int64_t w0 = (int64_t)(h & 511ULL) - 256;
+        IntRes a = { w0, w0 };
+        return a;
+    }
+
+    uint64_t len_l = (len + 1ULL) >> 1;
+    uint64_t len_r = len >> 1;
+    IntRes l = reduce_int(h, len_l);
+    IntRes r = reduce_int(h + len_l * K_CONST, len_r);
+    return combine_int(l, r);
+}
+
+static double compute_tree_scale(uint64_t n, double factor, uint32_t mode) {
+    double buf_a[16], buf_b[16], buf_c[16], buf_d[16];
+    double *cur0 = buf_a;
+    double *cur1 = buf_b;
+    double *nxt0 = buf_c;
+    double *nxt1 = buf_d;
+    double eighth = factor * 0.125;
+
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        double s = (double)(k + 1u) * factor;
+        if (mode == 1u && (k & 1u) == 0u) {
+            s = -s;
+        }
+        cur0[k] = s;
+    }
+
+    if (n == 1ULL) {
+        return cur0[1];
+    }
+
+    if (mode == 0u) {
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            cur1[r] = cur0[r] + cur0[(r + 1u) & 15u];
+        }
+    } else {
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            cur1[r] = (cur0[r] - cur0[(r + 1u) & 15u]) + eighth;
+        }
+    }
+
+    if (n == 2ULL) {
+        return cur1[1];
+    }
+
+    uint32_t depth = 63u - (uint32_t)__builtin_clzll(n);
+    for (uint32_t d = depth; d > 0u; --d) {
+        uint64_t a = n >> (d - 1u);
+        uint32_t odd = (uint32_t)(a & 1ULL);
+        uint32_t off0 = (uint32_t)(((a + 1ULL) >> 1) & 15ULL);
+        const double *L0 = odd ? cur1 : cur0;
+        const double *R0 = cur0;
+
+        if (d == 1u) {
+            if (mode == 0u) {
+                return L0[1] + R0[(1u + off0) & 15u];
+            }
+            return (L0[1] - R0[(1u + off0) & 15u]) + eighth;
+        }
+
+        uint32_t off1 = (uint32_t)(((a + 2ULL) >> 1) & 15ULL);
+        const double *L1 = cur1;
+        const double *R1 = odd ? cur1 : cur0;
+
+        if (mode == 0u) {
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                nxt0[r] = L0[r] + R0[(r + off0) & 15u];
+                nxt1[r] = L1[r] + R1[(r + off1) & 15u];
+            }
+        } else {
+            for (uint32_t r = 0u; r < 16u; ++r) {
+                nxt0[r] = (L0[r] - R0[(r + off0) & 15u]) + eighth;
+                nxt1[r] = (L1[r] - R1[(r + off1) & 15u]) + eighth;
+            }
+        }
+
+        double *t0 = cur0;
+        cur0 = nxt0;
+        nxt0 = t0;
+        double *t1 = cur1;
+        cur1 = nxt1;
+        nxt1 = t1;
+    }
+
+    return cur0[1];
+}
+
+uint32_t closure_recurse(const RecurseIn *in, RecurseOut *out) {
+    if (!in || !out || in->mode > 1u || in->pad != 0u) {
+        return CLOSURE_BAD_ARGS;
+    }
+    if (in->tail_steps >= (1ULL << 58) || in->n > (1ULL << 28)) {
+        return CLOSURE_OVERFLOW;
+    }
+
+    const uint64_t seed = (uint64_t)in->seed;
+    const double factor = in->factor;
+    const uint32_t mode = in->mode;
+
+    uint64_t sum = seed;
+    uint64_t peak = seed;
+    double scale = factor;
+    uint32_t state = 0u;
+
+    double scale_delta[3];
+    scale_delta[0] = factor;
+    scale_delta[1] = -(factor * 0.5);
+    scale_delta[2] = (mode == 0u) ? (factor * 0.25) : -(factor * 0.25);
+
+    if (mode == 0u) {
+        for (uint64_t rem = in->tail_steps; rem > 0ULL; --rem) {
+            uint64_t sum_a = sum + (((sum * 5ULL + rem) & 255ULL) - 120ULL);
+            uint64_t sum_b = sum - (((sum * 3ULL - rem) & 127ULL) - 60ULL);
+            uint64_t sum_c = sum + (((sum ^ rem) & 63ULL) + 1ULL);
+
+            uint64_t sum2 = (state == 0u) ? sum_a : ((state == 1u) ? sum_b : sum_c);
+            if ((int64_t)sum2 > (int64_t)peak) {
+                peak = sum2;
+            }
+            scale = scale + scale_delta[state];
+
+            uint32_t ns = state + 1u + (uint32_t)((sum2 >> state) & 1ULL);
+            state = (ns >= 3u) ? (ns - 3u) : ns;
+            sum = sum2;
+        }
+    } else {
+        for (uint64_t rem = in->tail_steps; rem > 0ULL; --rem) {
+            uint64_t sum_a = sum + (((sum * 5ULL + rem) & 255ULL) - 120ULL);
+            uint64_t sum_b = sum - (((sum * 3ULL - rem) & 127ULL) - 60ULL);
+            uint64_t sum_c = sum - (((sum ^ rem) & 63ULL) + 1ULL);
+
+            uint64_t sum2 = (state == 0u) ? sum_a : ((state == 1u) ? sum_b : sum_c);
+            if ((int64_t)sum2 > (int64_t)peak) {
+                peak = sum2;
+            }
+            scale = scale + scale_delta[state];
+
+            uint32_t ns = state + 1u + (uint32_t)((sum2 >> state) & 1ULL);
+            state = (ns >= 3u) ? (ns - 3u) : ns;
+            sum = sum2;
+        }
+    }
+
+    out->tail_sum = (int64_t)sum;
+    out->tail_peak = (int64_t)peak;
+    out->tail_scale = scale;
+
+    if (in->n == 0ULL) {
+        out->tree_sum = 0;
+        out->tree_peak = 0;
+        out->tree_scale = 0.0;
+        return CLOSURE_OK;
+    }
+
+    uint64_t h1 = K_CONST + sum + seed;
+    IntRes tr = reduce_int(h1, in->n);
+    out->tree_sum = tr.sum;
+    out->tree_peak = tr.peak;
+    out->tree_scale = compute_tree_scale(in->n, factor, mode);
+    return CLOSURE_OK;
+}

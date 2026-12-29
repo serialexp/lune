@@ -184,11 +184,41 @@ local function compilePrevious(mode)
     return "ok"
 end
 
+local function scripts(exe)
+    return require("aot.blind.call-closure-v1.scripts")(sandbox.denseCases(exe, cpu, seed), spec)
+end
+
+-- Never let submitted code choose the operations or input values.
+local trusted = entry and sandbox.compiled(spec, spec.reference, scripts)
 local cases = sandbox.compiled(spec, entry or spec.reference, function(exe, meta, link)
-    local rows = require("aot.blind.call-closure-v1.scripts")(
-        sandbox.denseCases(exe, cpu, seed),
-        spec
-    )
+    if entry then
+        local prior = R.read(arg[4])
+        assert(prior.workload == spec.id and prior.logical_cpu == cpu and prior.seed == seed)
+        for _, key in ipairs({
+            "entry_sha256",
+            "object_sha256",
+            "judge_sha256",
+            "gcc",
+            "disassembly",
+            "sections",
+        }) do
+            assert(meta[key] == prior[key], key)
+        end
+        assert(
+            R.encode(meta.packet_sha256) == R.encode(prior.packet_sha256)
+                and R.encode(meta.flags) == R.encode(prior.flags)
+        )
+        require("aot.blind.scores").reduce(spec, prior.scores)
+        R.publish(root .. "/callable.json", prior)
+    else
+        meta.seed = seed
+        meta.model = "operator"
+        meta.logical_cpu = cpu
+        meta.provenance = "control"
+        meta.scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+        R.publish(root .. "/callable.json", meta)
+    end
+    local rows = trusted or scripts(exe)
     for i, row in ipairs(rows) do
         local dir = root .. "/" .. i
         F.cmd({ "mkdir", "-p", dir })
@@ -199,18 +229,6 @@ local cases = sandbox.compiled(spec, entry or spec.reference, function(exe, meta
             row.prev = compilePrevious(i)
         end
     end
-    local out = {
-        workload = spec.id,
-        seed = seed,
-        logical_cpu = cpu,
-        entry_sha256 = meta.entry_sha256,
-        packet_sha256 = meta.packet_sha256,
-        judge_sha256 = meta.judge_sha256,
-        gcc = meta.gcc,
-        flags = meta.flags,
-        scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed)),
-    }
-    F.publish(root .. "/callable.json", R.encode(out) .. "\n")
     return rows
 end)
 
