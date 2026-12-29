@@ -1,0 +1,316 @@
+-- Gate 1 verification for call-closure-v1: reference correctness, CLI parity,
+-- zero-syscall dispatch(m<=512)/recurse, VMA leak exhaustion, 64 KiB stack guard,
+-- C17 ABI static asserts, wrong-answer/CALL_ERR/ABI/seccomp/budget/isolation rejections.
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("call-closure-v1")
+local sandbox = require("aot.blind.sandbox")
+local cpu = 3
+assert(#spec.modes == 46, #spec.modes)
+assert(spec.modes[1] == "dispatch-m=0" and spec.modes[10] == "dispatch-m=65536")
+assert(spec.modes[11] == "dispatch-m=1" and spec.modes[14] == "dispatch-skew=65536")
+assert(spec.modes[19] == "recurse-tail=524288" and spec.modes[20] == "recurse-mode1=131072")
+assert(spec.modes[23] == "dispatch-steps=0" and spec.modes[32] == "dispatch-steps=524288")
+assert(spec.modes[33] == "rounds=1" and spec.modes[36] == "rounds=4")
+assert(spec.modes[37] == "recurse-n=0" and spec.modes[46] == "recurse-n=131072")
+
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/test-call-closure.XXXXXXXX" })
+local ok, err = pcall(require("aot.blind.invitations").invite, spec, "grok", root, 1, function()
+    error("unexpected provider")
+end)
+assert(not ok and tostring(err):find("unauthorized route", 1, true))
+
+local scripts = require("aot.blind.call-closure-v1.scripts")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+
+local function run_cli(path, prog, args, vm, trace)
+    local bind = {
+        "--ro-bind",
+        path,
+        "/work/program",
+        "--ro-bind",
+        prog,
+        "/work/program.lua",
+    }
+    local cmd = trace and { "/usr/bin/strace", "-c", "--", "/work/program" } or { "/work/program" }
+    if vm then
+        cmd[#cmd + 1] = "program.lua"
+    end
+    for _, a in ipairs(args) do
+        cmd[#cmd + 1] = a
+    end
+    local r = h.run(nil, bind, cmd)
+    assert(not h.fault(r) and r.code == 0, tostring(r.code) .. " " .. h.text(r.stderr))
+    if not trace then
+        assert(#r.stderr == 0, h.text(r.stderr))
+    end
+    return h.text(r.stdout), h.text(r.stderr)
+end
+
+-- 1. Reference passes callable judge on boundary seeds + standalone CLI parity vs tier-0 + strace checks.
+sandbox.compiled(spec, spec.reference, function(exe, meta, link)
+    assert(F.packet(spec)["TASK.md"]:find("GCC 13.3.0 " .. table.concat(meta.flags, " "), 1, true))
+    for _, seed in ipairs({ 1, 4294967295 }) do
+        require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+        local rows = scripts(sandbox.denseCases(exe, cpu, seed), spec)
+        if seed == 1 then
+            local check_ids = { 1, 11, 12, 13, 15, 16, 17, 21, 23, 37 }
+            for _, i in ipairs(check_ids) do
+                local case = rows[i]
+                F.write(root .. "/steps.S", case.descriptor)
+                F.write(root .. "/program.lua", case.source)
+                link(root .. "/native", root .. "/steps.S")
+                local got = run_cli(
+                    root .. "/native",
+                    root .. "/program.lua",
+                    case.args,
+                    false,
+                    false
+                )
+                local want = run_cli(
+                    "./zig-out/bin/mahina",
+                    root .. "/program.lua",
+                    case.args,
+                    true,
+                    false
+                )
+                assert(got == want, spec.modes[i] .. "\ngot:\n" .. got .. "\nwant:\n" .. want)
+                -- Zero-syscall checks: dispatch(m <= 512) and ALL recurse cases
+                if case.kind == "recurse" or case.m <= 512 then
+                    local _, tr = run_cli(
+                        root .. "/native",
+                        root .. "/program.lua",
+                        case.args,
+                        false,
+                        true
+                    )
+                    assert(
+                        not tr:find("mmap", 1, true) and not tr:find("munmap", 1, true) and not tr:find("brk", 1, true),
+                        spec.modes[i] .. " unexpected memory syscall:\n" .. tr
+                    )
+                end
+                assert(os.remove(root .. "/native"))
+            end
+            -- Also verify skewed dispatch, recurse mode 0 & mode 1 on fast Debug-VM sizes + zero-syscall on recurse
+            local skew = rows[14]
+            F.write(root .. "/steps.S", skew.descriptor)
+            F.write(root .. "/program.lua", skew.source)
+            link(root .. "/native", root .. "/steps.S")
+            local skew_args = {
+                "1024",
+                "1024",
+                skew.args[3],
+                skew.args[4],
+                "513",
+            }
+            local got_s = run_cli(
+                root .. "/native",
+                root .. "/program.lua",
+                skew_args,
+                false,
+                false
+            )
+            local want_s = run_cli(
+                "./zig-out/bin/mahina",
+                root .. "/program.lua",
+                skew_args,
+                true,
+                false
+            )
+            assert(got_s == want_s, "skew CLI mismatch")
+            assert(os.remove(root .. "/native"))
+
+            local rm1 = rows[20]
+            F.write(root .. "/steps.S", rm1.descriptor)
+            F.write(root .. "/program.lua", rm1.source)
+            link(root .. "/native", root .. "/steps.S")
+            local rm1_args = { "512", "512", rm1.args[3], rm1.args[4] }
+            local got_r = run_cli(root .. "/native", root .. "/program.lua", rm1_args, false, false)
+            local want_r = run_cli(
+                "./zig-out/bin/mahina",
+                root .. "/program.lua",
+                rm1_args,
+                true,
+                false
+            )
+            assert(got_r == want_r, "recurse mode1 CLI mismatch")
+            local _, tr_r = run_cli(
+                root .. "/native",
+                root .. "/program.lua",
+                rm1_args,
+                false,
+                true
+            )
+            assert(
+                not tr_r:find("mmap", 1, true)
+                    and not tr_r:find("munmap", 1, true)
+                    and not tr_r:find("brk", 1, true),
+                "recurse unexpected memory syscall:\n" .. tr_r
+            )
+            assert(os.remove(root .. "/native"))
+        end
+    end
+end)
+
+-- 2. C17 ABI static assertions against closure.h
+do
+    local c_abi = [[#include <stddef.h>
+#include "closure.h"
+
+_Static_assert(sizeof(DispatchIn) == 48, "DispatchIn size");
+_Static_assert(offsetof(DispatchIn, steps) == 0, "DispatchIn.steps");
+_Static_assert(offsetof(DispatchIn, m) == 8, "DispatchIn.m");
+_Static_assert(offsetof(DispatchIn, seed) == 16, "DispatchIn.seed");
+_Static_assert(offsetof(DispatchIn, factor) == 24, "DispatchIn.factor");
+_Static_assert(offsetof(DispatchIn, probe) == 32, "DispatchIn.probe");
+_Static_assert(offsetof(DispatchIn, rounds) == 40, "DispatchIn.rounds");
+_Static_assert(offsetof(DispatchIn, flags) == 44, "DispatchIn.flags");
+
+_Static_assert(sizeof(DispatchOut) == 72, "DispatchOut size");
+_Static_assert(offsetof(DispatchOut, sum_acc) == 0, "DispatchOut.sum_acc");
+_Static_assert(offsetof(DispatchOut, sum_limit) == 8, "DispatchOut.sum_limit");
+_Static_assert(offsetof(DispatchOut, total_hits) == 16, "DispatchOut.total_hits");
+_Static_assert(offsetof(DispatchOut, sum_scale) == 24, "DispatchOut.sum_scale");
+_Static_assert(offsetof(DispatchOut, probe_acc) == 32, "DispatchOut.probe_acc");
+_Static_assert(offsetof(DispatchOut, probe_scale) == 40, "DispatchOut.probe_scale");
+_Static_assert(offsetof(DispatchOut, probe_hits) == 48, "DispatchOut.probe_hits");
+_Static_assert(offsetof(DispatchOut, fault_step) == 56, "DispatchOut.fault_step");
+_Static_assert(offsetof(DispatchOut, probe_present) == 64, "DispatchOut.probe_present");
+
+_Static_assert(sizeof(RecurseIn) == 40, "RecurseIn size");
+_Static_assert(offsetof(RecurseIn, tail_steps) == 0, "RecurseIn.tail_steps");
+_Static_assert(offsetof(RecurseIn, n) == 8, "RecurseIn.n");
+_Static_assert(offsetof(RecurseIn, seed) == 16, "RecurseIn.seed");
+_Static_assert(offsetof(RecurseIn, factor) == 24, "RecurseIn.factor");
+_Static_assert(offsetof(RecurseIn, mode) == 32, "RecurseIn.mode");
+_Static_assert(offsetof(RecurseIn, pad) == 36, "RecurseIn.pad");
+
+_Static_assert(sizeof(RecurseOut) == 48, "RecurseOut size");
+_Static_assert(offsetof(RecurseOut, tail_sum) == 0, "RecurseOut.tail_sum");
+_Static_assert(offsetof(RecurseOut, tail_peak) == 8, "RecurseOut.tail_peak");
+_Static_assert(offsetof(RecurseOut, tail_scale) == 16, "RecurseOut.tail_scale");
+_Static_assert(offsetof(RecurseOut, tree_sum) == 24, "RecurseOut.tree_sum");
+_Static_assert(offsetof(RecurseOut, tree_peak) == 32, "RecurseOut.tree_peak");
+_Static_assert(offsetof(RecurseOut, tree_scale) == 40, "RecurseOut.tree_scale");
+
+uint32_t closure_dispatch(const DispatchIn *in, DispatchOut *out) {
+    (void)in; (void)out; return CLOSURE_BAD_ARGS;
+}
+uint32_t closure_recurse(const RecurseIn *in, RecurseOut *out) {
+    (void)in; (void)out; return CLOSURE_BAD_ARGS;
+}
+]]
+    F.write(root .. "/entry.c", c_abi)
+    local info = sandbox.inspect(spec, root .. "/entry.c")
+    assert(info.disassembly:find("<closure_dispatch>:", 1, true))
+    assert(info.disassembly:find("<closure_recurse>:", 1, true))
+    assert(os.remove(root .. "/entry.c"))
+end
+
+-- 3. Rejection controls (wrong answers, CALL_ERR, VMA leak, non-tail stack overflow, ABI, seccomp, budgets, isolation)
+local source = F.read(spec.reference)
+
+local function reject(needle, replacement, want)
+    local a, b = source:find(needle, 1, true)
+    assert(a, "missing needle: " .. needle)
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. replacement .. source:sub(b + 1))
+    local ok2, e2 = pcall(sandbox.compiled, spec, root .. "/entry.S", function(exe)
+        sandbox.measure(exe, cpu, 1)
+    end)
+    assert(
+        not ok2 and tostring(e2):find(want, 1, true),
+        "expected " .. want .. ", got " .. tostring(e2)
+    )
+end
+
+-- Wrong answers in dispatch and recurse
+reject("mov [rdi], rax                  # sum_acc", "inc rax\n    mov [rdi], rax", "WrongDispatch")
+reject(
+    "mov [rdi+56], rcx               # fault_step = s (1-based)",
+    "mov qword ptr [rdi+56], 0",
+    "WrongDispatch"
+)
+reject(
+    "mov [rbx+24], rax               # out->tree_sum",
+    "inc rax\n    mov [rbx+24], rax",
+    "WrongRecurse"
+)
+reject(
+    "mov [rbx], rax                  # out->tail_sum",
+    "inc rax\n    mov [rbx], rax",
+    "WrongRecurse"
+)
+
+-- VMA leak exhaustion: skipping munmap exhausts 512 MiB RLIMIT_AS across 320 calls!
+reject("mov eax, 11                     # __NR_munmap\n    syscall", "nop", "LeakExhausted")
+
+-- Non-tail recursive chain overflows hardware-guarded 64 KiB stack (SIGSEGV -> sandbox exit)
+reject("jmp .Lr_state_c", "call .Lr_state_c", "sandbox exit")
+
+-- Zero-syscall violation in closure_recurse caught by standalone strace check
+do
+    local a, b = source:find("closure_recurse:", 1, true)
+    assert(a)
+    local rec_mmap = [[closure_recurse:
+    push rdi
+    push rsi
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    mov rdi, rax
+    mov esi, 4096
+    mov eax, 11
+    syscall
+    pop rsi
+    pop rdi]]
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. rec_mmap .. source:sub(b + 1))
+    sandbox.compiled(spec, root .. "/entry.S", function(_, _, link)
+        F.write(
+            root .. "/steps.S",
+            '.section .rodata\n.globl steps\nsteps: .quad 1,0,0\n.section .note.GNU-stack,"",@progbits\n'
+        )
+        link(root .. "/native", root .. "/steps.S")
+        local _, tr = run_cli(
+            root .. "/native",
+            root .. "/program.lua",
+            { "16", "16", "1", "0.125" },
+            false,
+            true
+        )
+        assert(tr:find("mmap", 1, true), "expected injected mmap to appear in strace")
+        assert(os.remove(root .. "/native"))
+    end)
+end
+
+-- ABI violations: clobbered callee-save r15, DF=1, corrupted MXCSR
+reject("closure_dispatch:", "closure_dispatch:\n    xor r15d, r15d", "BadAbi")
+reject("closure_recurse:", "closure_recurse:\n    std", "BadAbi")
+reject(
+    "closure_recurse:",
+    "closure_recurse:\n    mov dword ptr [rsp-4], 0x3f80\n    ldmxcsr [rsp-4]",
+    "BadFpControls"
+)
+
+-- Seccomp (getpid, brk), section budgets (BSS > 65536, text > 16384, rodata > 16384), host include
+reject("closure_dispatch:", "closure_dispatch:\n    mov eax, 39\n    syscall", "sandbox exit")
+reject(
+    "closure_dispatch:",
+    "closure_dispatch:\n    xor edi, edi\n    mov eax, 12\n    syscall",
+    "sandbox exit"
+)
+reject(".text", ".bss\n.zero 65537\n.text", "static pool budget")
+reject(".text", ".text\n.zero 16384", "object budget")
+reject(".text", ".section .rodata\n.zero 16385\n.text", "object budget")
+reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+
+for _, name in ipairs({ "entry.S", "program.lua", "steps.S" }) do
+    os.remove(root .. "/" .. name)
+end
+assert(os.remove(root))
+print(
+    "call-closure-v1: reference, CLI parity, zero-syscall, leak, 64KiB stack guard, C17 ABI, wrong-answer, ABI and isolation checked"
+)

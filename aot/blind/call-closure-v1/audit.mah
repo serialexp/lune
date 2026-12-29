@@ -1,0 +1,52 @@
+-- Local Gate 1 audit: verify reference releases every anonymous mapping across 16 cycles + recurse.
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("call-closure-v1")
+local sandbox = require("aot.blind.sandbox")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/audit-call-closure.XXXXXXXX" })
+local bin = root .. "/audit"
+local out = sandbox.compiled(spec, spec.reference, function(_, _, link)
+    link(bin)
+    local r = h.run(
+        nil,
+        {
+            "--unshare-user",
+            "--disable-userns",
+            "--proc",
+            "/proc",
+            "--ro-bind",
+            bin,
+            "/work/audit",
+        },
+        {
+            "/usr/bin/prlimit",
+            "--as=536870912:536870912",
+            "--nofile=64:64",
+            "--fsize=4194304:4194304",
+            "--",
+            "/work/audit",
+        },
+        nil,
+        { cpu = "--cpu=10:10", wall = 30 }
+    )
+    assert(not h.fault(r) and r.code == 0 and #r.stderr == 0, h.text(r.stderr))
+    return h.text(r.stdout)
+end)
+assert(os.remove(bin))
+assert(os.remove(root))
+local anon = {}
+for kib in out:gmatch("Anonymous:%s+(%d+) kB") do
+    anon[#anon + 1] = tonumber(kib)
+end
+assert(#anon == 18, #anon)
+for i = 2, #anon do
+    assert(anon[i] == anon[1], "anonymous KiB grew: " .. anon[1] .. " -> " .. anon[i])
+end
+print(
+    string.format(
+        "call-closure-v1 audit: %d samples, anonymous KiB %d -> %d (zero retained mappings)",
+        #anon,
+        anon[1],
+        anon[#anon]
+    )
+)

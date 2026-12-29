@@ -1,0 +1,266 @@
+-- Matched Gate 1 whole-process harness for call-closure-v1.
+-- Measures warm + verified cold file-cache CPU, peak RSS, ELF size, and strace
+-- syscall counts against pinned ReleaseFast VM and sealed Phase 2A Safe AOT.
+local F = require("aot.blind.files")
+local R = require("aot.blind.records")
+local sandbox = require("aot.blind.sandbox")
+local spec = require("aot.blind.workloads").get("call-closure-v1")
+local corpus = "../aot-open-corpus/"
+local h = dofile(corpus .. "capability/host.lua")
+local previous = F.cmd({
+    "realpath",
+    "-e",
+    "../record-shape-v1-trial-runs/gate5-candidate/aot-compile",
+})
+local pinned = "../cli-number-v1-trial-runs/gate1-vm/mahina"
+assert(F.cmd({
+        "sha256sum",
+        previous,
+    }):sub(1, 64) == "01477862a19b29a7cba8bd589cfd4ea9d7d5aa6b70cbb08edc210b2e4a0ceefe")
+assert(F.cmd({
+        "sha256sum",
+        pinned,
+    }):sub(1, 64) == "95d357f227346b07384ea296eb7f8457f2f3b0e5fb278b0f08cc2554c37d15e7")
+assert(#arg == 1 or #arg == 2 or #arg == 4)
+local entry = arg[3]
+local cpu = assert(tonumber(arg[1]))
+local seed = arg[2] and tonumber(F.read(arg[2])) or tonumber(F.cmd({
+            "od", "-An", "-N4", "-tu4", "/dev/urandom",
+        }))
+assert(seed > 0 and seed <= 4294967295)
+local archive_dir = "../" .. spec.archive
+F.cmd({ "mkdir", "-p", archive_dir })
+local root = F.cmd({ "mktemp", "-d", F.cmd({
+        "realpath",
+        "-e",
+        archive_dir,
+    }) .. "/local.XXXXXXXX" })
+print(root)
+F.publish(root .. "/seed", tostring(seed) .. "\n")
+local vm = root .. "/vm"
+F.cmd({ "cp", "--reflink=never", pinned, vm })
+local usage = root .. "/usage"
+for _, name in ipairs({ "measure", "cold" }) do
+    F.cmd({
+        "cc",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        "-o",
+        root .. "/" .. name,
+        corpus .. "memory/" .. name .. ".c",
+    })
+end
+
+local function append(t, list)
+    for _, v in ipairs(list) do
+        t[#t + 1] = v
+    end
+end
+
+local function run(engine, phase, mode, row, want)
+    local dir = root .. "/" .. mode
+    local script = dir .. "/program.lua"
+    local isVM = engine == "tier0" or engine == "jit"
+    local exe = isVM and vm
+        or (engine == "assembly" or engine == "native") and dir .. "/native"
+        or dir .. "/program"
+    local bind = { "--ro-bind", exe, "/work/program" }
+    if isVM then
+        append(bind, { "--ro-bind", script, "/work/program.lua" })
+    end
+    local cmd = { "/usr/bin/taskset", "-c", tostring(cpu) }
+    if engine == "assembly" or engine == "native" then
+        append(cmd, {
+            "/usr/bin/prlimit",
+            "--as=536870912:536870912",
+            "--nofile=64:64",
+            "--fsize=4194304:4194304",
+            "--",
+        })
+    end
+    if phase == "trace" then
+        append(cmd, { "/usr/bin/strace", "-c", "--" })
+    else
+        h.write(usage, string.encode(""))
+        append(bind, {
+            "--ro-bind",
+            root .. "/measure",
+            "/tools/measure",
+            "--bind",
+            usage,
+            "/tmp/usage",
+        })
+        append(cmd, { "/tools/measure", "/tmp/usage" })
+    end
+    cmd[#cmd + 1] = "/work/program"
+    if isVM then
+        if engine == "jit" then
+            cmd[#cmd + 1] = "--jit-native"
+        end
+        cmd[#cmd + 1] = "program.lua"
+    end
+    append(cmd, row.args)
+    if phase == "cold" then
+        local paths = { root .. "/cold", exe }
+        if isVM then
+            paths[3] = script
+        end
+        paths.check = false
+        for attempt = 1, 3 do
+            local evict = proc.run(paths)
+            if evict.ok then
+                break
+            end
+            local detail = h.text(evict.stderr)
+            assert(
+                attempt < 3 and evict.code == 1 and detail == "cold pages could not be verified\n",
+                engine .. " " .. mode .. " " .. detail
+            )
+            print("incomplete eviction", engine, mode, attempt)
+        end
+    end
+    local r = h.run(nil, bind, cmd, nil, { cpu = "--cpu=10:10", wall = 30 })
+    local err = h.text(r.stderr)
+    local label = spec.modes[mode] .. " " .. engine .. " " .. phase
+    assert(not h.fault(r), label .. " " .. err:sub(1, 180))
+    if r.code ~= 0 then
+        assert(engine == "previous", label .. " exit " .. r.code .. " " .. err)
+        return "failed"
+    end
+    local out = h.text(r.stdout)
+    if want then
+        assert(out == want, label .. " output mismatch\ngot:\n" .. out .. "\nwant:\n" .. want)
+    end
+    if phase == "trace" then
+        local calls = assert(
+            tonumber(err:match("100%.00%s+[%d%.]+%s+%d+%s+(%d+)%s+%d*%s*total")),
+            err
+        )
+        if engine == "assembly" or engine == "native" then
+            F.publish(dir .. "/trace", err)
+            local memory = 0
+            for line in err:gmatch("[^\n]+") do
+                local count, name = line:match("^%s*[%d%.]+%s+[%d%.]+%s+%d+%s+(%d+)%s+%d*%s*(%w+)$")
+                if name
+                    and ({ mmap = true, munmap = true, mremap = true, madvise = true })[name] then
+                    memory = memory + tonumber(count)
+                end
+            end
+            assert(
+                calls == 3 + memory
+                    and err:find("ioctl", 1, true)
+                    and err:find("execve", 1, true)
+                    and err:find("write", 1, true),
+                label .. ": unexpected syscalls:\n" .. err
+            )
+            if row.kind == "recurse" or row.m == 0 then
+                assert(memory == 0, label .. ": forbidden memory syscall in zero/recurse:\n" .. err)
+            end
+        end
+        local bytes = assert(tonumber(F.cmd({ "stat", "-c%s", exe })))
+        return calls, bytes, out
+    end
+    assert(#r.stderr == 0, label .. " stderr " .. err)
+    local us, kb = h.text(h.read(usage)):match("^(%d+) (%d+) 0\n$")
+    assert(us, label .. " usage: " .. h.text(h.read(usage)))
+    return tonumber(us) * 1000, tonumber(kb) * 1024, out
+end
+
+local function compilePrevious(mode)
+    local dir = root .. "/" .. mode
+    local r = proc.run({
+        previous,
+        dir .. "/program.lua",
+        dir .. "/program",
+        check = false,
+        stdout = "null",
+        stderr = "capture",
+    })
+    if not r.ok then
+        return "refused"
+    end
+    return "ok"
+end
+
+local cases = sandbox.compiled(spec, entry or spec.reference, function(exe, meta, link)
+    local rows = require("aot.blind.call-closure-v1.scripts")(
+        sandbox.denseCases(exe, cpu, seed),
+        spec
+    )
+    for i, row in ipairs(rows) do
+        local dir = root .. "/" .. i
+        F.cmd({ "mkdir", "-p", dir })
+        F.publish(dir .. "/program.lua", row.source)
+        F.publish(dir .. "/steps.S", row.descriptor)
+        link(dir .. "/native", dir .. "/steps.S")
+        if not entry then
+            row.prev = compilePrevious(i)
+        end
+    end
+    local out = {
+        workload = spec.id,
+        seed = seed,
+        logical_cpu = cpu,
+        entry_sha256 = meta.entry_sha256,
+        packet_sha256 = meta.packet_sha256,
+        judge_sha256 = meta.judge_sha256,
+        gcc = meta.gcc,
+        flags = meta.flags,
+        scores = require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed)),
+    }
+    F.publish(root .. "/callable.json", R.encode(out) .. "\n")
+    return rows
+end)
+
+local engines = entry and { "native" } or { "assembly", "tier0", "jit", "previous" }
+local log = assert(io.open(root .. "/samples.tsv", "w"))
+for mode, row in ipairs(cases) do
+    local name = spec.modes[mode]
+    local want
+    if not entry then
+        local calls, bytes, out = run("tier0", "trace", mode, row)
+        want = out
+        log:write(string.format("%s\ttier0\ttrace\t1\t%d\t%d\n", name, calls, bytes))
+        for _, e in ipairs({ "assembly", "jit" }) do
+            local c, b = run(e, "trace", mode, row, want)
+            log:write(string.format("%s\t%s\ttrace\t1\t%d\t%d\n", name, e, c, b))
+        end
+        if row.prev == "ok" then
+            local c, b = run("previous", "trace", mode, row, want)
+            if c == "failed" then
+                row.prev = "failed"
+                log:write(string.format("%s\tprevious\tfailed\t1\t0\t0\n", name))
+            else
+                log:write(string.format("%s\tprevious\ttrace\t1\t%d\t%d\n", name, c, b))
+            end
+        else
+            log:write(string.format("%s\tprevious\trefused\t1\t0\t0\n", name))
+        end
+    else
+        local c, b = run("native", "trace", mode, row)
+        log:write(string.format("%s\tnative\ttrace\t1\t%d\t%d\n", name, c, b))
+    end
+    for _, phase in ipairs({ "warm", "cold" }) do
+        for rep = 1, 3 do
+            for k = 0, #engines - 1 do
+                local e = engines[((rep - 1 + k) % #engines) + 1]
+                if e ~= "previous" or row.prev == "ok" then
+                    local ns, peak = run(e, phase, mode, row, want)
+                    if ns == "failed" then
+                        row.prev = "failed"
+                        log:write(string.format("%s\tprevious\tfailed\t1\t0\t0\n", name))
+                    else
+                        log:write(
+                            string.format("%s\t%s\t%s\t%d\t%d\t%d\n", name, e, phase, rep, ns, peak)
+                        )
+                    end
+                end
+            end
+        end
+    end
+    log:flush()
+end
+log:close()
+print("matched")

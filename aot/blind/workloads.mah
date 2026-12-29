@@ -697,6 +697,49 @@ specs["record-shape-v1"] = {
         },
     },
 }
+specs["call-closure-v1"] = {
+    packet = root .. "call-closure-v1",
+    header = "closure.h",
+    local_only = false,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    strict_fp = true,
+    hashes = {
+        ["TASK.md"] = "616b08723baa8a269d97b04bd003607fe6824a160abed9379194b29c19d32a37",
+        ["closure.h"] = "8f8260a68016b328a8b18743d2c171a4d09820c9ab6949d5b9499fe5b77054a0",
+    },
+    reference = root .. "call-closure-v1/reference/entry.S",
+    judge = root .. "call-closure-v1/judge.zig",
+    object = ".zig-cache/trial-call-closure-v1.o",
+    exports = { "closure_dispatch", "closure_recurse" },
+    sizes = { 1 },
+    unit = "session",
+    archive = "call-closure-v1-trial-runs",
+    coverage = {
+        axes = {
+            { "dispatch-m", 0, 65536 },
+            { "dispatch-steps", 0, 524288 },
+            { "rounds", 1, 4 },
+            { "recurse-n", 0, 131072 },
+        },
+        mixed = {
+            "dispatch-m=1",
+            "dispatch-m=512",
+            "dispatch-m=1024",
+            "dispatch-skew=65536",
+            "dispatch-negzero",
+            "dispatch-subnormal",
+            "dispatch-oob-probe",
+            "dispatch-holdout",
+            "recurse-tail=524288",
+            "recurse-mode1=131072",
+            "recurse-negzero",
+            "recurse-holdout",
+        },
+    },
+}
 local M = {}
 
 function M.get(id)
