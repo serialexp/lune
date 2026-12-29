@@ -1,0 +1,923 @@
+47fe2628358264e365ba9ad8a2546f30156139b16602b8134109ba694fc20483
+entry.c
+/* entry.c - mixed-key tables and deterministic reclamation.
+ * Freestanding GNU C17, Linux x86-64-v3. No libc, no writable statics. */
+#include "table.h"
+
+typedef uint64_t U;
+typedef uint32_t I;
+typedef uint16_t H;
+typedef unsigned char B;
+typedef TableValue V;
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline))
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+/* ---------------------------------------------------------------- system */
+
+INLINE long system_call(long number, long a, long b, long c,
+                        long d, long e, long f)
+{
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(number), "D"(a), "S"(b), "d"(c),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory", "cc"
+    );
+    return result;
+}
+
+NOINLINE void *map_memory(U bytes)
+{
+    long p = system_call(9, 0, (long)bytes, 3, 0x22, -1, 0);
+
+    if ((U)p >= (U)-4095L)
+        return (void *)0;
+    if (bytes >= 2u * 1024u * 1024u)
+        (void)system_call(28, p, (long)bytes, 14, 0, 0, 0);
+    return (void *)p;
+}
+
+NOINLINE void release_memory(void *address, U bytes)
+{
+    (void)system_call(11, (long)address, (long)bytes, 0, 0, 0, 0);
+}
+
+INLINE void clear_words(U *address, U count)
+{
+    __asm__ volatile (
+        "rep stosq"
+        : "+D"(address), "+c"(count)
+        : "a"((U)0)
+        : "memory", "cc"
+    );
+}
+
+/* ------------------------------------------------------------------ keys */
+
+/* Complete normalization, integer-only so MXCSR is irrelevant. */
+INLINE I normalize_key(V *key)
+{
+    if (key->tag == TABLE_NIL)
+        return TABLE_KEY_NIL;
+    if (key->tag != TABLE_F64)
+        return TABLE_OK;
+
+    U bits = key->bits;
+    U mag = bits & UINT64_C(0x7fffffffffffffff);
+
+    if (mag > UINT64_C(0x7ff0000000000000))
+        return TABLE_KEY_NAN;
+
+    if (!mag) {
+        key->bits = 0;
+        key->tag = TABLE_I64;
+        return TABLE_OK;
+    }
+
+    I exponent = (I)(mag >> 52);
+
+    if (exponent < 1023)
+        return TABLE_OK;
+
+    if (exponent >= 1086) {
+        if (bits == UINT64_C(0xc3e0000000000000)) {
+            key->bits = UINT64_C(0x8000000000000000);
+            key->tag = TABLE_I64;
+        }
+        return TABLE_OK;
+    }
+
+    U significand = (mag & UINT64_C(0x000fffffffffffff))
+                  | UINT64_C(0x0010000000000000);
+    U integer;
+
+    if (exponent < 1075) {
+        I shift = 1075 - exponent;
+        integer = significand >> shift;
+        if ((integer << shift) != significand)
+            return TABLE_OK;
+    } else {
+        integer = significand << (exponent - 1075);
+    }
+
+    key->bits = bits >> 63 ? 0 - integer : integer;
+    key->tag = TABLE_I64;
+    return TABLE_OK;
+}
+
+/* Only the high 32 bits of the result are used. */
+INLINE U key_mix(U bits, I kind)
+{
+    U x = bits ^ (bits >> 32);
+    x *= UINT64_C(0x9e3779b97f4a7c15);
+    return x + (U)kind * UINT64_C(0xd6e8feb86659fd93);
+}
+
+/* ---------------------------------------------------------- dynamic part
+ *
+ * One dictionary serves all tables; the target is part of the key. A slot
+ * names the operation that last wrote the entry, whose immutable record
+ * supplies the raw key and the value.
+ *
+ *   0..18  operation index
+ *   19     the record's key is a float standing for an integer
+ *   20..28 target identity and normalized key tag (never zero)
+ *   32..63 hash
+ *
+ * Operations are handled in blocks: validate and hash, prefetch, execute.
+ */
+enum {
+    LOCAL_CAP = 3584,
+    LOCAL_LIMIT = 2912,
+    SMALL_COUNT = 2304,
+    BLOCK = 32,
+    INDEX_MASK = 0x7ffff,
+    CONVERTED_SHIFT = 19,
+    CONVERTED = 1 << CONVERTED_SHIFT,
+    KIND_SHIFT = 20
+};
+
+typedef struct {
+    U *slots;
+    I cap, used, limit;
+} Dictionary;
+
+INLINE I home(U word, I cap)
+{
+    return (I)(((word >> 32) * cap) >> 32);
+}
+
+INLINE I advance(I pos, I cap)
+{
+    ++pos;
+    return pos == cap ? 0 : pos;
+}
+
+NOINLINE I grow_dictionary(Dictionary *d, I remaining)
+{
+    I old_cap = d->cap;
+    I cap = old_cap * 3;
+
+    /* No more than `remaining` further keys can become live. */
+    I possible = d->used + remaining;
+    I useful = (possible + (possible >> 3) * 5 + 1023) & ~511u;
+
+    if (cap > useful)
+        cap = useful;
+    if (cap <= old_cap)
+        cap = old_cap + 512;
+
+    U *next = (U *)map_memory((U)cap * sizeof(U));
+    if (!next)
+        return 0;
+
+    U *old = d->slots;
+    U live[64];
+
+    /* Gather occupied slots without a branch, then reinsert them. */
+    for (I base = 0; base < old_cap; base += 64) {
+        I end = old_cap - base < 64 ? old_cap - base : 64;
+        I found = 0;
+
+        for (I k = 0; k < end; ++k) {
+            U entry = old[base + k];
+            live[found] = entry;
+            found += entry != 0;
+        }
+        for (I k = 0; k < found; ++k) {
+            U entry = live[k];
+            I pos = home(entry, cap);
+            while (next[pos])
+                pos = advance(pos, cap);
+            next[pos] = entry;
+        }
+    }
+
+    if (old_cap > LOCAL_CAP)
+        release_memory(old, (U)old_cap * sizeof(U));
+
+    d->slots = next;
+    d->cap = cap;
+    d->limit = (cap >> 3) * 5;
+    return 1;
+}
+
+/* Backward-shift deletion. The store into the hole is unconditional: if the
+ * entry does not move, the hole is overwritten later or finally cleared. */
+INLINE void erase_entry(U *slots, I cap, I hole)
+{
+    I scan = hole;
+
+    for (;;) {
+        scan = advance(scan, cap);
+        U entry = slots[scan];
+        if (!entry)
+            break;
+
+        I start = home(entry, cap);
+        I from_home = scan - start + (scan < start ? cap : 0);
+        I from_hole = scan - hole + (scan < hole ? cap : 0);
+
+        slots[hole] = entry;
+        hole = from_home >= from_hole ? scan : hole;
+    }
+    slots[hole] = 0;
+}
+
+NOINLINE I dynamic_session(const TableDynamicIn *in)
+{
+    U local[LOCAL_CAP];
+    U key_bits[BLOCK];
+    U words[BLOCK];
+    U limits[6];
+
+    const TableOp *ops = in->ops;
+    TableObservation *out = in->observations;
+    I count = in->count;
+    I tables = in->tables;
+
+    limits[TABLE_NIL] = 0;
+    limits[TABLE_I64] = ~(U)0;
+    limits[TABLE_F64] = ~(U)0;
+    limits[TABLE_BOOL] = 1;
+    limits[TABLE_STRING] = ~(U)0;
+    limits[TABLE_HANDLE] = tables - 1;
+
+    U *slots = local;
+    I cap = LOCAL_CAP;
+    I limit = LOCAL_LIMIT;
+    I used = 0;
+    I result = TABLE_OK;
+
+    if (count < SMALL_COUNT) {
+        cap = (count + (count >> 1) + 32) & ~15u;
+        limit = cap - 1; /* unreachable: more slots than operations */
+    }
+    clear_words(local, cap);
+
+    for (I n = 0; n < count;) {
+        const TableOp *block = ops + n;
+        I m = count - n < BLOCK ? count - n : BLOCK;
+        I bad = 0;
+
+        /* Validate, normalize and hash. */
+        for (I k = 0; k < m; ++k) {
+            const TableOp *op = block + k;
+            U x = op->key.bits;
+            U tag = op->key.tag;
+            I target = op->target;
+            I action = op->action;
+
+            if (UNLIKELY((target >= tables) | (action > TABLE_WRITE) |
+                         (tag > TABLE_HANDLE)) ||
+                UNLIKELY(x > limits[tag])) {
+                bad = 1;
+                m = k;
+                break;
+            }
+
+            /* A read's value field is masked to a valid nil. */
+            U write_mask = 0 - (U)action;
+            U value_tag = op->value.tag & write_mask;
+            if (UNLIKELY(value_tag > TABLE_HANDLE) ||
+                UNLIKELY((op->value.bits & write_mask) >
+                         limits[value_tag])) {
+                bad = 1;
+                m = k;
+                break;
+            }
+
+            I is_float = tag == TABLE_F64;
+            I s = ((I)(x >> 52) & 2047u) - 1023u;
+            U converted;
+
+            if (UNLIKELY((tag == TABLE_NIL) | (is_float & (s > 62u)))) {
+                V key = {x, tag};
+                I status = normalize_key(&key);
+                if (status != TABLE_OK) {
+                    key_bits[k] = 0;
+                    words[k] = status; /* below 1 << KIND_SHIFT */
+                    continue;
+                }
+                converted = key.tag != tag;
+                x = key.bits;
+                tag = key.tag;
+            } else {
+                /* Branchless for 1 <= |x| < 2^63; masked otherwise. */
+                U mant = (x << 11) | (UINT64_C(1) << 63);
+                U magnitude = mant >> ((63u - s) & 63u);
+                U fraction = (mant << (s & 63u)) << 1;
+                U sign = 0 - (x >> 63);
+                U integer = (magnitude ^ sign) - sign;
+
+                converted = (U)(is_float & (fraction == 0));
+                x ^= (x ^ integer) & (0 - converted);
+                tag -= converted; /* TABLE_F64 becomes TABLE_I64 */
+            }
+
+            I kind = (target << 3) | (I)tag;
+            key_bits[k] = x;
+            words[k] = (key_mix(x, kind) & UINT64_C(0xffffffff00000000))
+                     | ((U)kind << KIND_SHIFT)
+                     | (converted << CONVERTED_SHIFT);
+        }
+
+        if (cap > LOCAL_CAP)
+            for (I k = 0; k < m; ++k)
+                __builtin_prefetch(slots + home(words[k], cap), 1);
+
+        if (count >= 1024)
+            for (I k = 0; k < m; ++k) {
+                U entry = slots[home(words[k], cap)];
+                const TableOp *rec = ops + ((I)entry & INDEX_MASK);
+                __builtin_prefetch(&rec->key.bits);
+                __builtin_prefetch(&rec->value.tag);
+            }
+
+        /* Execute in order. */
+        for (I k = 0; k < m; ++k) {
+            const TableOp *op = block + k;
+            TableObservation *o = out + n + k;
+            U word = words[k];
+            I write = op->action;
+
+            if (UNLIKELY(word < (1u << KIND_SHIFT))) {
+                o->value.bits = 0;
+                o->value.tag = TABLE_NIL;
+                o->status = word & (0 - (U)write);
+                continue;
+            }
+
+            U bits = key_bits[k];
+            I pos = home(word, cap);
+            U entry;
+            const TableOp *rec;
+
+            for (;;) {
+                entry = slots[pos];
+                if ((entry != 0) & (((entry ^ word) >> KIND_SHIFT) != 0)) {
+                    pos = advance(pos, cap);
+                    continue;
+                }
+
+                /* For an empty slot this harmlessly names record zero. */
+                rec = ops + ((I)entry & INDEX_MASK);
+                if (LIKELY(!((entry != 0) &
+                             (((rec->key.bits ^ bits) |
+                               (entry & CONVERTED)) != 0))))
+                    break;
+
+                if (entry & CONVERTED) {
+                    V key = rec->key;
+                    normalize_key(&key);
+                    if (key.bits == bits)
+                        break;
+                }
+                pos = advance(pos, cap);
+            }
+
+            I present = entry != 0;
+            I live = write & (I)(op->value.tag != TABLE_NIL);
+            I fresh = live & (present ^ 1u);
+
+            if (UNLIKELY(fresh & (I)(used == limit))) {
+                Dictionary d = {slots, cap, used, limit};
+                if (!grow_dictionary(&d, count - (n + k))) {
+                    result = TABLE_OOM;
+                    goto done;
+                }
+                slots = d.slots;
+                cap = d.cap;
+                limit = d.limit;
+                pos = home(word, cap);
+                while (slots[pos])
+                    pos = advance(pos, cap);
+            }
+
+            /* Reads and no-op deletes store the slot back unchanged. */
+            U updated = word | (n + k);
+            slots[pos] = entry ^ ((entry ^ updated) & (0 - (U)live));
+            used += fresh;
+
+            U seen = 0 - (U)(present & (write ^ 1u));
+            o->value.bits = rec->value.bits & seen;
+            o->value.tag = rec->value.tag & seen;
+            o->status = TABLE_OK;
+
+            if ((write ^ live) & present) {
+                erase_entry(slots, cap, pos);
+                --used;
+            }
+        }
+
+        if (UNLIKELY(bad)) {
+            result = TABLE_BAD_ARGS;
+            break;
+        }
+        n += m;
+    }
+
+done:
+    if (cap > LOCAL_CAP)
+        release_memory(slots, (U)cap * sizeof(U));
+    return result;
+}
+
+uint32_t table_dynamic_ops(const TableDynamicIn *in)
+{
+    if (!in || in->tables - 1u >= 64u || in->count > 524288u)
+        return TABLE_BAD_ARGS;
+    if (!in->count)
+        return TABLE_OK;
+    if (!in->ops || !in->observations)
+        return TABLE_BAD_ARGS;
+    return dynamic_session(in);
+}
+
+/* --------------------------------------------------------- lifetime part
+ *
+ * Ordinary tables share one immutable key shape. Its typed keys are hashed
+ * and resolved to field positions once per call; every instance then has
+ * its own backing fields, written and read back individually.
+ *
+ * Fields hold 16 bits losslessly: integers, booleans and strings store
+ * their payload, floats the integer part of their exact half-integer.
+ * Four consecutive fields (float, boolean, string, integer) fill one
+ * 64-bit lane. Instances are padded to whole 32-byte groups.
+ */
+enum {
+    MAX_WIDTH = 128,
+    SHAPE_CAP = 256,
+    LOCAL_FIELDS = 14336 /* multiple of 16 */
+};
+
+typedef H H16 __attribute__((vector_size(32)));
+typedef short S16 __attribute__((vector_size(32)));
+typedef I I8 __attribute__((vector_size(32)));
+typedef U U4 __attribute__((vector_size(32)));
+typedef double D4 __attribute__((vector_size(32)));
+typedef H H16M __attribute__((vector_size(32), aligned(2), may_alias));
+
+INLINE H16 load_group(const H *p)
+{
+    return (H16)*(const H16M *)p;
+}
+
+INLINE void store_group(H *p, H16 v)
+{
+    *(H16M *)p = (H16M)v;
+}
+
+INLINE H16 splat16(I x)
+{
+    H h = (H)x;
+    return (H16){h, h, h, h, h, h, h, h, h, h, h, h, h, h, h, h};
+}
+
+INLINE I8 splat8(I x)
+{
+    return (I8){x, x, x, x, x, x, x, x};
+}
+
+INLINE U4 splat4(U x)
+{
+    return (U4){x, x, x, x};
+}
+
+INLINE H16 iota16(void)
+{
+    return (H16){0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+}
+
+/* All-ones in the first n lanes, 0 <= n <= 16. */
+INLINE H16 first_lanes(I n)
+{
+    return (H16)(iota16() < splat16(n));
+}
+
+typedef struct {
+    U4 full_tags;  /* tag sum of each lane of a complete group */
+    U4 last_tags;  /* the same for the final group */
+    U4 last_float; /* lanes of the final group that have a float field */
+    H16 last_mask; /* fields present in the final group */
+    I width, groups, sequential;
+    B offset[MAX_WIDTH];
+} Layout;
+
+INLINE U half_bits(I x)
+{
+    union {
+        double number;
+        U bits;
+    } u;
+    u.number = (double)(int)x + 0.5;
+    return u.bits;
+}
+
+INLINE V ordinary_key(I j)
+{
+    I type = j & 3;
+    V key;
+
+    if (type == 0)
+        key = (V){j, TABLE_I64};
+    else if (type == 1)
+        key = (V){0 - (U)4099 * j, TABLE_I64};
+    else if (type == 2)
+        key = (V){half_bits(j), TABLE_F64};
+    else
+        key = (V){j, TABLE_STRING};
+
+    normalize_key(&key);
+    return key;
+}
+
+INLINE U4 lane_tags(H16 mask)
+{
+    const H16 tags = {
+        TABLE_F64, TABLE_BOOL, TABLE_STRING, TABLE_I64,
+        TABLE_F64, TABLE_BOOL, TABLE_STRING, TABLE_I64,
+        TABLE_F64, TABLE_BOOL, TABLE_STRING, TABLE_I64,
+        TABLE_F64, TABLE_BOOL, TABLE_STRING, TABLE_I64
+    };
+    U4 t = (U4)(tags & mask);
+    U4 low = splat4(65535);
+    U4 sum = (t & low) + ((t >> 16) & low) + ((t >> 32) & low) + (t >> 48);
+    return sum << 32;
+}
+
+NOINLINE void build_layout(Layout *layout, I width)
+{
+    U bits[MAX_WIDTH];
+    U buckets_storage[SHAPE_CAP / sizeof(U)];
+    B tags[MAX_WIDTH];
+    B *buckets = (B *)buckets_storage;
+
+    clear_words(buckets_storage, SHAPE_CAP / sizeof(U));
+
+    I groups = (width + 15) >> 4;
+    H16 last = first_lanes(width - 16 * (groups - 1));
+
+    layout->width = width;
+    layout->groups = groups;
+    layout->sequential = 1;
+    layout->last_mask = last;
+    layout->last_float =
+        (U4)(((U4)last & splat4(65535)) == splat4(65535));
+    layout->full_tags = lane_tags(splat16(65535));
+    layout->last_tags = lane_tags(last);
+
+    for (I j = 1; j <= width; ++j) {
+        V key = ordinary_key(j);
+        I bucket = (I)(key_mix(key.bits, (I)key.tag) >> 56);
+
+        while (buckets[bucket])
+            bucket = (bucket + 1) & (SHAPE_CAP - 1);
+
+        bits[j - 1] = key.bits;
+        tags[j - 1] = (B)key.tag;
+        buckets[bucket] = (B)j;
+    }
+
+    for (I j = 1; j <= width; ++j) {
+        V key = ordinary_key(j);
+        I bucket = (I)(key_mix(key.bits, (I)key.tag) >> 56);
+        I field = MAX_WIDTH;
+
+        while (buckets[bucket]) {
+            I candidate = buckets[bucket] - 1u;
+            if (bits[candidate] == key.bits &&
+                tags[candidate] == key.tag) {
+                field = candidate;
+                break;
+            }
+            bucket = (bucket + 1) & (SHAPE_CAP - 1);
+        }
+
+        layout->offset[j - 1] = (B)field;
+        if (field != j - 1)
+            layout->sequential = 0;
+    }
+}
+
+INLINE void construct_instance(H *fields, I groups, I base)
+{
+    const H16 offsets = {7, 14, 21, 28, 35, 42, 49, 56,
+                         63, 70, 77, 84, 91, 98, 105, 112};
+    const H16 masks = {65535, 1, 1023, 65535, 65535, 1, 1023, 65535,
+                       65535, 1, 1023, 65535, 65535, 1, 1023, 65535};
+    H16 p = splat16(base) + offsets;
+
+    for (I g = 0; g < groups; ++g) {
+        store_group(fields + 16 * g, p & masks);
+        p += splat16(112);
+    }
+}
+
+/* Encoding of n + 0.5 for lanes n < 65536. Every step is exact. */
+INLINE U4 half_lanes(U4 n)
+{
+    const D4 bias = {4503599627370495.5, 4503599627370495.5,
+                     4503599627370495.5, 4503599627370495.5};
+    D4 shifted = (D4)(n | splat4(UINT64_C(0x4330000000000000)));
+    return (U4)(shifted - bias);
+}
+
+/* Boolean, string and integer payloads as partial 32-bit sums. */
+INLINE I8 small_lanes(U4 q)
+{
+    I8 t = (I8)(q >> 16);
+    return (t & splat8(65535)) + (t >> 16);
+}
+
+/* General path for a layout whose lookups are not in storage order. */
+NOINLINE U observe_resolved(const Layout *layout, const H *fields)
+{
+    U sum = 0;
+    I width = layout->width;
+
+    for (I i = 0; i < width; ++i) {
+        I field = layout->offset[i];
+        if (field >= width)
+            continue;
+
+        U raw = fields[field];
+        I type = (field + 1) & 3;
+        if (type == 1)
+            sum += half_bits((I)raw) + ((U)TABLE_F64 << 32);
+        else if (type == 2)
+            sum += raw + ((U)TABLE_BOOL << 32);
+        else if (type == 3)
+            sum += raw + ((U)TABLE_STRING << 32);
+        else
+            sum += raw + ((U)TABLE_I64 << 32);
+    }
+    return sum;
+}
+
+INLINE U4 observe_instance(const Layout *layout, const H *fields, U4 sum)
+{
+    I last = layout->groups;
+
+    if (!last)
+        return sum;
+    if (UNLIKELY(!layout->sequential)) {
+        U4 extra = {observe_resolved(layout, fields), 0, 0, 0};
+        return sum + extra;
+    }
+    --last;
+
+    I8 small = splat8(0);
+    U4 low = splat4(65535);
+
+    for (I g = 0; g < last; ++g) {
+        U4 q = (U4)load_group(fields + 16 * g);
+        sum += half_lanes(q & low) + layout->full_tags;
+        small += small_lanes(q);
+    }
+
+    U4 q = (U4)(load_group(fields + 16 * last) & layout->last_mask);
+    sum += (half_lanes(q & low) & layout->last_float) + layout->last_tags;
+    small += small_lanes(q);
+
+    return sum + ((U4)small & splat4(UINT64_C(0xffffffff)))
+               + ((U4)small >> 32);
+}
+
+INLINE U lane_sum(U4 v)
+{
+    return v[0] + v[1] + v[2] + v[3];
+}
+
+/* Each round's table reuses the same block and ends at the loop edge. */
+NOINLINE U run_scratch(const Layout *layout, H *fields, I rounds, I seed)
+{
+    U4 sum = splat4(0);
+    I base = seed;
+
+    for (I r = 1; r <= rounds; ++r) {
+        base += 131;
+        construct_instance(fields, layout->groups, base);
+        sum = observe_instance(layout, fields, sum);
+    }
+    return lane_sum(sum);
+}
+
+/* An odd owner's boolean-true field is an inline, uniquely owned nested
+ * table with one integer-keyed field directly after the ordinary ones. */
+NOINLINE U run_owners(const Layout *layout, H *storage, I rounds, I slots,
+                      I seed, I odd_stride, I even_stride)
+{
+    I width = layout->width;
+    I groups = layout->groups;
+    U4 sum = splat4(0);
+    U nested = 0;
+
+    for (I r = 1; r <= rounds; ++r) {
+        H *owner = storage;
+        I base = seed + 131 * r;
+
+        for (I i = 1; i <= slots; ++i) {
+            I odd = i & 1;
+            base += 17;
+
+            if (r != 1) {
+                sum = observe_instance(layout, owner, sum);
+                if (odd)
+                    nested += owner[width];
+            }
+
+            construct_instance(owner, groups, base);
+            if (odd)
+                owner[width] = (H)(base + 1);
+            owner += odd ? odd_stride : even_stride;
+        }
+    }
+
+    H *owner = storage;
+    for (I i = 1; i <= slots; ++i) {
+        I odd = i & 1;
+        sum = observe_instance(layout, owner, sum);
+        if (odd)
+            nested += owner[width];
+        owner += odd ? odd_stride : even_stride;
+    }
+    return lane_sum(sum) + nested;
+}
+
+/* Enclosing table: handles are dense identities, so a handle key addresses
+ * its field directly. A segment covers identities first+1 .. first+count;
+ * zero marks an absent field. */
+NOINLINE void fill_enclosing(H *fields, I first, I count)
+{
+    H16 ids = iota16() + splat16(first + 1);
+
+    for (; count >= 16; count -= 16) {
+        store_group(fields, ids);
+        fields += 16;
+        ids += splat16(16);
+    }
+    if (count)
+        store_group(fields, ids & first_lanes(count));
+}
+
+INLINE U4 weighted_lanes(H16 ids, H16 values)
+{
+    /* Both factors are at most 16384, so pair sums fit in 30 bits. */
+    U4 pairs = (U4)__builtin_ia32_pmaddwd256((S16)ids, (S16)values);
+    return (pairs & splat4(UINT64_C(0xffffffff))) + (pairs >> 32);
+}
+
+NOINLINE U observe_enclosing(const H *fields, I first, I count)
+{
+    I i = count & ~15u;
+    H16 ids = iota16() + splat16(first + i + 1);
+    H16 mismatch = splat16(0);
+    U4 total = splat4(0);
+
+    if (count & 15) {
+        H16 expected = ids & first_lanes(count & 15);
+        H16 values = load_group(fields + i);
+        mismatch |= values ^ expected;
+        total += weighted_lanes(expected, values);
+    }
+
+    while (i) {
+        i -= 16;
+        ids -= splat16(16);
+        H16 values = load_group(fields + i);
+        mismatch |= values ^ ids;
+        total += weighted_lanes(ids, values);
+    }
+
+    U4 wrong = (U4)mismatch;
+    if (UNLIKELY(wrong[0] | wrong[1] | wrong[2] | wrong[3]))
+        return 0;
+    return lane_sum(total);
+}
+
+/* An invalid key is rejected before any storage is inspected. */
+INLINE I attempt_delete(U bits, U tag)
+{
+    V key = {bits, tag};
+    return normalize_key(&key);
+}
+
+NOINLINE I lifetime_session(const TableLifetimeIn *in, TableLifetimeOut *out)
+{
+    H local[LOCAL_FIELDS] __attribute__((aligned(32)));
+    Layout layout;
+
+    I rounds = in->rounds;
+    I width = in->width;
+    I slots = in->slots;
+    I shared = in->shared;
+    I seed = in->seed;
+    I fault = in->fault;
+
+    U scratch = 0;
+    U owned = 0;
+    U shared_sum = 0;
+
+    layout.width = width;
+    layout.groups = 0;
+    layout.sequential = 1;
+
+    /* 1. Loop extent. */
+    if (rounds && width) {
+        build_layout(&layout, width);
+        scratch = run_scratch(&layout, local, rounds, seed);
+    }
+    if (fault == 1)
+        return attempt_delete(0, TABLE_NIL);
+
+    /* 2. Unique owners. */
+    if (rounds && slots) {
+        I odd_stride = width ? (width + 16) & ~15u : 1;
+        I even_stride = (width + 15) & ~15u;
+        U fields = (U)((slots + 1) >> 1) * odd_stride
+                 + (U)(slots >> 1) * even_stride;
+        H *storage = local;
+
+        if (fields > LOCAL_FIELDS) {
+            storage = (H *)map_memory(fields * sizeof(H));
+            if (!storage)
+                return TABLE_OOM;
+        }
+
+        owned = run_owners(&layout, storage, rounds, slots, seed,
+                           odd_stride, even_stride);
+
+        if (fields > LOCAL_FIELDS)
+            release_memory(storage, fields * sizeof(H));
+    }
+    if (fault == 2)
+        return attempt_delete(UINT64_C(0x7ff8000000000000), TABLE_F64);
+
+    /* 3. Enclosing extent: a stack segment, then a mapped one if needed. */
+    {
+        I near = shared < LOCAL_FIELDS ? shared : LOCAL_FIELDS;
+        I far = shared - near;
+        H *more = (H *)0;
+        I status = TABLE_OK;
+
+        if (far) {
+            more = (H *)map_memory(4096);
+            if (!more)
+                return TABLE_OOM;
+        }
+
+        fill_enclosing(local, 0, near);
+        if (far)
+            fill_enclosing(more, near, far);
+
+        if (fault == 3) {
+            status = attempt_delete(0, TABLE_NIL);
+        } else {
+            if (far)
+                shared_sum = observe_enclosing(more, near, far);
+            shared_sum += observe_enclosing(local, 0, near);
+        }
+
+        if (far)
+            release_memory(more, 4096);
+        if (status != TABLE_OK)
+            return status;
+    }
+
+    out->scratch = scratch;
+    out->owned = owned;
+    out->shared = shared_sum;
+    return TABLE_OK;
+}
+
+uint32_t table_lifetime_reclaim(const TableLifetimeIn *in,
+                                TableLifetimeOut *out)
+{
+    if (!in || !out)
+        return TABLE_BAD_ARGS;
+
+    if (in->rounds > 65536 || in->width > 128 ||
+        in->slots > 2048 || in->shared > 16384 || in->fault > 3)
+        return TABLE_BAD_ARGS;
+
+    U work = (U)in->rounds *
+             ((U)in->width + (U)in->slots * (in->width + 1));
+    if (work > 4194304)
+        return TABLE_BAD_ARGS;
+
+    out->scratch = 0;
+    out->owned = 0;
+    out->shared = 0;
+
+    return lifetime_session(in, out);
+}
