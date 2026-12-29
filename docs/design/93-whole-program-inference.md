@@ -1,6 +1,6 @@
 # 93 — Whole-program inference before representation selection
 
-Status: partial — Phase 1 sealed + Phase 2 prerequisite measured; Phase 2+ trials outstanding
+Status: partial — Phase 1 + Phase 2A sealed; Phase 2B Gate 4 complete; Phase 2B Gate 5, 2C and Phase 3 outstanding
 Owner: Bart + AOT team
 Last updated: 2026-12-29
 
@@ -12,9 +12,10 @@ Last updated: 2026-12-29
 - [x] **Review.** Round 1 of 1 completed; all 13 findings addressed in the design.
 - [x] **Phase 1.** Sealed jointly via `dense-alloc-v1` (14 deltas, 23/23 unseen private) and `dense-loop-v1` (324 deltas, 67/67 unseen private) in `1c6c19c0` (90/90 private pass, 0 JIT losses, 0 private regressions; 93 legacy operations/leaves remain untrialed).
 - [x] **Before Phase 2 trials.** Measured retained keyed records (`retained_records`) and short-lived table churn (`churn`, plus stack-struct control `churn_stack`) against handwritten x86-64 whole programs in [assembly.md](../../aot/diagnosis/assembly.md) ([phase2-prereq.tsv](../../aot/diagnosis/phase2-prereq.tsv), [phase2-effects.tsv](../../aot/diagnosis/phase2-effects.tsv)). Not trial evidence.
+- [x] **Phase 2A (`record-shape-v1`).** Sealed in `df3caead` (273 covers, 49/49 unseen private pass, 0 JIT losses, 0 private regressions; closed-shape records, AoS + hot/cold retained arrays, scalar replacement).
 
 ### Outstanding
-- [ ] **Phase 2.** Trial shape, alias, lifetime and call specialization, including generic object recovery.
+- [ ] **Phase 2 (2B `call-closure-v1` + 2C `table-fallback-v1`).** Finish Phase 2B Gate 5A/seal (Gates 1–4 complete at `3bf9b1e7`), then trial Phase 2C lifetime-based generic table fallback (no tracing GC).
 - [ ] **Phase 3.** Trial loop and instruction selection across calls; measure compile time to the same image and document JIT candidates.
 - [ ] **Outside validation.** At every phase bind unseen results and non-wins to the candidate manifest; never promote a fixture-specific win.
 
@@ -56,6 +57,29 @@ No fixture names, board limits, argument constants or cached answers in proofs.
 Compilation is a separately measured product cost. Doc 91 defines observable
 objects, order, errors and frames; this replaces its **default representation**,
 not its semantics. No live JIT work.
+
+### Memory model and explicitness policy (Bart, 2026-12-29)
+
+1. **Lifetime-based memory everywhere in AOT — no tracing GC.** Every AOT value
+   and container lives in a statically proven lifetime class: registers / scalar
+   replacement, caller stack frame, per-loop or per-call bump/reset region,
+   unique ownership with deterministic drop on overwrite and scope/error unwind,
+   or an enclosing-scope region for bounded shared aliases. Never introduce or
+   fall back to a tracing garbage collector. When a program constructs unbounded
+   cyclic dynamic sharing that static lifetimes cannot prove, refuse cleanly
+   with the exact proof gap rather than pulling in a collector.
+2. **Language additions are fair game for compile-time proofs.** Mahina is
+   Lua-shaped, not Lua-compatible. Where static inference hits a real wall, we
+   may add small, clean constructs to the language (for example explicit return
+   or parameter types, ownership/move or non-escape attributes alongside
+   `<const>`/`<close>`, explicit region scopes, or sealed record shapes) to make
+   lifetime, shape, and type proofs straightforward (each syntax/semantic
+   addition gated on Bart's sign-off).
+3. **Prefer explicit annotations over costly inference.** Keep compilation fast,
+   local, and bounded. When implicit interprocedural inference would become
+   expensive or brittle, lean toward requiring explicit annotations (such as an
+   explicit return type or lifetime/shape marker) with clear diagnostics instead
+   of burning compile time trying to infer everything implicitly.
 
 ## One semantic graph, then choices
 
@@ -201,11 +225,12 @@ branch at the current operation with completed operands. For a loop carrying a
 mutable object across an unknown callback, use conservative storage and reload
 versions at that point. Keep unrelated arrays typed. Conditional materialization
 requires an independently checked recipe for **every** live alias, root and cycle;
-v1 does not speculate on this. Regions clean up on normal return, break and
-error unwind. V1 stack/region containers hold **non-pointer payloads only**;
-heap references in registers, frame slots and boxed call spans require precise
-root maps at safepoints. Pointer-bearing regions require scanned descriptors
-before admission. Table headers stay stable; backing growth or reshape can
+v1 does not speculate on this. Regions and uniquely owned containers clean up deterministically on normal
+return, break, overwrite, and error unwind — **never** via tracing-GC safepoint
+root maps. Owned pointer-bearing containers run deterministic recursive drop on
+overwrite and scope/error unwind; shared aliases live inside an enclosing region
+whose proven lifetime dominates every alias, or compilation refuses cleanly with
+the exact proof gap. Table headers stay stable; backing growth or reshape can
 invalidate interior pointers. Retain the rooted base and rederive after any
 such effect, including calls that may cause it.
 
@@ -280,7 +305,7 @@ phi operand, target visit, interval operation, cloned op and graph comparison.
   iteration order against tier 0. Cross forced generic, specialized, budget-zero
   and guard-failure paths. Inject an effect just before a failing guard to detect
   replay. Include mutated globals, alias writes through callbacks, nil deletion,
-  NaNs, signed zero, >2^53 integers, cyclic identity, reentrancy and GC stress.
+  NaNs, signed zero, >2^53 integers, cyclic identity, reentrancy and lifetime/reclaim stress.
   Verify disabled transformations, assembly audit, cold/warm/mixed runs, peak
   bytes, syscalls and binary size. Block on any warm or cold JIT loss; record
   compile cost and a concrete next experiment, not a waiver.
@@ -313,6 +338,12 @@ phi operand, target visit, interval operation, cloned op and graph comparison.
 Bart, 2026-12-28: assembly references, C/assembly entrants, whole programs,
 no performance-sensitive landing without complete trials. Steering held the
 allocation packet. Round 1 addressed the design, not trial approval.
+
+Bart, 2026-12-29: stick to provable lifetime-based memory everywhere in AOT (no
+tracing GC; accept refusing plain-Lua patterns that cannot be statically proven),
+allow adding constructs to Mahina's Lua shape when they make compile-time proofs
+straightforward, and lean toward requiring explicit annotations (e.g. return
+types) whenever implicit inference is costly.
 
 **Phase 1 cohort: dense unboxed arrays and entry-classified numeric loops.**
 Include `capability/language/numeric_for_tonumber_argv.lua`, dense-array workloads,
