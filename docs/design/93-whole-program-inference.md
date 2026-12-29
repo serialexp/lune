@@ -1,6 +1,6 @@
 # 93 — Whole-program inference before representation selection
 
-Status: partial — Phase 1 + Phase 2A sealed; Phase 2B Gate 4 complete; Phase 2B Gate 5, 2C and Phase 3 outstanding
+Status: partial — Phase 1 + Phase 2A + Phase 2B sealed; Phase 2C and Phase 3 outstanding
 Owner: Bart + AOT team
 Last updated: 2026-12-29
 
@@ -13,9 +13,10 @@ Last updated: 2026-12-29
 - [x] **Phase 1.** Sealed jointly via `dense-alloc-v1` (14 deltas, 23/23 unseen private) and `dense-loop-v1` (324 deltas, 67/67 unseen private) in `1c6c19c0` (90/90 private pass, 0 JIT losses, 0 private regressions; 93 legacy operations/leaves remain untrialed).
 - [x] **Before Phase 2 trials.** Measured retained keyed records (`retained_records`) and short-lived table churn (`churn`, plus stack-struct control `churn_stack`) against handwritten x86-64 whole programs in [assembly.md](../../aot/diagnosis/assembly.md) ([phase2-prereq.tsv](../../aot/diagnosis/phase2-prereq.tsv), [phase2-effects.tsv](../../aot/diagnosis/phase2-effects.tsv)). Not trial evidence.
 - [x] **Phase 2A (`record-shape-v1`).** Sealed in `df3caead` (273 covers, 49/49 unseen private pass, 0 JIT losses, 0 private regressions; closed-shape records, AoS + hot/cold retained arrays, scalar replacement).
+- [x] **Phase 2B (`call-closure-v1`).** Sealed in `abf9b897` (414 covers, 50/50 unseen private pass, 0 JIT losses, 0 private regressions; lifetime-only capture cells & flat AoS slabs, guarded <=8-target dispatch, register-packed multi-returns, tail-call jumps, bounded inlining with tracebacks, preheader all-int loop versioning, inline tagged `%`/`//` magic-multiply).
 
 ### Outstanding
-- [ ] **Phase 2 (2B `call-closure-v1` + 2C `table-fallback-v1`).** Finish Phase 2B Gate 5A/seal (Gates 1–4 complete at `3bf9b1e7`), then trial Phase 2C lifetime-based generic table fallback (no tracing GC).
+- [ ] **Phase 2C (`table-fallback-v1`).** Trial Phase 2C lifetime-based generic table fallback (no tracing GC).
 - [ ] **Phase 3.** Trial loop and instruction selection across calls; measure compile time to the same image and document JIT candidates.
 - [ ] **Outside validation.** At every phase bind unseen results and non-wins to the candidate manifest; never promote a fixture-specific win.
 
