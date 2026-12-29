@@ -1,0 +1,989 @@
+8d931db8e5c0d6860a4ad8e5cc258c64b3fe5f41b19e66317f7261d771b90a07
+entry.c
+#include "record.h"
+
+#define REC_K 6364136223846793005ULL
+#define REC_M31 0x8421084210842109ULL
+#define REC_NONNEG_MASK 0x7fffffffffffffffULL
+#define REC_COMPACT_MAX_N 4190000ULL
+#define REC_STACK_BYTES 32768ULL
+#define REC_ID_BIAS (1LL << 26)
+#define REC_ID_BIAS_U (1ULL << 26)
+#define REC_LOW37 0x1fffffffffULL
+#define REC_MASK27 0x7ffffffULL
+
+static inline void *sys_mmap(uint64_t len) {
+    uint64_t ret;
+    register uint64_t r10 __asm__("r10") = 0x22ULL; /* MAP_PRIVATE | MAP_ANONYMOUS */
+    register int64_t r8 __asm__("r8") = -1LL;
+    register uint64_t r9 __asm__("r9") = 0ULL;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(9ULL), "D"(0ULL), "S"(len), "d"(3ULL), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    if (ret >= (uint64_t)-4095ULL) {
+        return (void *)0;
+    }
+    return (void *)ret;
+}
+
+static inline void sys_munmap(void *addr, uint64_t len) {
+    uint64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(11ULL), "D"(addr), "S"(len)
+        : "rcx", "r11", "memory"
+    );
+    (void)ret;
+}
+
+static inline uint64_t udiv128_hi(uint64_t hi, uint64_t lo, uint64_t d) {
+    uint64_t q, r;
+    __asm__("divq %4" : "=a"(q), "=d"(r) : "a"(lo), "d"(hi), "rm"(d) : "cc");
+    return q;
+}
+
+static inline uint64_t fast_mod(uint64_t x, uint64_t n, uint64_t inv_m, uint32_t shift_k) {
+    uint64_t q = (uint64_t)(((__uint128_t)x * inv_m) >> 64) >> shift_k;
+    uint64_t r = x - q * n;
+    if (r >= n) {
+        r -= n;
+    }
+    return r;
+}
+
+static inline void build_scale_table(double scale_tbl[2][16], double factor, uint32_t passes, int full) {
+    for (int r = 0; r < 16; r++) {
+        double s0 = (double)(int64_t)(r + 1) * factor;
+        double s1 = s0;
+        for (uint32_t p = 0; p < passes; p++) {
+            s1 = s1 + factor;
+            if (full) {
+                s0 = s0 - factor;
+            }
+        }
+        scale_tbl[0][r] = s0;
+        scale_tbl[1][r] = s1;
+    }
+}
+
+static inline void zero_probe(RetainedOut *out) {
+    out->probe_id = 0;
+    out->probe_weight = 0;
+    out->probe_scale = 0.0;
+    out->probe_bonus = 0;
+    out->probe_present = 0;
+    out->probe_active = 0;
+    out->probe_bonus_present = 0;
+}
+
+static inline void zero_pad(RetainedOut *out) {
+    out->pad[0] = 0;
+    out->pad[1] = 0;
+    out->pad[2] = 0;
+    out->pad[3] = 0;
+    out->pad[4] = 0;
+}
+
+/* =========================================================================
+ * record_retained — Full mode (flags == 1), compact 8 B/rec (n <= 4190000)
+ *
+ * Packed 64-bit word per row:
+ *   bits  0.. 8 ( 9b): weight (unsigned 1..483)
+ *   bit   9     ( 1b): bonus_present (0/1)
+ *   bits 10..36 (27b): id + 2^26 (strictly in [1, 2^27 - 1])
+ *   bits 37..63 (27b): bonus (signed two's complement)
+ * ========================================================================= */
+
+static __attribute__((always_inline)) inline void full_b2_pass(
+    uint64_t *__restrict rows,
+    uint64_t n,
+    uint64_t seed,
+    uint32_t pass,
+    int is_pow2,
+    uint64_t mask_n,
+    uint64_t inv_m,
+    uint32_t shift_k,
+    int is_last,
+    uint64_t *out_sum_id_biased,
+    uint64_t *out_sum_weight,
+    uint64_t *out_sum_bonus,
+    uint64_t *out_bonus_count
+) {
+    uint64_t c = seed + (uint64_t)pass + 1ULL;
+    uint64_t sum_id_b = 0;
+    uint64_t sum_w = 0;
+    uint64_t sum_b = 0;
+    uint64_t b_cnt = 0;
+
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint64_t vi = rows[idx];
+        uint64_t wi = vi & 511ULL;
+        uint64_t mix = wi * 131ULL + c;
+        c++;
+
+        uint64_t j0;
+        if (is_pow2) {
+            j0 = mix & mask_n;
+        } else {
+            j0 = fast_mod(mix & REC_NONNEG_MASK, n, inv_m, shift_k);
+        }
+
+        uint64_t vj = rows[j0];
+        int64_t jb = (vj & 512ULL) ? ((int64_t)vj >> 37) : 0;
+        uint64_t dw = (vj & 63ULL) + ((uint64_t)jb & 31ULL) + (uint64_t)pass;
+        int64_t did = (int64_t)((vj >> 10) & 255ULL) + jb;
+        uint64_t vi_new = vi + dw + ((uint64_t)did << 10);
+        rows[idx] = vi_new;
+
+        if (is_last) {
+            sum_id_b += (vi_new >> 10) & REC_MASK27;
+            sum_w += vi_new & 511ULL;
+            uint64_t bp = (vi_new >> 9) & 1ULL;
+            b_cnt += bp;
+            sum_b += bp ? (uint64_t)((int64_t)vi_new >> 37) : 0ULL;
+        }
+    }
+
+    if (is_last) {
+        *out_sum_id_biased = sum_id_b;
+        *out_sum_weight = sum_w;
+        *out_sum_bonus = sum_b;
+        *out_bonus_count = b_cnt;
+    }
+}
+
+static void retained_full_core(uint64_t *__restrict rows, const RetainedIn *in, RetainedOut *out) {
+    const uint64_t n = in->n;
+    const uint64_t seed = (uint64_t)in->seed;
+    const uint64_t seed_lo = seed & 255ULL;
+    const uint32_t passes = in->passes;
+
+    double scale_tbl[2][16];
+    build_scale_table(scale_tbl, in->factor, passes, 1);
+
+    /* Fused Phase A + Pass 1 B1 */
+    uint64_t h = seed;
+    uint64_t t = (1ULL + seed) & 7ULL;
+    uint64_t active_count = 0;
+    double sum_scale = 0.0;
+
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint64_t i = idx + 1ULL;
+        h += REC_K;
+        t = (t + 1ULL) & 7ULL;
+
+        uint64_t w = ((h & REC_NONNEG_MASK) % 97ULL) + 1ULL;
+        uint64_t act = (((h >> 8) & 3ULL) == 0);
+        uint64_t bp = (((h >> 10) & 3ULL) == 0);
+        int64_t id = (int64_t)(i + seed_lo);
+        int64_t bonus = bp ? (int64_t)(w * 3ULL + (i & 31ULL)) : 0;
+
+        active_count += act;
+        sum_scale = sum_scale + scale_tbl[act][i & 15ULL];
+
+        if (t == 0) {
+            if (bp) {
+                bp = 0;
+                bonus = 0;
+            } else {
+                bp = 1;
+                bonus = id + (act ? 11LL : -7LL);
+            }
+        } else if (bp) {
+            bonus += act ? 1LL : -1LL;
+        }
+
+        rows[idx] = w | (bp << 9) | (((uint64_t)(id + REC_ID_BIAS)) << 10) | ((uint64_t)bonus << 37);
+    }
+
+    const int is_pow2 = ((n & (n - 1ULL)) == 0);
+    const uint64_t mask_n = n - 1ULL;
+    uint64_t inv_m = 0;
+    uint32_t shift_k = 0;
+    if (!is_pow2) {
+        shift_k = 63U - (uint32_t)__builtin_clzll(n);
+        inv_m = udiv128_hi(1ULL << shift_k, 0ULL, n);
+    }
+
+    uint64_t sum_id_b = 0, sum_weight = 0, sum_bonus = 0, bonus_count = 0;
+
+    /* Passes 1 .. passes - 1 */
+    for (uint32_t pass = 1; pass < passes; pass++) {
+        if (is_pow2) {
+            full_b2_pass(rows, n, seed, pass, 1, mask_n, 0, 0, 0, &sum_id_b, &sum_weight, &sum_bonus, &bonus_count);
+        } else {
+            full_b2_pass(rows, n, seed, pass, 0, 0, inv_m, shift_k, 0, &sum_id_b, &sum_weight, &sum_bonus, &bonus_count);
+        }
+
+        /* B1 for pass + 1 */
+        uint32_t np = pass + 1U;
+        uint64_t h1 = seed;
+        uint64_t t1 = ((uint64_t)np + seed) & 7ULL;
+        uint64_t add_pos = (uint64_t)np << 37;
+        uint64_t add_neg = (0ULL - (uint64_t)np) << 37;
+        int64_t off_pos = (int64_t)np * 11LL - REC_ID_BIAS;
+        int64_t off_neg = -(int64_t)np * 7LL - REC_ID_BIAS;
+
+        for (uint64_t idx = 0; idx < n; idx++) {
+            h1 += REC_K;
+            t1 = (t1 + 1ULL) & 7ULL;
+            uint64_t v = rows[idx];
+            uint64_t act = (((h1 >> 8) & 3ULL) == 0);
+            if (t1 != 0) {
+                uint64_t delta = act ? add_pos : add_neg;
+                rows[idx] = v + ((v & 512ULL) ? delta : 0ULL);
+            } else {
+                int64_t id_biased = (int64_t)((v >> 10) & REC_MASK27);
+                int64_t new_b = id_biased + (act ? off_pos : off_neg);
+                uint64_t set_v = (v & REC_LOW37) | 512ULL | ((uint64_t)new_b << 37);
+                rows[idx] = (v & 512ULL) ? (v ^ 512ULL) : set_v;
+            }
+        }
+    }
+
+    /* Final pass B2 fused with Phase C digest */
+    if (is_pow2) {
+        full_b2_pass(rows, n, seed, passes, 1, mask_n, 0, 0, 1, &sum_id_b, &sum_weight, &sum_bonus, &bonus_count);
+    } else {
+        full_b2_pass(rows, n, seed, passes, 0, 0, inv_m, shift_k, 1, &sum_id_b, &sum_weight, &sum_bonus, &bonus_count);
+    }
+
+    out->sum_id = (int64_t)(sum_id_b - n * REC_ID_BIAS_U);
+    out->sum_weight = (int64_t)sum_weight;
+    out->sum_bonus = (int64_t)sum_bonus;
+    out->bonus_count = bonus_count;
+    out->active_count = active_count;
+    out->sum_scale = sum_scale;
+
+    if (in->probe >= 1 && (uint64_t)in->probe <= n) {
+        uint64_t p = (uint64_t)in->probe;
+        uint64_t vp = rows[p - 1ULL];
+        uint64_t hp = p * REC_K + seed;
+        uint64_t pact = (((hp >> 8) & 3ULL) == 0);
+        uint64_t pbp = (vp >> 9) & 1ULL;
+        out->probe_present = 1;
+        out->probe_id = (int64_t)((vp >> 10) & REC_MASK27) - REC_ID_BIAS;
+        out->probe_weight = (int64_t)(vp & 511ULL);
+        out->probe_scale = scale_tbl[pact][p & 15ULL];
+        out->probe_active = (uint8_t)pact;
+        out->probe_bonus_present = (uint8_t)pbp;
+        out->probe_bonus = pbp ? ((int64_t)vp >> 37) : 0;
+    } else {
+        zero_probe(out);
+    }
+    zero_pad(out);
+}
+
+static __attribute__((noinline)) void retained_full_stack(const RetainedIn *in, RetainedOut *out) {
+    uint64_t buf[REC_STACK_BYTES / 8ULL] __attribute__((aligned(64)));
+    retained_full_core(buf, in, out);
+}
+
+/* =========================================================================
+ * record_retained — Selective mode (flags == 0), active-only (~3.19 B/rec)
+ * ========================================================================= */
+
+static __attribute__((always_inline)) inline void sel_b2_pass(
+    uint64_t *__restrict state,
+    const uint32_t *__restrict orig_i,
+    const uint64_t *__restrict bits,
+    const uint32_t *__restrict prefix,
+    uint64_t active_count,
+    uint64_t n,
+    uint64_t seed,
+    uint32_t pass,
+    int is_pow2,
+    uint64_t mask_n,
+    uint64_t inv_m,
+    uint32_t shift_k,
+    int is_last,
+    uint64_t *io_sum_id_act_b,
+    uint64_t *io_sum_weight,
+    uint64_t *io_sum_bonus,
+    uint64_t *io_bonus_count
+) {
+    const uint64_t seed_lo = seed & 255ULL;
+    const uint64_t seed_plus_pass = seed + (uint64_t)pass;
+    uint64_t sum_id_b = 0;
+    uint64_t sum_w = *io_sum_weight;
+    uint64_t sum_b = *io_sum_bonus;
+    uint64_t b_cnt = *io_bonus_count;
+
+    for (uint64_t a = 0; a < active_count; a++) {
+        uint64_t i = (uint64_t)orig_i[a];
+        uint64_t vi = state[a];
+        uint64_t wi = vi & 511ULL;
+        uint64_t mix = wi * 131ULL + i + seed_plus_pass;
+
+        uint64_t j0;
+        if (is_pow2) {
+            j0 = mix & mask_n;
+        } else {
+            j0 = fast_mod(mix & REC_NONNEG_MASK, n, inv_m, shift_k);
+        }
+        uint64_t j = j0 + 1ULL;
+        uint64_t hj = j * REC_K + seed;
+        uint64_t act_j = (((hj >> 8) & 3ULL) == 0);
+        uint64_t act_mask = 0ULL - act_j;
+
+        /* Branchless active lookup (inactive hits index 0 in L1) */
+        uint64_t safe_blk = (j0 >> 6) & act_mask;
+        uint64_t word = bits[safe_blk];
+        uint64_t bmask = (1ULL << (j0 & 63ULL)) - 1ULL;
+        uint64_t idx = ((uint64_t)prefix[safe_blk] + (uint64_t)__builtin_popcountll(word & bmask)) & act_mask;
+        uint64_t vj = state[idx];
+
+        uint64_t act_id_lo = (vj >> 10) & 255ULL;
+        uint64_t act_w63 = vj & 63ULL;
+        int64_t act_jb = (vj & 512ULL) ? ((int64_t)vj >> 37) : 0;
+
+        /* Branchless inactive recomputation (zero memory) */
+        uint64_t inact_id_lo = (j + seed_lo) & 255ULL;
+        uint64_t inact_jw = ((hj & REC_NONNEG_MASK) % 97ULL) + 1ULL;
+        uint64_t inact_w63 = inact_jw & 63ULL;
+        uint64_t inact_bp_mask = 0ULL - (uint64_t)(((hj >> 10) & 3ULL) == 0);
+        int64_t inact_jb = (int64_t)((inact_jw * 3ULL + (j & 31ULL)) & inact_bp_mask);
+
+        uint64_t j_id_lo = (act_id_lo & act_mask) | (inact_id_lo & ~act_mask);
+        uint64_t j_w63 = (act_w63 & act_mask) | (inact_w63 & ~act_mask);
+        int64_t jb = (int64_t)(((uint64_t)act_jb & act_mask) | ((uint64_t)inact_jb & ~act_mask));
+
+        uint64_t dw = j_w63 + ((uint64_t)jb & 31ULL) + (uint64_t)pass;
+        int64_t did = (int64_t)j_id_lo + jb;
+        uint64_t vi_new = vi + dw + ((uint64_t)did << 10);
+        state[a] = vi_new;
+
+        if (is_last) {
+            sum_id_b += (vi_new >> 10) & REC_MASK27;
+            sum_w += vi_new & 511ULL;
+            uint64_t bp = (vi_new >> 9) & 1ULL;
+            b_cnt += bp;
+            sum_b += bp ? (uint64_t)((int64_t)vi_new >> 37) : 0ULL;
+        }
+    }
+
+    if (is_last) {
+        *io_sum_id_act_b = sum_id_b;
+        *io_sum_weight = sum_w;
+        *io_sum_bonus = sum_b;
+        *io_bonus_count = b_cnt;
+    }
+}
+
+static void retained_sel_core(
+    uint8_t *__restrict base,
+    uint64_t active_count,
+    uint64_t n_blocks,
+    uint64_t state_bytes,
+    uint64_t orig_bytes,
+    uint64_t bits_bytes,
+    const RetainedIn *in,
+    RetainedOut *out
+) {
+    const uint64_t n = in->n;
+    const uint64_t seed = (uint64_t)in->seed;
+    const uint64_t seed_lo = seed & 255ULL;
+    const uint32_t passes = in->passes;
+
+    uint64_t *__restrict state = (uint64_t *)base;
+    uint32_t *__restrict orig_i = (uint32_t *)(base + state_bytes);
+    uint64_t *__restrict bits = (uint64_t *)(base + state_bytes + orig_bytes);
+    uint32_t *__restrict prefix = (uint32_t *)(base + state_bytes + orig_bytes + bits_bytes);
+
+    double scale_tbl[2][16];
+    build_scale_table(scale_tbl, in->factor, passes, 0);
+
+    /* Fused Phase A + Pass 1 B1 (inactive digested directly; active compacted) */
+    uint64_t sum_id = 0;
+    uint64_t sum_weight = 0;
+    uint64_t sum_bonus = 0;
+    uint64_t bonus_count = 0;
+    double sum_scale = 0.0;
+
+    uint64_t a = 0;
+    uint64_t h = seed;
+    uint64_t t = (1ULL + seed) & 7ULL;
+
+    for (uint64_t blk = 0; blk < n_blocks; blk++) {
+        prefix[blk] = (uint32_t)a;
+        uint64_t word = 0;
+        uint64_t base_idx = blk << 6;
+        uint64_t lim = n - base_idx;
+        if (lim > 64ULL) {
+            lim = 64ULL;
+        }
+        for (uint64_t bit = 0; bit < lim; bit++) {
+            uint64_t i = base_idx + bit + 1ULL;
+            h += REC_K;
+            t = (t + 1ULL) & 7ULL;
+
+            uint64_t w = ((h & REC_NONNEG_MASK) % 97ULL) + 1ULL;
+            uint64_t act = (((h >> 8) & 3ULL) == 0);
+            uint64_t bp = (((h >> 10) & 3ULL) == 0);
+            int64_t id = (int64_t)(i + seed_lo);
+            int64_t bonus = bp ? (int64_t)(w * 3ULL + (i & 31ULL)) : 0;
+
+            sum_scale = sum_scale + scale_tbl[act][i & 15ULL];
+
+            uint64_t inact = act ^ 1ULL;
+            sum_id += inact ? (uint64_t)id : 0ULL;
+            sum_weight += inact ? w : 0ULL;
+            sum_bonus += (inact & bp) ? (uint64_t)bonus : 0ULL;
+            bonus_count += (inact & bp);
+
+            uint64_t bp1;
+            int64_t bonus1;
+            if (t == 0) {
+                bp1 = bp ^ 1ULL;
+                bonus1 = bp ? 0 : (id + 11LL);
+            } else {
+                bp1 = bp;
+                bonus1 = bp ? (bonus + 1LL) : 0;
+            }
+            state[a] = w | (bp1 << 9) | (((uint64_t)(id + REC_ID_BIAS)) << 10) | ((uint64_t)bonus1 << 37);
+            orig_i[a] = (uint32_t)i;
+            a += act;
+            word |= (act << bit);
+        }
+        bits[blk] = word;
+    }
+
+    const int is_pow2 = ((n & (n - 1ULL)) == 0);
+    const uint64_t mask_n = n - 1ULL;
+    uint64_t inv_m = 0;
+    uint32_t shift_k = 0;
+    if (!is_pow2) {
+        shift_k = 63U - (uint32_t)__builtin_clzll(n);
+        inv_m = udiv128_hi(1ULL << shift_k, 0ULL, n);
+    }
+
+    uint64_t sum_id_act_b = 0;
+
+    for (uint32_t pass = 1; pass < passes; pass++) {
+        if (is_pow2) {
+            sel_b2_pass(state, orig_i, bits, prefix, active_count, n, seed, pass, 1, mask_n, 0, 0, 0,
+                        &sum_id_act_b, &sum_weight, &sum_bonus, &bonus_count);
+        } else {
+            sel_b2_pass(state, orig_i, bits, prefix, active_count, n, seed, pass, 0, 0, inv_m, shift_k, 0,
+                        &sum_id_act_b, &sum_weight, &sum_bonus, &bonus_count);
+        }
+
+        /* Active-only branchless B1 for pass + 1 */
+        uint32_t np = pass + 1U;
+        uint64_t add_pos = (uint64_t)np << 37;
+        int64_t off_pos = (int64_t)np * 11LL - REC_ID_BIAS;
+        uint64_t seed_np = seed + (uint64_t)np;
+
+        for (uint64_t k = 0; k < active_count; k++) {
+            uint64_t v = state[k];
+            uint64_t tk = ((uint64_t)orig_i[k] + seed_np) & 7ULL;
+            uint64_t bp = v & 512ULL;
+            int64_t id_biased = (int64_t)((v >> 10) & REC_MASK27);
+            int64_t new_b = id_biased + off_pos;
+            uint64_t t0_v = bp ? (v ^ 512ULL) : ((v & REC_LOW37) | 512ULL | ((uint64_t)new_b << 37));
+            uint64_t tn_v = bp ? (v + add_pos) : v;
+            state[k] = (tk == 0) ? t0_v : tn_v;
+        }
+    }
+
+    /* Final pass B2 fused with active Phase C digest */
+    if (is_pow2) {
+        sel_b2_pass(state, orig_i, bits, prefix, active_count, n, seed, passes, 1, mask_n, 0, 0, 1,
+                    &sum_id_act_b, &sum_weight, &sum_bonus, &bonus_count);
+    } else {
+        sel_b2_pass(state, orig_i, bits, prefix, active_count, n, seed, passes, 0, 0, inv_m, shift_k, 1,
+                    &sum_id_act_b, &sum_weight, &sum_bonus, &bonus_count);
+    }
+
+    out->sum_id = (int64_t)(sum_id + sum_id_act_b - active_count * REC_ID_BIAS_U);
+    out->sum_weight = (int64_t)sum_weight;
+    out->sum_bonus = (int64_t)sum_bonus;
+    out->bonus_count = bonus_count;
+    out->active_count = active_count;
+    out->sum_scale = sum_scale;
+
+    if (in->probe >= 1 && (uint64_t)in->probe <= n) {
+        uint64_t p = (uint64_t)in->probe;
+        uint64_t hp = p * REC_K + seed;
+        uint64_t pact = (((hp >> 8) & 3ULL) == 0);
+        out->probe_present = 1;
+        out->probe_active = (uint8_t)pact;
+        out->probe_scale = scale_tbl[pact][p & 15ULL];
+        if (pact) {
+            uint64_t p0 = p - 1ULL;
+            uint64_t idx = (uint64_t)prefix[p0 >> 6] +
+                           (uint64_t)__builtin_popcountll(bits[p0 >> 6] & ((1ULL << (p0 & 63ULL)) - 1ULL));
+            uint64_t vp = state[idx];
+            uint64_t pbp = (vp >> 9) & 1ULL;
+            out->probe_id = (int64_t)((vp >> 10) & REC_MASK27) - REC_ID_BIAS;
+            out->probe_weight = (int64_t)(vp & 511ULL);
+            out->probe_bonus_present = (uint8_t)pbp;
+            out->probe_bonus = pbp ? ((int64_t)vp >> 37) : 0;
+        } else {
+            uint64_t pw = ((hp & REC_NONNEG_MASK) % 97ULL) + 1ULL;
+            uint64_t pbp = (((hp >> 10) & 3ULL) == 0);
+            out->probe_id = (int64_t)(p + seed_lo);
+            out->probe_weight = (int64_t)pw;
+            out->probe_bonus_present = (uint8_t)pbp;
+            out->probe_bonus = pbp ? (int64_t)(pw * 3ULL + (p & 31ULL)) : 0;
+        }
+    } else {
+        zero_probe(out);
+    }
+    zero_pad(out);
+}
+
+static __attribute__((noinline)) void retained_sel_stack(
+    uint64_t active_count,
+    uint64_t n_blocks,
+    uint64_t state_bytes,
+    uint64_t orig_bytes,
+    uint64_t bits_bytes,
+    const RetainedIn *in,
+    RetainedOut *out
+) {
+    uint64_t buf[REC_STACK_BYTES / 8ULL] __attribute__((aligned(64)));
+    retained_sel_core((uint8_t *)buf, active_count, n_blocks, state_bytes, orig_bytes, bits_bytes, in, out);
+}
+
+/* =========================================================================
+ * record_retained — Wide 64-bit fallback (n > 4190000, 18 B/rec, no cap)
+ * ========================================================================= */
+
+static __attribute__((cold, noinline)) uint32_t retained_wide(const RetainedIn *in, RetainedOut *out) {
+    const uint64_t n = in->n;
+    const uint64_t seed = (uint64_t)in->seed;
+    const uint64_t seed_lo = seed & 255ULL;
+    const uint32_t passes = in->passes;
+    const int full = (int)(in->flags & 1U);
+
+    uint64_t id_bytes = n * 8ULL;
+    uint64_t bonus_bytes = n * 8ULL;
+    uint64_t wf_bytes = n * 2ULL;
+    uint64_t map_len = (id_bytes + bonus_bytes + wf_bytes + 4095ULL) & ~4095ULL;
+
+    uint8_t *base = (uint8_t *)sys_mmap(map_len);
+    if (!base) {
+        return RECORD_OOM;
+    }
+
+    int64_t *ids = (int64_t *)base;
+    int64_t *bonuses = (int64_t *)(base + id_bytes);
+    uint16_t *wf = (uint16_t *)(base + id_bytes + bonus_bytes);
+
+    double scale_tbl[2][16];
+    build_scale_table(scale_tbl, in->factor, passes, full);
+
+    uint64_t active_count = 0;
+    double sum_scale = 0.0;
+    uint64_t h = seed;
+
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint64_t i = idx + 1ULL;
+        h += REC_K;
+        uint64_t w = ((h & REC_NONNEG_MASK) % 97ULL) + 1ULL;
+        uint64_t act = (((h >> 8) & 3ULL) == 0);
+        uint64_t bp = (((h >> 10) & 3ULL) == 0);
+        ids[idx] = (int64_t)(i + seed_lo);
+        bonuses[idx] = bp ? (int64_t)(w * 3ULL + (i & 31ULL)) : 0;
+        wf[idx] = (uint16_t)(w | (bp << 9) | (act << 10));
+        active_count += act;
+        sum_scale = sum_scale + scale_tbl[act][i & 15ULL];
+    }
+
+    const int is_pow2 = ((n & (n - 1ULL)) == 0);
+    const uint64_t mask_n = n - 1ULL;
+    uint64_t inv_m = 0;
+    uint32_t shift_k = 0;
+    if (!is_pow2) {
+        shift_k = 63U - (uint32_t)__builtin_clzll(n);
+        inv_m = udiv128_hi(1ULL << shift_k, 0ULL, n);
+    }
+
+    for (uint32_t pass = 1; pass <= passes; pass++) {
+        for (uint64_t idx = 0; idx < n; idx++) {
+            uint16_t f = wf[idx];
+            uint64_t act = (f >> 10) & 1ULL;
+            if (act || full) {
+                uint64_t t = (idx + 1ULL + (uint64_t)pass + seed) & 7ULL;
+                uint64_t bp = (f >> 9) & 1ULL;
+                if (t == 0) {
+                    if (bp) {
+                        wf[idx] = (uint16_t)(f ^ 512U);
+                    } else {
+                        wf[idx] = (uint16_t)(f | 512U);
+                        uint64_t off = act ? ((uint64_t)pass * 11ULL) : (0ULL - (uint64_t)pass * 7ULL);
+                        bonuses[idx] = (int64_t)((uint64_t)ids[idx] + off);
+                    }
+                } else if (bp) {
+                    uint64_t d = act ? (uint64_t)pass : (0ULL - (uint64_t)pass);
+                    bonuses[idx] = (int64_t)((uint64_t)bonuses[idx] + d);
+                }
+            }
+        }
+
+        for (uint64_t idx = 0; idx < n; idx++) {
+            uint16_t fi = wf[idx];
+            if (full || (fi & 1024U)) {
+                uint64_t wi = fi & 511ULL;
+                uint64_t mix = wi * 131ULL + (idx + 1ULL) + seed + (uint64_t)pass;
+                uint64_t j0 = is_pow2 ? (mix & mask_n) : fast_mod(mix & REC_NONNEG_MASK, n, inv_m, shift_k);
+                uint16_t fj = wf[j0];
+                uint64_t j_id = (uint64_t)ids[j0];
+                uint64_t j_w = fj & 511ULL;
+                uint64_t jb = (fj & 512U) ? (uint64_t)bonuses[j0] : 0ULL;
+                uint64_t new_w = wi + (j_w & 63ULL) + (jb & 31ULL) + (uint64_t)pass;
+                wf[idx] = (uint16_t)((fi & ~511U) | (uint16_t)new_w);
+                ids[idx] = (int64_t)((uint64_t)ids[idx] + (j_id & 255ULL) + jb);
+            }
+        }
+    }
+
+    uint64_t sum_id = 0, sum_weight = 0, sum_bonus = 0, bonus_count = 0;
+    for (uint64_t idx = 0; idx < n; idx++) {
+        uint16_t f = wf[idx];
+        sum_id += (uint64_t)ids[idx];
+        sum_weight += f & 511ULL;
+        if (f & 512U) {
+            bonus_count++;
+            sum_bonus += (uint64_t)bonuses[idx];
+        }
+    }
+
+    out->sum_id = (int64_t)sum_id;
+    out->sum_weight = (int64_t)sum_weight;
+    out->sum_bonus = (int64_t)sum_bonus;
+    out->bonus_count = bonus_count;
+    out->active_count = active_count;
+    out->sum_scale = sum_scale;
+
+    if (in->probe >= 1 && (uint64_t)in->probe <= n) {
+        uint64_t p = (uint64_t)in->probe;
+        uint64_t idx = p - 1ULL;
+        uint16_t fp = wf[idx];
+        uint64_t pact = (fp >> 10) & 1ULL;
+        uint64_t pbp = (fp >> 9) & 1ULL;
+        out->probe_present = 1;
+        out->probe_id = ids[idx];
+        out->probe_weight = (int64_t)(fp & 511ULL);
+        out->probe_scale = scale_tbl[pact][p & 15ULL];
+        out->probe_active = (uint8_t)pact;
+        out->probe_bonus_present = (uint8_t)pbp;
+        out->probe_bonus = pbp ? bonuses[idx] : 0;
+    } else {
+        zero_probe(out);
+    }
+    zero_pad(out);
+
+    sys_munmap(base, map_len);
+    return RECORD_OK;
+}
+
+uint32_t record_retained(const RetainedIn *in, RetainedOut *out) {
+    if (in->passes == 0U || in->passes > 4U || (in->flags & ~1U) != 0U) {
+        return RECORD_BAD_ARGS;
+    }
+    if ((in->n >> 58) != 0ULL) {
+        return RECORD_OVERFLOW;
+    }
+    if (in->n == 0ULL) {
+        out->sum_id = 0;
+        out->sum_weight = 0;
+        out->sum_bonus = 0;
+        out->bonus_count = 0;
+        out->active_count = 0;
+        out->sum_scale = 0.0;
+        zero_probe(out);
+        zero_pad(out);
+        return RECORD_OK;
+    }
+
+    const uint64_t n = in->n;
+    if (n > REC_COMPACT_MAX_N) {
+        return retained_wide(in, out);
+    }
+
+    if ((in->flags & 1U) != 0U) {
+        uint64_t bytes = n * 8ULL;
+        if (bytes <= REC_STACK_BYTES) {
+            retained_full_stack(in, out);
+            return RECORD_OK;
+        }
+        uint64_t map_len = (bytes + 4095ULL) & ~4095ULL;
+        uint64_t *rows = (uint64_t *)sys_mmap(map_len);
+        if (!rows) {
+            return RECORD_OOM;
+        }
+        retained_full_core(rows, in, out);
+        sys_munmap(rows, map_len);
+        return RECORD_OK;
+    }
+
+    /* Selective mode (flags == 0): count active rows first */
+    const uint64_t seed = (uint64_t)in->seed;
+    uint64_t active_count = 0;
+    uint64_t h = seed;
+    for (uint64_t idx = 0; idx < n; idx++) {
+        h += REC_K;
+        active_count += (((h >> 8) & 3ULL) == 0);
+    }
+
+    if (active_count == 0ULL) {
+        double scale_tbl[2][16];
+        build_scale_table(scale_tbl, in->factor, in->passes, 0);
+        const uint64_t seed_lo = seed & 255ULL;
+        uint64_t sum_id = 0, sum_weight = 0, sum_bonus = 0, bonus_count = 0;
+        double sum_scale = 0.0;
+        h = seed;
+        for (uint64_t idx = 0; idx < n; idx++) {
+            uint64_t i = idx + 1ULL;
+            h += REC_K;
+            uint64_t w = ((h & REC_NONNEG_MASK) % 97ULL) + 1ULL;
+            uint64_t bp = (((h >> 10) & 3ULL) == 0);
+            sum_id += i + seed_lo;
+            sum_weight += w;
+            sum_bonus += bp ? (w * 3ULL + (i & 31ULL)) : 0ULL;
+            bonus_count += bp;
+            sum_scale = sum_scale + scale_tbl[0][i & 15ULL];
+        }
+        out->sum_id = (int64_t)sum_id;
+        out->sum_weight = (int64_t)sum_weight;
+        out->sum_bonus = (int64_t)sum_bonus;
+        out->bonus_count = bonus_count;
+        out->active_count = 0;
+        out->sum_scale = sum_scale;
+        if (in->probe >= 1 && (uint64_t)in->probe <= n) {
+            uint64_t p = (uint64_t)in->probe;
+            uint64_t hp = p * REC_K + seed;
+            uint64_t pw = ((hp & REC_NONNEG_MASK) % 97ULL) + 1ULL;
+            uint64_t pbp = (((hp >> 10) & 3ULL) == 0);
+            out->probe_present = 1;
+            out->probe_id = (int64_t)(p + seed_lo);
+            out->probe_weight = (int64_t)pw;
+            out->probe_scale = scale_tbl[0][p & 15ULL];
+            out->probe_active = 0;
+            out->probe_bonus_present = (uint8_t)pbp;
+            out->probe_bonus = pbp ? (int64_t)(pw * 3ULL + (p & 31ULL)) : 0;
+        } else {
+            zero_probe(out);
+        }
+        zero_pad(out);
+        return RECORD_OK;
+    }
+
+    uint64_t n_blocks = (n + 63ULL) >> 6;
+    uint64_t state_bytes = (active_count + 1ULL) * 8ULL;
+    uint64_t orig_bytes = (((active_count + 1ULL) * 4ULL) + 7ULL) & ~7ULL;
+    uint64_t bits_bytes = n_blocks * 8ULL;
+    uint64_t prefix_bytes = n_blocks * 4ULL;
+    uint64_t total_bytes = state_bytes + orig_bytes + bits_bytes + prefix_bytes;
+
+    if (total_bytes <= REC_STACK_BYTES) {
+        retained_sel_stack(active_count, n_blocks, state_bytes, orig_bytes, bits_bytes, in, out);
+        return RECORD_OK;
+    }
+
+    uint64_t map_len = (total_bytes + 4095ULL) & ~4095ULL;
+    uint8_t *base = (uint8_t *)sys_mmap(map_len);
+    if (!base) {
+        return RECORD_OOM;
+    }
+    retained_sel_core(base, active_count, n_blocks, state_bytes, orig_bytes, bits_bytes, in, out);
+    sys_munmap(base, map_len);
+    return RECORD_OK;
+}
+
+/* =========================================================================
+ * record_churn — Zero-allocation, zero-syscall, critical-path optimized
+ * ========================================================================= */
+
+static void churn_small(uint64_t n, uint64_t seed, double factor, uint32_t mode, ChurnOut *out) {
+    uint64_t prev = seed;
+    uint64_t bonus_count = 0;
+    uint64_t active_count = 0;
+    double sum_scale = 0.0;
+    double last_scale = 0.0;
+
+    for (uint64_t i = 1; i <= n; i++) {
+        uint64_t m = (i ^ prev) * REC_K + seed;
+        uint64_t id = i + (prev & 255ULL);
+        uint64_t w = ((m & REC_NONNEG_MASK) % 31ULL) + 1ULL;
+        double sc = (double)(int64_t)w * factor;
+        uint64_t act = (m >> 6) & 1ULL;
+        uint64_t bp = (((m >> 7) & 3ULL) == 0);
+        uint64_t bonus = bp ? (id + w * 3ULL) : 0ULL;
+
+        if (mode == 0U) {
+            if (act) {
+                sc = sc + factor;
+                if (bp) {
+                    bonus = bonus + w;
+                } else if ((w & 3ULL) == 0) {
+                    bp = 1;
+                    bonus = w * 5ULL;
+                }
+            }
+        } else {
+            if (act) {
+                sc = sc + factor;
+                if (bp) {
+                    bp = 0;
+                } else {
+                    bp = 1;
+                    bonus = id - w;
+                }
+            } else {
+                sc = sc - factor;
+                act = ((w & 1ULL) == 0) ? 1ULL : 0ULL;
+            }
+        }
+
+        uint64_t bval = bp ? bonus : 0ULL;
+        uint64_t contrib = id + w * 7ULL + bval;
+        prev += contrib;
+        sum_scale = sum_scale + sc;
+        last_scale = sc;
+        active_count += act;
+        bonus_count += bp;
+    }
+
+    out->sum_int = (int64_t)(prev - seed);
+    out->bonus_count = bonus_count;
+    out->active_count = active_count;
+    out->sum_scale = sum_scale;
+    out->last_scale = last_scale;
+}
+
+static void churn_mode0(uint64_t n, uint64_t seed, double factor, ChurnOut *out) {
+    double stbl[64];
+    for (uint64_t w = 1; w <= 31; w++) {
+        double base = (double)(int64_t)w * factor;
+        stbl[w] = base;
+        stbl[32 + w] = base + factor;
+    }
+
+    uint64_t prev = seed;
+    uint64_t bonus_count = 0;
+    uint64_t active_count = 0;
+    double sum_scale = 0.0;
+    double last_scale = 0.0;
+
+    for (uint64_t rem = n, i = 1; rem > 0; rem--, i++) {
+        uint64_t m = (i ^ prev) * REC_K + seed;
+        uint64_t id = i + (prev & 255ULL);
+        uint64_t x = m & REC_NONNEG_MASK;
+        uint64_t x1 = x + 1ULL;
+
+        uint64_t act0 = (m >> 6) & 1ULL;
+        uint64_t bp0 = (((m >> 7) & 3ULL) == 0);
+
+        uint64_t mult_bp1 = 10ULL + act0;
+        uint64_t mult31_bp1 = act0 ? 341ULL : 310ULL;
+        uint64_t mult = bp0 ? mult_bp1 : 7ULL;
+        uint64_t mult31 = bp0 ? mult31_bp1 : 217ULL;
+        uint64_t not_cand = (bp0 | (act0 ^ 1ULL)) << 2;
+
+        uint64_t base_prev = prev + id + (bp0 ? id : 0ULL);
+
+        uint64_t q = (uint64_t)(((__uint128_t)x * REC_M31) >> 68);
+        uint64_t s1 = x1 + q;
+        uint64_t w = s1 - (q << 5);
+
+        uint64_t base_a = base_prev + mult * x1;
+        uint64_t prev_base = base_a - mult31 * q;
+
+        uint64_t cond_zero = (((s1 & 3ULL) | not_cand) == 0);
+        uint64_t add5 = cond_zero ? (w * 5ULL) : 0ULL;
+        prev = prev_base + add5;
+
+        bonus_count += bp0 + cond_zero;
+        active_count += act0;
+        last_scale = stbl[(act0 << 5) | w];
+        sum_scale = sum_scale + last_scale;
+    }
+
+    out->sum_int = (int64_t)(prev - seed);
+    out->bonus_count = bonus_count;
+    out->active_count = active_count;
+    out->sum_scale = sum_scale;
+    out->last_scale = last_scale;
+}
+
+static void churn_mode1(uint64_t n, uint64_t seed, double factor, ChurnOut *out) {
+    double stbl[64];
+    for (uint64_t w = 1; w <= 31; w++) {
+        double base = (double)(int64_t)w * factor;
+        stbl[w] = base - factor;
+        stbl[32 + w] = base + factor;
+    }
+
+    uint64_t prev = seed;
+    uint64_t bonus_count = 0;
+    uint64_t active_count = 0;
+    double sum_scale = 0.0;
+    double last_scale = 0.0;
+
+    for (uint64_t rem = n, i = 1; rem > 0; rem--, i++) {
+        uint64_t m = (i ^ prev) * REC_K + seed;
+        uint64_t id = i + (prev & 255ULL);
+        uint64_t x = m & REC_NONNEG_MASK;
+        uint64_t x1 = x + 1ULL;
+
+        uint64_t act0 = (m >> 6) & 1ULL;
+        uint64_t bp0 = (((m >> 7) & 3ULL) == 0);
+        uint64_t bp_final = act0 ^ bp0;
+
+        uint64_t mult_act = act0 ? 6ULL : 10ULL;
+        uint64_t mult31_act = act0 ? 186ULL : 310ULL;
+        uint64_t mult = bp_final ? mult_act : 7ULL;
+        uint64_t mult31 = bp_final ? mult31_act : 217ULL;
+
+        uint64_t base_prev = prev + id + (bp_final ? id : 0ULL);
+
+        uint64_t q = (uint64_t)(((__uint128_t)x * REC_M31) >> 68);
+        uint64_t w = (x1 + q) - (q << 5);
+
+        uint64_t base_a = base_prev + mult * x1;
+        prev = base_a - mult31 * q;
+
+        bonus_count += bp_final;
+        active_count += act0 | ((w & 1ULL) ^ 1ULL);
+        last_scale = stbl[(act0 << 5) | w];
+        sum_scale = sum_scale + last_scale;
+    }
+
+    out->sum_int = (int64_t)(prev - seed);
+    out->bonus_count = bonus_count;
+    out->active_count = active_count;
+    out->sum_scale = sum_scale;
+    out->last_scale = last_scale;
+}
+
+uint32_t record_churn(const ChurnIn *in, ChurnOut *out) {
+    if (in->mode > 1U) {
+        return RECORD_BAD_ARGS;
+    }
+    if (in->n == 0ULL) {
+        out->sum_int = 0;
+        out->bonus_count = 0;
+        out->active_count = 0;
+        out->sum_scale = 0.0;
+        out->last_scale = 0.0;
+        return RECORD_OK;
+    }
+
+    const uint64_t n = in->n;
+    const uint64_t seed = (uint64_t)in->seed;
+    if (n < 64ULL) {
+        churn_small(n, seed, in->factor, in->mode, out);
+    } else if (in->mode == 0U) {
+        churn_mode0(n, seed, in->factor, out);
+    } else {
+        churn_mode1(n, seed, in->factor, out);
+    }
+    return RECORD_OK;
+}

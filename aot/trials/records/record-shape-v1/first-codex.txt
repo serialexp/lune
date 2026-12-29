@@ -1,0 +1,459 @@
+fb0dd2c4e7576760d73a256031a2d90b2560529953557faa80b3319b75e55ca0
+entry.c
+#include "record.h"
+
+typedef uint64_t U;
+typedef uint32_t W;
+
+#define K64 UINT64_C(6364136223846793005)
+#define POS UINT64_C(0x7fffffffffffffff)
+#define PRESENT UINT32_C(0x80000000)
+#define LOCAL_ROWS 4096
+
+#define INLINE static inline __attribute__((always_inline))
+
+INLINE long map_rows(U bytes)
+{
+    register long r10 __asm__("r10") = 0x22;
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    long result;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(9L), "D"(0L), "S"(bytes), "d"(3L),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory", "cc"
+    );
+    return result;
+}
+
+INLINE void unmap_rows(U *p, U bytes)
+{
+    long result;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(11L), "D"(p), "S"(bytes)
+        : "rcx", "r11", "memory", "cc"
+    );
+}
+
+typedef struct {
+    U multiplier;
+    U mask;
+    W shift;
+} Divider;
+
+/*
+ * For n >= 2, use ceil(2^(64+s)/n), s=floor(log2(n-1)).
+ * The numerator of the division below is 2^(64+s)-1.
+ */
+INLINE Divider make_divider(U n)
+{
+    Divider d;
+    if (n == 1) {
+        d.multiplier = 0;
+        d.mask = 0;
+        d.shift = 0;
+    } else {
+        W s = 63u - (W)__builtin_clzll(n - 1);
+        U hi = (UINT64_C(1) << s) - 1;
+        U q, rem;
+        __asm__ (
+            "divq %4"
+            : "=a"(q), "=d"(rem)
+            : "a"(UINT64_MAX), "d"(hi), "r"(n)
+            : "cc"
+        );
+        d.multiplier = q + 1;
+        d.mask = POS;
+        d.shift = s;
+    }
+    return d;
+}
+
+INLINE U partner_index(U x, U n, Divider d)
+{
+    x &= d.mask;
+    U hi = (U)(((unsigned __int128)x * d.multiplier) >> 64);
+    return x - (hi >> d.shift) * n;
+}
+
+/*
+ * Packed row:
+ *   0..8    weight
+ *  16..23   low byte of id
+ *  31       bonus presence
+ *  32..63   signed bonus if present, otherwise creation id
+ *
+ * After a bonus is removed, its creation id is dead because
+ * there can be at most one toggle in four consecutive passes.
+ */
+INLINE U pack_row(W weight, W id, W present, W payload)
+{
+    return (U)weight | ((U)(id & 255u) << 16)
+         | (U)present | ((U)payload << 32);
+}
+
+INLINE U bonus_value(U row)
+{
+    U value = (U)(int64_t)(int32_t)(W)(row >> 32);
+    return value & (U)-(U)((W)row >> 31);
+}
+
+INLINE W is_active(U h)
+{
+    return (h & 768u) == 0;
+}
+
+typedef struct {
+    U sum_id;
+    U sum_weight;
+    U sum_bonus;
+    U bonus_count;
+    U active_count;
+    U probe_id;
+    double sum_scale;
+    double probe_scale;
+} Digest;
+
+INLINE void populate(U *restrict rows, U n, U seed, double factor,
+                     U probe, W passes, W full, Digest *restrict a)
+{
+    double ordinary[16];
+    double active[16];
+
+    for (W k = 0; k < 16; ++k) {
+        double x = (double)(k + 1) * factor;
+        double y = x;
+        for (W p = 0; p < passes; ++p)
+            y = y + factor;
+        active[k] = y;
+        if (full) {
+            for (W p = 0; p < passes; ++p)
+                x = x - factor;
+        }
+        ordinary[k] = x;
+    }
+
+    U sid = 0;
+    U sw = 0;
+    U sb = 0;
+    U bc = 0;
+    U ac = 0;
+    double ss = 0.0;
+    U h = seed;
+
+    for (U i = 1; i <= n; ++i) {
+        h += K64;
+        W w = (W)((h & POS) % 97) + 1;
+        W id = (W)i + ((W)seed & 255u);
+        W act = is_active(h);
+        W present = (h & 3072u) == 0 ? PRESENT : 0;
+        W payload = present ? w * 3u + ((W)i & 31u) : id;
+
+        sid += id;
+        sw += w;
+        ac += act;
+        ss = ss + (act ? active[i & 15u] : ordinary[i & 15u]);
+
+        if (full || act) {
+            W step = act ? 1u : UINT32_MAX;
+            if (((i + seed + 1) & 7u) == 0) {
+                if (!present)
+                    payload = id + (act ? 11u : 0u - 7u);
+                present ^= PRESENT;
+            } else if (present) {
+                payload += step;
+            }
+        } else {
+            bc += present >> 31;
+            sb += present ? payload : 0;
+        }
+        rows[i - 1] = pack_row(w, id, present, payload);
+    }
+
+    a->sum_id = sid;
+    a->sum_weight = sw;
+    a->sum_bonus = sb;
+    a->bonus_count = bc;
+    a->active_count = ac;
+    a->sum_scale = ss;
+
+    if (probe && probe <= n) {
+        a->probe_id = probe + (seed & 255u);
+        W act = is_active(probe * K64 + seed);
+        a->probe_scale = act ? active[probe & 15u]
+                             : ordinary[probe & 15u];
+    } else {
+        a->probe_id = 0;
+        a->probe_scale = 0.0;
+    }
+}
+
+/*
+ * B1 for the next pass cannot be applied directly to the partner
+ * payload during B2. Instead, between passes, visit just the rows
+ * participating in the next B1.
+ */
+INLINE void field_pass(U *restrict rows, U n, U seed, W pass, W full)
+{
+    U i = 1;
+    W v = (W)(seed + K64) & 1023u;
+
+    if (!full) {
+        while (i <= n && v >= 256u) {
+            v = (v + 813u) & 1023u;
+            ++i;
+        }
+    }
+
+    while (i <= n) {
+        U r = rows[i - 1];
+        W present = (W)r & PRESENT;
+        W payload = (W)(r >> 32);
+        W act = !full || v < 256u;
+
+        if (((i + seed + pass) & 7u) == 0) {
+            if (!present)
+                payload += act ? pass * 11u : 0u - pass * 7u;
+            r ^= PRESENT;
+        } else if (present) {
+            payload += act ? pass : 0u - pass;
+        }
+
+        rows[i - 1] = (U)(W)r | ((U)payload << 32);
+
+        W stride = 1;
+        if (!full)
+            stride = v >= 211u ? 1u : 4u + (v >= 76u);
+        v = (v + stride * 813u) & 1023u;
+        i += stride;
+    }
+}
+
+INLINE void dependency_pass(U *restrict rows, U n, U seed, U probe,
+                            W pass, W full, W last, Divider div,
+                            Digest *restrict a)
+{
+    U sid = a->sum_id;
+    U sw = a->sum_weight;
+    U sb = a->sum_bonus;
+    U bc = a->bonus_count;
+    U pid = a->probe_id;
+    U i = 1;
+    W v = (W)(seed + K64) & 1023u;
+
+    if (!full) {
+        while (i <= n && v >= 256u) {
+            v = (v + 813u) & 1023u;
+            ++i;
+        }
+    }
+
+    while (i <= n) {
+        U r = rows[i - 1];
+        W low = (W)r;
+        W w = low & 511u;
+        U mix = seed + i + pass + w * 131u;
+        U j = partner_index(mix, n, div);
+
+        /* Snapshot all partner fields before the store, including self. */
+        U other = rows[j];
+        U jb = bonus_value(other);
+        W dw = ((W)other & 63u) + ((W)jb & 31u) + pass;
+        U di = ((other >> 16) & 255u) + jb;
+
+        sid += di;
+        sw += dw;
+        if (i == probe)
+            pid += di;
+
+        W payload = (W)(r >> 32);
+        W present = low & PRESENT;
+        if (!present)
+            payload += (W)di;
+
+        W id = (low >> 16) + (W)di;
+        rows[i - 1] = pack_row(w + dw, id, present, payload);
+
+        if (last) {
+            bc += present >> 31;
+            sb += bonus_value(r);
+        }
+
+        W stride = 1;
+        if (!full)
+            stride = v >= 211u ? 1u : 4u + (v >= 76u);
+        v = (v + stride * 813u) & 1023u;
+        i += stride;
+    }
+
+    a->sum_id = sid;
+    a->sum_weight = sw;
+    a->sum_bonus = sb;
+    a->bonus_count = bc;
+    a->probe_id = pid;
+}
+
+static __attribute__((noinline))
+void run_retained(U *restrict rows, const RetainedIn *in, RetainedOut *out)
+{
+    U n = in->n;
+    U seed = (U)in->seed;
+    U probe = (U)in->probe;
+    W passes = in->passes;
+    W full = in->flags;
+    Digest a;
+    Divider div = make_divider(n);
+
+    populate(rows, n, seed, in->factor, probe, passes, full, &a);
+
+    if (full) {
+        for (W p = 1; p <= passes; ++p) {
+            if (p != 1)
+                field_pass(rows, n, seed, p, 1);
+            dependency_pass(rows, n, seed, probe, p, 1, p == passes,
+                            div, &a);
+        }
+    } else {
+        for (W p = 1; p <= passes; ++p) {
+            if (p != 1)
+                field_pass(rows, n, seed, p, 0);
+            dependency_pass(rows, n, seed, probe, p, 0, p == passes,
+                            div, &a);
+        }
+    }
+
+    RetainedOut result = {0};
+    result.sum_id = (int64_t)a.sum_id;
+    result.sum_weight = (int64_t)a.sum_weight;
+    result.sum_bonus = (int64_t)a.sum_bonus;
+    result.bonus_count = a.bonus_count;
+    result.active_count = a.active_count;
+    result.sum_scale = a.sum_scale;
+
+    if (probe && probe <= n) {
+        U r = rows[probe - 1];
+        result.probe_present = 1;
+        result.probe_id = (int64_t)a.probe_id;
+        result.probe_weight = (int64_t)(r & 511u);
+        result.probe_scale = a.probe_scale;
+        result.probe_active = (uint8_t)is_active(probe * K64 + seed);
+        result.probe_bonus_present = (uint8_t)((W)r >> 31);
+        result.probe_bonus = (int64_t)bonus_value(r);
+    }
+
+    *out = result;
+}
+
+static __attribute__((noinline))
+void run_local(const RetainedIn *in, RetainedOut *out)
+{
+    U rows[LOCAL_ROWS];
+    run_retained(rows, in, out);
+}
+
+uint32_t record_retained(const RetainedIn *in, RetainedOut *out)
+{
+    if (in->passes == 0 || in->passes > 4 || (in->flags & ~1u))
+        return RECORD_BAD_ARGS;
+
+    U n = in->n;
+    if (n >> 58)
+        return RECORD_OVERFLOW;
+
+    if (!n) {
+        *out = (RetainedOut){0};
+        return RECORD_OK;
+    }
+
+    if (n <= LOCAL_ROWS) {
+        run_local(in, out);
+        return RECORD_OK;
+    }
+
+    U bytes = n * sizeof(U);
+    long address = map_rows(bytes);
+    if ((U)address >= (U)-4095)
+        return RECORD_OOM;
+
+    U *rows = (U *)(uintptr_t)address;
+    run_retained(rows, in, out);
+    unmap_rows(rows, bytes);
+    return RECORD_OK;
+}
+
+INLINE void churn_loop(U n, U seed, double factor, W mode, ChurnOut *out)
+{
+    U prev = seed;
+    U bc = 0;
+    U ac = 0;
+    double sum = 0.0;
+    double last = 0.0;
+
+    /*
+     * The mode is constant in each inlined instance. Adding negative
+     * zero preserves both possible signs of an unchanged zero scale.
+     */
+    double adjustment[2];
+    adjustment[0] = mode ? -factor : -0.0;
+    adjustment[1] = factor;
+
+    U i = 0;
+    while (i != n) {
+        ++i;
+        U m = (i ^ prev) * K64 + seed;
+        U id = i + (prev & 255u);
+        U w = (m & POS) % 31u + 1u;
+        U active = (m >> 6) & 1u;
+        U present = (m & 384u) == 0;
+        U b;
+
+        if (mode == 0) {
+            U create = active & ((w & 3u) == 0);
+            U initial = id + w * 3u + (active ? w : 0u);
+            U fallback = create ? w * 5u : 0u;
+            b = present ? initial : fallback;
+            bc += present | create;
+            ac += active;
+        } else {
+            U keep = present ^ active;
+            U value = active ? id - w : id + w * 3u;
+            b = value & (0u - keep);
+            bc += keep;
+            ac += active | ((w & 1u) == 0);
+        }
+
+        prev += id + w * 7u + b;
+
+        double x = (double)(int64_t)w * factor;
+        last = x + adjustment[active];
+        sum = sum + last;
+    }
+
+    out->sum_int = (int64_t)(prev - seed);
+    out->bonus_count = bc;
+    out->active_count = ac;
+    out->sum_scale = sum;
+    out->last_scale = last;
+}
+
+uint32_t record_churn(const ChurnIn *in, ChurnOut *out)
+{
+    if (in->mode > 1)
+        return RECORD_BAD_ARGS;
+
+    if (!in->n) {
+        *out = (ChurnOut){0};
+        return RECORD_OK;
+    }
+
+    if (in->mode)
+        churn_loop(in->n, (U)in->seed, in->factor, 1, out);
+    else
+        churn_loop(in->n, (U)in->seed, in->factor, 0, out);
+
+    return RECORD_OK;
+}
