@@ -31,6 +31,11 @@ test: build check-jit-boundaries fmt-check test-tools check-release-lib
 check-release-lib:
     zig build lib -Doptimize=ReleaseFast --prefix zig-out/release-lib
 
+# The real installer and update CLI against a local synthetic release (Linux).
+self-update-smoke:
+    zig build -Doptimize=ReleaseFast -Drelease-self-update=true -Dtest-self-update=true --prefix zig-out/self-update-smoke
+    bash tools/self-update-smoke.sh zig-out/self-update-smoke/bin/mahina
+
 # The repo's own mahina sources are in the one standard style (doc 83 §9).
 # Fix with `just fmt`.
 fmt-check: build

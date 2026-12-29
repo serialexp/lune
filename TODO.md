@@ -60,38 +60,25 @@ Recorded while rewriting the repo's Python tools in mahina itself (2026-12-28).
   - *Needed*: before the next release containing doc 94 (`ObjectType.bytes`), implement native JIT recording/lowering for `bytes` (`guard_bytes`, `blen`, `bload`, `bstore`) and update `IrOp.sencode` / `IrOp.sdecode` (currently `.recorded` is disabled in `src/stdlib/string.zig` while `IrOp.sencode`/`sdecode` and their direct IR/lowering tests remain intact).
   - *Impact*: per-byte Lua loops over `bytes` currently fall back to tier-0 under `--trace --jit-native` (`tools/check-jit-boundaries.mah` 1938 -> 2430 ms, `tools/fuzz/rng.mah` `Rng.new` 50k 36.1 -> 48.6 ms).
 
-## `mahina self-update` and a new-version notice (Bart, 2026-12-28)
+## `mahina self-update` and a new-version notice — DONE (2026-12-29)
 
-Asked for by Bart; needs a short design doc first. Do it after doc 92's Q1 (TLS)
-check and share Phase 4's download code (one `std.http` home, Rule Z-2).
+- [x] Doc 97: shared Gothab HTTPS downloads and SHA256SUMS verification,
+  release-only self-update and rollback, opt-in user timers for `install.sh`
+  installs, and a per-day detached cached stderr notice. `mahina update`
+  remains the package command.
+- [x] Loopback installer/updater and PTY tests cover consent, scheduler stubs,
+  and unchanged script input, output, exit code and recordings. Windows and
+  arm64 macOS cross-built; their updater/scheduler runtime was not exercised.
 
-- Source: gothab.io, no login needed (checked 2026-12-28):
-  `/api/v1/repos/serialexp/lune/releases`, and
-  `/releases/download/<tag>/<file>`, which answers 307 to the storage host.
-- Self-update: take the platform's archive, check it against the release's
-  SHA256SUMS, unpack beside the running binary, run the new one's `--version`,
-  keep the old one as a backup, rename into place. A way back to the backup.
-  Windows can rename a running .exe but not overwrite it. Refuse for a
-  development build and where the folder isn't writable.
-- `mahina update` is doc 92's command for packages, hence `self-update`.
-- Notice (Bart, 2026-12-28): the result of the check is stored. Any
-  invocation, running a script included, prints from the stored result and
-  never waits for the network. If there was no check today, it starts a
-  separate background process that asks gothab and stores the answer for the
-  next invocation.
-  - The background process is the same binary with a hidden subcommand. It is
-    fully detached with its own null stdio: an inherited stdout would make
-    `x=$(mahina a.mah)` wait for it.
-  - Today's attempt is claimed in the stored file before the process starts,
-    so a loop of a thousand runs starts one check and a failed one waits a day.
-  - Compare the stored version with the running one when printing, so the line
-    is gone right after an update.
-  - One line on stderr. No line and no check without a terminal, in CI, for
-    development builds, or when turned off. An unwritable cache folder means no
-    check, never an error.
-  - Test that a script's output, exit code and recordings are unchanged.
-- `install.sh` still installs from GitHub, which has no v0.2.0; it should use
-  the same Gothab source (also open with Bart).
+## Debug resume sweeps dominate the test gate (2026-12-29)
+
+On exodus, the clean-HEAD `doc 68 §5.1: every cut through table.sort's
+activation resumes after restore` test covers 4,858 safepoints and progresses
+at roughly 16 cuts/s (305.52 s in the isolated Debug run). GDB showed `cut=148` at 10 s and
+`cut=652` at 40 s, with samples in `SafeAllocator.Bucket.check`,
+`checkFreed`, and allocation footer work during VM init, deinit, and comparator
+execution. This is slow, not a hang. At least three such tests dominate the
+full gate; examine test-harness allocation/loop scaling separately from doc 97.
 
 ## Native JIT 3x slower than tier 0 on lists of lists (2026-12-28)
 

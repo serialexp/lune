@@ -75,7 +75,7 @@ echo "mahina-cli: web UI"
 for entry in "${TARGETS[@]}"; do
     read -r platform zig_target <<<"$entry"
     echo "mahina-cli: $platform (zig $zig_target)"
-    (cd "$root" && zig build -Dtarget="$zig_target" -Doptimize=ReleaseFast -Dcli-strip=true \
+    (cd "$root" && zig build -Dtarget="$zig_target" -Doptimize=ReleaseFast -Dcli-strip=true -Drelease-self-update=true \
         -Dviz-dist="$work/dist" -Dversion-commit="$commit" --prefix "$work/build/$platform")
     pkg=$work/pkg/mahina-$platform
     mkdir -p "$pkg"
@@ -83,8 +83,11 @@ for entry in "${TARGETS[@]}"; do
         *-windows)
             cp "$work/build/$platform/bin/mahina.exe" "$root/LICENSE" "$pkg/"
             # zip stores local times: pin both the timestamp and the zone.
+            chmod 755 "$pkg" "$pkg/mahina.exe"
+            chmod 644 "$pkg/LICENSE"
             TZ=UTC touch -t 198001010000 "$pkg" "$pkg/mahina.exe" "$pkg/LICENSE"
-            (cd "$work/pkg" && TZ=UTC zip -X -q -r "$stage/mahina-$platform.zip" "mahina-$platform")
+            (cd "$work/pkg" && TZ=UTC zip -X -q "$stage/mahina-$platform.zip" \
+                "mahina-$platform/" "mahina-$platform/mahina.exe" "mahina-$platform/LICENSE")
             ;;
         *)
             cp "$work/build/$platform/bin/mahina" "$root/LICENSE" "$pkg/"

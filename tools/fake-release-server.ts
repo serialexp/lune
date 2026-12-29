@@ -12,7 +12,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve, sep } from "node:path";
 
-const [rootArg, version] = process.argv.slice(2);
+const [rootArg, version, mode] = process.argv.slice(2);
 if (rootArg === undefined || version === undefined) {
     console.error("usage: tools/fake-release-server.ts <root> <version>");
     process.exit(2);
@@ -32,7 +32,7 @@ function release(tag: string, kind: "full" | "draft" | "pre" = "full") {
         assets: [{ id: "1", name: `mahina-${tag}-SHA256SUMS` }],
     };
 }
-const releases = [
+const releases = mode === "--only" ? [release(version)] : [
     release("v0.9.3"),
     release("v1.0.0", "pre"),
     release("v2.0.0", "draft"),

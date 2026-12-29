@@ -108,13 +108,24 @@ tar -xzf "$work/$asset" -C "$work"
 [ -f "$work/mahina-$platform/mahina" ] || die "$asset has no mahina-$platform/mahina"
 
 mkdir -p "$install_dir"
-# Copy beside the target, then rename over it: a running mahina is never
-# left half-written.
-cp "$work/mahina-$platform/mahina" "$install_dir/.mahina.$$"
-chmod 755 "$install_dir/.mahina.$$"
-mv -f "$install_dir/.mahina.$$" "$install_dir/mahina"
+# Verify the staged binary runs before publishing it. Updater-aware releases
+# do the rename themselves, under the same lock as manual/nightly updates.
+staged=$(mktemp "$install_dir/.mahina-install.XXXXXXXX")
+trap 'rm -f "$staged"; rm -rf "$work"' EXIT INT TERM
+cp "$work/mahina-$platform/mahina" "$staged"
+chmod 755 "$staged"
+installed_version=$("$staged" --version) || die "downloaded binary did not run"
+if printf '%s\n' "$installed_version" | grep -qx 'self-update: available'; then
+    "$staged" self-update _install "${staged##*/}" || die "could not complete installation (check for another update in progress)"
+elif [ -f "$install_dir/mahina" ] && "$install_dir/mahina" --version | grep -qx 'self-update: available'; then
+    # A pinned legacy release has no updater of its own. Let the outgoing
+    # release hold the lock; the legacy file is intentionally not registered.
+    "$install_dir/mahina" self-update _install-legacy "${staged##*/}" || die "could not install legacy release"
+else
+    mv -f "$staged" "$install_dir/mahina"
+fi
 say "installed $install_dir/mahina"
-"$install_dir/mahina" --version | sed -n '1p;2p' | sed 's/^/  /'
+printf '%s\n' "$installed_version" | sed -n '1p;2p' | sed 's/^/  /'
 
 case :${PATH}: in
     *:"$install_dir":*) ;;

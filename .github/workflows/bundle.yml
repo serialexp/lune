@@ -213,6 +213,16 @@ jobs:
         if: runner.os != 'Windows'
         run: bash tools/install-smoke.sh mahina-cli
 
+      # Full loopback update/rollback and PTY consent, with no real scheduler.
+      - name: Install Zig for the updater fixture
+        if: matrix.platform == 'x86_64-linux'
+        run: bash tools/install-zig.sh
+      - name: Smoke-test self-update
+        if: matrix.platform == 'x86_64-linux'
+        run: |
+          zig build -Doptimize=ReleaseFast -Drelease-self-update=true -Dtest-self-update=true --prefix zig-out/self-update-smoke
+          bash tools/self-update-smoke.sh zig-out/self-update-smoke/bin/mahina
+
   # The visualiser driven in headless Chrome (viz/e2e/browser-smoke.ts):
   # load a trace, Run (wasm), Run both + diff, Replay. cli-smoke proves the
   # page's files are served; this proves the page works. Once, on x86-64

@@ -32,6 +32,7 @@ const pkg_http = @import("pkg_http.zig");
 const pkg_registry = @import("pkg_registry.zig");
 const pkg_pack = @import("pkg_pack.zig");
 const pkg_cli = @import("pkg_cli.zig");
+const self_update = @import("self_update.zig");
 
 /// std's `SelfInfo` with JIT code kept out of its unwinder: in Debug and
 /// ReleaseSafe `init.gpa` traces every allocation (see `src/jit_unwind.zig`).
@@ -78,6 +79,7 @@ const usage =
     \\  mahina update [name]            raise dependency versions on their line
     \\  mahina show <name>              show version, dependents, and cache folder
     \\  mahina cache verify|clean       verify or clean the shared package cache
+    \\  mahina self-update [command]     update the CLI; see `mahina self-update --help`
     \\  mahina publish [--check]        validate, pack, and publish package from CI
     \\                                  (a script named like a command runs as `./add`)
     \\
@@ -358,17 +360,23 @@ pub fn main(init: std.process.Init) u8 {
     if (pending) |arg| if (std.mem.eql(u8, arg, "lsp")) return lspMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "dap")) return dapMain(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "fmt")) return fmtMain(init, &it);
+    if (pending) |arg| if (std.mem.eql(u8, arg, "self-update")) return self_update.main(init, &it);
     if (pending) |arg| if (std.mem.eql(u8, arg, "test")) return test_cli.main(block_cache.allocator(), init.gpa, init.io, init.environ_map, &it);
-    if (pending) |arg| if (pkg_cli.isSubcommand(arg)) return pkgCliMain(init, arg, &it);
+    if (pending) |arg| if (pkg_cli.isSubcommand(arg)) {
+        self_update.startup(init, false);
+        return pkgCliMain(init, arg, &it);
+    };
 
     // Leading options precede the script / `-e`; the first non-option argument
     // ends flag parsing.
     var topts: TraceOpts = .{};
     const first: ?[]const u8 = while (pending orelse it.next()) |arg| : (pending = null) {
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            self_update.startup(init, false);
             mahina.io.print("{s}", .{usage});
             return 0;
         } else if (std.mem.eql(u8, arg, "--version")) {
+            self_update.startup(init, false);
             printVersion();
             return 0;
         } else if (std.mem.eql(u8, arg, "--trace")) {
@@ -492,6 +500,12 @@ pub fn main(init: std.process.Init) u8 {
         } else break arg;
     } else null;
 
+    if (topts.emit_path == null and topts.keyframe_path == null and topts.effects_path == null and topts.coverage_path == null and
+        !(if (first) |arg| std.mem.eql(u8, arg, "--replay") else false))
+    {
+        self_update.startup(init, first == null);
+    }
+
     // Native codegen exists for one target. Elsewhere no trace has a page,
     // and under the flag a trace with no page is not entered (the anchor
     // walk's native safety net; only a precise trace still runs, on tier
@@ -598,6 +612,7 @@ fn printVersion() void {
         if (mahina.nativegen.is_x64_linux) "yes" else "no, x86-64 Linux only",
         if (viz_assets.embedded) "built in" else "not built in",
     });
+    if (self_update.available) mahina.io.print("self-update: available\n", .{});
 }
 
 const viz_usage =
@@ -1536,6 +1551,7 @@ test {
     _ = pkg_registry;
     _ = pkg_pack;
     _ = pkg_cli;
+    _ = self_update;
     _ = @import("pkg_cli_test.zig");
     _ = @import("pkg_publish_test.zig");
 }

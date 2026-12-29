@@ -150,6 +150,10 @@ pub fn build(b: *std.Build) void {
     // drops them on a ReleaseFast build).
     const cli_frame_pointers = b.option(bool, "cli-frame-pointers", "Keep frame pointers in the CLI (for perf call graphs)") orelse false;
 
+    const cli_options = b.addOptions();
+    cli_options.addOption(bool, "self_update", b.option(bool, "release-self-update", "Enable self-update in the distributed CLI") orelse false);
+    cli_options.addOption(bool, "self_update_test", b.option(bool, "test-self-update", "Allow an explicit loopback API and alternate version in updater smoke tests") orelse false);
+
     // The CLI executable. Thin shell over the library module for now.
     const exe = b.addExecutable(.{
         .name = "mahina",
@@ -162,6 +166,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "mahina", .module = mod },
                 .{ .name = "viz_assets", .module = viz_assets_mod },
+                .{ .name = "cli_options", .module = cli_options.createModule() },
             },
         }),
     });
