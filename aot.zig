@@ -15,6 +15,7 @@ test {
     _ = @import("aot/whole/call_closure_test.zig");
     _ = @import("aot/whole/table_fallback_test.zig");
     _ = @import("aot/whole/dense_alloc_test.zig");
+    _ = @import("aot/whole/cross_call_loop_test.zig");
     _ = @import("aot/whole/power.zig");
     _ = @import("aot/whole/roots.zig");
     _ = @import("aot/whole/order_flow.zig");

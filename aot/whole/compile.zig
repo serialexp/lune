@@ -43,6 +43,14 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         if (try @import("cli_print.zig").compile(gpa, chunk.proto, options)) |image| return image;
         if (try @import("cli_number.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
         if (try @import("cli_arith.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
+        {
+            var ccl_fail = @import("cross_call_loop.zig").FailureInfo{};
+            const ccl_res = @import("cross_call_loop.zig").compile(gpa, chunk.proto, path, options, &ccl_fail) catch |err| {
+                if (err == error.UnprovedTableLifetime) failure.* = .{ .line = ccl_fail.line, .operation = ccl_fail.op };
+                return err;
+            };
+            if (ccl_res) |image| return image;
+        }
         if (try @import("record_shape.zig").compilePureRecords(gpa, chunk.proto, path, options)) |image| return image;
         if (try @import("dense_loop.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
         if (try @import("record_shape.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
@@ -68,10 +76,26 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         defer arena.deinit();
         var builder = @import("lift.zig").Builder{ .graph = .{ .arena = arena.allocator(), .options = options }, .at = &at };
         builder.build(chunk.proto) catch |why| {
+            if (options.enabled(.constants)) {
+                var ccl_fail = @import("cross_call_loop.zig").FailureInfo{};
+                const ccl_res = @import("cross_call_loop.zig").compileFallback(gpa, chunk.proto, path, options, &ccl_fail) catch |ccl_err| {
+                    if (ccl_err == error.UnprovedTableLifetime) failure.* = .{ .line = ccl_fail.line, .operation = ccl_fail.op };
+                    return ccl_err;
+                };
+                if (ccl_res) |image| return image;
+            }
             failure.* = .{ .line = at.proto.spans[at.pc].line, .operation = @tagName(at.proto.code[at.pc].op) };
             return why;
         };
         @import("extent.zig").plan(&builder.graph) catch |why| {
+            if (options.enabled(.constants)) {
+                var ccl_fail = @import("cross_call_loop.zig").FailureInfo{};
+                const ccl_res = @import("cross_call_loop.zig").compileFallback(gpa, chunk.proto, path, options, &ccl_fail) catch |ccl_err| {
+                    if (ccl_err == error.UnprovedTableLifetime) failure.* = .{ .line = ccl_fail.line, .operation = ccl_fail.op };
+                    return ccl_err;
+                };
+                if (ccl_res) |image| return image;
+            }
             failure.* = .{ .line = builder.graph.proof_line, .operation = "storage proof" };
             return why;
         };

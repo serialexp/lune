@@ -760,6 +760,7 @@ for p=1,3 do b[1]=a[1]+1 b[n]=a[n]+1 a,b=b,a end]], "10.5" },
     require("aot.whole.test_records")(root, compiler, invoke)
     require("aot.whole.test_closures")(root, compiler, invoke)
     require("aot.whole.test_tables")(root, compiler, invoke)
+    require("aot.whole.test_cross_call_loop")(root, compiler, invoke)
     local file = root .. "/unsupported.mah"
     for name in pairs(string) do
         F.write(file, "local t={x='hello'} print(t.x." .. name .. "==nil)")

@@ -1,3 +1,13 @@
+EXPERIMENT/AOT (2026-12-30) @lively-badger Phase 3 (`cross-call-loop-v1`) GATE 5 SEALED (53/53 unseen private PASS, 0 JIT losses, 0 tier0/jit regressions; all 3 Doc 93 phases complete).
+- Unseen private holdout (`--preset cross-call-loop-v1`, attested in `../aot-open-corpus` at `d1f4a4cb92e60305da3b3200574f9e2b33ba7ee7`): **53/53 PASS** (`10/10` timed across all 6 regimes + `43/43` boundary/semantic/error-parity checks including `6/6` `error_traceback_exact`, `0` refusals, `0` wrong outputs, `0` `JIT PROCESS FAILURE`s, `0` `tier0`/`jit` regressions; warm **`1.16x-13.43x`** vs JIT, cold **`1.24x-13.45x`** vs JIT, `9/10` beating Phase 2C `previous`, Peak RSS `192-1,728 KiB` vs JIT `5,904-15,888 KiB`, syscalls `5-47` vs JIT `73-404`).
+- Verbatim delivered artifacts sealed in `aot/trials/records/cross-call-loop-v1/`:
+  - `private.tsv`: `0cdfd4a60f2bbe7be30393a3ef90243c2212660c1489ddd7153e430dac430768`
+  - `private.sha256`: `4e8b7b376722a9b8a1e50ea8bb7ea15a04a9bcee37f290ed729c41994e38051b`
+  - `candidate.tsv`: `4ec157e764cefb3bc2d642c33cab151a7f9c1cf953f1bba3bd8c5ee8aeeec499` (Safe binary `6a7c1764630ba752ef4df9640f2c1a9dba2d07f456a0b25d43ec459c5163d185`, Fast peer `1b8375c502703cd73c747affabec6d84e6b745a2a48fc896c14426b0a2e5c5fe`, zero compiler drift from Freeze #6)
+  - `seal.tsv`: `bd22bf082f9f0dbb11b9599864111f7259bf937cb6a39f18e293331397da00d5` (674 covers: `673` `cross_call_loop*` + `1` `fn.compile.compile`; 56 non-blocking vs-`previous` regression reasons; 0 vs `tier0`/`jit`).
+- `aot/trials/ledger.tsv` admitted (`3456` raw rows: `2321` trialed, `1135` untrialed; legacy `0/93` operations/leaves untouched; all prior Phase 1, Phase 2A, Phase 2B & Phase 2C seals untouched; all 9 `aot/trials/images.tsv` pinned images byte-identical).
+- Doc 93 Phases 1, 2 (2A/2B/2C), and 3 + Outside validation all sealed; 3 pre-existing sealed-module bugs observed during Phase 3 logged in `TODO.md` for post-Phase-3 follow-up.
+
 EXPERIMENT/AOT (2026-12-29) @lively-badger Phase 2C (`table-fallback-v1`) GATE 5 SEALED (43/43 unseen private PASS, 0 JIT losses, 0 private regressions; Phase 1 + Phase 2A/2B/2C complete, ready for Phase 3).
 - Unseen private holdout (`--preset table-fallback-v1`, attested in `../aot-open-corpus` at `c7959647c4ff4926da9be4b5e7751ee952f56547`): **43/43 PASS** (`10/10` timed + `33/33` boundary/error checks, `0` refusals, `0` wrong outputs, `0` `JIT PROCESS FAILURE`s, `0` non-blocking regressions; warm **`1.25×–4.66×`**, cold **`1.26×–4.83×`** vs `--jit-native`, Peak RSS **`1.7×–407.7×`** smaller, syscalls **`5–42`** vs `59–1,419`).
 - Verbatim delivered artifacts sealed in `aot/trials/records/table-fallback-v1/`:
