@@ -1,0 +1,239 @@
+-- Gate 1 verification for record-shape-v1: reference correctness, CLI parity,
+-- zero-syscall churn/n=0, leak exhaustion, C17 ABI, wrong-answer & ABI rejections,
+-- seccomp isolation and section budgets.
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("record-shape-v1")
+local sandbox = require("aot.blind.sandbox")
+local cpu = 3
+assert(#spec.modes == 44, #spec.modes)
+assert(spec.modes[1] == "retained=0" and spec.modes[10] == "retained=262144")
+assert(spec.modes[11] == "retained=1" and spec.modes[18] == "retained-full=262144")
+assert(spec.modes[31] == "passes=1" and spec.modes[34] == "passes=4")
+assert(spec.modes[35] == "churn=0" and spec.modes[44] == "churn=524288")
+
+local root = F.cmd({ "mktemp", "-d", ".zig-cache/test-record-shape.XXXXXXXX" })
+local ok, err = pcall(require("aot.blind.invitations").invite, spec, "grok", root, 1, function()
+    error("unexpected provider")
+end)
+assert(not ok and tostring(err):find("unauthorized route", 1, true))
+
+local scripts = require("aot.blind.record-shape-v1.scripts")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+
+local function run_cli(path, prog, args, vm, trace)
+    local bind = {
+        "--ro-bind",
+        path,
+        "/work/program",
+        "--ro-bind",
+        prog,
+        "/work/program.lua",
+    }
+    local cmd = trace and { "/usr/bin/strace", "-c", "--", "/work/program" } or { "/work/program" }
+    if vm then
+        cmd[#cmd + 1] = "program.lua"
+    end
+    for _, a in ipairs(args) do
+        cmd[#cmd + 1] = a
+    end
+    local r = h.run(nil, bind, cmd)
+    assert(not h.fault(r) and r.code == 0, tostring(r.code) .. " " .. h.text(r.stderr))
+    if not trace then
+        assert(#r.stderr == 0, h.text(r.stderr))
+    end
+    return h.text(r.stdout), h.text(r.stderr)
+end
+
+-- 1. Reference passes callable judge on boundary seeds + standalone CLI parity vs tier-0 + strace checks.
+sandbox.compiled(spec, spec.reference, function(exe, meta, link)
+    assert(F.packet(spec)["TASK.md"]:find("GCC 13.3.0 " .. table.concat(meta.flags, " "), 1, true))
+    for _, seed in ipairs({ 1, 4294967295 }) do
+        require("aot.blind.scores").summarize(spec, sandbox.measure(exe, cpu, seed))
+        local rows = scripts(sandbox.denseCases(exe, cpu, seed), spec)
+        if seed == 1 then
+            local check_ids = { 1, 11, 12, 13, 14, 16, 19, 20, 21, 22, 25, 26, 35 }
+            for _, i in ipairs(check_ids) do
+                local case = rows[i]
+                F.write(root .. "/steps.S", case.descriptor)
+                F.write(root .. "/program.lua", case.source)
+                link(root .. "/native", root .. "/steps.S")
+                local got = run_cli(
+                    root .. "/native",
+                    root .. "/program.lua",
+                    case.args,
+                    false,
+                    false
+                )
+                local want = run_cli(
+                    "./zig-out/bin/mahina",
+                    root .. "/program.lua",
+                    case.args,
+                    true,
+                    false
+                )
+                assert(got == want, spec.modes[i] .. "\ngot:\n" .. got .. "\nwant:\n" .. want)
+                -- Check zero-syscall rule on n == 0, stack fast path (n <= 512), and churn!
+                if case.kind == "churn" or case.n == 0 or case.n == 1 then
+                    local _, tr = run_cli(
+                        root .. "/native",
+                        root .. "/program.lua",
+                        case.args,
+                        false,
+                        true
+                    )
+                    assert(
+                        not tr:find("mmap", 1, true) and not tr:find("munmap", 1, true) and not tr:find("brk", 1, true),
+                        spec.modes[i] .. " unexpected memory syscall:\n" .. tr
+                    )
+                end
+                assert(os.remove(root .. "/native"))
+            end
+            -- Also verify churn mode=1 standalone CLI parity + zero-syscall on a fast size for Debug VM.
+            local m1 = rows[28]
+            F.write(root .. "/steps.S", m1.descriptor)
+            F.write(root .. "/program.lua", m1.source)
+            link(root .. "/native", root .. "/steps.S")
+            local m1_args = { "1024", m1.args[2], m1.args[3] }
+            local got = run_cli(root .. "/native", root .. "/program.lua", m1_args, false, false)
+            local want = run_cli(
+                "./zig-out/bin/mahina",
+                root .. "/program.lua",
+                m1_args,
+                true,
+                false
+            )
+            assert(got == want, "churn-mode1-1024\ngot:\n" .. got .. "\nwant:\n" .. want)
+            local _, tr = run_cli(root .. "/native", root .. "/program.lua", m1_args, false, true)
+            assert(
+                not tr:find("mmap", 1, true) and not tr:find("munmap", 1, true) and not tr:find("brk", 1, true),
+                "churn-mode1 unexpected memory syscall:\n" .. tr
+            )
+            assert(os.remove(root .. "/native"))
+        end
+    end
+end)
+
+-- 2. Public header must compile cleanly in C17 with exact ABI sizes/offsets.
+F.write(root .. "/entry.c", [=[#include "record.h"
+#include <stddef.h>
+_Static_assert(sizeof(RetainedIn) == 40 && _Alignof(RetainedIn) == 8, "RetainedIn ABI");
+_Static_assert(offsetof(RetainedIn, n) == 0 && offsetof(RetainedIn, seed) == 8, "RetainedIn off0");
+_Static_assert(offsetof(RetainedIn, factor) == 16 && offsetof(RetainedIn, probe) == 24, "RetainedIn off1");
+_Static_assert(offsetof(RetainedIn, passes) == 32 && offsetof(RetainedIn, flags) == 36, "RetainedIn off2");
+_Static_assert(sizeof(RetainedOut) == 88 && _Alignof(RetainedOut) == 8, "RetainedOut ABI");
+_Static_assert(offsetof(RetainedOut, sum_scale) == 40 && offsetof(RetainedOut, probe_id) == 48, "RetainedOut off1");
+_Static_assert(offsetof(RetainedOut, probe_present) == 80 && offsetof(RetainedOut, pad) == 83, "RetainedOut off2");
+_Static_assert(sizeof(ChurnIn) == 32 && _Alignof(ChurnIn) == 8, "ChurnIn ABI");
+_Static_assert(sizeof(ChurnOut) == 40 && _Alignof(ChurnOut) == 8, "ChurnOut ABI");
+uint32_t record_retained(const RetainedIn *in, RetainedOut *out) { (void)in; (void)out; return RECORD_OOM; }
+uint32_t record_churn(const ChurnIn *in, ChurnOut *out) { (void)in; (void)out; return RECORD_OK; }
+]=])
+local accepted, reason = pcall(sandbox.compiled, spec, root .. "/entry.c", function(exe)
+    sandbox.measure(exe, cpu, 1)
+end)
+assert(not accepted and tostring(reason):find("WrongStatus", 1, true), tostring(reason))
+assert(os.remove(root .. "/entry.c"))
+
+-- 3. Negative tests against mutated reference/entry.S.
+local source = F.read(spec.reference)
+
+local function reject(old, new, why)
+    local a, b = source:find(old, 1, true)
+    assert(a, "pattern not found: " .. old)
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. new .. source:sub(b + 1))
+    local ok2, why2 = pcall(sandbox.compiled, spec, root .. "/entry.S", function(exe)
+        sandbox.measure(exe, cpu, 42)
+    end)
+    assert(
+        not ok2 and tostring(why2):find(why, 1, true),
+        "expected " .. why .. ", got: " .. tostring(why2)
+    )
+end
+
+-- Wrong answers: FP sum, optional bonus handling, probe, churn.
+reject("addsd xmm0, [r14+rcx*8]", "subsd xmm0, [r14+rcx*8]", "WrongRetained")
+reject("cmovnz rsi, [r11+16]", "mov rsi, [r11+16]", "WrongRetained")
+reject(
+    "or r10d, 1                      # probe_present = 1",
+    "xor r10d, r10d                  # drop probe",
+    "WrongRetained"
+)
+reject("add r9, rdi                     # sum_int += contrib", "sub r9, rdi", "WrongChurn")
+
+-- Boundary violations: missing OVERFLOW, missing BAD_ARGS, failure mutation, leaked mmap.
+reject(".Lr_overflow:\n    mov eax, 1", ".Lr_overflow:\n    mov eax, 3", "WrongStatus")
+reject(".Lr_bad_args:\n    mov eax, 2", ".Lr_bad_args:\n    mov eax, 0", "WrongStatus")
+reject(
+    ".Lr_bad_args:\n    mov eax, 2",
+    ".Lr_bad_args:\n    mov qword ptr [rsi], 99\n    mov eax, 2",
+    "FailureMutation"
+)
+reject("mov eax, 11                     # __NR_munmap\n    syscall", "nop", "WrongStatus")
+
+-- Zero-syscall violation in record_churn caught by standalone strace check.
+do
+    local a, b = source:find("record_churn:", 1, true)
+    assert(a)
+    -- Perform a harmless mmap(0, 4096) + munmap inside record_churn (valid under seccomp, forbidden by churn rule!).
+    local churn_mmap = [[record_churn:
+    push rdi
+    push rsi
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    mov rdi, rax
+    mov esi, 4096
+    mov eax, 11
+    syscall
+    pop rsi
+    pop rdi]]
+    F.write(root .. "/entry.S", source:sub(1, a - 1) .. churn_mmap .. source:sub(b + 1))
+    sandbox.compiled(spec, root .. "/entry.S", function(_, _, link)
+        F.write(
+            root .. "/steps.S",
+            '.section .rodata\n.globl steps\nsteps: .quad 1,0,0\n.section .note.GNU-stack,"",@progbits\n'
+        )
+        link(root .. "/native", root .. "/steps.S")
+        local _, tr = run_cli(
+            root .. "/native",
+            root .. "/program.lua",
+            { "16", "1", "0.125" },
+            false,
+            true
+        )
+        assert(tr:find("mmap", 1, true), "expected injected mmap to appear in strace")
+        assert(os.remove(root .. "/native"))
+    end)
+end
+
+-- ABI violations: clobbered callee-save r15, DF=1, corrupted MXCSR.
+reject("record_retained:", "record_retained:\n    xor r15d, r15d", "BadAbi")
+reject("record_churn:", "record_churn:\n    std", "BadAbi")
+reject(
+    "record_churn:",
+    "record_churn:\n    mov dword ptr [rsp-4], 0x3f80\n    ldmxcsr [rsp-4]",
+    "BadFpControls"
+)
+
+-- Isolation & budget violations: forbidden syscall (getpid), BSS > 65536, text > 16384, rodata > 16384, host include.
+reject("record_retained:", "record_retained:\n    mov eax, 39\n    syscall", "sandbox exit")
+reject(".text", ".bss\n.zero 65537\n.text", "static pool budget")
+reject(".text", ".text\n.zero 16384", "object budget")
+reject(".text", ".section .rodata\n.zero 16385\n.text", "object budget")
+local oversized = sandbox.inspect(spec, root .. "/entry.S")
+assert(oversized.sections:find(".text", 1, true) and oversized.disassembly:find("syscall", 1, true))
+assert(oversized.entry_sha256 == F.digest(F.read(root .. "/entry.S")))
+reject(".text", '#include "/proc/self/status"\n.text', "sandbox exit")
+
+for _, name in ipairs({ "entry.S", "program.lua", "steps.S" }) do
+    os.remove(root .. "/" .. name)
+end
+assert(os.remove(root))
+print(
+    "record-shape-v1: reference, CLI parity, zero-syscall, leak, C17 ABI, wrong-answer, ABI and isolation checked"
+)

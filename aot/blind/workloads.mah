@@ -647,6 +647,56 @@ specs["dense-alloc-v1"] = {
         },
     },
 }
+specs["record-shape-v1"] = {
+    packet = root .. "record-shape-v1",
+    header = "record.h",
+    local_only = false,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    strict_fp = true,
+    hashes = {
+        ["TASK.md"] = "74a2d32f2c39010edfaf6f75570159afc2e7266585c32b4b881e8dfad746a375",
+        ["record.h"] = "1a21a7128677a61c1b2e020e1d2436721302788ed429c1ba36b80486264f6990",
+    },
+    reference = root .. "record-shape-v1/reference/entry.S",
+    judge = root .. "record-shape-v1/judge.zig",
+    object = ".zig-cache/trial-record-shape-v1.o",
+    exports = { "record_retained", "record_churn" },
+    sizes = { 1 },
+    unit = "session",
+    archive = "record-shape-v1-trial-runs",
+    coverage = {
+        axes = {
+            { "retained", 0, 262144 },
+            { "passes", 1, 4 },
+            { "churn", 0, 524288 },
+        },
+        mixed = {
+            "retained=1",
+            "retained=16",
+            "retained=256",
+            "retained=1024",
+            "retained=32768",
+            "retained-full=1024",
+            "retained-full=32768",
+            "retained-full=262144",
+            "retained-negzero",
+            "retained-subnormal",
+            "retained-overflow-fp",
+            "retained-probe-oob",
+            "retained-mixed-a",
+            "retained-mixed-b",
+            "churn=1",
+            "churn=4096",
+            "churn=65536",
+            "churn-mode1=65536",
+            "churn-mode1=524288",
+            "churn-mixed",
+        },
+    },
+}
 local M = {}
 
 function M.get(id)

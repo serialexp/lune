@@ -405,8 +405,10 @@ local function prepare(spec, source, callback, inspectOnly)
         end
         local startup = spec.id == "cli-startup-v1"
         local allocation = spec.id == "dense-alloc-v1"
+        local record_shape = spec.id == "record-shape-v1"
         if startup
             or allocation
+            or record_shape
             or spec.id == "int-arith-v1"
             or spec.id == "cli-number-v1"
             or spec.id == "cli-print-v1"
@@ -420,7 +422,7 @@ local function prepare(spec, source, callback, inspectOnly)
                     if attr:find("W", 1, true) then
                         writable = writable + n
                         assert(
-                            n == 0 or allocation and not attr:find("X", 1, true),
+                            n == 0 or (allocation or record_shape) and not attr:find("X", 1, true),
                             "mutable static data"
                         )
                         assert(writable <= 65536, "static pool budget")
@@ -431,10 +433,9 @@ local function prepare(spec, source, callback, inspectOnly)
                     end
                 end
             end
-            assert(
-                code > 0 and code <= (startup and 4096 or 8192) and data <= (startup and 4096 or 12288),
-                "object budget"
-            )
+            local max_code = startup and 4096 or (record_shape and 16384 or 8192)
+            local max_data = startup and 4096 or (record_shape and 16384 or 12288)
+            assert(code > 0 and code <= max_code and data <= max_data, "object budget")
         end
         local link = { gcc }
         append(link, gccFlags)
@@ -461,7 +462,7 @@ local function prepare(spec, source, callback, inspectOnly)
         end
         append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
-            if allocation and not descriptor then
+            if (allocation or record_shape) and not descriptor then
                 assert(source == spec.reference, "proc audit is reference-only")
                 sandbox(
                     {
@@ -481,7 +482,7 @@ local function prepare(spec, source, callback, inspectOnly)
                 )
                 return
             end
-            if allocation or spec.id == "int-arith-v1" then
+            if allocation or record_shape or spec.id == "int-arith-v1" then
                 assert(descriptor)
                 sandbox(
                     {

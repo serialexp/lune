@@ -1,0 +1,37 @@
+-- No provider source, host procfs, timing or writable host mounts.
+local F = require("aot.blind.files")
+local spec = require("aot.blind.workloads").get("record-shape-v1")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local path = F.cmd({ "mktemp", "-d", ".zig-cache/record-audit.XXXXXXXX" })
+local exe = path .. "/audit"
+require("aot.blind.sandbox").compiled(spec, spec.reference, function(_, _, link)
+    link(exe)
+    local r = h.run(
+        nil,
+        {
+            "--unshare-user",
+            "--disable-userns",
+            "--proc",
+            "/proc",
+            "--ro-bind",
+            exe,
+            "/work/audit",
+        },
+        { "/work/audit" }
+    )
+    assert(not h.fault(r) and r.code == 0 and #r.stderr == 0, h.text(r.stderr))
+    local values = {}
+    for kb in h.text(r.stdout):gmatch("\nAnonymous:%s+(%d+) kB") do
+        values[#values + 1] = tonumber(kb)
+    end
+    assert(#values == 18, #values)
+    for i = 2, 18 do
+        assert(
+            values[i] == values[1],
+            "leaked anonymous KiB at step " .. i .. ": " .. values[i] .. " vs " .. values[1]
+        )
+    end
+    print("16 retained cycles + 1 churn, anonymous KiB baseline/final:", values[1], values[18])
+end)
+assert(os.remove(exe))
+assert(os.remove(path))
