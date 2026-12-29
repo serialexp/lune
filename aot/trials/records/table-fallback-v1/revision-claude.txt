@@ -1,0 +1,955 @@
+c6e12a2e342bdbd3a717b53db63d34a339faa7793b731ac01028911b0dbcfa07
+entry.c
+/* entry.c - mixed-key tables and deterministic reclamation.
+ * Freestanding GNU C17, Linux x86-64-v3. No static data, no libc. */
+#include <stdint.h>
+#include "table.h"
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline))
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+#define STACK_ARENA 24576u
+#define LARGE_BLOCK (256u * 1024u)
+#define HUGE_MIN (2u * 1024u * 1024u)
+#define PREFETCH_AHEAD 12u
+
+typedef long long vec32 __attribute__((vector_size(32), aligned(1), may_alias));
+
+/* ---------------------------------------------------------------- system */
+
+INLINE long sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory", "cc");
+    return ret;
+}
+
+/* size is a multiple of the page size */
+NOINLINE void *map_pages(u64 size)
+{
+    long r = sys6(9, 0, (long)size, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+    if ((u64)r >= (u64)-4095L)
+        return 0;
+    if (size >= HUGE_MIN)
+        (void)sys6(28, r, (long)size, 14 /* MADV_HUGEPAGE */, 0, 0, 0);
+    return (void *)r;
+}
+
+NOINLINE void unmap_pages(void *p, u64 size)
+{
+    (void)sys6(11, (long)p, (long)size, 0, 0, 0, 0);
+}
+
+/* The empty asm keeps the compiler from turning these loops into libc calls.
+ * n is a multiple of 32. */
+INLINE void zero32(void *dst, u64 n)
+{
+    u8 *p = dst, *e = p + n;
+    while (p != e) {
+        *(vec32 *)p = (vec32){0, 0, 0, 0};
+        p += 32;
+        __asm__("" : "+r"(p));
+    }
+}
+
+INLINE void copy32(void *dst, const void *src, u64 n)
+{
+    u8 *d = dst;
+    const u8 *s = src, *e = s + n;
+    while (s != e) {
+        *(vec32 *)d = *(const vec32 *)s;
+        d += 32;
+        s += 32;
+        __asm__("" : "+r"(d), "+r"(s));
+    }
+}
+
+/* ------------------------------------------------------------------ keys */
+
+typedef struct {
+    u64 kb, vb;
+    u32 meta, vt; /* meta: hash bits | key tag; 0 means an all-zero slot */
+} Slot;
+
+/* High bits select the home slot, the low three bits are the key tag.
+ * Multiplicative hashing spreads runs of consecutive IDs evenly. */
+INLINE u32 key_meta(u64 bits, u64 tag)
+{
+    u64 x = (bits ^ (bits >> 32)) * 0x9E3779B97F4A7C15ull +
+            tag * 0x6A09E667F3BCC909ull;
+    return ((u32)(x >> 32) & ~7u) | (u32)tag;
+}
+
+INLINE int is_nan_bits(u64 b)
+{
+    return (b << 1) > 0xFFE0000000000000ull;
+}
+
+enum { NUM_FLOAT = 0, NUM_INT = 1, NUM_NAN = 2 };
+
+/* Integer-only, so it does not depend on MXCSR (DAZ, rounding, traps).
+ * On NUM_INT, *b is replaced by the signed integer. Whether an ordinary
+ * value is integral is decided without a branch. */
+INLINE u32 normalize_float(u64 *b)
+{
+    u64 x = *b;
+    u32 s = ((u32)(x >> 52) & 2047u) - 1023u;
+    if (LIKELY(s <= 62u)) { /* 1 <= |x| < 2^63 */
+        u64 m = (x << 11) | (1ull << 63);
+        u64 mag = m >> (63u - s);
+        u64 frac = m << (s + 1u);
+        u64 sign = 0 - (x >> 63);
+        u64 v = (mag ^ sign) - sign;
+        u64 ok = frac == 0;
+        *b = x ^ ((x ^ v) & (0 - ok));
+        return (u32)ok;
+    }
+    if ((x << 1) == 0) {
+        *b = 0;
+        return NUM_INT;
+    }
+    if (x == 0xC3E0000000000000ull) { /* exactly -2^63 */
+        *b = 1ull << 63;
+        return NUM_INT;
+    }
+    return is_nan_bits(x) ? NUM_NAN : NUM_FLOAT;
+}
+
+/* Status of a write whose key has not been normalized. */
+INLINE u32 write_key_status(u64 kb, u64 kt)
+{
+    if (kt == TABLE_NIL)
+        return TABLE_KEY_NIL;
+    if (kt == TABLE_F64 && is_nan_bits(kb))
+        return TABLE_KEY_NAN;
+    return TABLE_OK;
+}
+
+/* -------------------------------------------------------- dynamic tables
+ * Integer keys in [0, acap) live only in the array part. Everything else is
+ * in a linear-probed hash part with backward-shift deletion (no tombstones). */
+
+typedef struct {
+    Slot *slots;
+    u64 mask;
+    TableValue *arr;
+    u64 acap;
+    u32 hcount, limit;
+    u32 alive;
+    u8 hlg, alg;
+    u8 shift; /* 32 - log2(slots) */
+} Tab;
+
+typedef struct Chunk {
+    struct Chunk *next;
+    u64 size;
+} Chunk;
+
+enum { KIND_ARRAY = 0, KIND_HASH = 1 };
+
+typedef struct {
+    void *freel[2][16];
+    u8 *cur, *end;
+    Chunk *chunks;
+    u32 next_chunk;
+    u8 fresh; /* bump memory is known to be zero */
+    u8 big;   /* working set large enough for prefetching */
+    Slot empty;
+} Session;
+
+INLINE u64 block_size(u32 kind, u32 lg)
+{
+    return (kind == KIND_HASH ? 24ull : 16ull) << lg;
+}
+
+NOINLINE void *block_alloc(Session *s, u32 kind, u32 lg)
+{
+    u64 size = block_size(kind, lg);
+    void *p;
+    if (size >= LARGE_BLOCK) {
+        p = map_pages(size);
+        if (p)
+            s->big = 1;
+        return p;
+    }
+    p = s->freel[kind][lg];
+    if (p) {
+        s->freel[kind][lg] = *(void **)p;
+        zero32(p, size);
+        return p;
+    }
+    if ((u64)(s->end - s->cur) < size) {
+        u64 cs = s->next_chunk;
+        Chunk *c = map_pages(cs);
+        if (!c)
+            return 0;
+        if (s->chunks)
+            s->big = 1;
+        c->next = s->chunks;
+        c->size = cs;
+        s->chunks = c;
+        s->cur = (u8 *)c + 64;
+        s->end = (u8 *)c + cs;
+        s->fresh = 1;
+        if (cs < 1024u * 1024u)
+            s->next_chunk = (u32)(cs * 2);
+    }
+    p = s->cur;
+    s->cur += size;
+    if (!s->fresh)
+        zero32(p, size);
+    return p;
+}
+
+INLINE void block_free(Session *s, void *p, u32 kind, u32 lg)
+{
+    u64 size = block_size(kind, lg);
+    if (size >= LARGE_BLOCK) {
+        unmap_pages(p, size);
+    } else {
+        *(void **)p = s->freel[kind][lg];
+        s->freel[kind][lg] = p;
+    }
+}
+
+/* The matching slot, or the empty slot ending the probe. */
+INLINE Slot *tab_find(const Tab *t, u64 kb, u32 meta)
+{
+    Slot *sl = t->slots;
+    u64 mask = t->mask;
+    u64 i = (u64)meta >> t->shift;
+    for (;;) {
+        Slot *e = &sl[i];
+        u32 m = e->meta;
+        if (m == meta && e->kb == kb)
+            return e;
+        if (m == 0)
+            return e;
+        i = (i + 1) & mask;
+    }
+}
+
+NOINLINE void tab_erase(Tab *t, Slot *victim)
+{
+    Slot *sl = t->slots;
+    u64 mask = t->mask;
+    u32 shift = t->shift;
+    u64 hole = (u64)(victim - sl), j = hole;
+    for (;;) {
+        u64 home;
+        u32 m;
+        j = (j + 1) & mask;
+        m = sl[j].meta;
+        if (m == 0)
+            break;
+        home = (u64)m >> shift;
+        if (((j - home) & mask) >= ((j - hole) & mask)) {
+            sl[hole] = sl[j];
+            hole = j;
+        }
+    }
+    sl[hole] = (Slot){0, 0, 0, 0};
+    t->hcount--;
+}
+
+NOINLINE int tab_grow_hash(Session *s, Tab *t)
+{
+    u32 lg = t->limit ? t->hlg + 1u : 3u;
+    u32 shift = 32u - lg;
+    u64 cap = 1ull << lg, mask = cap - 1;
+    Slot *ns = block_alloc(s, KIND_HASH, lg);
+    if (!ns)
+        return 0;
+    if (t->limit) {
+        Slot *os = t->slots;
+        u64 ocap = t->mask + 1;
+        u64 step = ocap < 64 ? ocap : 64;
+        u8 idx[64];
+        /* Gather live slots of each group first; occupancy is close to
+         * random and would mispredict as a branch. */
+        for (u64 b = 0; b < ocap; b += step) {
+            const Slot *o = os + b;
+            u64 n = 0;
+            for (u64 k = 0; k < step; k++) {
+                idx[n] = (u8)k;
+                n += o[k].meta != 0;
+            }
+            for (u64 k = 0; k < n; k++) {
+                const Slot *e = &o[idx[k]];
+                u64 i = (u64)e->meta >> shift;
+                while (ns[i].meta)
+                    i = (i + 1) & mask;
+                ns[i] = *e;
+            }
+        }
+        block_free(s, os, KIND_HASH, t->hlg);
+    }
+    t->slots = ns;
+    t->mask = mask;
+    t->hlg = (u8)lg;
+    t->shift = (u8)shift;
+    t->limit = (u32)(cap / 8 * 5);
+    return 1;
+}
+
+NOINLINE int tab_grow_array(Session *s, Tab *t)
+{
+    u64 ocap = t->acap;
+    u32 lg = ocap ? t->alg + 1u : 2u;
+    u64 cap = 1ull << lg;
+    TableValue *na = block_alloc(s, KIND_ARRAY, lg);
+    if (!na)
+        return 0;
+    if (ocap) {
+        copy32(na, t->arr, ocap * sizeof(TableValue));
+        block_free(s, t->arr, KIND_ARRAY, t->alg);
+    }
+    /* Keep the invariant: integers now covered leave the hash part. */
+    for (u64 k = ocap; k < cap && t->hcount; k++) {
+        Slot *e = tab_find(t, k, key_meta(k, TABLE_I64));
+        if (e->meta) {
+            na[k].bits = e->vb;
+            na[k].tag = e->vt;
+            t->alive++;
+            tab_erase(t, e);
+        }
+    }
+    t->arr = na;
+    t->acap = cap;
+    t->alg = (u8)lg;
+    return 1;
+}
+
+NOINLINE void session_release(Session *s, Tab *tabs, u32 tables)
+{
+    Chunk *c;
+    for (u32 i = 0; i < tables; i++) {
+        Tab *t = &tabs[i];
+        if (t->acap && block_size(KIND_ARRAY, t->alg) >= LARGE_BLOCK)
+            unmap_pages(t->arr, block_size(KIND_ARRAY, t->alg));
+        if (t->limit && block_size(KIND_HASH, t->hlg) >= LARGE_BLOCK)
+            unmap_pages(t->slots, block_size(KIND_HASH, t->hlg));
+    }
+    c = s->chunks;
+    while (c) {
+        Chunk *next = c->next;
+        unmap_pages(c, c->size);
+        c = next;
+    }
+}
+
+INLINE void emit(TableObservation *o, u64 bits, u64 tag, u64 status)
+{
+    o->value.bits = bits;
+    o->value.tag = tag;
+    o->status = status;
+}
+
+/* Selects the array or hash address without branching on the key kind. */
+INLINE void prefetch_op(const Tab *tabs, u32 tables, const TableOp *q)
+{
+    const Tab *u;
+    u64 kb, kt, in_array, a, h;
+    if (UNLIKELY(q->target >= tables))
+        return;
+    u = &tabs[q->target];
+    kb = q->key.bits;
+    kt = q->key.tag;
+    in_array = 0 - (u64)((kt == TABLE_I64) & (kb < u->acap));
+    a = (u64)u->arr + kb * sizeof(TableValue);
+    h = (u64)u->slots +
+        ((u64)key_meta(kb, kt) >> u->shift) * sizeof(Slot);
+    __builtin_prefetch((const void *)(h ^ ((h ^ a) & in_array)));
+}
+
+__attribute__((visibility("default")))
+uint32_t table_dynamic_ops(const TableDynamicIn *in)
+{
+    u8 arena[STACK_ARENA] __attribute__((aligned(64)));
+    Tab tabs[64];
+    Session s;
+    u64 lim[6];
+    const TableOp *ops;
+    TableObservation *obs;
+    u32 count, tables, result = TABLE_OK;
+
+    if (!in)
+        return TABLE_BAD_ARGS;
+    ops = in->ops;
+    obs = in->observations;
+    count = in->count;
+    tables = in->tables;
+    if (tables < 1 || tables > 64 || count > 524288)
+        return TABLE_BAD_ARGS;
+    if (!count)
+        return TABLE_OK;
+    if (!ops || !obs)
+        return TABLE_BAD_ARGS;
+
+    zero32(s.freel, sizeof s.freel);
+    s.cur = arena;
+    s.end = arena + STACK_ARENA;
+    s.chunks = 0;
+    s.next_chunk = 256u * 1024u;
+    s.fresh = 0;
+    s.big = 0;
+    s.empty = (Slot){0, 0, 0, 0};
+    for (u32 i = 0; i < tables; i++) {
+        Tab *t = &tabs[i];
+        t->slots = &s.empty;
+        t->mask = 0;
+        t->arr = 0;
+        t->acap = 0;
+        t->hcount = 0;
+        t->limit = 0;
+        t->alive = 0;
+        t->hlg = 0;
+        t->alg = 0;
+        t->shift = 32;
+    }
+    /* Largest canonical payload for each tag. */
+    lim[TABLE_NIL] = 0;
+    lim[TABLE_I64] = ~0ull;
+    lim[TABLE_F64] = ~0ull;
+    lim[TABLE_BOOL] = 1;
+    lim[TABLE_STRING] = ~0ull;
+    lim[TABLE_HANDLE] = tables - 1;
+
+    for (u32 n = 0; n < count; n++) {
+        const TableOp *op = &ops[n];
+        TableObservation *o = &obs[n];
+        u64 kb = op->key.bits, kt = op->key.tag;
+        u64 vb = 0, vt = 0;
+        u32 write = op->action, meta;
+        Tab *t;
+        Slot *e;
+
+        if (s.big && n + PREFETCH_AHEAD < count)
+            prefetch_op(tabs, tables, op + PREFETCH_AHEAD);
+
+        if (UNLIKELY(op->target >= tables || write > 1 || kt > 5 ||
+                     kb > lim[kt])) {
+            result = TABLE_BAD_ARGS;
+            break;
+        }
+        if (write) {
+            vb = op->value.bits;
+            vt = op->value.tag;
+            if (UNLIKELY(vt > 5 || vb > lim[vt])) {
+                result = TABLE_BAD_ARGS;
+                break;
+            }
+        }
+        t = &tabs[op->target];
+
+        if (kt == TABLE_F64) {
+            u32 kind = normalize_float(&kb);
+            if (UNLIKELY(kind == NUM_NAN)) {
+                emit(o, 0, TABLE_NIL, write ? TABLE_KEY_NAN : TABLE_OK);
+                continue;
+            }
+            kt = TABLE_F64 - kind; /* NUM_INT gives TABLE_I64 */
+        } else if (UNLIKELY(kt == TABLE_NIL)) {
+            emit(o, 0, TABLE_NIL, write ? TABLE_KEY_NIL : TABLE_OK);
+            continue;
+        }
+
+        if (!write) {
+            if (kt == TABLE_I64 && kb < t->acap) {
+                const TableValue *v = &t->arr[kb];
+                emit(o, v->bits, v->tag, TABLE_OK);
+                continue;
+            }
+            /* An empty slot is all zero, which is exactly nil. */
+            e = tab_find(t, kb, key_meta(kb, kt));
+            emit(o, e->vb, e->vt, TABLE_OK);
+            continue;
+        }
+
+        if (kt == TABLE_I64) {
+            u64 ac = t->acap;
+            if (kb >= ac && vt && kb < (ac ? ac * 2 : 4) &&
+                (u64)t->alive * 2 >= ac) {
+                if (UNLIKELY(!tab_grow_array(&s, t))) {
+                    result = TABLE_OOM;
+                    break;
+                }
+                ac = t->acap;
+            }
+            if (kb < ac) {
+                TableValue *v = &t->arr[kb];
+                t->alive += (u32)(vt != 0) - (u32)(v->tag != 0);
+                v->bits = vb;
+                v->tag = vt;
+                emit(o, 0, TABLE_NIL, TABLE_OK);
+                continue;
+            }
+        }
+
+        meta = key_meta(kb, kt);
+        e = tab_find(t, kb, meta);
+        if (e->meta) {
+            if (vt) {
+                e->vb = vb;
+                e->vt = (u32)vt;
+            } else {
+                tab_erase(t, e);
+            }
+        } else if (vt) {
+            if (UNLIKELY(t->hcount >= t->limit)) {
+                if (UNLIKELY(!tab_grow_hash(&s, t))) {
+                    result = TABLE_OOM;
+                    break;
+                }
+                e = tab_find(t, kb, meta);
+            }
+            e->kb = kb;
+            e->vb = vb;
+            e->meta = meta;
+            e->vt = (u32)vt;
+            t->hcount++;
+        }
+        emit(o, 0, TABLE_NIL, TABLE_OK);
+    }
+
+    session_release(&s, tabs, tables);
+    return result;
+}
+
+/* --------------------------------------------------------- shaped tables
+ * A Shape is an append-only sequence of distinct keys plus a hash index over
+ * it. A table holds a count and its values; entry n's key is shape key n.
+ * Tables built with the same key order share the key storage. Every access
+ * still compares the full typed key: first at a predicted position, then
+ * through the index. Unused shape keys have tag 0 and match nothing. */
+
+#define SHAPE_KEYS 132u
+#define SHAPE_CELLS 512u
+#define NONE (~0ull)
+
+typedef struct {
+    u64 n;
+    u64 pad[3];
+    TableValue keys[SHAPE_KEYS];
+    u8 index[SHAPE_CELLS]; /* 1-based key numbers */
+} Shape;
+
+_Static_assert(sizeof(Shape) % 32 == 0, "zero32 size");
+
+typedef struct {
+    u64 count;
+    void *link; /* live: uniquely owned nested table; free: next free */
+    TableValue v[];
+} Child;
+
+INLINE int shape_match(const Shape *s, u64 n, TableValue k)
+{
+    return ((s->keys[n].bits ^ k.bits) | (s->keys[n].tag ^ k.tag)) == 0;
+}
+
+INLINE u64 shape_home(TableValue k)
+{
+    return key_meta(k.bits, k.tag) >> 23; /* 512 cells */
+}
+
+NOINLINE u64 shape_find(const Shape *s, u64 bits, u64 tag)
+{
+    TableValue k = {bits, tag};
+    u64 i = shape_home(k);
+    while (s->index[i]) {
+        u64 p = s->index[i] - 1u;
+        if (shape_match(s, p, k))
+            return p;
+        i = (i + 1) & (SHAPE_CELLS - 1);
+    }
+    return NONE;
+}
+
+/* Position for writing a key to a table with n entries when the prediction
+ * failed: an existing entry, or n after extending the shape. */
+NOINLINE u64 shape_extend(Shape *s, u64 n, u64 bits, u64 tag)
+{
+    TableValue k = {bits, tag};
+    u64 p = shape_find(s, bits, tag), i;
+    if (p < n)
+        return p;
+    /* All tables of a scope receive prefixes of one key order, so a table
+     * never leaves the shared shape part way through. */
+    if (p != NONE || n != s->n || n >= SHAPE_KEYS - 2)
+        __builtin_trap();
+    i = shape_home(k);
+    while (s->index[i])
+        i = (i + 1) & (SHAPE_CELLS - 1);
+    s->keys[n] = k;
+    s->index[i] = (u8)(n + 1);
+    s->n = n + 1;
+    return n;
+}
+
+INLINE u64 shape_at(const Shape *s, u64 hint, TableValue k)
+{
+    if (LIKELY(shape_match(s, hint, k)))
+        return hint;
+    return shape_find(s, k.bits, k.tag);
+}
+
+/* Create or replace; returns the new entry count. */
+INLINE u64 child_put(Shape *s, Child *c, u64 n, TableValue k, TableValue v)
+{
+    u64 p = n;
+    if (UNLIKELY(!shape_match(s, n, k)))
+        p = shape_extend(s, n, k.bits, k.tag);
+    c->v[p].bits = v.bits;
+    c->v[p].tag = v.tag;
+    return n + (p == n);
+}
+
+INLINE u64 half_bits(u32 n) /* encoding of n + 0.5 */
+{
+    union { double d; u64 u; } x;
+    x.d = (double)(int32_t)n + 0.5;
+    return x.u;
+}
+
+/* k == (j & 3). j + 0.5 always has a fraction, so key normalization is the
+ * identity for all four kinds. */
+INLINE TableValue entry_key(u32 j, u32 k)
+{
+    if (k == 0)
+        return (TableValue){j, TABLE_I64};
+    if (k == 1)
+        return (TableValue){0 - 4099ull * j, TABLE_I64};
+    if (k == 2)
+        return (TableValue){half_bits(j), TABLE_F64};
+    return (TableValue){j, TABLE_STRING};
+}
+
+INLINE TableValue entry_value(u32 p, u32 k)
+{
+    if (k == 0)
+        return (TableValue){p, TABLE_I64};
+    if (k == 1)
+        return (TableValue){half_bits(p), TABLE_F64};
+    if (k == 2)
+        return (TableValue){p & 1, TABLE_BOOL};
+    return (TableValue){p & 1023, TABLE_STRING};
+}
+
+INLINE u64 fill_step(Shape *s, Child *c, u64 n, u32 base, u32 j, u32 k)
+{
+    u32 p = (base + 7 * j) & 65535u;
+    return child_put(s, c, n, entry_key(j, k), entry_value(p, k));
+}
+
+INLINE void fill_table(Shape *s, Child *c, u32 width, u32 base)
+{
+    u64 n = c->count;
+    u32 j = 1;
+    for (; j + 3 <= width; j += 4) {
+        n = fill_step(s, c, n, base, j, 1);
+        n = fill_step(s, c, n, base, j + 1, 2);
+        n = fill_step(s, c, n, base, j + 2, 3);
+        n = fill_step(s, c, n, base, j + 3, 0);
+    }
+    if (j <= width)
+        n = fill_step(s, c, n, base, j, 1);
+    if (j + 1 <= width)
+        n = fill_step(s, c, n, base, j + 1, 2);
+    if (j + 2 <= width)
+        n = fill_step(s, c, n, base, j + 2, 3);
+    c->count = n;
+}
+
+/* Looks up one key and returns the next predicted position. */
+INLINE u64 observe_step(const Shape *s, const Child *c, u64 count, u64 hint,
+                        u32 j, u32 k, u64 *sum)
+{
+    u64 p = shape_at(s, hint, entry_key(j, k));
+    if (LIKELY(p < count))
+        *sum += c->v[p].bits + (c->v[p].tag << 32);
+    return p + 1; /* NONE wraps to position 0 */
+}
+
+INLINE u64 observe_table(const Shape *s, const Child *c, u32 width)
+{
+    u64 sum = 0, h = 0, count = c->count;
+    u32 j = 1;
+    for (; j + 3 <= width; j += 4) {
+        h = observe_step(s, c, count, h, j, 1, &sum);
+        h = observe_step(s, c, count, h, j + 1, 2, &sum);
+        h = observe_step(s, c, count, h, j + 2, 3, &sum);
+        h = observe_step(s, c, count, h, j + 3, 0, &sum);
+    }
+    if (j <= width)
+        h = observe_step(s, c, count, h, j, 1, &sum);
+    if (j + 1 <= width)
+        h = observe_step(s, c, count, h, j + 1, 2, &sum);
+    if (j + 2 <= width)
+        h = observe_step(s, c, count, h, j + 2, 3, &sum);
+    return sum;
+}
+
+/* Table with room for a single entry. */
+typedef struct Nested {
+    struct Nested *next;
+    u64 count;
+    TableValue key, value;
+} Nested;
+
+INLINE const TableValue *nested_get(const Nested *q, u64 kb, u64 kt)
+{
+    if (q->count && q->key.bits == kb && q->key.tag == kt)
+        return &q->value;
+    return 0;
+}
+
+/* Ordinary observation plus the integer held by the nested table, if any. */
+INLINE u64 observe_child(const Shape *s, const Child *c, u32 width)
+{
+    u64 sum = observe_table(s, c, width);
+    u64 p = shape_at(s, width, (TableValue){1, TABLE_BOOL});
+    if (p < c->count && c->v[p].tag == TABLE_HANDLE) {
+        const TableValue *v =
+            nested_get((const Nested *)c->v[p].bits, 1, TABLE_I64);
+        if (v)
+            sum += v->bits;
+    }
+    return sum;
+}
+
+/* ------------------------------------------------------- lifetime scopes */
+
+typedef struct {
+    u8 *base;
+    u64 cap;
+    u8 mapped;
+} Region;
+
+INLINE void region_release(Region *g)
+{
+    if (g->mapped)
+        unmap_pages(g->base, g->cap);
+    g->mapped = 0;
+    g->cap = 0;
+}
+
+NOINLINE int region_reserve(Region *g, u64 need)
+{
+    void *p;
+    if (need <= g->cap)
+        return 1;
+    region_release(g);
+    need = (need + 4095) & ~4095ull;
+    p = map_pages(need);
+    if (!p)
+        return 0;
+    g->base = p;
+    g->cap = need;
+    g->mapped = 1;
+    return 1;
+}
+
+INLINE void drop_child(Child *c, Child **free_child, Nested **free_nested)
+{
+    Nested *q = c->link;
+    if (q) {
+        q->next = *free_nested;
+        *free_nested = q;
+    }
+    c->link = *free_child;
+    *free_child = c;
+}
+
+NOINLINE int run_owners(Region *g, Shape *s, u32 rounds, u32 width, u32 slots,
+                        u32 seed, u64 *out)
+{
+    u64 bytes = sizeof(Child) + ((u64)width + 1) * sizeof(TableValue);
+    u64 head = ((u64)slots * sizeof(Child *) + 63) & ~63ull;
+    Child *free_child = 0, **owner;
+    Nested *free_nested = 0;
+    u8 *bump;
+    u64 sum = 0;
+
+    if (!region_reserve(g, head + slots * bytes +
+                               (u64)((slots + 1) / 2) * sizeof(Nested)))
+        return 0;
+    owner = (Child **)g->base;
+    bump = g->base + head;
+    zero32(owner, head);
+
+    for (u32 r = 1; r <= rounds; r++) {
+        for (u32 i = 1; i <= slots; i++) {
+            u32 base = seed + 131u * r + 17u * i;
+            Child *c = owner[i - 1];
+            if (c) {
+                sum += observe_child(s, c, width);
+                owner[i - 1] = 0;
+                drop_child(c, &free_child, &free_nested);
+            }
+            c = free_child;
+            if (c) {
+                free_child = c->link;
+            } else {
+                c = (Child *)bump;
+                bump += bytes;
+            }
+            c->count = 0;
+            c->link = 0;
+            fill_table(s, c, width, base);
+            if (i & 1) {
+                Nested *q = free_nested;
+                if (q) {
+                    free_nested = q->next;
+                } else {
+                    q = (Nested *)bump;
+                    bump += sizeof(Nested);
+                }
+                q->next = 0;
+                q->key = (TableValue){1, TABLE_I64};
+                q->value = (TableValue){(base + 1u) & 65535u, TABLE_I64};
+                q->count = 1;
+                c->count = child_put(s, c, c->count,
+                                     (TableValue){1, TABLE_BOOL},
+                                     (TableValue){(u64)q, TABLE_HANDLE});
+                c->link = q;
+            }
+            owner[i - 1] = c;
+        }
+    }
+    for (u32 i = 1; i <= slots; i++) {
+        Child *c = owner[i - 1];
+        sum += observe_child(s, c, width);
+        owner[i - 1] = 0;
+        drop_child(c, &free_child, &free_nested);
+    }
+    *out = sum;
+    return 1;
+}
+
+/* Table whose keys are handles. Handle IDs are dense, so an identity selects
+ * its entry directly; tag 0 marks an absent key. */
+typedef struct {
+    u8 *tags;
+    u64 *bits;
+    u64 cap;
+} HandleTable;
+
+INLINE void handle_put(HandleTable *t, u64 id, u64 vb, u32 vt)
+{
+    t->bits[id] = vb;
+    t->tags[id] = (u8)vt;
+}
+
+INLINE u32 handle_get(const HandleTable *t, u64 id, u64 *vb)
+{
+    if (UNLIKELY(id >= t->cap) || !t->tags[id])
+        return TABLE_NIL;
+    *vb = t->bits[id];
+    return t->tags[id];
+}
+
+__attribute__((visibility("default")))
+uint32_t table_lifetime_reclaim(const TableLifetimeIn *in, TableLifetimeOut *out)
+{
+    u8 arena[STACK_ARENA] __attribute__((aligned(64)));
+    Shape shape;
+    Region g;
+    u32 rounds, width, slots, shared, seed, fault, st = TABLE_OK;
+    u64 scratch = 0, owned = 0, total = 0;
+
+    if (!in || !out)
+        return TABLE_BAD_ARGS;
+    rounds = in->rounds;
+    width = in->width;
+    slots = in->slots;
+    shared = in->shared;
+    seed = in->seed;
+    fault = in->fault;
+    if (rounds > 65536 || width > 128 || slots > 2048 || shared > 16384 ||
+        fault > 3 ||
+        (u64)rounds * (width + (u64)slots * (width + 1)) > 4194304)
+        return TABLE_BAD_ARGS;
+
+    out->scratch = 0;
+    out->owned = 0;
+    out->shared = 0;
+    g.base = arena;
+    g.cap = STACK_ARENA;
+    g.mapped = 0;
+
+    /* 1. Loop extent: each round's table occupies the same stack block. */
+    if (rounds) {
+        Child *c = (Child *)arena;
+        zero32(&shape, sizeof shape);
+        for (u32 r = 1; r <= rounds; r++) {
+            c->count = 0;
+            c->link = 0;
+            fill_table(&shape, c, width, seed + 131u * r);
+            scratch += observe_table(&shape, c, width);
+        }
+    }
+    if (fault == 1) {
+        st = write_key_status(0, TABLE_NIL);
+        goto done;
+    }
+
+    /* 2. Unique owners. */
+    if (rounds && slots &&
+        !run_owners(&g, &shape, rounds, width, slots, seed, &owned)) {
+        st = TABLE_OOM;
+        goto done;
+    }
+    if (fault == 2) {
+        st = write_key_status(0x7FF8000000000000ull, TABLE_F64);
+        goto done;
+    }
+
+    /* 3. Enclosing extent. The empty referents are elided; each identity is
+     * its handle ID, and both bindings hold that same handle. */
+    {
+        u64 tag_bytes = ((u64)shared + 63) & ~63ull;
+        HandleTable t;
+        if (!region_reserve(&g, tag_bytes + (u64)shared * sizeof(u64))) {
+            st = TABLE_OOM;
+            goto done;
+        }
+        t.tags = g.base;
+        t.bits = (u64 *)(g.base + tag_bytes);
+        t.cap = shared;
+        zero32(t.tags, tag_bytes);
+        for (u32 i = 1; i <= shared; i++) {
+            handle_put(&t, i - 1, i, TABLE_I64);
+            /* Prevents conversion of the tag stores into a memset call. */
+            __asm__("" : "+r"(i));
+        }
+        if (fault == 3) {
+            st = write_key_status(0, TABLE_NIL);
+            goto done;
+        }
+        for (u32 i = shared; i >= 1; i--) {
+            u64 vb = 0;
+            u32 vt = handle_get(&t, i - 1, &vb);
+            if (LIKELY(vt == TABLE_I64 && vb == i))
+                total += (u64)i * vb;
+        }
+    }
+
+    out->scratch = scratch;
+    out->owned = owned;
+    out->shared = total;
+done:
+    region_release(&g);
+    return st;
+}

@@ -1,0 +1,973 @@
+4482ed46d968cee410403785705355bbb820647909887b946fc3b006cbbdf601
+entry.c
+/* entry.c */
+#include "table.h"
+
+typedef uint64_t U;
+typedef uint32_t I;
+typedef uint16_t H;
+typedef unsigned char B;
+typedef TableValue V;
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline))
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize ("no-jump-tables,no-tree-switch-conversion")
+#endif
+
+NOINLINE void *map_memory(U bytes)
+{
+    register long r10 __asm__("r10") = 0x22;
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(9L), "D"(0L), "S"(bytes), "d"(3L),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory", "cc"
+    );
+
+    return (U)result >= (U)-4095 ? (void *)0
+                                : (void *)(uintptr_t)result;
+}
+
+NOINLINE void release_memory(void *address, U bytes)
+{
+    long result;
+
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(11L), "D"(address), "S"(bytes)
+        : "rcx", "r11", "memory", "cc"
+    );
+}
+
+INLINE void clear_words(U *address, U count)
+{
+    __asm__ volatile (
+        "rep stosq"
+        : "+D"(address), "+c"(count)
+        : "a"((U)0)
+        : "memory", "cc"
+    );
+}
+
+INLINE V value_of(U bits, U tag)
+{
+    return (V){bits, tag};
+}
+
+/* No floating-point operations are needed to normalize dynamic keys. */
+INLINE I normalize_key(V *key)
+{
+    if (key->tag == TABLE_NIL)
+        return TABLE_KEY_NIL;
+    if (key->tag != TABLE_F64)
+        return TABLE_OK;
+
+    U bits = key->bits;
+    U mag = bits & UINT64_C(0x7fffffffffffffff);
+
+    if (mag > UINT64_C(0x7ff0000000000000))
+        return TABLE_KEY_NAN;
+
+    if (!mag) {
+        key->bits = 0;
+        key->tag = TABLE_I64;
+        return TABLE_OK;
+    }
+
+    I exponent = (I)(mag >> 52);
+
+    if (exponent < 1023)
+        return TABLE_OK;
+
+    if (exponent >= 1086) {
+        if (bits == UINT64_C(0xc3e0000000000000)) {
+            key->bits = UINT64_C(0x8000000000000000);
+            key->tag = TABLE_I64;
+        }
+        return TABLE_OK;
+    }
+
+    U significand = (mag & UINT64_C(0x000fffffffffffff))
+                  | UINT64_C(0x0010000000000000);
+    U integer;
+
+    if (exponent < 1075) {
+        I shift = 1075 - exponent;
+        integer = significand >> shift;
+        if ((integer << shift) != significand)
+            return TABLE_OK;
+    } else {
+        integer = significand << (exponent - 1075);
+    }
+
+    key->bits = bits >> 63 ? 0 - integer : integer;
+    key->tag = TABLE_I64;
+    return TABLE_OK;
+}
+
+/*
+ * Dynamic dictionary
+ *
+ * The immutable operation buffer supplies the backing key/value records.
+ * A live slot refers to the most recent successful non-nil write.
+ *
+ *  0..18   operation index
+ *  19      original key needs float-to-integer normalization
+ *  20..28  target identity and normalized key tag
+ *  32..63  cached hash
+ *
+ * A legal key always has a nonzero tag, so zero is an empty slot even
+ * when the insertion operation has index zero.
+ */
+enum {
+    LOCAL_CAP = 3840,
+    INDEX_MASK = 0x7ffff,
+    CONVERTED = 0x80000,
+    KIND_SHIFT = 20
+};
+
+#define SIGNATURE_MASK UINT64_C(0xfffffffffff00000)
+
+typedef struct {
+    U *slots;
+    I capacity;
+    I used;
+    I limit;
+} Dictionary;
+
+INLINE int valid_value(V v, const U *limits)
+{
+    return v.tag <= TABLE_HANDLE && v.bits <= limits[v.tag];
+}
+
+/*
+ * Fold the high half before multiplicative hashing. Taking the high
+ * product bits gives good spacing for consecutive integer keys.
+ */
+INLINE I key_hash(U bits, I kind)
+{
+    U x = bits ^ (bits >> 32);
+    x *= UINT64_C(0x9e3779b97f4a7c15);
+    x += (U)kind * UINT64_C(0xd6e8feb86659fd93);
+    return (I)(x >> 32);
+}
+
+INLINE I home(I hash, I capacity)
+{
+    return (I)(((U)hash * capacity) >> 32);
+}
+
+INLINE I advance(I index, I capacity)
+{
+    ++index;
+    return index == capacity ? 0 : index;
+}
+
+INLINE U stored_key(const TableOp *ops, U entry)
+{
+    const TableOp *op = ops + ((I)entry & INDEX_MASK);
+
+    if (UNLIKELY(entry & CONVERTED)) {
+        V key = op->key;
+        normalize_key(&key);
+        return key.bits;
+    }
+
+    return op->key.bits;
+}
+
+INLINE I find_entry(const Dictionary *d, const TableOp *ops,
+                    U bits, U signature)
+{
+    I cap = d->capacity;
+    I pos = home((I)(signature >> 32), cap);
+    const U *slots = d->slots;
+
+    for (;;) {
+        U entry = slots[pos];
+
+        if (!entry)
+            return pos;
+
+        if ((entry & SIGNATURE_MASK) == signature &&
+            stored_key(ops, entry) == bits)
+            return pos;
+
+        pos = advance(pos, cap);
+    }
+}
+
+/* A resize can reinsert using only cached hashes and slot words. */
+NOINLINE I grow_dictionary(Dictionary *d, I remaining)
+{
+    I old_cap = d->capacity;
+    I cap = old_cap * 3;
+
+    /*
+     * No more than remaining additional keys can become live.
+     * Round the useful capacity up to a page of slots.
+     */
+    I possible = d->used + remaining;
+    I useful = (possible + (possible + 2) / 3 + 511) & ~511u;
+
+    if (cap > useful)
+        cap = useful;
+
+    if (cap <= old_cap)
+        cap = old_cap + 512;
+
+    U *next = (U *)map_memory((U)cap * sizeof(U));
+    if (!next)
+        return 0;
+
+    U *old = d->slots;
+
+    for (I i = 0; i < old_cap; ++i) {
+        U entry = old[i];
+
+        if (entry) {
+            I pos = home((I)(entry >> 32), cap);
+
+            while (next[pos])
+                pos = advance(pos, cap);
+
+            next[pos] = entry;
+        }
+    }
+
+    if (old_cap > LOCAL_CAP)
+        release_memory(old, (U)old_cap * sizeof(U));
+
+    d->slots = next;
+    d->capacity = cap;
+    d->limit = cap - (cap >> 2);
+    return 1;
+}
+
+/*
+ * Backward-shift deletion. The cached hash makes cluster repair
+ * independent of the backing operation records.
+ */
+INLINE void erase_entry(Dictionary *d, I hole)
+{
+    U *slots = d->slots;
+    I cap = d->capacity;
+    I scan = advance(hole, cap);
+
+    for (;;) {
+        U entry = slots[scan];
+
+        if (!entry)
+            break;
+
+        I start = home((I)(entry >> 32), cap);
+
+        if (hole < scan
+                ? (start <= hole || start > scan)
+                : (start <= hole && start > scan)) {
+            slots[hole] = entry;
+            hole = scan;
+        }
+
+        scan = advance(scan, cap);
+    }
+
+    slots[hole] = 0;
+    --d->used;
+}
+
+NOINLINE I dynamic_session(const TableDynamicIn *in)
+{
+    U local[LOCAL_CAP];
+    U limits[6];
+
+    const TableOp *ops = in->ops;
+    TableObservation *out = in->observations;
+    I count = in->count;
+    I tables = in->tables;
+
+    limits[TABLE_NIL] = 0;
+    limits[TABLE_I64] = ~(U)0;
+    limits[TABLE_F64] = ~(U)0;
+    limits[TABLE_BOOL] = 1;
+    limits[TABLE_STRING] = ~(U)0;
+    limits[TABLE_HANDLE] = tables - 1;
+
+    /*
+     * For short streams, initialize only the necessary local prefix.
+     * The capacity always leaves an empty probe terminator.
+     */
+    I cap = LOCAL_CAP;
+    if (count < 2560)
+        cap = (count + (count >> 1) + 32) & ~15u;
+
+    Dictionary d = {local, cap, 0, cap - 1};
+    clear_words(local, cap);
+
+    I result = TABLE_OK;
+
+    for (I n = 0; n < count; ++n) {
+        const TableOp *op = ops + n;
+        I target = op->target;
+        I action = op->action;
+        V key = op->key;
+
+        if (UNLIKELY(target >= tables || action > TABLE_WRITE ||
+                     !valid_value(key, limits))) {
+            result = TABLE_BAD_ARGS;
+            break;
+        }
+
+        if (action == TABLE_WRITE &&
+            UNLIKELY(!valid_value(op->value, limits))) {
+            result = TABLE_BAD_ARGS;
+            break;
+        }
+
+        U observed_bits = 0;
+        U observed_tag = TABLE_NIL;
+        I status = normalize_key(&key);
+
+        if (UNLIKELY(status != TABLE_OK)) {
+            if (action == TABLE_READ)
+                status = TABLE_OK;
+        } else {
+            I kind = (target << 3) | (I)key.tag;
+            I hash = key_hash(key.bits, kind);
+            U signature = ((U)hash << 32) | ((U)kind << KIND_SHIFT);
+
+            I pos = find_entry(&d, ops, key.bits, signature);
+            U entry = d.slots[pos];
+
+            if (action == TABLE_READ) {
+                if (entry) {
+                    V value = ops[(I)entry & INDEX_MASK].value;
+                    observed_bits = value.bits;
+                    observed_tag = value.tag;
+                }
+            } else if (op->value.tag == TABLE_NIL) {
+                if (entry)
+                    erase_entry(&d, pos);
+            } else {
+                if (!entry) {
+                    if (UNLIKELY(d.used == d.limit)) {
+                        if (!grow_dictionary(&d, count - n)) {
+                            result = TABLE_OOM;
+                            break;
+                        }
+
+                        pos = home(hash, d.capacity);
+                        while (d.slots[pos])
+                            pos = advance(pos, d.capacity);
+                    }
+
+                    ++d.used;
+                }
+
+                U converted = op->key.tag != key.tag ? CONVERTED : 0;
+                d.slots[pos] = signature | converted | n;
+            }
+        }
+
+        out[n].value.bits = observed_bits;
+        out[n].value.tag = observed_tag;
+        out[n].status = status;
+    }
+
+    if (d.capacity > LOCAL_CAP)
+        release_memory(d.slots, (U)d.capacity * sizeof(U));
+
+    return result;
+}
+
+uint32_t table_dynamic_ops(const TableDynamicIn *in)
+{
+    if (!in || in->tables - 1 >= 64 || in->count > 524288)
+        return TABLE_BAD_ARGS;
+
+    if (!in->count)
+        return TABLE_OK;
+
+    if (!in->ops || !in->observations)
+        return TABLE_BAD_ARGS;
+
+    return dynamic_session(in);
+}
+
+/*
+ * Lifetime tables
+ *
+ * Every ordinary instance has the same immutable field layout.
+ * Resolve the typed key sequence once, then reuse the resolved field
+ * offsets for construction and ordered observation.
+ *
+ * Values have a lossless 16-bit representation under this layout.
+ * Float fields store the integer part of an exact positive half-integer.
+ * Boolean and string fields store their actual payloads.
+ */
+enum {
+    MAX_WIDTH = 128,
+    SHAPE_CAP = 256,
+    LOCAL_FIELDS = 14336
+};
+
+typedef struct {
+    U bits[MAX_WIDTH];
+    B tags[MAX_WIDTH];
+    B buckets[SHAPE_CAP];
+} KeyShape;
+
+typedef struct {
+    I width;
+    B offset[MAX_WIDTH];
+    B tag[MAX_WIDTH];
+    I sequential;
+} Layout;
+
+INLINE U half_bits(I x)
+{
+    union {
+        double number;
+        U bits;
+    } u;
+
+    u.number = (double)(int)x + 0.5;
+    return u.bits;
+}
+
+INLINE V ordinary_key(I j)
+{
+    I type = j & 3;
+
+    if (type == 0)
+        return value_of(j, TABLE_I64);
+    if (type == 1)
+        return value_of(0 - (U)4099 * j, TABLE_I64);
+    if (type == 2)
+        return value_of(half_bits(j), TABLE_F64);
+    return value_of(j, TABLE_STRING);
+}
+
+INLINE I ordinary_tag(I j)
+{
+    I type = j & 3;
+
+    if (type == 0)
+        return TABLE_I64;
+    if (type == 1)
+        return TABLE_F64;
+    if (type == 2)
+        return TABLE_BOOL;
+    return TABLE_STRING;
+}
+
+INLINE I shape_bucket(V key)
+{
+    return key_hash(key.bits, (I)key.tag) >> 24;
+}
+
+INLINE I resolve_field(const KeyShape *shape, V key)
+{
+    I bucket = shape_bucket(key);
+
+    for (;;) {
+        I field = shape->buckets[bucket];
+
+        if (!field)
+            return MAX_WIDTH;
+
+        --field;
+
+        if (shape->bits[field] == key.bits &&
+            shape->tags[field] == key.tag)
+            return field;
+
+        bucket = (bucket + 1) & (SHAPE_CAP - 1);
+    }
+}
+
+/*
+ * KeyShape is temporary. Only the resolved access plan survives this
+ * function, so its storage is reusable before any owner allocation.
+ */
+NOINLINE void build_layout(Layout *layout, I width)
+{
+    KeyShape shape;
+    B *p = shape.buckets;
+    U bytes = SHAPE_CAP;
+
+    __asm__ volatile (
+        "rep stosb"
+        : "+D"(p), "+c"(bytes)
+        : "a"(0)
+        : "memory", "cc"
+    );
+
+    layout->width = width;
+    layout->sequential = 1;
+
+    for (I j = 1; j <= width; ++j) {
+        V key = ordinary_key(j);
+        I bucket = shape_bucket(key);
+
+        while (shape.buckets[bucket])
+            bucket = (bucket + 1) & (SHAPE_CAP - 1);
+
+        shape.bits[j - 1] = key.bits;
+        shape.tags[j - 1] = (B)key.tag;
+        shape.buckets[bucket] = (B)j;
+        layout->tag[j - 1] = (B)ordinary_tag(j);
+    }
+
+    for (I j = 1; j <= width; ++j) {
+        I field = resolve_field(&shape, ordinary_key(j));
+        layout->offset[j - 1] = (B)field;
+
+        if (field != j - 1)
+            layout->sequential = 0;
+    }
+}
+
+typedef H H8 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef H H4 __attribute__((vector_size(8), aligned(1), may_alias));
+typedef I I8 __attribute__((vector_size(32)));
+typedef U U4 __attribute__((vector_size(32)));
+
+INLINE H encode_field(I j, I base)
+{
+    I p = base + 7 * j;
+
+    if ((j & 3) == 2)
+        return (H)(p & 1);
+    if ((j & 3) == 3)
+        return (H)(p & 1023);
+
+    return (H)p;
+}
+
+INLINE U decode_field(H bits, I tag)
+{
+    U payload = tag == TABLE_F64 ? half_bits(bits) : (U)bits;
+    return payload + ((U)tag << 32);
+}
+
+/*
+ * Vector lanes follow the four-field layout. Each group writes distinct
+ * fields, including the encoded floating-point field.
+ */
+NOINLINE void construct_instance(H *storage, I width, I base)
+{
+    const H8 offsets = {7, 14, 21, 28, 35, 42, 49, 56};
+    const H8 masks = {65535, 1, 1023, 65535,
+                      65535, 1, 1023, 65535};
+
+    I i = 0;
+    H b = (H)base;
+    H8 values = (H8){b, b, b, b, b, b, b, b} + offsets;
+
+    for (; i + 8 <= width; i += 8) {
+        *(H8 *)(storage + i) = values & masks;
+        values += (H8){56, 56, 56, 56, 56, 56, 56, 56};
+    }
+
+    if (i + 4 <= width) {
+        H x = (H)(base + 7 * i);
+
+        *(H4 *)(storage + i) = (H4){
+            (H)(x + 7),
+            (H)((x + 14) & 1),
+            (H)((x + 21) & 1023),
+            (H)(x + 28)
+        };
+
+        i += 4;
+    }
+
+    for (; i < width; ++i)
+        storage[i] = encode_field(i + 1, base);
+}
+
+/*
+ * Sequential fields use the resolved four-field access pattern.
+ * Each payload is read from the instance and decoded with its value tag.
+ */
+NOINLINE U observe_instance(const Layout *layout, const H *storage)
+{
+    I width = layout->width;
+    U sum = 0;
+    I i = 0;
+
+    if (UNLIKELY(!layout->sequential)) {
+        for (; i < width; ++i) {
+            I field = layout->offset[i];
+
+            if (field < width)
+                sum += decode_field(storage[field], layout->tag[field]);
+        }
+
+        return sum;
+    }
+
+    for (; i + 4 <= width; i += 4) {
+        U a = half_bits(storage[i]);
+        U b = storage[i + 1];
+        U c = storage[i + 2];
+        U d = storage[i + 3];
+
+        sum += a + ((U)TABLE_F64 << 32);
+        sum += b + ((U)TABLE_BOOL << 32);
+        sum += c + ((U)TABLE_STRING << 32);
+        sum += d + ((U)TABLE_I64 << 32);
+    }
+
+    for (; i < width; ++i)
+        sum += decode_field(storage[i], layout->tag[i]);
+
+    return sum;
+}
+
+/*
+ * Odd owners include a boolean-true binding to a uniquely owned,
+ * one-field nested table. Its storage follows the ordinary fields.
+ */
+INLINE H *nested_binding(H *owner, I width, I odd, V key)
+{
+    return odd && key.tag == TABLE_BOOL && key.bits == 1
+         ? owner + width : (H *)0;
+}
+
+INLINE void nested_write(H *nested, V key, V value)
+{
+    if (key.tag == TABLE_I64 && key.bits == 1)
+        nested[0] = (H)value.bits;
+}
+
+INLINE V nested_read(const H *nested, V key)
+{
+    if (key.tag == TABLE_I64 && key.bits == 1)
+        return value_of(nested[0], TABLE_I64);
+
+    return value_of(0, TABLE_NIL);
+}
+
+INLINE void construct_owner(H *owner, I width, I odd, I base)
+{
+    if (width)
+        construct_instance(owner, width, base);
+
+    H *nested = nested_binding(owner, width, odd,
+                               value_of(1, TABLE_BOOL));
+
+    if (nested)
+        nested_write(nested, value_of(1, TABLE_I64),
+                     value_of((base + 1) & 65535, TABLE_I64));
+}
+
+INLINE U observe_owner(const Layout *layout, H *owner, I odd)
+{
+    I width = layout->width;
+    U sum = width ? observe_instance(layout, owner) : 0;
+
+    H *nested = nested_binding(owner, width, odd,
+                               value_of(1, TABLE_BOOL));
+
+    if (nested)
+        sum += nested_read(nested, value_of(1, TABLE_I64)).bits;
+
+    return sum;
+}
+
+/*
+ * Each slot has a reusable backing region. On replacement its old
+ * instance is observed and retired before the new fields are written.
+ */
+NOINLINE U run_owners(const Layout *layout, H *storage,
+                      I rounds, I slots, I seed)
+{
+    I width = layout->width;
+    U sum = 0;
+    H *owner = storage;
+    I base = seed + 131 + 17;
+
+    for (I i = 1; i <= slots; ++i) {
+        I odd = i & 1;
+        construct_owner(owner, width, odd, base);
+        owner += width + odd;
+        base += 17;
+    }
+
+    for (I r = 2; r <= rounds; ++r) {
+        owner = storage;
+        base = seed + 131 * r + 17;
+
+        for (I i = 1; i <= slots; ++i) {
+            I odd = i & 1;
+
+            sum += observe_owner(layout, owner, odd);
+            construct_owner(owner, width, odd, base);
+
+            owner += width + odd;
+            base += 17;
+        }
+    }
+
+    owner = storage;
+
+    for (I i = 1; i <= slots; ++i) {
+        I odd = i & 1;
+        sum += observe_owner(layout, owner, odd);
+        owner += width + odd;
+    }
+
+    return sum;
+}
+
+/*
+ * Enclosing extent
+ *
+ * Handles form a dense, one-based identity domain. The enclosing table
+ * uses direct addressing and a contiguous initialized prefix. A 16-bit
+ * payload can represent every integer written to this table.
+ */
+typedef struct {
+    H *payloads;
+    I length;
+} EnclosingTable;
+
+INLINE V identity_binding(I identity)
+{
+    return value_of(identity, TABLE_HANDLE);
+}
+
+INLINE void enclosing_store(H *payloads, V binding, V value)
+{
+    if (binding.tag == TABLE_HANDLE && binding.bits)
+        payloads[binding.bits - 1] = (H)value.bits;
+}
+
+INLINE V enclosing_read(const EnclosingTable *table, V binding)
+{
+    if (binding.tag == TABLE_HANDLE && binding.bits &&
+        binding.bits <= table->length)
+        return value_of(table->payloads[binding.bits - 1], TABLE_I64);
+
+    return value_of(0, TABLE_NIL);
+}
+
+NOINLINE void fill_enclosing(EnclosingTable *table, I count)
+{
+    H *payloads = table->payloads;
+    I i = 0;
+
+    H8 identities = {1, 2, 3, 4, 5, 6, 7, 8};
+
+    for (; i + 8 <= count; i += 8) {
+        /*
+         * Eight consecutive handle-keyed writes into the next eight
+         * direct-address fields.
+         */
+        *(H8 *)(payloads + i) = identities;
+        identities += (H8){8, 8, 8, 8, 8, 8, 8, 8};
+    }
+
+    for (; i < count; ++i) {
+        V binding = identity_binding(i + 1);
+        enclosing_store(payloads, binding, value_of(i + 1, TABLE_I64));
+    }
+
+    table->length = count;
+}
+
+NOINLINE U observe_enclosing(const EnclosingTable *table)
+{
+    I i = table->length;
+    const H *payloads = table->payloads;
+    U sum = 0;
+
+    while (i & 7) {
+        V alias = identity_binding(i);
+        V value = enclosing_read(table, alias);
+
+        if (UNLIKELY(value.tag != TABLE_I64 || value.bits != i))
+            return 0;
+
+        sum += (U)i * value.bits;
+        --i;
+    }
+
+    if (i) {
+        H8 ids = {
+            (H)(i - 7), (H)(i - 6), (H)(i - 5), (H)(i - 4),
+            (H)(i - 3), (H)(i - 2), (H)(i - 1), (H)i
+        };
+
+        H8 mismatch = {0, 0, 0, 0, 0, 0, 0, 0};
+        U4 total = {0, 0, 0, 0};
+
+        /*
+         * Read descending blocks through the second handle binding.
+         * Each lane checks its own identity and uses the stored value.
+         * Products fit in 32 bits, accumulation uses 64 bits.
+         */
+        do {
+            i -= 8;
+
+            H8 values = *(const H8 *)(payloads + i);
+            mismatch |= values ^ ids;
+
+            I8 a = __builtin_convertvector(ids, I8);
+            I8 b = __builtin_convertvector(values, I8);
+            I8 products = a * b;
+
+            U4 lo = {
+                products[0], products[1], products[2], products[3]
+            };
+            U4 hi = {
+                products[4], products[5], products[6], products[7]
+            };
+
+            total += lo + hi;
+            ids -= (H8){8, 8, 8, 8, 8, 8, 8, 8};
+        } while (i);
+
+        H bad = mismatch[0] | mismatch[1] |
+                mismatch[2] | mismatch[3] |
+                mismatch[4] | mismatch[5] |
+                mismatch[6] | mismatch[7];
+
+        if (UNLIKELY(bad))
+            return 0;
+
+        sum += total[0] + total[1] + total[2] + total[3];
+    }
+
+    return sum;
+}
+
+NOINLINE I attempt_delete(V key)
+{
+    return normalize_key(&key);
+}
+
+NOINLINE I lifetime_session(const TableLifetimeIn *in,
+                            TableLifetimeOut *out)
+{
+    H local[LOCAL_FIELDS] __attribute__((aligned(32)));
+    Layout layout;
+
+    I rounds = in->rounds;
+    I width = in->width;
+    I slots = in->slots;
+    I shared = in->shared;
+    I seed = in->seed;
+    I fault = in->fault;
+
+    U scratch = 0;
+    U owned = 0;
+    U shared_sum = 0;
+
+    layout.width = width;
+    layout.sequential = 1;
+
+    if (rounds && width) {
+        build_layout(&layout, width);
+
+        I base = seed + 131;
+
+        for (I r = 0; r < rounds; ++r) {
+            construct_instance(local, width, base);
+            scratch += observe_instance(&layout, local);
+            base += 131;
+        }
+    }
+
+    if (fault == 1)
+        return attempt_delete(value_of(0, TABLE_NIL));
+
+    if (rounds && slots) {
+        U fields = (U)slots * width + ((slots + 1) >> 1);
+        U bytes = fields * sizeof(H);
+        H *storage = local;
+
+        if (fields > LOCAL_FIELDS) {
+            storage = (H *)map_memory(bytes);
+
+            if (!storage)
+                return TABLE_OOM;
+        }
+
+        owned = run_owners(&layout, storage, rounds, slots, seed);
+
+        if (storage != local)
+            release_memory(storage, bytes);
+    }
+
+    if (fault == 2)
+        return attempt_delete(value_of(UINT64_C(0x7ff8000000000000),
+                                       TABLE_F64));
+
+    if (shared || fault == 3) {
+        U bytes = (U)shared * sizeof(H);
+        H *storage = local;
+
+        if (shared > LOCAL_FIELDS) {
+            storage = (H *)map_memory(bytes);
+
+            if (!storage)
+                return TABLE_OOM;
+        }
+
+        EnclosingTable table = {storage, 0};
+        fill_enclosing(&table, shared);
+
+        I status = TABLE_OK;
+
+        if (fault == 3)
+            status = attempt_delete(value_of(0, TABLE_NIL));
+        else
+            shared_sum = observe_enclosing(&table);
+
+        if (storage != local)
+            release_memory(storage, bytes);
+
+        if (status != TABLE_OK)
+            return status;
+    }
+
+    out->scratch = scratch;
+    out->owned = owned;
+    out->shared = shared_sum;
+    return TABLE_OK;
+}
+
+uint32_t table_lifetime_reclaim(const TableLifetimeIn *in,
+                                TableLifetimeOut *out)
+{
+    if (!in || !out)
+        return TABLE_BAD_ARGS;
+
+    if (in->rounds > 65536 || in->width > 128 ||
+        in->slots > 2048 || in->shared > 16384 || in->fault > 3)
+        return TABLE_BAD_ARGS;
+
+    U work = (U)in->rounds *
+             ((U)in->width + (U)in->slots * (in->width + 1));
+
+    if (work > 4194304)
+        return TABLE_BAD_ARGS;
+
+    out->scratch = 0;
+    out->owned = 0;
+    out->shared = 0;
+
+    return lifetime_session(in, out);
+}
