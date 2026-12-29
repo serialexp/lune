@@ -35,8 +35,15 @@ local function host(argv)
     return (string.decode(r.stdout):gsub("\n$", ""))
 end
 
+local scratch_parent = "/tmp"
+
 local function with_scratch(fn)
-    local root = host({ "/usr/bin/mktemp", "-d", "--", "/tmp/mahina-trial.XXXXXXXXXX" })
+    local root = host({
+        "/usr/bin/mktemp",
+        "-d",
+        "--",
+        scratch_parent .. "/mahina-trial.XXXXXXXXXX",
+    })
     local ok, value = pcall(fn, root)
     host({ "/usr/bin/rm", "-rf", "--", root })
     if not ok then
@@ -364,7 +371,19 @@ local function prepare(spec, source, callback, inspectOnly)
         M.validName(spec, name),
         "expected regular entry.c or entry.S for GCC, entry.zig for Zig"
     )
-    return with_scratch(function(root)
+    local prev_scratch = scratch_parent
+    if spec.id == "table-fallback-v1" then
+        local base = "/home/bart/Projects/" .. spec.archive
+        host({
+            "/usr/bin/mkdir",
+            "-p",
+            "-m700",
+            "--",
+            base,
+        })
+        scratch_parent = base
+    end
+    local ok, value = pcall(with_scratch, function(root)
         local src, obj, exe = root .. "/" .. name, root .. "/entry.o", root .. "/judge"
         snapshot(source, src, limit)
         local entry_hash = digest(src)
@@ -381,6 +400,7 @@ local function prepare(spec, source, callback, inspectOnly)
 
         local version = sandbox({ gcc, "-dumpfullversion" }, {}, true):match("^%s*(%S+)%s*$")
         assert(version == "13.3.0", "wrong trial toolchain")
+        local table_fallback = spec.id == "table-fallback-v1"
         local gccFlags = { table.unpack(flags) }
         if spec.freestanding_flags then
             assert(not spec.zig)
@@ -389,8 +409,14 @@ local function prepare(spec, source, callback, inspectOnly)
         if spec.strict_fp then
             append(gccFlags, { "-ffp-contract=off" })
         end
+        if table_fallback then
+            append(gccFlags, { "-fno-pie", "-no-pie", "-ffreestanding" })
+        end
         local compile = { gcc }
         append(compile, gccFlags)
+        if table_fallback then
+            compile[#compile + 1] = "-nostdlib"
+        end
         append(compile, { "-c", "/" .. name, "-o", "/product" })
         if spec.zig then
             compileZig(src, obj, spec.pic)
@@ -411,6 +437,7 @@ local function prepare(spec, source, callback, inspectOnly)
             or allocation
             or record_shape
             or call_closure
+            or table_fallback
             or spec.id == "int-arith-v1"
             or spec.id == "cli-number-v1"
             or spec.id == "cli-print-v1"
@@ -435,8 +462,10 @@ local function prepare(spec, source, callback, inspectOnly)
                     end
                 end
             end
-            local max_code = startup and 4096 or ((record_shape or call_closure) and 16384 or 8192)
-            local max_data = startup and 4096 or ((record_shape or call_closure) and 16384 or 12288)
+            local max_code = startup and 4096
+                or ((record_shape or call_closure or table_fallback) and 16384 or 8192)
+            local max_data = startup and 4096
+                or ((record_shape or call_closure or table_fallback) and 16384 or 12288)
             assert(code > 0 and code <= max_code and data <= max_data, "object budget")
         end
         local link = { gcc }
@@ -464,6 +493,28 @@ local function prepare(spec, source, callback, inspectOnly)
         end
         append(recorded_flags, gccFlags)
         local function standalone(output, descriptor)
+            if table_fallback then
+                assert(not descriptor, "table input is supplied at runtime")
+                sandbox(
+                    {
+                        gcc,
+                        "-static",
+                        "-nostdlib",
+                        "-s",
+                        "-fno-pie",
+                        "-no-pie",
+                        "-Wl,-z,noexecstack,-z,noseparate-code",
+                        "/caller.S",
+                        "/entry.o",
+                        "-o",
+                        "/product",
+                    },
+                    { ["caller.S"] = spec.packet .. "/caller.S", ["entry.o"] = obj },
+                    true,
+                    output
+                )
+                return
+            end
             if (allocation or record_shape or call_closure) and not descriptor then
                 assert(source == spec.reference, "proc audit is reference-only")
                 sandbox(
@@ -621,6 +672,11 @@ local function prepare(spec, source, callback, inspectOnly)
             standalone
         )
     end)
+    scratch_parent = prev_scratch
+    if not ok then
+        error(value, 0)
+    end
+    return value
 end
 
 function M.inspect(spec, source)

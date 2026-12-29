@@ -1,0 +1,251 @@
+local coverage = {
+    axes = {
+        { "dynamic-width", 0, 74897 },
+        { "scratch-rounds", 0, 65536 },
+        { "scratch-width", 0, 128 },
+        { "owned-slots", 0, 2048 },
+        { "shared-count", 0, 16384 },
+        { "dynamic-tables", 1, 64 },
+        { "delete-waves", 1, 511 },
+    },
+    mixed = {
+        "edges",
+        "growth-cross",
+        "dense-cross",
+        "sparse-cross",
+        "churn-cross",
+        "handle-cross",
+        "scratch-cross",
+        "owned-cross",
+        "shared-cross",
+        "lifetime-cross",
+        "scratch-error",
+        "owned-error",
+        "shared-error",
+    },
+}
+
+-- Same artifact in every process region. The binary input supplies all dimensions
+-- and dynamic operations. The VM executes actual typed table operations.
+local source = [==[
+local file = assert(io.open(arg[1], "rb"))
+local data = file:read("a")
+file:close()
+local stdout = assert(io.open(arg[2] or "/proc/self/fd/1", "wb"))
+local output = {}
+local function put64(v)
+    local n = #output
+    for i = 0, 7 do
+        output[n + i + 1] = (v >> (i * 8)) & 255
+    end
+end
+local function get32(at)
+    return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24)
+end
+local function get64(at)
+    return get32(at) | (get32(at + 4) << 32)
+end
+local function fromBits(bits)
+    local negative = bits < 0
+    local exponent = (bits >> 52) & 2047
+    local mantissa = bits & 0xfffffffffffff
+    local f
+    if exponent == 0 then
+        f = mantissa * 0x1p-1074
+    elseif exponent == 2047 then
+        if mantissa ~= 0 then return 0.0 / 0.0 end
+        f = math.huge
+    else
+        f = (1.0 + mantissa * 0x1p-52) * (2.0 ^ (exponent - 1023))
+    end
+    if negative then return -f end
+    return f
+end
+local function toBits(f)
+    local sign = 0
+    if f < 0 or (f == 0.0 and 1.0 / f < 0) then
+        sign, f = 0x8000000000000000, -f
+    end
+    if f == math.huge then return sign | 0x7ff0000000000000 end
+    if f < 0x1p-1022 then return sign | math.tointeger(f / 0x1p-1074) end
+    local e = math.floor(math.log(f, 2))
+    e = math.min(e, 1023)
+    local scaled = f / (2.0 ^ e)
+    if scaled < 1.0 then scaled, e = scaled * 2.0, e - 1 end
+    if scaled >= 2.0 then scaled, e = scaled * 0.5, e + 1 end
+    return sign | ((e + 1023) << 52) | math.tointeger((scaled - 1.0) * 0x1p52)
+end
+local function assign(t, k, v)
+    t[k] = v
+end
+local function reject(t, k, v, message)
+    local ok, err = pcall(assign, t, k, v)
+    assert(not ok and tostring(err):find(message, 1, true), tostring(err))
+end
+local function dynamic()
+    local tables, count, full = get32(5), get32(9), get32(13) == 1
+    assert(#data == 32 + 40 * count)
+    local handles, ids = {}, {}
+    for i = 1, tables do
+        local t = {}
+        handles[i], ids[t] = t, i - 1
+    end
+    local function decode(at)
+        local bits, tag = get64(at), get64(at + 8)
+        if tag == 0 then return nil end
+        if tag == 1 then return bits end
+        if tag == 2 then return fromBits(bits) end
+        if tag == 3 then return bits ~= 0 end
+        if tag == 4 then return tostring(bits) end
+        assert(tag == 5)
+        return handles[bits + 1]
+    end
+    local function encode(v)
+        local kind = type(v)
+        if kind == "number" then
+            if math.type(v) == "integer" then return v, 1 end
+            return toBits(v), 2
+        end
+        if kind == "boolean" then return v and 1 or 0, 3 end
+        if kind == "string" then return tonumber(v), 4 end
+        if kind == "table" then return assert(ids[v]), 5 end
+        assert(kind == "nil")
+        return 0, 0
+    end
+    local a, b, at = 0, 0, 33
+    if full then
+        for i = 1, 32 do output[i] = 0 end
+    end
+    for _ = 1, count do
+        local t, k = handles[get32(at) + 1], decode(at + 8)
+        local bits, tag, status = 0, 0, 0
+        if get32(at + 4) == 0 then
+            bits, tag = encode(t[k])
+        else
+            local v = decode(at + 24)
+            if k == nil then
+                reject(t, k, v, "table index is nil")
+                status = 1
+            elseif k ~= k then
+                reject(t, k, v, "table index is NaN")
+                status = 2
+            else
+                t[k] = v
+            end
+        end
+        a = (a ~ bits) * 0x9e3779b185ebca87 + tag * 17 + status
+        b = ((b + bits) * 33) ~ ((tag << 16) | status)
+        if full then
+            put64(bits)
+            put64(tag)
+            put64(status)
+        end
+        at = at + 40
+    end
+    if full then
+        local header = { a, b, count, 0 }
+        for j = 1, 4 do
+            for i = 0, 7 do output[(j - 1) * 8 + i + 1] = (header[j] >> (i * 8)) & 255 end
+        end
+    else
+        put64(a)
+        put64(b)
+        put64(count)
+        put64(0)
+    end
+end
+local function lifetime()
+    assert(#data == 32)
+    local rounds, width, slots = get32(5), get32(9), get32(13)
+    local shared, seed, fault = get32(17), get32(21), get32(25)
+    local function key(j)
+        local k = j & 3
+        if k == 0 then return j end
+        if k == 1 then return -4099 * j end
+        if k == 2 then return j + 0.5 end
+        return tostring(j)
+    end
+    local function make(base)
+        local t = {}
+        for j = 1, width do
+            local p = (base + j * 7) & 65535
+            local k = j & 3
+            if k == 0 then t[key(j)] = p
+            elseif k == 1 then t[key(j)] = p + 0.5
+            elseif k == 2 then t[key(j)] = (p & 1) ~= 0
+            else t[key(j)] = tostring(p & 1023) end
+        end
+        return t
+    end
+    local function observe(t)
+        local sum = 0
+        for j = 1, width do
+            local v, k = t[key(j)], j & 3
+            if k == 0 then sum = sum + v + (1 << 32)
+            elseif k == 1 then sum = sum + toBits(v) + (2 << 32)
+            elseif k == 2 then sum = sum + (v and 1 or 0) + (3 << 32)
+            else sum = sum + tonumber(v) + (4 << 32) end
+        end
+        local nested = t[true]
+        if nested then sum = sum + nested[1] end
+        return sum
+    end
+    local function execute()
+        local sumScratch, sumOwned, sumShared = 0, 0, 0
+        for r = 1, rounds do
+            local scratch = make(seed + 131 * r)
+            sumScratch = sumScratch + observe(scratch)
+        end
+        if fault == 1 then
+            reject({}, nil, nil, "table index is nil")
+            return 0, 0, 0, 1
+        end
+        do
+            local owners = {}
+            for r = 1, rounds do
+                for i = 1, slots do
+                    local old = owners[i]
+                    if old then sumOwned = sumOwned + observe(old) end
+                    owners[i] = nil
+                    local base = seed + 131 * r + 17 * i
+                    local child = make(base)
+                    if i & 1 ~= 0 then child[true] = { (base + 1) & 65535 } end
+                    owners[i] = child
+                end
+            end
+            for i = 1, slots do
+                local child = owners[i]
+                if child then sumOwned = sumOwned + observe(child) end
+            end
+        end
+        if fault == 2 then
+            reject({}, 0.0 / 0.0, nil, "table index is NaN")
+            return 0, 0, 0, 2
+        end
+        local index, aliases = {}, {}
+        for i = 1, shared do
+            local a = {}
+            local b = a
+            assert(a == b)
+            index[a] = i
+            aliases[i] = b
+        end
+        if fault == 3 then
+            reject(index, nil, nil, "table index is nil")
+            return 0, 0, 0, 1
+        end
+        for i = shared, 1, -1 do sumShared = sumShared + i * index[aliases[i]] end
+        return sumScratch, sumOwned, sumShared, 0
+    end
+    local a, b, c, status = execute()
+    put64(a)
+    put64(b)
+    put64(c)
+    put64(status)
+end
+if get32(1) == 0 then dynamic() else lifetime() end
+stdout:write(output)
+stdout:close()
+]==]
+
+return { coverage = coverage, source = source }

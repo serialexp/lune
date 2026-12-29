@@ -1,0 +1,311 @@
+-- Untimed Gate 1 checks. No registry wiring, provider calls, or CPU-3 runs.
+local F = require("aot.blind.files")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local plan = require("aot.blind.table-fallback-v1.scripts")
+local modes = require("aot.blind.coverage").modes(plan.coverage)
+local base = "/home/bart/Projects/table-fallback-v1-trial-runs"
+local packet = "aot/blind/table-fallback-v1/"
+local vm = "/home/bart/Projects/cli-number-v1-trial-runs/gate1-vm/mahina"
+assert(#modes == 83 and modes[11] == "edges" and modes[15] == "churn-cross")
+assert(F.cmd({
+        "sha256sum",
+        vm,
+    }):sub(1, 64) == "95d357f227346b07384ea296eb7f8457f2f3b0e5fb278b0f08cc2554c37d15e7")
+assert(F.cmd({ "gcc", "-dumpfullversion" }) == "13.3.0")
+F.private(base)
+local root = F.cmd({ "mktemp", "-d", base .. "/checks.XXXXXXXX" })
+local cache = base .. "/zig-cache"
+print(root)
+
+local function run(argv, timeout)
+    argv.timeout = timeout or 30
+    argv.check = false
+    local r = proc.run(argv)
+    assert(
+        r.ok and not r.truncated,
+        tostring(r.code) .. " " .. h.text(r.stderr) .. " " .. h.text(r.stdout)
+    )
+    return h.text(r.stdout)
+end
+
+local function zig(action, options, source)
+    local cmd = {
+        "env",
+        "ZIG_LOCAL_CACHE_DIR=.zig-cache/table-fallback-local",
+        "TMPDIR=" .. root,
+        "zig",
+        action,
+        "--cache-dir",
+        cache,
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    cmd[#cmd + 1] = source
+    return run(cmd)
+end
+
+local function judgeCmd(action, options)
+    local cmd = {
+        "env",
+        "ZIG_LOCAL_CACHE_DIR=.zig-cache/table-fallback-local",
+        "TMPDIR=" .. root,
+        "zig",
+        action,
+        "--cache-dir",
+        cache,
+        "-lc",
+        "-O",
+        "ReleaseFast",
+        "-mcpu=x86_64_v3",
+        "-fno-stack-protector",
+        "--dep",
+        "ring_common",
+        "--dep",
+        "jit_unwind",
+        "-Mroot=" .. packet .. "judge.zig",
+        "-Mring_common=aot/blind/ring/common.zig",
+        "-Mjit_unwind=src/jit_unwind.zig",
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    return run(cmd)
+end
+
+local function gcc(options)
+    local cmd = {
+        "env",
+        "TMPDIR=" .. root,
+        "gcc",
+        "-O3",
+        "-std=gnu17",
+        "-march=x86-64-v3",
+        "-fno-pie",
+        "-no-pie",
+        "-ffreestanding",
+        "-fno-stack-protector",
+        "-fno-tree-loop-distribute-patterns",
+        "-ffp-contract=off",
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    return run(cmd)
+end
+
+local function linkJudge(name, entry)
+    gcc({
+        "-static",
+        "-Wl,-z,noexecstack",
+        root .. "/judge.o",
+        entry,
+        "-lm",
+        "-o",
+        root .. "/" .. name,
+    })
+end
+
+zig("test", {}, packet .. "cases.zig")
+judgeCmd("test", {})
+judgeCmd("build-obj", { "-femit-bin=" .. root .. "/judge.o" })
+local entry = root .. "/reference.o"
+gcc({ "-c", packet .. "reference/entry.S", "-o", entry })
+assert(F.cmd({
+        "nm",
+        "-g",
+        "--defined-only",
+        entry,
+    }):match("T table_dynamic_ops\n%x+ T table_lifetime_reclaim$"))
+assert(F.cmd({ "nm", "-u", entry }) == "")
+linkJudge("judge", entry)
+gcc({
+    "-static",
+    "-nostdlib",
+    "-s",
+    "-Wl,-z,noexecstack,-z,noseparate-code",
+    packet .. "caller.S",
+    entry,
+    "-o",
+    root .. "/native",
+})
+gcc({
+    "-static",
+    "-nostdlib",
+    "-s",
+    "-Wl,-z,noexecstack",
+    packet .. "audit.S",
+    entry,
+    "-o",
+    root .. "/audit",
+})
+
+local function isolated(binary, seed)
+    return h.run(
+        nil,
+        {
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            root .. "/" .. binary,
+            "/work/judge",
+        },
+        {
+            "/usr/bin/prlimit",
+            "--as=536870912:536870912",
+            "--nofile=64:64",
+            "--",
+            "/work/judge",
+            tostring(seed),
+            "verify",
+        },
+        nil,
+        { cpu = "--cpu=15:15", wall = 20 }
+    )
+end
+
+for _, seed in ipairs({ 1, 4294967295 }) do
+    local r = isolated("judge", seed)
+    assert(
+        not h.fault(r) and r.code == 0 and #r.stderr == 0,
+        tostring(r.code) .. " " .. h.text(r.stderr)
+    )
+    assert(h.text(r.stdout):match("^83 regions"))
+    print(seed, (h.text(r.stdout):gsub("\n$", "")))
+end
+
+local unrelated = "../aot-open-corpus/memory/workloads/growing_replaced_tables.lua"
+for _, n in ipairs({ 0, 1, 17, 4096 }) do
+    local expected = 0
+    local remaining = { 9, 7, 4, 0 }
+    for stage = 1, 4 do
+        local first, last = (stage - 1) * n + 1, stage * n
+        expected = expected + stage * (first + last) * n // 2 + n * remaining[stage]
+    end
+    local observed = run({ vm, unrelated, tostring(n) })
+    assert(observed == tostring(expected) .. "\n", "unchanged replacement control: " .. n)
+end
+print("4/4 unchanged replacement-table controls matched")
+
+local wrong = root .. "/wrong.c"
+F.publish(wrong, [[
+#include "table.h"
+_Static_assert(sizeof(TableValue) == 16 && sizeof(TableOp) == 40, "dynamic input ABI");
+_Static_assert(sizeof(TableObservation) == 24 && sizeof(TableDynamicIn) == 24, "dynamic output ABI");
+_Static_assert(sizeof(TableLifetimeIn) == 24 && sizeof(TableLifetimeOut) == 24, "lifetime ABI");
+uint32_t table_dynamic_ops(const TableDynamicIn *in) { (void)in; return TABLE_OK; }
+uint32_t table_lifetime_reclaim(const TableLifetimeIn *in, TableLifetimeOut *out) {
+    (void)in; (void)out; return TABLE_OK;
+}
+]])
+gcc({
+    "-I",
+    packet,
+    "-c",
+    wrong,
+    "-o",
+    root .. "/wrong.o",
+})
+linkJudge("wrong", root .. "/wrong.o")
+local r = isolated("wrong", 1)
+assert(not h.fault(r) and r.code == 1 and h.text(r.stderr):find("WrongNullError", 1, true))
+
+local function negative(name, asm, expectation)
+    local path = root .. "/" .. name
+    F.publish(path .. ".S", [[
+.text
+.globl table_dynamic_ops, table_lifetime_reclaim
+table_dynamic_ops:
+table_lifetime_reclaim:
+]] .. asm .. [[
+    mov $3, %eax
+    ret
+.section .note.GNU-stack,"",@progbits
+]])
+    gcc({ "-c", path .. ".S", "-o", path .. ".o" })
+    linkJudge(name, path .. ".o")
+    expectation(isolated(name, 1))
+end
+
+negative("abi", "    xor %ebx, %ebx\n", function(out)
+    assert(not h.fault(out) and out.code == 1 and h.text(out.stderr):find("BadAbi", 1, true))
+end)
+negative("stack", "    movb $0, -32768(%rsp)\n", function(out)
+    assert(out.signal == 11 or out.code == 139, tostring(out.code))
+end)
+negative("syscall", "    mov $39, %eax\n    syscall\n", function(out)
+    assert(out.signal == 31 or out.code == 159, tostring(out.code))
+end)
+
+print((run({ vm, packet .. "audit.mah", root }, 45):gsub("\n$", "")))
+local parity = root .. "/parity"
+F.cmd({ "mkdir", "-m700", parity })
+F.cmd({ "ln", root .. "/native", parity .. "/native" })
+F.cmd({ "ln", root .. "/judge", parity .. "/judge" })
+print(
+    (run(
+        {
+            vm,
+            packet .. "process.mah",
+            "verify-full",
+            parity,
+            "1",
+        },
+        180
+    ):gsub("\n$", ""))
+)
+
+-- Check the real reducer with a synthetic complete archive, without a timer.
+local mock = root .. "/mock-report"
+F.cmd({ "mkdir", "-m700", mock })
+local timelines, groups = {}, {}
+for _, mode in ipairs(modes) do
+    groups[mode] = { 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13 }
+    for _, engine in ipairs({ "assembly", "tier0", "jit" }) do
+        timelines[#timelines + 1] = table.concat(
+            {
+                mode,
+                engine,
+                "trace",
+                1,
+                4,
+                4096,
+            },
+            "\t"
+        )
+        local baseNs = engine == "assembly" and 500 or 1000
+        for _, phase in ipairs({ "warm", "cold" }) do
+            for rep = 1, 3 do
+                timelines[#timelines + 1] = table.concat(
+                    {
+                        mode,
+                        engine,
+                        phase,
+                        rep,
+                        baseNs + rep,
+                        8192,
+                    },
+                    "\t"
+                )
+            end
+        end
+    end
+end
+local records = require("aot.blind.records")
+F.publish(mock .. "/parity.tsv", F.read(parity .. "/parity.tsv"))
+F.publish(mock .. "/samples.tsv", table.concat(timelines, "\n") .. "\n")
+F.publish(mock .. "/callable.json", records.encode({
+        ["1"] = { raw_batch_ns = groups },
+    }))
+assert(run({
+        vm,
+        packet .. "report.mah",
+        mock,
+        mock .. "/regions.tsv",
+    }):find("83 measured regions, 0 JIT process losses", 1, true))
+local lines = 0
+for _ in F.read(mock .. "/regions.tsv"):gmatch("[^\n]+") do
+    lines = lines + 1
+end
+assert(lines == #modes * 3 + 1)
+print("report reducer checked with synthetic samples")

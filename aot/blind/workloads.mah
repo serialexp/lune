@@ -740,6 +740,28 @@ specs["call-closure-v1"] = {
         },
     },
 }
+specs["table-fallback-v1"] = {
+    packet = root .. "table-fallback-v1",
+    header = "table.h",
+    local_only = false,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    strict_fp = true,
+    hashes = {
+        ["TASK.md"] = "116d86e57d8fc6e91371a38e7a991e6c13fc856caba865d4910ee23df890ec60",
+        ["table.h"] = "6b9add20d4fb59799056d9ed6db6d09e0c13b7623342145f76d98b69cc7b96bb",
+    },
+    reference = root .. "table-fallback-v1/reference/entry.S",
+    judge = root .. "table-fallback-v1/judge.zig",
+    object = ".zig-cache/trial-table-fallback-v1.o",
+    exports = { "table_dynamic_ops", "table_lifetime_reclaim" },
+    sizes = { 1 },
+    unit = "session",
+    archive = "table-fallback-v1-trial-runs",
+    coverage = require("aot.blind.table-fallback-v1.scripts").coverage,
+}
 local M = {}
 
 function M.get(id)

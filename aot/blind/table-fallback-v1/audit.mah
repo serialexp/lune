@@ -1,0 +1,146 @@
+local F = require("aot.blind.files")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local root = F.cmd({ "realpath", "-e", assert(arg[1]) })
+assert(root:match("^/home/bart/Projects/table%-fallback%-v1%-trial%-runs/"), root)
+
+local function ledger(trace)
+    local live, current, peak, maps, drops, errors = {}, 0, 0, 0, 0, 0
+    for line in trace:gmatch("[^\n]+") do
+        local size, address = line:match(
+            "^mmap%(NULL, (%d+), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, %-1, 0%)%s+= (0x%x+)$"
+        )
+        if size then
+            size = tonumber(size)
+            assert(not live[address], line)
+            live[address] = size
+            current = current + ((size + 4095) // 4096) * 4096
+            peak = math.max(peak, current)
+            maps = maps + 1
+        else
+            address, size = line:match("^munmap%((0x%x+), (%d+)%)%s+= 0$")
+            if address then
+                size = tonumber(size)
+                assert(live[address] == size, line)
+                live[address] = nil
+                current = current - ((size + 4095) // 4096) * 4096
+                drops = drops + 1
+            elseif line:match("^mmap.* = %-1 ENOMEM .*%(INJECTED%)$") then
+                errors = errors + 1
+            else
+                address, size = line:match("^madvise%((0x%x+), (%d+), MADV_[%u_]+%)%s+= 0$")
+                assert(
+                    address and live[address] == tonumber(size) and tonumber(size) >= 2097152,
+                    line
+                )
+            end
+        end
+    end
+    assert(current == 0 and maps == drops, trace)
+    return { maps = maps, peak = peak, errors = errors }
+end
+
+local function audit(mode, samples, fail)
+    local trace = "trace-" .. mode
+    local cmd = {
+        "/usr/bin/prlimit",
+        "--as=134217728:134217728",
+        "--nofile=32:32",
+        "--",
+        "/usr/bin/strace",
+        "-qq",
+        "-e",
+        "trace=mmap,munmap,madvise,brk,mremap",
+        "-o",
+        "/work/" .. trace,
+    }
+    if fail then
+        cmd[#cmd + 1] = "-e"
+        cmd[#cmd + 1] = "inject=mmap:error=ENOMEM:when=2"
+    end
+    cmd[#cmd + 1] = "/work/audit"
+    cmd[#cmd + 1] = mode
+    local r = h.run(
+        root,
+        { "--unshare-user", "--disable-userns", "--proc", "/proc" },
+        cmd,
+        nil,
+        { wall = 20 }
+    )
+    assert(
+        not h.fault(r) and r.code == 0 and #r.stderr == 0,
+        mode .. " " .. tostring(r.code) .. " " .. h.text(r.stderr)
+    )
+    local out = h.text(r.stdout)
+    local pages, seen = nil, 0
+    for amount in out:gmatch("Anonymous:%s+(%d+) kB") do
+        assert(not pages or amount == pages, mode .. " leaked anonymous memory")
+        pages, seen = amount, seen + 1
+    end
+    assert(seen == samples, mode .. " samples " .. seen)
+    local result = ledger(h.text(h.read(root .. "/" .. trace)))
+    result.hwm = assert(tonumber(out:match("VmHWM:%s+(%d+) kB")), out)
+    assert(result.errors == (fail and 1 or 0))
+    print(
+        string.format(
+            "%s: %d maps, peak %d mapped KiB, %d KiB RSS, %d KiB anonymous after return (%d samples)",
+            mode,
+            result.maps,
+            result.peak // 1024,
+            result.hwm,
+            tonumber(pages),
+            seen
+        )
+    )
+    return result
+end
+
+local small = audit("s", 2)
+local scratchLow, scratchHigh = audit("a", 2), audit("b", 2)
+local ownerLow, ownerHigh = audit("l", 2), audit("h", 2)
+local shared, ownedError, forced = audit("e", 33), audit("n", 2), audit("o", 2, true)
+local dynamicOOM = audit("d", 1, true)
+local ownerOOM = audit("p", 2, true)
+local maximum = audit("x", 1)
+assert(small.maps == 0 and scratchLow.maps == 0 and scratchHigh.maps == 0)
+assert(math.abs(scratchLow.hwm - scratchHigh.hwm) <= 64)
+assert(ownerLow.maps > 0 and ownerLow.maps == ownerHigh.maps and ownerLow.peak == ownerHigh.peak)
+assert(math.abs(ownerLow.hwm - ownerHigh.hwm) <= 64)
+assert(
+    shared.maps >= 32
+        and ownedError.maps > 0
+        and forced.maps == 1
+        and dynamicOOM.maps == 1
+        and ownerOOM.maps == 1
+)
+assert(maximum.maps > 0 and maximum.peak <= 128 * 1024 * 1024)
+
+-- Audit the large repeated-delete stream too. The trusted caller has one
+-- additional mapping for wire input and observations, independent of the entry.
+local dynamic = root .. "/dynamic-input"
+F.cmd({
+    root .. "/judge",
+    "1",
+    "input",
+    "15",
+    dynamic,
+})
+local r = h.run(
+    root,
+    { "--unshare-user", "--disable-userns" },
+    {
+        "/usr/bin/strace",
+        "-qq",
+        "-e",
+        "trace=mmap,munmap,madvise,brk,mremap",
+        "-o",
+        "/work/trace-dynamic",
+        "/work/native",
+    },
+    { file = dynamic }
+)
+assert(not h.fault(r) and r.code == 0 and #r.stderr == 0 and #r.stdout == 32, h.text(r.stderr))
+assert(
+    ledger(F.read(root .. "/trace-dynamic")).maps == 1,
+    "small live set mapped during delete churn"
+)
+print("dynamic churn: 511 waves, only the trusted caller mapping")
