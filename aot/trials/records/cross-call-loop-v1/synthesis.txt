@@ -1,0 +1,1353 @@
+a506cedf4122e9d62c25652f83738093f532b44eda4a81bfbb0c369efb9a00ba
+entry.c
+/* entry.c */
+#include "loop.h"
+#include <immintrin.h>
+#include <stddef.h>
+
+#pragma GCC optimize ("no-tree-vectorize", "fp-contract=off")
+
+typedef uint64_t U;
+typedef int64_t S;
+typedef uint32_t W;
+typedef unsigned __int128 UU;
+typedef __m256i VI;
+typedef __m256d VD;
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline, noclone))
+#define GOLD UINT64_C(0x9e3779b185ebca87)
+#define MIX  UINT64_C(0xc2b2ae3d27d4eb4f)
+
+typedef struct { U s, t; } Sum;          /* sum v, sum v*(i+1) */
+
+INLINE U bits(double x)
+{
+    union { double f; U u; } v = { .f = x };
+    return v.u;
+}
+
+INLINE S clamp64(S x, S lo, S hi)
+{
+    x = x < lo ? lo : x;
+    return x > hi ? hi : x;
+}
+
+/* No store in a four-element block feeds a later read of that block. */
+INLINE int vector_safe(const void *dst, const void *src)
+{
+    U delta = (U)dst - (U)src;
+    return delta == 0 || delta >= 32;
+}
+
+INLINE int disjoint(const void *a, const void *b, U n)
+{
+    U x = (U)a, y = (U)b;
+    return x - y >= n * 8 && y - x >= n * 8;
+}
+
+INLINE VI load_i(const void *p) { return _mm256_loadu_si256((const VI *)p); }
+INLINE void store_i(void *p, VI x) { _mm256_storeu_si256((VI *)p, x); }
+INLINE VI splat(U x) { return _mm256_set1_epi64x((S)x); }
+
+INLINE U hadd(VI v)
+{
+    __m128i t = _mm_add_epi64(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+    t = _mm_add_epi64(t, _mm_srli_si128(t, 8));
+    return (U)_mm_cvtsi128_si64(t);
+}
+
+INLINE U hxor(VI v)
+{
+    __m128i t = _mm_xor_si128(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+    t = _mm_xor_si128(t, _mm_srli_si128(t, 8));
+    return (U)_mm_cvtsi128_si64(t);
+}
+
+INLINE U mulhi(U a, U b) { return (U)(((UU)a * b) >> 64); }
+
+/* sv: lane sums; tv: sums of the lane prefixes preceding each block. */
+INLINE void fold(Sum *o, VI sv, VI tv, U i0, U blocks)
+{
+    U s = hadd(sv);
+    U lanes = (U)_mm256_extract_epi64(sv, 1)
+            + (U)_mm256_extract_epi64(sv, 2) * 2u
+            + (U)_mm256_extract_epi64(sv, 3) * 3u;
+    o->s += s;
+    o->t += s * (i0 + 1u) + lanes + 4u * ((blocks - 1u) * s - hadd(tv));
+}
+
+/* ------------------------------------------------------------------ */
+/* Scalar invariant division                                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * k=floor(log2 m), M=round(2^(64+k)/m) stored modulo 2^64. The rounding
+ * error of x*M is at most 2^62, so a 2^62 bias yields floor(x/m).
+ */
+typedef struct { U m, magic, neg; W shift; } Divider;
+
+INLINE Divider make_divider(S d)
+{
+    U neg = (U)(d >> 63);
+    U m = ((U)d ^ neg) - neg;
+    W k = 63u - (W)__builtin_clzll(m);
+    U high = UINT64_C(1) << k;
+    U magic = 0;
+
+    if (high != m) {
+        U rem;
+        __asm__("divq %[m]"
+                : "=a"(magic), "=d"(rem)
+                : "a"(m >> 1), "d"(high), [m] "r"(m)
+                : "cc");
+    }
+    Divider t = { m, magic, neg, k };
+    return t;
+}
+
+INLINE S positive_floor(S x, U magic, W shift)
+{
+    U low;
+    S high;
+    __asm__("imulq %[magic]\n\t"
+            "addq %[bias], %%rax\n\t"
+            "adcq %[x], %%rdx"
+            : "=&a"(low), "=&d"(high)
+            : "0"((U)x), [x] "r"((U)x), [magic] "rm"(magic),
+              [bias] "rm"(UINT64_C(0x4000000000000000))
+            : "cc");
+    return high >> shift;
+}
+
+/* Remainder modulo |d|, in [0,|d|). */
+INLINE U positive_mod(U x, Divider t)
+{
+    return x - (U)positive_floor((S)x, t.magic, t.shift) * t.m;
+}
+
+INLINE U invariant_remainder(S x, Divider t)
+{
+    U r = positive_mod((U)x, t);
+    return r - (t.m & t.neg & (0 - (U)(r != 0)));
+}
+
+INLINE U variable_divmod(S x, S d, U *remainder)
+{
+    if (__builtin_expect(d == -1, 0)) {
+        *remainder = 0;
+        return 0 - (U)x;
+    }
+    S q = x / d;
+    S r = x % d;
+    U mask = (U)((r ^ d) >> 63) & (0 - (U)(r != 0));
+    *remainder = (U)r + ((U)d & mask);
+    return (U)q + mask;
+}
+
+/* ------------------------------------------------------------------ */
+/* Affine                                                             */
+/* ------------------------------------------------------------------ */
+
+/* kind: 1 full multiply, 2 signed 32x32, 3 multiplier below 2^32 */
+INLINE VI affine_vector(VI x, VI vm, VI vmh, VI va, const int kind)
+{
+    if (kind == 2)
+        return _mm256_add_epi64(_mm256_mul_epi32(x, vm), va);
+    VI lo = _mm256_mul_epu32(x, vm);
+    VI hi = _mm256_mul_epu32(_mm256_srli_epi64(x, 32), vm);
+    if (kind == 1)
+        hi = _mm256_add_epi64(hi, _mm256_mul_epu32(x, vmh));
+    lo = _mm256_add_epi64(lo, _mm256_slli_epi64(hi, 32));
+    return _mm256_add_epi64(lo, va);
+}
+
+INLINE void affine_loop(S *dst, const S *src, U i, U e, U mul, U add,
+                        Sum *o, const int kind)
+{
+    VI vm = splat(mul), vmh = splat(mul >> 32), va = splat(add);
+    VI s = _mm256_setzero_si256(), t = s;
+    U i0 = i;
+
+    for (; i + 8 <= e; i += 8) {
+        VI y = affine_vector(load_i(src + i), vm, vmh, va, kind);
+        store_i(dst + i, y);
+        t = _mm256_add_epi64(t, s);
+        s = _mm256_add_epi64(s, y);
+        VI z = affine_vector(load_i(src + i + 4), vm, vmh, va, kind);
+        store_i(dst + i + 4, z);
+        t = _mm256_add_epi64(t, s);
+        s = _mm256_add_epi64(s, z);
+    }
+    if (i + 4 <= e) {
+        VI y = affine_vector(load_i(src + i), vm, vmh, va, kind);
+        store_i(dst + i, y);
+        t = _mm256_add_epi64(t, s);
+        s = _mm256_add_epi64(s, y);
+        i += 4;
+    }
+    fold(o, s, t, i0, (i - i0) / 4);
+}
+
+/* dst[i]=src[i]*mul+add on [i,e), accumulating sums; kind 0 is scalar */
+NOINLINE void affine_seg(S *dst, const S *src, U i, U e, U mul, U add,
+                         int kind, Sum *o)
+{
+    if (kind) {
+        if (kind == 2)
+            affine_loop(dst, src, i, e, mul, add, o, 2);
+        else if (mul >> 32)
+            affine_loop(dst, src, i, e, mul, add, o, 1);
+        else
+            affine_loop(dst, src, i, e, mul, add, o, 3);
+        i += (e - i) & ~(U)3;
+    }
+    U s = o->s, t = o->t;
+    for (; i < e; ++i) {
+        U v = (U)src[i] * mul + add;
+        dst[i] = (S)v;
+        s += v;
+        t += v * (i + 1u);
+    }
+    o->s = s;
+    o->t = t;
+}
+
+NOINLINE void run_affine(const LoopIntIn *in, Sum *o)
+{
+    const S *src = in->src;
+    S *dst = in->dst;
+    U n = in->n, passes = in->passes;
+    U mul = (U)in->mul, add = (U)in->add;
+    int native = in->div_kind ? 2 : 1;
+
+    if ((U)dst > (U)src) {
+        /* The last pass depends only on the unmodified source prefix. */
+        U k = ((U)dst - (U)src) / 8;
+        U c1 = add + passes - 1u;
+        k += !k;
+        if (k >= n || k >= 64) {
+            affine_seg(dst, src, 0, n, mul, c1, native, o);
+            return;
+        }
+        /* Jump independent chains by a composed transform. */
+        U steps = ((64 + k - 1) / k + 3) & ~(U)3;
+        U seed = steps * k;
+        if (seed >= n) {
+            affine_seg(dst, src, 0, n, mul, c1, 0, o);
+            return;
+        }
+        affine_seg(dst, src, 0, seed, mul, c1, 0, o);
+        U a = 1, c = 0;
+        for (U j = 0; j < steps; ++j) {
+            c = c * mul + c1;
+            a *= mul;
+        }
+        affine_seg(dst, dst - seed, seed, n, a, c, 1, o);
+        return;
+    }
+
+    /* dst <= src: compose passes in terms of original source values. */
+    U k = ((U)src - (U)dst) / 8;
+    U tm = passes;
+    if (k) {
+        U lim = (n - 1) / k + 1;
+        if (lim < tm)
+            tm = lim;
+    }
+    U a[65], c[65];
+    a[0] = 1;
+    c[0] = 0;
+    for (U t = 0; t < tm; ++t) {
+        c[t + 1] = a[t] * (add + passes - 1u - t) + c[t];
+        a[t + 1] = a[t] * mul;
+    }
+    U i = 0;
+    for (U t = tm; t >= 1; --t) {
+        U off = (t - 1) * k;
+        U e = off >= n ? 0 : n - off;
+        if (e > i) {
+            affine_seg(dst, src + off, i, e, a[t], c[t],
+                       t == 1 ? native : 1, o);
+            i = e;
+        }
+    }
+}
+
+NOINLINE void integer_sums(const S *d, U n, Sum *o)
+{
+    VI s = _mm256_setzero_si256(), t = s;
+    U i = 0;
+    for (; i + 4 <= n; i += 4) {
+        t = _mm256_add_epi64(t, s);
+        s = _mm256_add_epi64(s, load_i(d + i));
+    }
+    fold(o, s, t, 0, i / 4);
+    U a = o->s, b = o->t;
+    for (; i < n; ++i) {
+        a += (U)d[i];
+        b += (U)d[i] * (i + 1u);
+    }
+    o->s = a;
+    o->t = b;
+}
+
+/* ------------------------------------------------------------------ */
+/* Recurrence                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * For negative d the loops track z=-acc, which turns the problem into a
+ * nonnegative remainder modulo m=|d|. The output is negated again.
+ */
+typedef struct {
+    Divider t;
+    U add;
+    U mul_signed;      /* acc*mul == z*mul_signed */
+    U c_mul;           /* C*(mul mod m) */
+    U c_src;           /* +-C */
+    U c_off;
+    S lo, hi;          /* clamp range for z */
+} Rec;
+
+INLINE U rec_general(U raw, Divider t, U neg)
+{
+    U r = positive_mod(raw, t);
+    if (neg)
+        r = r ? t.m - r : 0;
+    return r;
+}
+
+/*
+ * C=ceil(2^64/m). For a bounded nonnegative x, the high half of
+ * (C*x mod 2^64)*m is x mod m. The source residue is computed outside
+ * the dependency chain. Signed wraparound uses the general reduction.
+ */
+INLINE U rec_fast(const LoopIntIn *in, const Rec *q, U z,
+                  const int need_lo, const int need_hi)
+{
+    const S *src = in->src;
+    S *dst = in->dst;
+    U n = in->n;
+    W passes = in->passes;
+    Rec c = *q;
+    U i = 1;
+
+    for (W p = 0; p < passes; ++p) {
+        for (; i < n; ++i) {
+            U t = (U)src[i] + c.add;
+            U part = positive_mod(t, c.t) * c.c_src + c.c_off;
+            S raw;
+            if (__builtin_expect(__builtin_add_overflow(
+                    (S)t, (S)(z * c.mul_signed), &raw), 0))
+                z = rec_general((U)raw, c.t, c.t.neg);
+            else
+                z = mulhi(z * c.c_mul + part, c.t.m);
+            S v = (S)z;
+            if (need_lo)
+                v = v < c.lo ? c.lo : v;
+            if (need_hi)
+                v = v > c.hi ? c.hi : v;
+            z = (U)v;
+            dst[i] = (S)((z ^ c.t.neg) - c.t.neg);
+        }
+        i = 0;
+    }
+    return z;
+}
+
+INLINE U rec_slow(const LoopIntIn *in, const Rec *q, U z, const int neg)
+{
+    const S *src = in->src;
+    S *dst = in->dst;
+    U n = in->n;
+    W passes = in->passes;
+    Rec c = *q;
+    U i = 1;
+
+    for (W p = 0; p < passes; ++p) {
+        for (; i < n; ++i) {
+            U raw = z * c.mul_signed + ((U)src[i] + c.add);
+            z = rec_general(raw, c.t, (U)neg);
+            z = (U)clamp64((S)z, c.lo, c.hi);
+            dst[i] = neg ? (S)(0 - z) : (S)z;
+        }
+        i = 0;
+    }
+    return z;
+}
+
+NOINLINE S recurrence(const LoopIntIn *in)
+{
+    const S *src = in->src;
+    S *dst = in->dst;
+    U n = in->n;
+    W passes = in->passes;
+    U mul = (U)in->mul, add = (U)in->add;
+    S d = in->divisor, lo = in->clamp_lo, hi = in->clamp_hi;
+    U neg = (U)(d >> 63);
+    U m = ((U)d ^ neg) - neg;
+    S min_r = d < 0 ? (S)(1u - m) : 0;
+    S max_r = d < 0 ? 0 : (S)(m - 1u);
+
+    if (lo >= max_r || hi <= min_r || lo == hi || m == 1) {
+        S acc = clamp64(min_r, lo, hi);
+        VI v = splat((U)acc);
+        U i = 0;
+        for (; i + 4 <= n; i += 4)
+            store_i(dst + i, v);
+        for (; i < n; ++i)
+            dst[i] = acc;
+        return acc;
+    }
+    if (lo < min_r) lo = min_r;
+    if (hi > max_r) hi = max_r;
+
+    Rec c;
+    c.add = add;
+    c.mul_signed = (mul ^ neg) - neg;
+    c.lo = d < 0 ? (S)(0 - (U)hi) : lo;
+    c.hi = d < 0 ? (S)(0 - (U)lo) : hi;
+    U z = ((U)in->init_acc ^ neg) - neg;
+
+    if ((m & (m - 1u)) == 0) {
+        U mask = m - 1u;
+        for (W p = 0; p < passes; ++p) {
+            for (U i = 0; i < n; ++i) {
+                U t = (((U)src[i] + add) ^ neg) - neg;
+                z = (z * mul + t) & mask;
+                z = (U)clamp64((S)z, c.lo, c.hi);
+                dst[i] = (S)((z ^ neg) - neg);
+            }
+        }
+        return (S)((z ^ neg) - neg);
+    }
+
+    c.t = make_divider(d);
+
+    /* The arbitrary initial accumulator gets one general step. */
+    z = rec_general(z * c.mul_signed + (U)src[0] + add, c.t, neg);
+    z = (U)clamp64((S)z, c.lo, c.hi);
+    dst[0] = (S)((z ^ neg) - neg);
+
+    U mneg = (U)((S)mul >> 63);
+    U amul = (mul ^ mneg) - mneg;
+    U mulm = positive_mod(mul, c.t);
+    U recip = UINT64_MAX / m + 1u;
+    U err = recip * m;                 /* recip*m - 2^64 */
+    UU product = (UU)(U)c.hi * amul;
+    UU xmax = (UU)(U)c.hi * mulm + m;
+
+    if ((product >> 58) == 0 && (xmax >> 64) == 0 &&
+        (((UU)err * (U)xmax) >> 64) == 0) {
+        c.c_mul = recip * mulm;
+        c.c_src = (recip ^ neg) - neg;
+        c.c_off = neg & err;
+        int need_lo = c.lo > 0;
+        int need_hi = (U)c.hi < m - 1u;
+        if (need_lo)
+            z = need_hi ? rec_fast(in, &c, z, 1, 1)
+                        : rec_fast(in, &c, z, 1, 0);
+        else
+            z = need_hi ? rec_fast(in, &c, z, 0, 1)
+                        : rec_fast(in, &c, z, 0, 0);
+    } else if (neg) {
+        z = rec_slow(in, &c, z, 1);
+    } else {
+        z = rec_slow(in, &c, z, 0);
+    }
+    return (S)((z ^ neg) - neg);
+}
+
+/* ------------------------------------------------------------------ */
+/* Floor division                                                     */
+/* ------------------------------------------------------------------ */
+
+INLINE VI mulhi_v(VI u, VI m, VI mh, VI low32)
+{
+    VI uh = _mm256_srli_epi64(u, 32);
+    VI ll = _mm256_mul_epu32(u, m);
+    VI hl = _mm256_mul_epu32(uh, m);
+    VI lh = _mm256_mul_epu32(u, mh);
+    VI hh = _mm256_mul_epu32(uh, mh);
+    VI t = _mm256_add_epi64(hl, _mm256_srli_epi64(ll, 32));
+    VI w = _mm256_add_epi64(lh, _mm256_and_si256(t, low32));
+    return _mm256_add_epi64(_mm256_add_epi64(hh, _mm256_srli_epi64(t, 32)),
+                            _mm256_srli_epi64(w, 32));
+}
+
+/* |d| >= 2; ox->t and oq->t later give the weighted remainder sum. */
+INLINE void fd_seg(S *dst, const S *src, U i, U e, U p, U m, W sh,
+                   int vec, Sum *oq, Sum *ox, const int neg)
+{
+    if (vec) {
+        const VI zero = _mm256_setzero_si256();
+        VI sq = zero, tq = zero, sx = zero, tx = zero;
+        VI vm = splat(m), vmh = splat(m >> 32);
+        VI low32 = splat(0xffffffffu), vp = splat(p);
+        __m128i count = _mm_cvtsi32_si128((int)sh);
+        U i0 = i;
+        for (; i + 4 <= e; i += 4) {
+            VI x = _mm256_add_epi64(load_i(src + i), vp), s, y;
+            if (neg) {
+                s = _mm256_cmpgt_epi64(x, zero);
+                y = _mm256_sub_epi64(zero, x);
+            } else {
+                s = _mm256_cmpgt_epi64(zero, x);
+                y = x;
+            }
+            VI q = mulhi_v(_mm256_xor_si256(y, s), vm, vmh, low32);
+            q = _mm256_xor_si256(_mm256_srl_epi64(q, count), s);
+            store_i(dst + i, q);
+            tq = _mm256_add_epi64(tq, sq);
+            sq = _mm256_add_epi64(sq, q);
+            tx = _mm256_add_epi64(tx, sx);
+            sx = _mm256_add_epi64(sx, x);
+        }
+        fold(oq, sq, tq, i0, (i - i0) / 4);
+        fold(ox, sx, tx, i0, (i - i0) / 4);
+    }
+    for (; i < e; ++i) {
+        U x = (U)src[i] + p, s, y;
+        if (neg) {
+            s = 0 - (U)((S)x > 0);
+            y = 0 - x;
+        } else {
+            s = (U)((S)x >> 63);
+            y = x;
+        }
+        U q = (mulhi(m, y ^ s) >> sh) ^ s;
+        dst[i] = (S)q;
+        oq->s += q;
+        oq->t += q * (i + 1u);
+        ox->t += x * (i + 1u);
+    }
+}
+
+NOINLINE void fd_pos(S *dst, const S *src, U i, U e, U p, U m, W sh,
+                     int vec, Sum *oq, Sum *ox)
+{
+    fd_seg(dst, src, i, e, p, m, sh, vec, oq, ox, 0);
+}
+
+NOINLINE void fd_neg(S *dst, const S *src, U i, U e, U p, U m, W sh,
+                     int vec, Sum *oq, Sum *ox)
+{
+    fd_seg(dst, src, i, e, p, m, sh, vec, oq, ox, 1);
+}
+
+NOINLINE void run_fdinv(const LoopIntIn *in, S d, Sum *o)
+{
+    const S *src = in->src;
+    S *dst = in->dst;
+    U n = in->n, passes = in->passes;
+    int vec = vector_safe(dst, src);
+    U step = passes > 1 && (src == dst || disjoint(src, dst, n)) ? 1024 : n;
+    U a = d < 0 ? 0 - (U)d : (U)d;
+    U m = 0;
+    W sh = 0;
+    Sum oq = { 0, 0 }, ox = { 0, 0 };
+
+    if (a != 1) {
+        /* m=floor(2^(63+l)/a)+1, l=ceil(log2 a) */
+        W l = 64u - (W)__builtin_clzll(a - 1u);
+        U high = UINT64_C(1) << (l - 1u), q = 0;
+        __asm__("divq %2" : "+d"(high), "+a"(q) : "r"(a) : "cc");
+        m = q + 1u;
+        sh = l - 1u;
+    }
+    for (U b = 0; b < n; b += step) {
+        U e = n - b < step ? n : b + step;
+        for (U p = 0; p < passes; ++p) {
+            if (a == 1)
+                affine_seg(dst, src, b, e, (U)d, d < 0 ? 0 - p : p,
+                           vec, &oq);
+            else if (d < 0)
+                fd_neg(dst, src, b, e, p, m, sh, vec, &oq, &ox);
+            else
+                fd_pos(dst, src, b, e, p, m, sh, vec, &oq, &ox);
+        }
+    }
+    o->s = oq.s;
+    o->t = a == 1 ? 0 : ox.t - (U)d * oq.t;
+}
+
+/*
+ * One pass with per-element divisors; returns the completed count.
+ * Doubles only estimate the quotient. For divisors fitting int32 the
+ * high half is reduced first (exactly). For larger divisors the quotient
+ * is at most 2^32 and one estimate is enough. Rounding to nearest leaves
+ * the estimate equal to the floor or one above it, and the exact 64-bit
+ * remainder decides which.
+ */
+NOINLINE U fd_array(S *dst, const S *src, const S *aux, U n, U p,
+                    int vec, Sum *o)
+{
+    U i = 0;
+
+    if (vec && n >= 4) {
+        const VI zero = _mm256_setzero_si256();
+        const VI hbits = splat(UINT64_C(0x4530000080000000));
+        const VI lbits = splat(UINT64_C(0x4330000000000000));
+        const VD hbias = _mm256_castsi256_pd(hbits); /* 2^84+2^63 */
+        const VD lbias = _mm256_castsi256_pd(lbits); /* 2^52 */
+        const VD round32 = _mm256_set1_pd(0x1.8p84);
+        const VD round0 = _mm256_set1_pd(0x1.8p52);
+        const VD one = _mm256_set1_pd(1.0);
+        const VI two31 = splat(UINT64_C(0x80000000));
+        const VI four = splat(4);
+        VI vp = splat(p), iv = _mm256_set_epi64x(4, 3, 2, 1);
+        VI qs = zero, rs = zero;
+
+        for (; i + 4 <= n; i += 4) {
+            VI d = load_i(aux + i);
+            VI isz = _mm256_cmpeq_epi64(d, zero);
+            if (__builtin_expect(!_mm256_testz_si256(isz, isz), 0))
+                break;
+            VI x = _mm256_add_epi64(load_i(src + i), vp);
+
+            VD xh = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_xor_si256(
+                        _mm256_srli_epi64(x, 32), hbits)), hbias);
+            VD xl = _mm256_sub_pd(_mm256_castsi256_pd(
+                        _mm256_blend_epi32(x, lbits, 0xaa)), lbias);
+            VD dh = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_xor_si256(
+                        _mm256_srli_epi64(d, 32), hbits)), hbias);
+            VD dl = _mm256_sub_pd(_mm256_castsi256_pd(
+                        _mm256_blend_epi32(d, lbits, 0xaa)), lbias);
+            VD dd = _mm256_add_pd(dh, dl);
+            VD inv = _mm256_div_pd(one, dd);
+            VI small = _mm256_cmpeq_epi64(_mm256_srli_epi64(
+                        _mm256_add_epi64(d, two31), 32), zero);
+
+            /* First quotient part, a multiple of 2^32. */
+            VD e1 = _mm256_add_pd(_mm256_mul_pd(xh, inv), round32);
+            VD q1 = _mm256_and_pd(_mm256_sub_pd(e1, round32),
+                                  _mm256_castsi256_pd(small));
+            VD rest = _mm256_add_pd(
+                        _mm256_sub_pd(xh, _mm256_mul_pd(q1, dd)), xl);
+            VD e2 = _mm256_add_pd(_mm256_mul_pd(rest, inv), round0);
+
+            VI q = _mm256_sub_epi64(_mm256_castpd_si256(e2),
+                                    _mm256_castpd_si256(round0));
+            q = _mm256_add_epi64(q, _mm256_and_si256(small,
+                    _mm256_slli_epi64(_mm256_castpd_si256(e1), 32)));
+
+            VI cross = _mm256_add_epi64(
+                _mm256_mul_epu32(_mm256_srli_epi64(q, 32), d),
+                _mm256_mul_epu32(q, _mm256_srli_epi64(d, 32)));
+            VI prod = _mm256_add_epi64(_mm256_mul_epu32(q, d),
+                                       _mm256_slli_epi64(cross, 32));
+            VI r = _mm256_sub_epi64(x, prod);
+            VI adj = _mm256_andnot_si256(
+                _mm256_cmpeq_epi64(r, zero),
+                _mm256_cmpgt_epi64(zero, _mm256_xor_si256(r, d)));
+            q = _mm256_add_epi64(q, adj);
+            r = _mm256_add_epi64(r, _mm256_and_si256(d, adj));
+
+            store_i(dst + i, q);
+            qs = _mm256_add_epi64(qs, q);
+            VI wl = _mm256_mul_epu32(r, iv);
+            VI wh = _mm256_mul_epu32(_mm256_srli_epi64(r, 32), iv);
+            rs = _mm256_add_epi64(rs, _mm256_add_epi64(
+                    wl, _mm256_slli_epi64(wh, 32)));
+            iv = _mm256_add_epi64(iv, four);
+        }
+        o->s += hadd(qs);
+        o->t += hadd(rs);
+    }
+
+    U qsum = o->s, rsum = o->t;
+    for (; i < n; ++i) {
+        S x = (S)((U)src[i] + p);
+        S d = aux[i];
+        if (__builtin_expect(d == 0, 0))
+            break;
+        U r;
+        U q = variable_divmod(x, d, &r);
+        dst[i] = (S)q;
+        qsum += q;
+        rsum += r * (i + 1u);
+    }
+    o->s = qsum;
+    o->t = rsum;
+    return i;
+}
+
+uint32_t loop_int_pipeline(const LoopIntIn *in, LoopIntOut *out)
+{
+    if (!in || !out)
+        return LOOP_BAD_ARGS;
+
+    W n = in->n, passes = in->passes, mode = in->mode, kind = in->div_kind;
+
+    if (n > 262144u || passes - 1u >= 64u ||
+        (U)n * passes > 4194304u || mode > LOOP_INT_FLOORDIV ||
+        (n && (!in->src || !in->dst)))
+        return LOOP_BAD_ARGS;
+
+    if (mode == LOOP_INT_AFFINE) {
+        if (kind > 1)
+            return LOOP_BAD_ARGS;
+    } else if (mode == LOOP_INT_RECURRENCE) {
+        if (kind || in->clamp_lo > in->clamp_hi)
+            return LOOP_BAD_ARGS;
+    } else if (kind > LOOP_DIV_ARRAY ||
+               (kind == LOOP_DIV_ARRAY && n && !in->aux)) {
+        return LOOP_BAD_ARGS;
+    }
+
+    Sum o = { 0, 0 };
+    S acc = mode == LOOP_INT_RECURRENCE ? in->init_acc : 0;
+    W done = n, fault = 0, status = LOOP_OK;
+
+    if (n) {
+        if (mode == LOOP_INT_AFFINE) {
+            run_affine(in, &o);
+        } else if (mode == LOOP_INT_RECURRENCE) {
+            if (in->divisor == 0) {
+                done = 0;
+                status = LOOP_DIV_ZERO;
+            } else {
+                const S *dst = in->dst;
+                acc = recurrence(in);
+                integer_sums(dst, n, &o);
+            }
+        } else if (kind == LOOP_DIV_ARRAY) {
+            const S *src = in->src, *aux = in->aux;
+            S *dst = in->dst;
+            int vec = vector_safe(dst, src) && vector_safe(dst, aux);
+            for (W p = 0; p < passes; ++p) {
+                U c = fd_array(dst, src, aux, n, p, vec, &o);
+                if (c != n) {
+                    done = (W)c;
+                    fault = p;
+                    status = LOOP_DIV_ZERO;
+                    break;
+                }
+            }
+        } else {
+            S d = kind == LOOP_DIV_CONST7 ? 7 : in->divisor;
+            if (d == 0) {
+                done = 0;
+                status = LOOP_DIV_ZERO;
+            } else {
+                run_fdinv(in, d, &o);
+            }
+        }
+    }
+
+    out->main_sum = o.s;
+    out->aux_sum = o.t;
+    out->final_acc = acc;
+    out->completed = done;
+    out->fault_pass = fault;
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Floating point                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Explicit operands preserve arithmetic order and NaN source priority. */
+#define FP_OP(name, type, insn)                                         \
+    INLINE type name(type x, type y)                                    \
+    {                                                                   \
+        type z;                                                         \
+        __asm__(insn " %2, %1, %0" : "=x"(z) : "x"(x), "xm"(y));        \
+        return z;                                                       \
+    }
+
+FP_OP(fp_mul, double, "vmulsd")
+FP_OP(fp_add, double, "vaddsd")
+FP_OP(fp_sub, double, "vsubsd")
+FP_OP(vec_mul, VD, "vmulpd")
+FP_OP(vec_add, VD, "vaddpd")
+FP_OP(vec_sub, VD, "vsubpd")
+
+typedef struct { VI sum, xo, weights; U tail_sum, tail_xor; } Check;
+
+INLINE VI initial_weights(void)
+{
+    return _mm256_set_epi64x((S)(4u * GOLD), (S)(3u * GOLD),
+                             (S)(2u * GOLD), (S)GOLD);
+}
+
+/* k is z*beta for clamp, y-z for select */
+INLINE VD vec_step(VD x, VD y, VD z, VD k, VD va, VD vl, VD vh,
+                   const int select)
+{
+    if (select) {
+        VD mask = _mm256_cmp_pd(x, y, _CMP_LT_OQ);
+        return _mm256_blendv_pd(k, vec_add(x, z), mask);
+    }
+    VD v = vec_sub(vec_add(vec_mul(x, va), y), k);
+    return _mm256_min_pd(vh, _mm256_max_pd(vl, v));
+}
+
+INLINE double scalar_step(double x, double y, double z, double k,
+                          double alpha, double lo, double hi,
+                          const int select)
+{
+    if (select) {
+        __m128d mask = _mm_cmp_sd(_mm_set_sd(x), _mm_set_sd(y), _CMP_LT_OQ);
+        return _mm_cvtsd_f64(_mm_blendv_pd(_mm_set_sd(k),
+                                           _mm_set_sd(fp_add(x, z)), mask));
+    }
+    double v = fp_sub(fp_add(fp_mul(x, alpha), y), k);
+    v = v < lo ? lo : v;
+    return hi < v ? hi : v;
+}
+
+/* Apply one or two passes to [i,e); the last sweep also checksums. */
+INLINE void fp_sweep(const LoopFpIn *in, const double *x, U i, U e,
+                     int vec, Check *ck, const int two, const int last,
+                     const int select)
+{
+    const double *b = in->b, *c = in->c;
+    double *dst = in->dst;
+    double alpha = in->alpha, beta = in->beta, lo = in->lo, hi = in->hi;
+
+    if (vec) {
+        VD va = _mm256_set1_pd(alpha), vb = _mm256_set1_pd(beta);
+        VD vl = _mm256_set1_pd(lo), vh = _mm256_set1_pd(hi);
+        VI sum = ck->sum, xo = ck->xo, weights = ck->weights;
+        VI inc = splat(4u * GOLD);
+
+        for (; i + 4 <= e; i += 4) {
+            VD v = _mm256_loadu_pd(x + i);
+            VD y = _mm256_loadu_pd(b + i);
+            VD z = _mm256_loadu_pd(c + i);
+            VD k = select ? vec_sub(y, z) : vec_mul(z, vb);
+            v = vec_step(v, y, z, k, va, vl, vh, select);
+            if (two)
+                v = vec_step(v, y, z, k, va, vl, vh, select);
+            _mm256_storeu_pd(dst + i, v);
+            if (last) {
+                VI u = _mm256_castpd_si256(v);
+                sum = _mm256_add_epi64(sum, u);
+                xo = _mm256_xor_si256(xo, _mm256_xor_si256(u, weights));
+                weights = _mm256_add_epi64(weights, inc);
+            }
+        }
+        if (last) {
+            ck->sum = sum;
+            ck->xo = xo;
+            ck->weights = weights;
+        }
+    }
+    for (; i < e; ++i) {
+        double v = x[i], y = b[i], z = c[i];
+        double k = select ? fp_sub(y, z) : fp_mul(z, beta);
+        v = scalar_step(v, y, z, k, alpha, lo, hi, select);
+        if (two)
+            v = scalar_step(v, y, z, k, alpha, lo, hi, select);
+        dst[i] = v;
+        if (last) {
+            U u = bits(v);
+            ck->tail_sum += u;
+            ck->tail_xor ^= u ^ ((i + 1u) * GOLD);
+        }
+    }
+}
+
+INLINE void fp_transform(const LoopFpIn *in, LoopFpOut *out,
+                         const int select)
+{
+    const double *a = in->a, *b = in->b, *c = in->c;
+    double *dst = in->dst;
+    U n = in->n;
+    W passes = in->passes;
+    U ad = (U)dst - (U)a;
+    int db = disjoint(dst, b, n), dc = disjoint(dst, c, n);
+    int a_ok = ad == 0 || ad >= n * 8;
+    int tiled = a_ok && (db || b == dst) && (dc || c == dst);
+    int fuse = a_ok && db && dc;      /* b and c stay constant */
+    int vec_rest = vector_safe(dst, b) && vector_safe(dst, c);
+    int vec_first = vec_rest && vector_safe(dst, a);
+    U tile = passes > 1 && tiled ? 512 : n;
+    Check ck;
+
+    ck.sum = ck.xo = _mm256_setzero_si256();
+    ck.weights = initial_weights();
+    ck.tail_sum = ck.tail_xor = 0;
+
+    for (U base = 0; base < n; base += tile) {
+        U e = n - base < tile ? n : base + tile;
+        const double *x = a;
+        int vec = vec_first;
+        W left = passes;
+
+        while (left) {
+            if (fuse && left >= 2) {
+                left -= 2;
+                if (left)
+                    fp_sweep(in, x, base, e, vec, &ck, 1, 0, select);
+                else
+                    fp_sweep(in, x, base, e, vec, &ck, 1, 1, select);
+            } else {
+                left -= 1;
+                if (left)
+                    fp_sweep(in, x, base, e, vec, &ck, 0, 0, select);
+                else
+                    fp_sweep(in, x, base, e, vec, &ck, 0, 1, select);
+            }
+            x = dst;
+            vec = vec_rest;
+        }
+    }
+    out->ordered_sum = 0.0;
+    out->bit_sum = hadd(ck.sum) + ck.tail_sum;
+    out->bit_xor = hxor(ck.xo) ^ ck.tail_xor;
+}
+
+NOINLINE void fp_clamp_passes(const LoopFpIn *in, LoopFpOut *out)
+{
+    fp_transform(in, out, 0);
+}
+
+NOINLINE void fp_select_passes(const LoopFpIn *in, LoopFpOut *out)
+{
+    fp_transform(in, out, 1);
+}
+
+INLINE double lane_high(__m128d v)
+{
+    return _mm_cvtsd_f64(_mm_unpackhi_pd(v, v));
+}
+
+NOINLINE void fp_ordered(const LoopFpIn *in, LoopFpOut *out)
+{
+    const double *a = in->a, *b = in->b, *c = in->c;
+    double *dst = in->dst;
+    U n = in->n;
+    W passes = in->passes;
+    double alpha = in->alpha, beta = in->beta, acc = in->init_sum;
+    VD va = _mm256_set1_pd(alpha), vb = _mm256_set1_pd(beta);
+    VI inc = splat(4u * GOLD);
+    int safe = vector_safe(dst, a) && vector_safe(dst, b) &&
+               vector_safe(dst, c);
+    U end = safe ? (n & ~(U)3) : 0;
+    U total = 0, checksum = 0;
+
+    for (W p = 0; p < passes; ++p) {
+        VI sum = _mm256_setzero_si256(), xo = sum;
+        VI weights = initial_weights();
+        U i = 0;
+
+        for (; i < end; i += 4) {
+            VD t1 = vec_mul(_mm256_loadu_pd(a + i), va);
+            VD t2 = vec_add(t1, _mm256_loadu_pd(b + i));
+            VD t3 = vec_mul(_mm256_loadu_pd(c + i), vb);
+            VD v = vec_sub(t2, t3);
+            __m128d low = _mm256_castpd256_pd128(v);
+            __m128d high = _mm256_extractf128_pd(v, 1);
+
+            double s0 = fp_add(acc, _mm_cvtsd_f64(low));
+            double s1 = fp_add(s0, lane_high(low));
+            double s2 = fp_add(s1, _mm_cvtsd_f64(high));
+            double s3 = fp_add(s2, lane_high(high));
+            VD packed = _mm256_insertf128_pd(
+                _mm256_castpd128_pd256(_mm_set_pd(s1, s0)),
+                _mm_set_pd(s3, s2), 1);
+            _mm256_storeu_pd(dst + i, packed);
+            acc = s3;
+
+            VI u = _mm256_castpd_si256(packed);
+            sum = _mm256_add_epi64(sum, u);
+            xo = _mm256_xor_si256(xo, _mm256_xor_si256(u, weights));
+            weights = _mm256_add_epi64(weights, inc);
+        }
+        total = hadd(sum);
+        checksum = hxor(xo);
+
+        for (; i < n; ++i) {
+            double t2 = fp_add(fp_mul(a[i], alpha), b[i]);
+            double t3 = fp_mul(c[i], beta);
+            acc = fp_add(acc, fp_sub(t2, t3));
+            dst[i] = acc;
+            U u = bits(acc);
+            total += u;
+            checksum ^= u ^ ((i + 1u) * GOLD);
+        }
+    }
+    out->ordered_sum = acc;
+    out->bit_sum = total;
+    out->bit_xor = checksum;
+}
+
+uint32_t loop_fp_blend(const LoopFpIn *in, LoopFpOut *out)
+{
+    if (!in || !out)
+        return LOOP_BAD_ARGS;
+
+    W n = in->n, passes = in->passes, mode = in->mode;
+
+    if (in->pad || n > 262144u || passes - 1u >= 64u ||
+        (U)n * passes > 4194304u || mode > LOOP_FP_SELECT ||
+        (n && (!in->a || !in->b || !in->c || !in->dst)))
+        return LOOP_BAD_ARGS;
+
+    if (!n) {
+        out->ordered_sum = mode == LOOP_FP_ORDERED_SUM ? in->init_sum : 0.0;
+        out->bit_sum = 0;
+        out->bit_xor = 0;
+        out->count = 0;
+        return LOOP_OK;
+    }
+    if (mode == LOOP_FP_VECTOR_CLAMP)
+        fp_clamp_passes(in, out);
+    else if (mode == LOOP_FP_ORDERED_SUM)
+        fp_ordered(in, out);
+    else
+        fp_select_passes(in, out);
+
+    out->count = (U)n * passes;
+    return LOOP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Records                                                            */
+/* ------------------------------------------------------------------ */
+
+NOINLINE U record_digest(const LoopRecord *r, W n, const LoopParams *params,
+                         const LoopState *state)
+{
+    U h = (U)state->acc ^ ((U)state->count * GOLD) ^ bits(state->wsum)
+        ^ (state->events * MIX) ^ (U)params->bias
+        ^ ((U)params->scale << 1) ^ ((U)params->divisor << 2);
+    const U g2 = GOLD * GOLD, g3 = g2 * GOLD, g4 = g2 * g2;
+
+    if (n >= 4) {
+        U a = 0, b = 0, c = 0, d = h;
+        const LoopRecord *end = r + (n & ~3u);
+        do {
+            a = a * g4 + ((U)r[0].val ^ bits(r[0].weight));
+            b = b * g4 + ((U)r[1].val ^ bits(r[1].weight));
+            c = c * g4 + ((U)r[2].val ^ bits(r[2].weight));
+            d = d * g4 + ((U)r[3].val ^ bits(r[3].weight));
+            r += 4;
+        } while (r != end);
+        h = (a * g3 + b * g2) + (c * GOLD + d);
+        n &= 3u;
+    }
+    while (n--) {
+        h = h * GOLD + ((U)r->val ^ bits(r->weight));
+        ++r;
+    }
+    return h;
+}
+
+INLINE S record_distance(S key, S val, S lo, S hi)
+{
+    U diff = key < val ? (U)val - (U)key : (U)key - (U)val;
+    return clamp64((S)diff, lo, hi);
+}
+
+/* MAXSD returns its second source for NaN and for equal zeros. */
+INLINE double record_weight(double weight, double gain)
+{
+    __m128d a = _mm_set_sd(fp_mul(weight, gain));
+    __m128d neg = _mm_xor_pd(a, _mm_set_sd(-0.0));
+    return _mm_cvtsd_f64(_mm_max_sd(neg, a));
+}
+
+INLINE void set_fault(LoopCallOut *out, W i, W p)
+{
+    out->digest = 0;
+    out->completed = i;
+    out->fault_pass = p;
+}
+
+/*
+ * Large inputs: partition each block by tag without data-dependent
+ * branches, run one tight loop per tag, then replay the accumulator in
+ * record order as acc=(acc+add)^flip.
+ */
+NOINLINE W pure_large(LoopRecord *restrict recs,
+                      const LoopParams *restrict params,
+                      LoopState *restrict state,
+                      LoopCallOut *restrict out, W n, W passes)
+{
+    struct { U add, flip; } op[256];
+    uint16_t idx[1024];
+    U scale = (U)params->scale, bias = (U)params->bias;
+    S lo = params->clamp_lo, hi = params->clamp_hi;
+    double gain = params->gain;
+    Divider div = make_divider(params->divisor);
+    U acc = (U)state->acc, count = (U)state->count;
+    double wsum = state->wsum;
+    W status = LOOP_OK;
+    U events = (U)n * passes;
+
+    for (W p = 0; p < passes; ++p) {
+        for (W base = 0; base < n; base += 256u) {
+            LoopRecord *r = recs + base;
+            W lim = n - base < 256u ? n - base : 256u;
+            /* Four 16-bit cursors, starting at 0, 256, 512 and 768. */
+            U cur = UINT64_C(0x0300020001000000);
+            W j = 0;
+
+            for (; j < lim; ++j) {
+                W tag = r[j].tag;
+                if (__builtin_expect(tag > 3u, 0))
+                    break;
+                W sh = tag * 16u;
+                idx[(uint16_t)(cur >> sh)] = (uint16_t)j;
+                cur += UINT64_C(1) << sh;
+            }
+            W e0 = (uint16_t)cur;
+            W e1 = (uint16_t)(cur >> 16);
+            W e2 = (uint16_t)(cur >> 32);
+            W e3 = (uint16_t)(cur >> 48);
+
+            for (W k = 0; k < e0; ++k) {
+                U q = idx[k];
+                S v = clamp64((S)((U)r[q].val * scale + bias), lo, hi);
+                r[q].val = v;
+                op[q].add = (U)v;
+                op[q].flip = 0;
+            }
+            for (W k = 256; k < e1; ++k) {
+                U q = idx[k];
+                U v = invariant_remainder((S)((U)r[q].val + bias), div);
+                r[q].val = (S)v;
+                op[q].add = v * scale;
+                op[q].flip = 0;
+            }
+            for (W k = 512; k < e2; ++k) {
+                U q = idx[k];
+                S v = record_distance(r[q].key, r[q].val, lo, hi);
+                r[q].val = v;
+                op[q].add = 0;
+                op[q].flip = (U)v;
+            }
+            for (W k = 768; k < e3; ++k) {
+                U q = idx[k];
+                double w = record_weight(r[q].weight, gain);
+                r[q].weight = w;
+                wsum = fp_add(wsum, w);
+                op[q].add = 0;
+                op[q].flip = 0;
+            }
+            count += e3 - 768u;
+
+            for (W k = 0; k < j; ++k)
+                acc = (acc + op[k].add) ^ op[k].flip;
+
+            if (__builtin_expect(j != lim, 0)) {
+                status = LOOP_BAD_ARGS;
+                events = (U)p * n + base + j;
+                set_fault(out, base + j, p);
+                goto finish;
+            }
+        }
+    }
+
+finish:
+    state->acc = (S)acc;
+    state->count = (S)count;
+    state->wsum = wsum;
+    state->events += events;
+    return status;
+}
+
+NOINLINE W pure_records(LoopRecord *restrict recs,
+                        const LoopParams *restrict params,
+                        LoopState *restrict state,
+                        LoopCallOut *restrict out, W n, W passes)
+{
+    U scale = (U)params->scale, bias = (U)params->bias;
+    S divisor = params->divisor;
+    S lo = params->clamp_lo, hi = params->clamp_hi;
+    double gain = params->gain;
+    U acc = (U)state->acc, count = (U)state->count;
+    double wsum = state->wsum;
+    Divider div = { 1, 0, 0, 0 };
+    W status = LOOP_OK, p = 0;
+    LoopRecord *r = recs, *end = recs + n;
+
+    if (divisor)
+        div = make_divider(divisor);
+
+    for (; p < passes; ++p) {
+        for (r = recs; r != end; ++r) {
+            W tag = r->tag;
+            if (tag == 0) {
+                S v = clamp64((S)((U)r->val * scale + bias), lo, hi);
+                r->val = v;
+                acc += (U)v;
+            } else if (tag == 1) {
+                if (__builtin_expect(divisor == 0, 0)) {
+                    status = LOOP_DIV_ZERO;
+                    goto finish;
+                }
+                U rem = invariant_remainder((S)((U)r->val + bias), div);
+                r->val = (S)rem;
+                acc += rem * scale;
+            } else if (tag == 2) {
+                S v = record_distance(r->key, r->val, lo, hi);
+                r->val = v;
+                acc ^= (U)v;
+            } else if (__builtin_expect(tag == 3, 1)) {
+                double w = record_weight(r->weight, gain);
+                r->weight = w;
+                wsum = fp_add(wsum, w);
+                ++count;
+            } else {
+                status = LOOP_BAD_ARGS;
+                goto finish;
+            }
+        }
+    }
+
+finish:
+    state->acc = (S)acc;
+    state->count = (S)count;
+    state->wsum = wsum;
+    state->events += (U)p * n;
+    if (status != LOOP_OK) {
+        W i = (W)(r - recs);
+        state->events += i;
+        set_fault(out, i, p);
+    }
+    return status;
+}
+
+NOINLINE W stateful_records(LoopRecord *restrict recs,
+                            LoopParams *restrict params,
+                            LoopState *restrict state,
+                            LoopCallOut *restrict out, W n, W passes)
+{
+    U scale = (U)params->scale, bias = (U)params->bias;
+    S divisor = params->divisor;
+    S lo = params->clamp_lo, hi = params->clamp_hi;
+    double gain = params->gain;
+    U acc = (U)state->acc, count = (U)state->count;
+    double wsum = state->wsum;
+    W status = LOOP_OK, p, i = 0;
+
+    for (p = 0; p < passes; ++p) {
+        for (i = 0; i < n; ++i) {
+            LoopRecord *r = recs + i;
+
+            switch (r->tag) {
+            case 0: {
+                S v = clamp64((S)((U)r->val * scale + bias), lo, hi);
+                r->val = v;
+                acc += (U)v;
+                break;
+            }
+            case 1: {
+                U rem;
+                if (__builtin_expect(divisor == 0, 0)) {
+                    status = LOOP_DIV_ZERO;
+                    goto finish;
+                }
+                variable_divmod((S)((U)r->val + bias), divisor, &rem);
+                r->val = (S)rem;
+                acc += rem * scale;
+                break;
+            }
+            case 2: {
+                S v = record_distance(r->key, r->val, lo, hi);
+                r->val = v;
+                acc ^= (U)v;
+                break;
+            }
+            case 3: {
+                double w = record_weight(r->weight, gain);
+                r->weight = w;
+                wsum = fp_add(wsum, w);
+                ++count;
+                break;
+            }
+            default:
+                status = LOOP_BAD_ARGS;
+                goto finish;
+            }
+
+            W flags = r->flags;
+            if (flags & 1u) {
+                bias += ((U)r->key & 15u) - 7u;
+                scale ^= 1u;
+            }
+            if (flags & 2u)
+                divisor = (S)((U)divisor + (U)((flags >> 2) & 3u) - 1u);
+        }
+    }
+
+finish:
+    state->acc = (S)acc;
+    state->count = (S)count;
+    state->wsum = wsum;
+    state->events += (U)p * n;
+    params->scale = (S)scale;
+    params->bias = (S)bias;
+    params->divisor = divisor;
+    if (status != LOOP_OK) {
+        state->events += i;
+        set_fault(out, i, p);
+    }
+    return status;
+}
+
+/* No YMM register is touched on the path that reaches this loop. */
+NOINLINE W process_callbacks(LoopRecord *recs, LoopParams *params,
+                             LoopState *state, LoopCallOut *out,
+                             LoopCallback callback, W n, W passes)
+{
+    for (W p = 0; p < passes; ++p) {
+        LoopRecord *r = recs;
+        for (W i = 0; i < n; ++i, ++r) {
+            W status = callback(r, params, state);
+            if (__builtin_expect(status != LOOP_OK, 0)) {
+                set_fault(out, i, p);
+                return status;
+            }
+        }
+    }
+    return LOOP_OK;
+}
+
+uint32_t loop_cross_call(const LoopCallIn *in, LoopCallOut *out)
+{
+    if (!in || !out || !in->params || !in->state)
+        return LOOP_BAD_ARGS;
+
+    W n = in->n, passes = in->passes, mode = in->mode;
+    LoopRecord *recs = in->recs;
+    LoopParams *params = in->params;
+    LoopState *state = in->state;
+    LoopCallback callback = in->callback;
+
+    if (in->pad || n > 131072u || passes - 1u >= 64u ||
+        (U)n * passes > 2097152u || mode > LOOP_CALL_CALLBACK ||
+        (n && !recs) ||
+        ((mode == LOOP_CALL_CALLBACK) != (callback != NULL)) ||
+        (mode != LOOP_CALL_CALLBACK &&
+         params->clamp_lo > params->clamp_hi))
+        return LOOP_BAD_ARGS;
+
+    if (n) {
+        W status;
+        if (mode == LOOP_CALL_CALLBACK)
+            status = process_callbacks(recs, params, state, out,
+                                       callback, n, passes);
+        else if (mode == LOOP_CALL_STATEFUL_EFFECT)
+            status = stateful_records(recs, params, state, out, n, passes);
+        else if (n >= 16384u && params->divisor != 0)
+            status = pure_large(recs, params, state, out, n, passes);
+        else
+            status = pure_records(recs, params, state, out, n, passes);
+
+        if (status != LOOP_OK)
+            return status;
+    }
+
+    out->digest = record_digest(recs, n, params, state);
+    out->completed = n;
+    out->fault_pass = 0;
+    return LOOP_OK;
+}

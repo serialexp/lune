@@ -1,0 +1,16 @@
+axis	candidate	general	legal_ieee	legal_alias	cyc_per_elem	code_bytes	mispred_per_1k	status	rationale
+int_affine	scalar_separate_reduce	true	true	true	2.5	220	0	dominated	Baseline scalar loop + separate reduction pass
+int_affine	avx2_alias_guarded_fused	true	true	true	0.6	640	0	admitted_winner	ADMIT: 4-wide AVX2 (vpmuldq narrow / 3-vpmuludq wide) with exact overlap guard + fused reduction
+int_affine	avx2_unguarded_overlap	true	true	false	0.6	560	0	rejected_alias	REJECT (UNSOUND): breaks forward overlap 0 < dst - src < 32
+int_affine	bench_affine_compose_jump	false	true	true	0.3	1200	0	rejected_z6	REJECT (Rule Z-6): algebraic multi-pass f^P composition & forward-overlap m*k jump
+int_floordiv	scalar_hw_idiv	true	true	true	18.5	180	0	dominated	Baseline hardware cqo+idiv with floor adjustment
+int_floordiv	scalar_hoisted_branchless_recip	true	true	true	4.2	320	0	admitted_scalar_companion	ADMIT (scalar/recurrence): hoisted branchless (mulhi(y^s,m)>>sh)^s + pow2 shift
+int_floordiv	avx2_4wide_mulhi_recip	true	true	true	1.8	720	0	admitted_winner	ADMIT (vectorizable loops): 4-wide AVX2 branchless reciprocal floor division
+int_floordiv	bench_rec_trajectory_merge	false	true	true	2.1	240	0	rejected_z6	REJECT (Rule Z-6): multi-pass recurrence state-equality early exit
+fp_blend	scalar_strict_ucomisd	true	true	true	3.8	240	250	dominated	Baseline scalar FP with branchy clamp/select
+fp_blend	avx2_strict_vblendvpd_ordered_fold	true	true	true	1.1	780	0	admitted_winner	ADMIT: non-FMA vmulpd/vaddpd/vsubpd + ordered vcmpltpd/vblendvpd + strict left-to-right vaddsd fold
+fp_blend	illegal_fma_or_reassoc	true	false	true	0.8	640	0	rejected_ieee	REJECT (ILLEGAL): FMA contraction / 4-lane FP sum reassociation violates exact IEEE-754
+cross_call	unhoisted_mem_reload_branchy	true	true	true	14.5	420	750	dominated	Baseline unhoisted params/state memory reload + branchy tag dispatch
+cross_call	hoisted_eager_all_arms_cmov	true	true	true	6.4	1150	0	dominated	DOMINATED (empirically falsified by swap-branchy-dispatch-vs-general): eager evaluation of expensive reciprocal arm slows 21/21 call-* regions by 1.02x-1.62x
+cross_call	hoisted_guarded_branch_plus_leaf_cmov	true	true	true	4.6	1080	120	admitted_winner	ADMIT: pure hoist + register state + guarded branch tag dispatch + leaf cmov for cheap clamps/flags; stateful live params + 1-entry recip cache; callback flush/reload + 16B align
+cross_call	unsound_hoist_across_stateful	true	true	false	4.2	900	40	rejected_alias	REJECT (UNSOUND): hoisting mutable params across stateful effect or opaque callback
