@@ -56,26 +56,20 @@ M.COLUMNS = {
 
 local MAX_CAPTURE_BYTES = 64 * 1024 * 1024
 
-local function split_lines(text)
-    local out = {}
-    local idx = 1
-    local len = #text
-    while idx <= len do
-        local nl = text:find("\n", idx, true)
-        local line
-        if nl then
-            line = text:sub(idx, nl - 1)
-            idx = nl + 1
-        else
-            line = text:sub(idx)
-            idx = len + 1
-        end
-        if line:sub(-1) == "\r" then
-            line = line:sub(1, -2)
-        end
-        out[#out + 1] = line
+local function each_line(text)
+    if text ~= "" and text:sub(-1) ~= "\n" then
+        text = text .. "\n"
     end
-    return out
+    -- gmatch carries a byte cursor. Repeated character-indexed find/sub scan
+    -- from the front on diagnostics containing any non-ASCII text.
+    local next_match, state = text:gmatch("([^\n]*)\n")
+    return function()
+        local line = next_match(state)
+        if line and line:sub(-1) == "\r" then
+            return line:sub(1, -2)
+        end
+        return line
+    end
 end
 
 local function split_tabs(line)
@@ -113,7 +107,7 @@ function M.in_place_census(stats)
     local done = 0
     local carried = 0
     local kept = {}
-    for _, line in ipairs(split_lines(stats)) do
+    for line in each_line(stats) do
         local mode, n, m, reasons = line:match("in%-place (%a+):%s+(%d+)/(%d+); kept by: (.*)$")
         if mode == "ordinary" or mode == "committed" then
             done = done + tonumber(n)
@@ -143,7 +137,7 @@ end
 
 function M.native_bytes(dump)
     local hex_chunks = {}
-    for _, line in ipairs(split_lines(dump)) do
+    for line in each_line(dump) do
         local addr, hex_part = line:match("^  ([0-9a-f]+): ([0-9a-f ]+)$")
         if addr and #addr >= 4 then
             local ok_hex = true
@@ -163,7 +157,7 @@ end
 
 function M.parse_compiled_sizes(dump)
     local sizes = {}
-    for _, line in ipairs(split_lines(dump)) do
+    for line in each_line(dump) do
         local n = line:match("^trace #%d+: compiled, (%d+) bytes of x86%-64")
         if n then
             sizes[#sizes + 1] = tonumber(n)
@@ -184,7 +178,7 @@ function M.parse_counters(stats)
     if snap then
         snap_b = tonumber(snap)
     end
-    for _, line in ipairs(split_lines(stats)) do
+    for line in each_line(stats) do
         local att_n, att_ref = line:match("exit attach:%s+attachable=(%d+).-refused: (.*)$")
         if att_n then
             attach = tonumber(att_n)
@@ -204,7 +198,7 @@ function M.parse_counters(stats)
         compile_kc = tonumber(comp) // 1000
     end
     local in_place, kept_by = M.in_place_census(stats)
-    for _, line in ipairs(split_lines(stats)) do
+    for line in each_line(stats) do
         local c1, c2, cref = line:match("committed:%s+traces=(%d+)/(%d+).*; refused: (.*)$")
         if c1 then
             committed = string.format("%s/%s", c1, c2)
@@ -268,7 +262,7 @@ local function perf_counts(mahina, bench, flags)
         )
     end
     local counts = {}
-    for _, line in ipairs(split_lines(err_text)) do
+    for line in each_line(err_text) do
         local parts = {}
         local i = 1
         while true do
@@ -317,7 +311,7 @@ end
 
 function M.count_rsp_ops_from_disasm(dis)
     local n = 0
-    for _, line in ipairs(split_lines(dis)) do
+    for line in each_line(dis) do
         if line:find("(%rsp)", 1, true) or line:find("(%rsp,", 1, true) then
             n = n + 1
         end
@@ -420,16 +414,17 @@ function M.format_tsv(rows)
 end
 
 function M.parse_tsv(text)
-    local lines = split_lines(text)
-    if #lines == 0 then
+    local next_line = each_line(text)
+    local first = next_line()
+    if first == nil then
         return {}, {}
     end
-    local header = split_tabs(lines[1])
+    local header = split_tabs(first)
     local rows = {}
     local order = {}
-    for i = 2, #lines do
-        if lines[i] ~= "" then
-            local parts = split_tabs(lines[i])
+    for line in next_line do
+        if line ~= "" then
+            local parts = split_tabs(line)
             local row = {}
             for j, col in ipairs(header) do
                 row[col] = parts[j] or ""

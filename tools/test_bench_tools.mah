@@ -155,7 +155,7 @@ T.test("jit_board parsing, in_place_census, hex bytes, TSV round-trip and compar
     T.eq(c.committed, "2/2")
     T.eq(c.c_refused, "none")
 
-    local dump = "trace #1: compiled, 4 bytes of x86-64\n  0000: 90 c3 48 89\n"
+    local dump = "guest: décodage\r\n\r\ntrace #1: compiled, 4 bytes of x86-64\r\n  0000: 90 c3 48 89"
     T.eq(jit_board.parse_compiled_sizes(dump), { 4 })
     T.eq(jit_board.native_bytes(dump), bytes.from_table({ 0x90, 0xc3, 0x48, 0x89 }))
     T.eq(
