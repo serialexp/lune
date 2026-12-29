@@ -8,13 +8,27 @@
 // Requires `pnpm install` in this directory (it fetches the tree-sitter CLI);
 // run it with `pnpm drift` (Vitest; CI's "viz and grammar tests" leg).
 
-import { expect, test } from "vitest";
+import { beforeAll, expect, test } from "vitest";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
 const repo = fileURLToPath(new URL("../../..", import.meta.url));
 const cli = `${here}node_modules/.bin/tree-sitter`;
+const templateSample = `${repo}/tests/lang/interpolation.lua`;
+
+beforeAll(() => {
+  // On a cold runner the first parse also compiles and caches the parser's
+  // shared library. Keep that setup out of the per-test deadline.
+  const r = spawnSync(cli, ["parse", "-q", templateSample], {
+    cwd: here,
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  if (r.error || r.status !== 0) {
+    throw new Error(`tree-sitter setup failed: ${r.error ?? r.status}\n${r.stderr}\n${r.stdout}`);
+  }
+}, 65_000);
 
 function trackedSources(): string[] {
   const r = spawnSync("git", ["-C", repo, "ls-files", "*.lua", "*.mah"], { encoding: "utf8" });
@@ -27,8 +41,7 @@ function trackedSources(): string[] {
 test("[REQ-113.4] the grammar parses the template sample, as a template tree, without an ERROR node", () => {
   // tests/lang/interpolation.lua holds every template form src/parser.zig
   // accepts and is run by mahina itself; the grammar must read each as a template.
-  const sample = `${repo}/tests/lang/interpolation.lua`;
-  const r = spawnSync(cli, ["parse", sample], { cwd: here, encoding: "utf8" });
+  const r = spawnSync(cli, ["parse", templateSample], { cwd: here, encoding: "utf8" });
   expect(r.status).toBe(0);
   expect(r.stdout).toContain("(template ");
   expect(r.stdout).toContain("(template_hole ");
