@@ -1,0 +1,758 @@
+105f2a19c98136bfc48a1ad03000a7a73e01bdd1dde96dc239b0602cf5bc1a6a
+entry.c
+#include "record.h"
+#include <immintrin.h>
+
+typedef uint64_t u64;
+typedef int64_t i64;
+typedef uint32_t u32;
+
+#define INL static inline __attribute__((always_inline))
+#define NOINL static __attribute__((noinline))
+
+#define K 0x5851f42d4c957f2dULL
+#define M63 0x7fffffffffffffffULL
+#define SB 0x8000000000000000ULL
+
+/* ------------------------------------------------------------------ */
+/* Raw memory syscalls                                                */
+/* ------------------------------------------------------------------ */
+INL long sys_mmap(u64 len)
+{
+    long ret;
+    register long r10 __asm__("r10") = 0x22; /* PRIVATE | ANONYMOUS */
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(9L), "D"(0L), "S"(len), "d"(3L), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+INL long sys3(long nr, u64 a, u64 b, u64 c)
+{
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(nr), "D"(a), "S"(b), "d"(c)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+#define MAP_BAD(r) ((u64)(r) >= (u64)-4095L)
+
+/* ------------------------------------------------------------------ */
+/* Packed row, 8 bytes, valid for n <= PACK_MAX:                      */
+/*   0..25  id + BIAS (unsigned)     26..34 weight (max 483)          */
+/*   35     zero                     36     active                    */
+/*   37     bonus present                                             */
+/*   38..63 bonus (signed, zero when absent)                          */
+/* ------------------------------------------------------------------ */
+#define PACK_MAX 4000000ULL
+#define STK_ROWS 5120
+#define BLK 1024ULL
+#define BIAS 1024ULL
+#define WSH 26
+#define BSH 38
+#define IDM ((1ULL << 26) - 1)
+#define ABIT (1ULL << 36)
+#define PBIT (1ULL << 37)
+#define JM1 (0xffULL | (63ULL << WSH))
+#define JM2 (31ULL << WSH)
+#define HUGE_SZ (2ULL << 20)
+
+#define V(x) _mm256_set1_epi64x((long long)(x))
+#define ADD _mm256_add_epi64
+#define SUB _mm256_sub_epi64
+#define AND _mm256_and_si256
+#define LOAD(p) _mm256_loadu_si256((const __m256i *)(const void *)(p))
+#define STORE(p, v) _mm256_storeu_si256((__m256i *)(void *)(p), (v))
+
+typedef struct {
+    u64 n, c, c2, T, M, A, m32, pw;
+} B2C;
+
+typedef struct {
+    __m256i x1, x2, x3, x4;
+} Dig;
+
+/* Exactly one row in every eight toggles its bonus in part B1. */
+typedef struct {
+    u64 setI, dset, fm;
+} Tog;
+
+INL Tog tog_make(u64 pass, int full)
+{
+    Tog t;
+    u64 a = PBIT + ((11 * pass - BIAS) << BSH);
+    u64 b = PBIT + ((0 - 7 * pass - BIAS) << BSH);
+    t.setI = full ? b : a;
+    t.dset = full ? a - b : 0;
+    t.fm = full ? ~0ULL : 0ULL;
+    return t;
+}
+
+INL u64 toggle(u64 v, const Tog *t)
+{
+    u64 am = 0 - ((v >> 36) & 1);
+    u64 pm = 0 - ((v >> 37) & 1);
+    u64 on = v + (v << BSH) + t->setI + (am & t->dset);
+    u64 off = v & (PBIT - 1);
+    u64 nv = on ^ ((on ^ off) & pm);
+    return v ^ ((v ^ nv) & (am | t->fm));
+}
+
+/* 2^64 + 36 is divisible by 97, and the quotient is even, so bit 63 of
+ * h drops out of h * M97 (mod 2^64). */
+#define M97 (0xffffffffffffffffULL / 97 + 1)
+#define C97 ((36ULL << 32) / 97)
+
+INL __m256i pop4(__m256i iv, __m256i h, __m256i z, __m256i idw,
+                 __m256i addp, __m256i actd)
+{
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i act = _mm256_cmpeq_epi64(AND(h, V(0x300)), zero);
+    __m256i pre = _mm256_cmpeq_epi64(AND(h, V(0xc00)), zero);
+    __m256i xh = _mm256_shuffle_epi32(AND(h, V(M63)), 0xF5);
+    __m256i y = SUB(z, _mm256_mul_epu32(xh, V(C97)));
+    __m256i q = _mm256_srli_epi64(
+        _mm256_mul_epu32(_mm256_srli_epi64(y, 32), V(97)), 32);
+    __m256i b = ADD(ADD(q, ADD(q, q)), AND(iv, V(31)));
+    b = ADD(_mm256_slli_epi64(b, BSH), addp);
+    b = AND(ADD(b, AND(act, actd)), pre);
+    __m256i v = ADD(ADD(iv, idw), _mm256_slli_epi64(q, WSH));
+    v = ADD(v, AND(act, V(ABIT)));
+    return ADD(v, b);
+}
+
+/* Phase A fused with part B1 of pass 1. np is a multiple of 8. */
+NOINL void populate(u64 *W, u64 np, u64 seed, int full)
+{
+    const u64 tz = (0 - (2 + seed)) & 7;
+    const Tog tg = tog_make(1, full);
+    u64 ap[8] __attribute__((aligned(32)));
+    u64 ad[8] __attribute__((aligned(32)));
+    for (u64 l = 0; l < 8; l++) {
+        u64 base = PBIT + (3ULL << BSH);
+        u64 d = 0;
+        if (l != tz) {
+            if (full)
+                base -= 1ULL << BSH;
+            d = (full ? 2ULL : 1ULL) << BSH;
+        }
+        ap[l] = base;
+        ad[l] = d;
+    }
+    const __m256i ap0 = LOAD(ap), ap1 = LOAD(ap + 4);
+    const __m256i ad0 = LOAD(ad), ad1 = LOAD(ad + 4);
+
+    const u64 h1 = K + seed, h2 = 2 * K + seed, h3 = 3 * K + seed, h4 = 4 * K + seed;
+    const u64 zb = 2ULL << 32;
+    __m256i iv = _mm256_setr_epi64x(1, 2, 3, 4);
+    __m256i h = _mm256_setr_epi64x((long long)h1, (long long)h2,
+                                   (long long)h3, (long long)h4);
+    __m256i z = _mm256_setr_epi64x((long long)(h1 * M97 + zb), (long long)(h2 * M97 + zb),
+                                   (long long)(h3 * M97 + zb), (long long)(h4 * M97 + zb));
+    const __m256i hs = V(4 * K), zs = V(4 * K * M97), four = V(4);
+    const __m256i idw = V((seed & 255) + BIAS + (1ULL << WSH));
+    for (u64 k = 0; k < np; k += 8) {
+        STORE(W + k, pop4(iv, h, z, idw, ap0, ad0));
+        iv = ADD(iv, four);
+        h = ADD(h, hs);
+        z = ADD(z, zs);
+        STORE(W + k + 4, pop4(iv, h, z, idw, ap1, ad1));
+        iv = ADD(iv, four);
+        h = ADD(h, hs);
+        z = ADD(z, zs);
+        W[k + tz] = toggle(W[k + tz], &tg);
+    }
+}
+
+NOINL void b1_pass(u64 *W, u64 np, u64 pass, u64 seed, int full)
+{
+    const u64 tz = (0 - (1 + pass + seed)) & 7;
+    const Tog tg = tog_make(pass, full);
+    u64 lm[8] __attribute__((aligned(32)));
+    for (u64 l = 0; l < 8; l++)
+        lm[l] = l == tz ? 0 : 0xffffffff00000000ULL;
+    const __m256i m0 = LOAD(lm), m1 = LOAD(lm + 4);
+    /* high-dword increment, indexed by active | present << 1 */
+    const int up = (int)(pass << 6), dn = full ? -up : 0;
+    const __m256 tb = _mm256_castsi256_ps(
+        _mm256_setr_epi32(0, 0, dn, up, 0, 0, dn, up));
+    for (u64 k = 0; k < np; k += 8) {
+        __m256i v = LOAD(W + k), u = LOAD(W + k + 4);
+        __m256i a = _mm256_castps_si256(
+            _mm256_permutevar_ps(tb, _mm256_srli_epi64(v, 4)));
+        __m256i b = _mm256_castps_si256(
+            _mm256_permutevar_ps(tb, _mm256_srli_epi64(u, 4)));
+        STORE(W + k, ADD(v, AND(a, m0)));
+        STORE(W + k + 4, ADD(u, AND(b, m1)));
+        W[k + tz] = toggle(W[k + tz], &tg);
+    }
+}
+
+/* What a partner row adds to the reading row (pass term separate). */
+INL u64 gain(u64 p)
+{
+    return (p & JM1) + (u64)((i64)p >> BSH) + ((p >> (BSH - WSH)) & JM2);
+}
+
+INL u64 mulhi(u64 a, u64 b)
+{
+    return (u64)(((unsigned __int128)a * b) >> 64);
+}
+
+INL double b2_full(u64 *W, u64 base, u64 m, const B2C *c, const double *bs,
+                   double s, int chain)
+{
+    const u64 pw = c->pw;
+    u64 *B = W + base;
+    const u64 st = base + 1 + c->c;
+    const __m256i nv = V(c->n), mv = V(c->m32), four = V(4);
+    __m256i iv = _mm256_setr_epi64x((long long)st, (long long)(st + 1),
+                                    (long long)(st + 2), (long long)(st + 3));
+    u64 t = 0;
+    for (; t + 4 <= m; t += 4) {
+        u64 ix[4] __attribute__((aligned(32)));
+        __m256i w = AND(_mm256_srli_epi64(LOAD(B + t), WSH), V(511));
+        __m256i x = ADD(_mm256_mul_epu32(w, V(131)), iv);
+        __m256i q = _mm256_srli_epi64(_mm256_mul_epu32(x, mv), 32);
+        __m256i r = SUB(x, _mm256_mul_epu32(q, nv));
+        r = _mm256_min_epu32(r, _mm256_sub_epi32(r, nv));
+        _mm256_store_si256((__m256i *)(void *)ix, r);
+        iv = ADD(iv, four);
+        B[t] += gain(W[ix[0]]) + pw;
+        B[t + 1] += gain(W[ix[1]]) + pw;
+        B[t + 2] += gain(W[ix[2]]) + pw;
+        B[t + 3] += gain(W[ix[3]]) + pw;
+        if (chain) {
+            s = s + bs[t];
+            s = s + bs[t + 1];
+            s = s + bs[t + 2];
+            s = s + bs[t + 3];
+        }
+    }
+    for (; t < m; t++) {
+        u64 v = B[t];
+        u64 fr = (((v >> WSH) & 511) * 131 + st + t) * c->M;
+        B[t] = v + gain(W[mulhi(fr, c->n)]) + pw;
+        if (chain)
+            s = s + bs[t];
+    }
+    return s;
+}
+
+INL double b2_sel(u64 *W, u64 base, u64 m, const uint16_t *lst, u64 cnt,
+                  const B2C *c, const double *bs, double s, int chain)
+{
+    const u64 pw = c->pw, n = c->n, M = c->M, A = c->A;
+    const u64 fb = (base + 1 + c->c) * M;
+    u64 *B = W + base;
+    /* A whole block has exactly 256 active rows. */
+    const int fused = chain && m == BLK;
+    for (u64 t = 0; t < cnt; t++) {
+        u64 k = lst[t];
+        u64 v = B[k];
+        u64 fr = _bextr_u64(v, WSH, 9) * A + k * M + fb;
+        u64 p = W[mulhi(fr, n)];
+        B[k] = v + pw + gain(p);
+        if (fused) {
+            s = s + bs[4 * t];
+            s = s + bs[4 * t + 1];
+            s = s + bs[4 * t + 2];
+            s = s + bs[4 * t + 3];
+        }
+    }
+    if (chain && !fused)
+        for (u64 t = 0; t < m; t++)
+            s = s + bs[t];
+    return s;
+}
+
+/* Used only when some mix value of this pass can cross 2^63. */
+static __attribute__((noinline, cold)) void
+b2_cross(u64 *W, u64 base, const uint16_t *lst, u64 cnt, const B2C *c, int full)
+{
+    u64 *B = W + base;
+    for (u64 t = 0; t < cnt; t++) {
+        u64 k = full ? t : lst[t];
+        u64 v = B[k];
+        u64 y = ((v >> WSH) & 511) * 131 + base + k + 1;
+        u64 x = y + (y < c->T ? c->c : c->c2);
+        B[k] = v + gain(W[x % c->n]) + c->pw;
+    }
+}
+
+/* Nested masks: the field totals are separated once at the end. */
+INL void digest(const u64 *W, u64 m, Dig *d)
+{
+    __m256i x1 = d->x1, x2 = d->x2, x3 = d->x3, x4 = d->x4;
+    for (u64 k = 0; k < m; k += 4) {
+        __m256i v = LOAD(W + k);
+        x1 = ADD(x1, AND(v, V(IDM)));
+        x2 = ADD(x2, AND(v, V((1ULL << 35) - 1)));
+        x3 = ADD(x3, AND(v, V((1ULL << 38) - 1)));
+        x4 = ADD(x4, _mm256_srli_epi64(_mm256_xor_si256(v, V(SB)), BSH));
+    }
+    d->x1 = x1;
+    d->x2 = x2;
+    d->x3 = x3;
+    d->x4 = x4;
+}
+
+INL u64 hsum(__m256i v)
+{
+    u64 t[4] __attribute__((aligned(32)));
+    _mm256_store_si256((__m256i *)(void *)t, v);
+    return t[0] + t[1] + t[2] + t[3];
+}
+
+/* The final scale depends only on (i & 15) and active. */
+INL double row_scale(u64 i, int act, double f, u32 passes, int full)
+{
+    double b = (double)(int)((i & 15) + 1) * f;
+    if (act) {
+        for (u32 p = 0; p < passes; p++)
+            b = b + f;
+    } else if (full) {
+        for (u32 p = 0; p < passes; p++)
+            b = b - f;
+    }
+    return b;
+}
+
+NOINL void make_scales(double *sc, double f, u32 passes, int full)
+{
+    for (u64 k = 0; k < 16; k++) {
+        sc[k] = row_scale(k, 0, f, passes, full);
+        sc[16 + k] = row_scale(k, 1, f, passes, full);
+    }
+}
+
+/* Scale of every row of a 1024-row period. */
+NOINL void make_bs(double *bs, u64 lim, u64 seed, double f, u32 passes, int full)
+{
+    double sc[32], ri[16], ra[16];
+    make_scales(sc, f, passes, full);
+    for (u32 j = 0; j < 16; j++) {
+        ri[j] = sc[(j + 1) & 15];
+        ra[j] = sc[16 + ((j + 1) & 15)];
+    }
+    __m256i h = _mm256_setr_epi64x((long long)(K + seed), (long long)(2 * K + seed),
+                                   (long long)(3 * K + seed), (long long)(4 * K + seed));
+    const __m256i hs = V(4 * K), zero = _mm256_setzero_si256();
+    for (u64 k = 0; k < lim; k += 4) {
+        __m256i act = _mm256_cmpeq_epi64(AND(h, V(0x300)), zero);
+        __m256d r = _mm256_blendv_pd(_mm256_loadu_pd(ri + (k & 15)),
+                                     _mm256_loadu_pd(ra + (k & 15)),
+                                     _mm256_castsi256_pd(act));
+        _mm256_storeu_pd(bs + k, r);
+        h = ADD(h, hs);
+    }
+}
+
+/* True if every partial sum of n scales is exactly representable. */
+INL int sum_is_exact(double f, u64 n)
+{
+    union { double d; u64 u; } q;
+    q.d = f;
+    u64 e = (q.u >> 52) & 2047;
+    u64 m = q.u & ((1ULL << 52) - 1);
+    if (e)
+        m |= 1ULL << 52;
+    if (m)
+        m >>= __builtin_ctzll(m);
+    return e < 1900 && m <= (1ULL << 53) / (20 * n);
+}
+
+/* Active flags of the first lim (<= 1024) rows, one bit per row. */
+INL void active_bits(u64 *bm, u64 lim, u64 seed)
+{
+    const __m256i idx = _mm256_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8,
+                                          9, 10, 11, 12, 13, 14, 15, 16);
+    const __m256i three = _mm256_set1_epi16(0x300);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i st = _mm256_set1_epi16((short)(uint16_t)((16 * K) & 0xffff));
+    __m256i h = _mm256_add_epi16(
+        _mm256_mullo_epi16(idx, _mm256_set1_epi16((short)(uint16_t)(K & 0xffff))),
+        _mm256_set1_epi16((short)(uint16_t)(seed & 0xffff)));
+    for (u64 k = 0; k < lim; k += 64) {
+        u64 w = 0;
+        for (int g = 0; g < 2; g++) {
+            __m256i a = _mm256_cmpeq_epi16(AND(h, three), zero);
+            h = _mm256_add_epi16(h, st);
+            __m256i b = _mm256_cmpeq_epi16(AND(h, three), zero);
+            h = _mm256_add_epi16(h, st);
+            __m256i p = _mm256_permute4x64_epi64(_mm256_packs_epi16(a, b), 0xD8);
+            w |= (u64)(u32)_mm256_movemask_epi8(p) << (32 * g);
+        }
+        if (lim - k < 64)
+            w &= (1ULL << (lim - k)) - 1;
+        bm[k >> 6] = w;
+    }
+}
+
+NOINL void run_packed(u64 *W, const RetainedIn *a, RetainedOut *out)
+{
+    const u64 n = a->n, seed = (u64)a->seed;
+    const double f = a->factor;
+    const u32 passes = a->passes;
+    const int full = (int)(a->flags & 1u);
+    const u64 np = (n + 7) & ~7ULL;
+    const u64 lim = n < BLK ? n : BLK, rem = n & (BLK - 1);
+
+    double bs[BLK] __attribute__((aligned(32)));
+    uint16_t lst[264];
+    u64 bm[16];
+
+    /* active depends on h mod 2^10, so it has period 1024 in i. */
+    active_bits(bm, lim, seed);
+    u64 pc = 0;
+    for (u64 k = 0; k < rem; k += 64) {
+        u64 w = bm[k >> 6];
+        if (rem - k < 64)
+            w &= (1ULL << (rem - k)) - 1;
+        pc += (u64)__builtin_popcountll(w);
+    }
+    if (!full) {
+        u64 cnt = 0;
+        for (u64 k = 0; k < lim; k += 64) {
+            u64 w = bm[k >> 6];
+            while (w) {
+                lst[cnt++] = (uint16_t)(k + (u64)__builtin_ctzll(w));
+                w &= w - 1;
+            }
+        }
+    }
+    const u64 active = (n >> 10) * 256 + pc;
+
+    double s = 0.0;
+    int chain = 1;
+    if (sum_is_exact(f, n)) {
+        /* No operation rounds, so the ordered sum equals factor * N. */
+        u64 r = n & 15;
+        i64 N = (i64)((n >> 4) * 136 + r * (r + 3) / 2 + passes * active);
+        if (full)
+            N -= (i64)(passes * (n - active));
+        s = s + f * (double)N;
+        chain = 0;
+    } else {
+        make_bs(bs, lim, seed, f, passes, full);
+    }
+
+    populate(W, np, seed, full);
+
+    Dig d;
+    d.x1 = d.x2 = d.x3 = d.x4 = _mm256_setzero_si256();
+
+    B2C c;
+    c.n = n;
+    c.M = 0xffffffffffffffffULL / n + 1; /* 0 when n == 1: index 0 */
+    c.A = c.M * 131;
+    c.m32 = 0xffffffffULL / n;
+
+    for (u32 pass = 1; pass <= passes; pass++) {
+        const int last = pass == passes;
+        if (pass > 1)
+            b1_pass(W, np, pass, seed, full);
+
+        u64 nb = (seed + pass) & M63;
+        c.T = SB - nb; /* offsets >= T cross 2^63 */
+        c.c = nb % n;
+        c.c2 = 0;
+        c.pw = (u64)pass << WSH;
+        const int cross = c.T <= 511 * 131 + n;
+        if (cross) {
+            u64 tr = c.T % n;
+            c.c2 = tr ? n - tr : 0;
+        }
+
+        for (u64 base = 0; base < n; base += BLK) {
+            u64 m = n - base < BLK ? n - base : BLK;
+            u64 ac = m == BLK ? 256 : pc;
+            if (__builtin_expect(cross, 0)) {
+                b2_cross(W, base, lst, full ? m : ac, &c, full);
+                if (last && chain)
+                    for (u64 t = 0; t < m; t++)
+                        s = s + bs[t];
+            } else if (last && chain) {
+                if (full)
+                    s = b2_full(W, base, m, &c, bs, s, 1);
+                else
+                    s = b2_sel(W, base, m, lst, ac, &c, bs, s, 1);
+            } else {
+                if (full)
+                    (void)b2_full(W, base, m, &c, bs, 0.0, 0);
+                else
+                    (void)b2_sel(W, base, m, lst, ac, &c, bs, 0.0, 0);
+            }
+            if (last) {
+                u64 mp = (m + 7) & ~7ULL;
+                for (u64 k = m; k < mp; k++)
+                    W[base + k] = 0;
+                digest(W + base, mp, &d);
+            }
+        }
+    }
+
+    const u64 x1 = hsum(d.x1), x2 = hsum(d.x2), x3 = hsum(d.x3);
+    RetainedOut o = {0};
+    o.sum_id = (i64)(x1 - n * BIAS);
+    o.sum_weight = (i64)((x2 - x1) >> WSH);
+    o.sum_bonus = (i64)(hsum(d.x4) - (np << 25));
+    o.bonus_count = (((x3 - x2) >> 36) - active) >> 1;
+    o.active_count = active;
+    o.sum_scale = s;
+    if (a->probe >= 1 && (u64)a->probe <= n) {
+        u64 p = (u64)a->probe;
+        u64 v = W[p - 1];
+        o.probe_present = 1;
+        o.probe_id = (i64)((v & IDM) - BIAS);
+        o.probe_weight = (i64)((v >> WSH) & 511);
+        o.probe_active = (uint8_t)((v >> 36) & 1);
+        o.probe_scale = row_scale(p, o.probe_active, f, passes, full);
+        o.probe_bonus_present = (uint8_t)((v >> 37) & 1);
+        o.probe_bonus = (i64)v >> BSH;
+    }
+    *out = o;
+}
+
+NOINL void run_stack(const RetainedIn *a, RetainedOut *out)
+{
+    u64 W[STK_ROWS] __attribute__((aligned(64)));
+    run_packed(W, a, out);
+}
+
+/* ------------------------------------------------------------------ */
+/* Wide rows for n > PACK_MAX                                         */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    u64 id, bonus; /* bonus is zero when absent */
+    u32 w;
+    uint8_t act, pre;
+} Wide;
+
+static __attribute__((noinline, cold)) void run_wide(Wide *R, const RetainedIn *a,
+                                                     RetainedOut *out)
+{
+    const u64 n = a->n, seed = (u64)a->seed;
+    const int full = (int)(a->flags & 1u);
+    double sc[32];
+    make_scales(sc, a->factor, a->passes, full);
+
+    u64 h = seed;
+    for (u64 i = 1; i <= n; i++) {
+        Wide *r = &R[i - 1];
+        h += K;
+        r->id = i + (seed & 255);
+        r->w = (u32)((h & M63) % 97) + 1;
+        r->act = ((h >> 8) & 3) == 0;
+        r->pre = ((h >> 10) & 3) == 0;
+        r->bonus = r->pre ? (u64)r->w * 3 + (i & 31) : 0;
+    }
+    for (u64 pass = 1; pass <= a->passes; pass++) {
+        for (u64 i = 1; i <= n; i++) {
+            Wide *r = &R[i - 1];
+            if (!r->act && !full)
+                continue;
+            if (((i + pass + seed) & 7) == 0) {
+                if (r->pre) {
+                    r->pre = 0;
+                    r->bonus = 0;
+                } else {
+                    r->pre = 1;
+                    r->bonus = r->act ? r->id + pass * 11 : r->id - pass * 7;
+                }
+            } else if (r->pre) {
+                r->bonus += r->act ? pass : 0 - pass;
+            }
+        }
+        for (u64 i = 1; i <= n; i++) {
+            Wide *r = &R[i - 1];
+            if (!r->act && !full)
+                continue;
+            u64 mix = (u64)r->w * 131 + i + seed + pass;
+            const Wide *q = &R[(mix & M63) % n];
+            u64 jid = q->id, jb = q->bonus;
+            u32 jw = q->w;
+            r->w += (jw & 63) + (u32)(jb & 31) + (u32)pass;
+            r->id += (jid & 255) + jb;
+        }
+    }
+
+    RetainedOut o = {0};
+    u64 sid = 0, sw = 0, sb = 0, bc = 0, ac = 0;
+    double s = 0.0;
+    for (u64 i = 1; i <= n; i++) {
+        const Wide *r = &R[i - 1];
+        sid += r->id;
+        sw += r->w;
+        sb += r->bonus;
+        bc += r->pre;
+        ac += r->act;
+        s = s + sc[(u32)r->act * 16 + (i & 15)];
+    }
+    o.sum_id = (i64)sid;
+    o.sum_weight = (i64)sw;
+    o.sum_bonus = (i64)sb;
+    o.bonus_count = bc;
+    o.active_count = ac;
+    o.sum_scale = s;
+    if (a->probe >= 1 && (u64)a->probe <= n) {
+        u64 p = (u64)a->probe;
+        const Wide *r = &R[p - 1];
+        o.probe_present = 1;
+        o.probe_id = (i64)r->id;
+        o.probe_weight = (i64)r->w;
+        o.probe_scale = sc[(u32)r->act * 16 + (p & 15)];
+        o.probe_active = r->act;
+        o.probe_bonus_present = r->pre;
+        o.probe_bonus = (i64)r->bonus;
+    }
+    *out = o;
+}
+
+uint32_t record_retained(const RetainedIn *in, RetainedOut *out)
+{
+    const RetainedIn a = *in;
+    if (a.passes == 0 || a.passes > 4 || (a.flags & ~1u) != 0)
+        return RECORD_BAD_ARGS;
+    if ((a.n >> 58) != 0)
+        return RECORD_OVERFLOW;
+    if (a.n == 0) {
+        *out = (RetainedOut){0};
+        return RECORD_OK;
+    }
+    if (a.n <= STK_ROWS) {
+        run_stack(&a, out);
+        return RECORD_OK;
+    }
+
+    const int packed = a.n <= PACK_MAX;
+    u64 used = packed ? ((a.n + 7) & ~7ULL) * 8 : a.n * sizeof(Wide);
+    used = (used + 4095) & ~4095ULL;
+    u64 len = used;
+    /* From 1 MiB up, one huge page is cheaper than hundreds of faults. */
+    if (len >= HUGE_SZ / 2 && len < HUGE_SZ)
+        len = HUGE_SZ;
+    long mem = sys_mmap(len);
+    if (MAP_BAD(mem))
+        return RECORD_OOM;
+    if (packed) {
+        /* Both calls are hints; failure is harmless. */
+        if (len >= HUGE_SZ)
+            (void)sys3(28, (u64)mem, len, 14); /* MADV_HUGEPAGE */
+        (void)sys3(28, (u64)mem, used, 23);    /* MADV_POPULATE_WRITE */
+        run_packed((u64 *)mem, &a, out);
+    } else {
+        run_wide((Wide *)mem, &a, out);
+    }
+    (void)sys3(11, (u64)mem, len, 0);
+    return RECORD_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Churn                                                              */
+/* ------------------------------------------------------------------ */
+/* M31 = (2^65 - 1) / 31.  For s = 2m mod 31,
+ *   m * M31 mod 2^64 = (s * 2^64 - m) / 31  (mod 2^64),
+ * so, once bit 63 of m is known, the top six bits identify s, and
+ * therefore (m & M63) % 31. W0/W1 give weight for bit 63 clear/set. */
+#define M31 (2 * (0xffffffffffffffffULL / 31) + 1)
+
+typedef struct {
+    uint16_t add;  /* contribution beyond id (or 2*id) */
+    uint16_t info; /* weight | active << 8 | present << 9 */
+} CE;
+
+#define W0(c) ((16 * ((31 * (c) + 63) / 64)) % 31 + 1)
+#define W1(c) ((16 * ((31 * (c) + 95) / 64) + 23) % 31 + 1)
+
+#define EN(ad, w, ac, pr)                                                    \
+    { (uint16_t)(ad), (uint16_t)((w) | ((ac) << 8) | ((pr) << 9)) }
+
+#define F00(w) EN(7 * (w), w, 0, 0)
+#define F01(w) EN(((w) & 3) ? 7 * (w) : 12 * (w), w, 1, (((w) & 3) == 0))
+#define F02(w) EN(10 * (w), w, 0, 1)
+#define F03(w) EN(11 * (w), w, 1, 1)
+#define F10(w) EN(7 * (w), w, (((w) & 1) == 0), 0)
+#define F11(w) EN(6 * (w), w, 1, 1)
+#define F12(w) EN(10 * (w), w, (((w) & 1) == 0), 1)
+#define F13(w) EN(7 * (w), w, 1, 0)
+
+#define C1(F, c) { F(W0(c)), F(W1(c)) }
+#define C4(F, c) C1(F, c), C1(F, (c) + 1), C1(F, (c) + 2), C1(F, (c) + 3)
+#define C16(F, c) C4(F, c), C4(F, (c) + 4), C4(F, (c) + 8), C4(F, (c) + 12)
+#define ROW(F) { C16(F, 0), C16(F, 16), C16(F, 32), C16(F, 48) }
+
+/* [mode][bits 6..8 of m][top six bits of m * M31][bit 63 of m] */
+static const CE churn_tab[2][8][64][2] __attribute__((aligned(64))) = {
+    { ROW(F02), ROW(F03), ROW(F00), ROW(F01),
+      ROW(F00), ROW(F01), ROW(F00), ROW(F01) },
+    { ROW(F12), ROW(F13), ROW(F10), ROW(F11),
+      ROW(F10), ROW(F11), ROW(F10), ROW(F11) }
+};
+
+#define KEEP(x) __asm__("" : "+r"(x))
+
+uint32_t record_churn(const ChurnIn *in, ChurnOut *out)
+{
+    const u64 n = in->n, seed = (u64)in->seed;
+    const double f = in->factor;
+    const u32 mode = in->mode;
+    if (mode > 1)
+        return RECORD_BAD_ARGS;
+    if (n == 0) {
+        *out = (ChurnOut){0};
+        return RECORD_OK;
+    }
+
+    const char *tb = (const char *)churn_tab[mode];
+    const u64 zs = seed * M31;
+    /* Bit (m >> 6) & 7: does the contribution contain id twice? */
+    const u64 dm = mode ? 0xA9A9A9A9A9A9A9A9ULL : 0x0303030303030303ULL;
+    double ad[2];
+    ad[0] = mode ? -f : -0.0; /* x + -0.0 == x for every x */
+    ad[1] = f;
+
+    u64 prev = seed, ac = 0, bc = 0, i = 0;
+    double s = 0.0, sc;
+    do {
+        i++;
+        u64 u = i ^ prev;
+        u64 m = u * K + seed;
+        u64 cell = (u * (K * M31) + zs) >> 58;
+        KEEP(cell); /* keep shift + scaled lea */
+        const char *q = tb + cell * 8;
+        KEEP(q);
+        u64 rot = (m << 3) | (m >> 61);
+        KEEP(rot);
+        u64 off = rot & 0xE04;
+        const char *q2 = q;
+        KEEP(q2); /* separate address: the critical load stays direct */
+
+        u64 id = i + (prev & 255);
+        u64 t6 = m >> 6;
+        u64 pre = prev + (id << ((dm >> (t6 & 63)) & 1));
+        KEEP(pre); /* add the late table value last */
+        prev = pre + ((const CE *)(const void *)(q + off))->add;
+
+        u32 info = ((const CE *)(const void *)(q2 + off))->info;
+        ac += (info >> 8) & 1;
+        bc += info >> 9;
+        sc = (double)(int)(info & 31) * f;
+        sc = sc + ad[t6 & 1];
+        s = s + sc;
+    } while (i != n);
+
+    ChurnOut o;
+    o.sum_int = (i64)(prev - seed);
+    o.bonus_count = bc;
+    o.active_count = ac;
+    o.sum_scale = s;
+    o.last_scale = sc;
+    *out = o;
+    return RECORD_OK;
+}

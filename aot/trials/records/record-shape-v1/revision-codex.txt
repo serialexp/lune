@@ -1,0 +1,854 @@
+5f37abbd6e822992d60b996bb0c67eb83853068e2839cc952da1e5d6685418e4
+entry.c
+#include "record.h"
+#include <immintrin.h>
+
+typedef uint64_t U;
+typedef uint32_t W;
+typedef unsigned __int128 D;
+typedef __m256i V;
+
+#define K64 UINT64_C(6364136223846793005)
+#define POS UINT64_C(0x7fffffffffffffff)
+#define SIGN UINT64_C(0x8000000000000000)
+#define PRESENT UINT64_C(0x80000000)
+#define ACTIVE UINT64_C(0x400)
+#define LOCAL_ROWS 6144u
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE static __attribute__((noinline))
+
+INLINE long map_rows(U bytes)
+{
+    register long r10 __asm__("r10") = 0x22;
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    long result;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(9L), "D"(0L), "S"(bytes), "d"(3L),
+          "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory", "cc"
+    );
+    return result;
+}
+
+INLINE void unmap_rows(U *p, U bytes)
+{
+    long result;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(result)
+        : "a"(11L), "D"(p), "S"(bytes)
+        : "rcx", "r11", "memory", "cc"
+    );
+}
+
+INLINE U high_product(U a, U b)
+{
+    return (U)(((D)a * b) >> 64);
+}
+
+INLINE W initial_weight(U h)
+{
+    const U magic = (U)((((D)1 << 70) + 96) / 97);
+    U x = h & POS;
+    U q = high_product(x, magic) >> 6;
+    return (W)(x - q * 97) + 1;
+}
+
+INLINE U bonus_value(U r)
+{
+    U b = (U)(int64_t)(int32_t)(W)(r >> 32);
+    return b & (0 - (U)((W)r >> 31));
+}
+
+INLINE W active_at(U h)
+{
+    return (h & 768u) == 0;
+}
+
+INLINE V splat(U x)
+{
+    return _mm256_set1_epi64x((long long)x);
+}
+
+INLINE V addv(V a, V b)
+{
+    return _mm256_add_epi64(a, b);
+}
+
+INLINE V subv(V a, V b)
+{
+    return _mm256_sub_epi64(a, b);
+}
+
+INLINE V andv(V a, V b)
+{
+    return _mm256_and_si256(a, b);
+}
+
+INLINE V orv(V a, V b)
+{
+    return _mm256_or_si256(a, b);
+}
+
+INLINE V xorv(V a, V b)
+{
+    return _mm256_xor_si256(a, b);
+}
+
+INLINE V eqv(V a, V b)
+{
+    return _mm256_cmpeq_epi64(a, b);
+}
+
+INLINE V gtv(V a, V b)
+{
+    return _mm256_cmpgt_epi64(a, b);
+}
+
+INLINE V selectv(V mask, V yes, V no)
+{
+    return _mm256_blendv_epi8(no, yes, mask);
+}
+
+INLINE V loadv(const U *p)
+{
+    return _mm256_loadu_si256((const __m256i_u *)p);
+}
+
+INLINE void storev(U *p, V x)
+{
+    _mm256_storeu_si256((__m256i_u *)p, x);
+}
+
+INLINE U reducev(V x)
+{
+    __m128i t = _mm_add_epi64(_mm256_castsi256_si128(x),
+                              _mm256_extracti128_si256(x, 1));
+    t = _mm_add_epi64(t, _mm_srli_si128(t, 8));
+    return (U)_mm_cvtsi128_si64(t);
+}
+
+/*
+ * One word per row.
+ *
+ *  0..8   weight
+ *  10     active
+ *  16..23 low byte of id
+ *  24..30 spare carry space
+ *  31     bonus presence
+ *  32..63 signed bonus, or id while waiting for creation
+ *
+ * A removed payload is dead. No row toggles twice in four passes.
+ */
+INLINE V field_vector(V r, V act, V toggle, V eligible,
+                      V positive, V negative,
+                      V create_positive, V create_negative)
+{
+    V present = eqv(andv(r, splat(PRESENT)), splat(PRESENT));
+    V step = selectv(act, positive, negative);
+    V creation = selectv(act, create_positive, create_negative);
+    V change = selectv(toggle, creation, andv(step, present));
+    change = andv(change, eligible);
+    V flip = andv(andv(toggle, eligible), splat(PRESENT));
+    return xorv(addv(r, change), flip);
+}
+
+/*
+ * Four independent arithmetic progressions of h modulo 2^63.
+ * Doubling and flipping the sign bit makes a signed vector compare
+ * detect exactly the wrap in each progression.
+ */
+NOINLINE void populate(U *restrict rows, U rounded, U seed, W full)
+{
+    const U stride = (K64 * 4u) & POS;
+    const U increment = stride % 97u;
+    const U wrapped = (increment + 97u - SIGN % 97u) % 97u;
+
+    U h1 = seed + K64;
+    U h2 = h1 + K64;
+    U h3 = h2 + K64;
+    U h4 = h3 + K64;
+
+    V h = _mm256_set_epi64x(
+        (long long)((h4 << 1) ^ SIGN),
+        (long long)((h3 << 1) ^ SIGN),
+        (long long)((h2 << 1) ^ SIGN),
+        (long long)((h1 << 1) ^ SIGN)
+    );
+
+    V w = _mm256_set_epi64x(
+        initial_weight(h4), initial_weight(h3),
+        initial_weight(h2), initial_weight(h1)
+    );
+
+    V index = _mm256_set_epi64x(4, 3, 2, 1);
+    V id = addv(index, splat(seed & 255u));
+    V zero = _mm256_setzero_si256();
+    V full_mask = splat(0 - (U)full);
+    V phase = andv(addv(index, splat(seed + 1)), splat(7));
+
+    for (U k = 0; k < rounded; k += 4) {
+        V act = eqv(andv(h, splat(1536)), zero);
+        V present = eqv(andv(h, splat(6144)), zero);
+        V bonus = addv(addv(w, _mm256_slli_epi64(w, 1)),
+                       andv(index, splat(31)));
+
+        V payload = selectv(present, bonus, id);
+        V low = orv(w, _mm256_slli_epi64(andv(id, splat(255)), 16));
+        low = orv(low, andv(act, splat(ACTIVE)));
+        low = orv(low, andv(present, splat(PRESENT)));
+
+        V r = orv(low, _mm256_slli_epi64(payload, 32));
+
+        r = field_vector(r, act, eqv(phase, zero), orv(act, full_mask),
+                         splat(UINT64_C(1) << 32),
+                         splat(UINT64_C(0xffffffff00000000)),
+                         splat(UINT64_C(11) << 32),
+                         splat(UINT64_C(0xfffffff900000000)));
+
+        storev(rows + k, r);
+
+        V next_h = addv(h, splat(stride << 1));
+        V carry = gtv(h, next_h);
+        V delta = selectv(carry, splat(wrapped), splat(increment));
+        V next_w = addv(w, delta);
+        w = subv(next_w, andv(gtv(next_w, splat(97)), splat(97)));
+
+        h = next_h;
+        index = addv(index, splat(4));
+        id = addv(id, splat(4));
+        phase = xorv(phase, splat(4));
+    }
+}
+
+NOINLINE void full_fields(U *restrict rows, U rounded, U seed, W p)
+{
+    V zero = _mm256_setzero_si256();
+    V phase = andv(addv(_mm256_set_epi64x(4, 3, 2, 1),
+                        splat(seed + p)), splat(7));
+    V positive = splat((U)p << 32);
+    V negative = splat((U)(0u - p) << 32);
+    V create_positive = splat((U)(11u * p) << 32);
+    V create_negative = splat((U)(0u - 7u * p) << 32);
+
+    for (U k = 0; k < rounded; k += 4) {
+        V r = loadv(rows + k);
+        V act = eqv(andv(r, splat(ACTIVE)), splat(ACTIVE));
+        V toggle = eqv(phase, zero);
+        V present = eqv(andv(r, splat(PRESENT)), splat(PRESENT));
+
+        V step = selectv(act, positive, negative);
+        V creation = selectv(act, create_positive, create_negative);
+        V change = selectv(toggle, creation, andv(step, present));
+
+        r = xorv(addv(r, change), andv(toggle, splat(PRESENT)));
+        storev(rows + k, r);
+        phase = xorv(phase, splat(4));
+    }
+}
+
+/*
+ * Active indices repeat every 1024 rows. Store their zero-based
+ * offsets once, in ascending order.
+ */
+typedef struct {
+    uint16_t offset[256];
+    W count;
+    W tail_count;
+    U complete;
+} ActiveList;
+
+NOINLINE void make_active_list(ActiveList *list, U seed, U n)
+{
+    W limit = n < 1024 ? (W)n : 1024u;
+    W v = (W)(seed + K64) & 1023u;
+    W i = 0;
+    W count = 0;
+
+    while (i < limit && v >= 256u) {
+        v = (v + 813u) & 1023u;
+        ++i;
+    }
+
+    while (i < limit) {
+        list->offset[count++] = (uint16_t)i;
+        W step = v >= 211u ? 1u : 4u + (v >= 76u);
+        v = (v + step * 813u) & 1023u;
+        i += step;
+    }
+
+    list->count = count;
+    list->complete = n & ~UINT64_C(1023);
+
+    if (n < 1024) {
+        list->tail_count = count;
+    } else {
+        W tail = (W)n & 1023u;
+        W c = 0;
+        while (c < count && list->offset[c] < tail)
+            ++c;
+        list->tail_count = c;
+    }
+}
+
+NOINLINE void selective_fields(U *restrict rows, const ActiveList *list,
+                               U seed, W p)
+{
+    U increment = (U)p << 32;
+    U creation = (U)(11u * p) << 32;
+    U phase = seed + p + 1;
+
+    for (U base = 0; base <= list->complete; base += 1024) {
+        W count = base == list->complete ? list->tail_count : list->count;
+
+        for (W t = 0; t < count; ++t) {
+            U k = base + list->offset[t];
+            U r = rows[k];
+            U toggle = 0 - (U)(((k + phase) & 7u) == 0);
+            U present = 0 - (U)((W)r >> 31);
+            U ordinary = increment & present;
+            U change = ordinary ^ ((ordinary ^ creation) & toggle);
+            rows[k] = (r + change) ^ (toggle & PRESENT);
+        }
+    }
+}
+
+/*
+ * For the small positive partner displacement, reduce the seed once.
+ * The second bias accounts for a possible crossing of 2^63.
+ *
+ * ceil(2^64/n) permits direct remainder computation with two
+ * multiplies for the bounded, reduced operands used here.
+ */
+typedef struct {
+    U reciprocal;
+    U bias;
+    U crossed_bias;
+    U crossing;
+} Partner;
+
+INLINE Partner make_partner(U n, U seed)
+{
+    Partner d;
+    U s = seed & POS;
+    d.reciprocal = UINT64_MAX / n + 1;
+    d.bias = s % n;
+    d.crossing = SIGN - s;
+    d.crossed_bias = d.bias;
+
+    if (d.crossing <= n + 65536u) {
+        U correction = SIGN % n;
+        d.crossed_bias = d.bias + n - correction;
+    }
+    return d;
+}
+
+INLINE U partner(U delta, U n, Partner d)
+{
+    U bias = delta >= d.crossing ? d.crossed_bias : d.bias;
+    U fraction = (delta + bias) * d.reciprocal;
+    return high_product(fraction, n);
+}
+
+typedef struct {
+    U sum_id;
+    U probe_id;
+} IdDigest;
+
+/*
+ * The low id byte has seven extra carry bits. Each update adds only
+ * the low byte of the id increment there, so four updates cannot
+ * disturb the presence bit.
+ */
+INLINE U update_row(U r, U other, W p, U *di_out)
+{
+    U jb = bonus_value(other);
+    U di = ((other >> 16) & 255u) + jb;
+    U dw = (other & 63u) + (jb & 31u) + p;
+    U absent_mask = (U)((W)r >> 31) - 1;
+    U payload_change = (di << 32) & absent_mask;
+    U low_change = dw + ((di & 255u) << 16);
+
+    *di_out = di;
+    return r + payload_change + low_change;
+}
+
+NOINLINE void full_dependency(U *restrict rows, U n, U probe,
+                              W p, Partner d, IdDigest *restrict a)
+{
+    U sid = a->sum_id;
+    U pid = a->probe_id;
+
+    for (U k = 0; k < n; ++k) {
+        U r = rows[k];
+        U delta = k + 1 + p + (r & 511u) * 131u;
+        U j = partner(delta, n, d);
+        U other = rows[j];
+        U di;
+        U revised = update_row(r, other, p, &di);
+
+        sid += di;
+        if (__builtin_expect(k + 1 == probe, 0))
+            pid += di;
+
+        rows[k] = revised;
+    }
+
+    a->sum_id = sid;
+    a->probe_id = pid;
+}
+
+NOINLINE void selective_dependency(U *restrict rows, U n, U probe,
+                                   W p, Partner d,
+                                   const ActiveList *list,
+                                   IdDigest *restrict a)
+{
+    U sid = a->sum_id;
+    U pid = a->probe_id;
+
+    for (U base = 0; base <= list->complete; base += 1024) {
+        W count = base == list->complete ? list->tail_count : list->count;
+
+        for (W t = 0; t < count; ++t) {
+            U k = base + list->offset[t];
+            U r = rows[k];
+            U delta = k + 1 + p + (r & 511u) * 131u;
+            U j = partner(delta, n, d);
+            U other = rows[j];
+            U di;
+            U revised = update_row(r, other, p, &di);
+
+            sid += di;
+            if (__builtin_expect(k + 1 == probe, 0))
+                pid += di;
+
+            rows[k] = revised;
+        }
+    }
+
+    a->sum_id = sid;
+    a->probe_id = pid;
+}
+
+/*
+ * Scale has only 32 possible final inputs: 16 initial multipliers
+ * times two activity states. The table retains every individual
+ * floating-point operation in its specified order.
+ */
+INLINE void make_scales(double *scale, double factor, W passes, W full)
+{
+    for (W k = 0; k < 16; k += 4) {
+        __m256d f = _mm256_set1_pd(factor);
+        __m128i q = _mm_set_epi32((int)k + 4, (int)k + 3,
+                                   (int)k + 2, (int)k + 1);
+        __m256d x = _mm256_mul_pd(_mm256_cvtepi32_pd(q), f);
+        __m256d y = x;
+
+        for (W p = 0; p < passes; ++p)
+            y = _mm256_add_pd(y, f);
+
+        if (full) {
+            for (W p = 0; p < passes; ++p)
+                x = _mm256_sub_pd(x, f);
+        }
+
+        _mm256_storeu_pd(scale + k, x);
+        _mm256_storeu_pd(scale + 16 + k, y);
+    }
+}
+
+INLINE W scale_index(U i, U seed)
+{
+    return ((W)i & 15u) | (active_at(seed + i * K64) << 4);
+}
+
+NOINLINE void finish_rows(const U *restrict rows, U n, U seed,
+                           U probe, double factor, W passes, W full,
+                           IdDigest ids, RetainedOut *out)
+{
+    double scale[32];
+    make_scales(scale, factor, passes, full);
+
+    V weights = _mm256_setzero_si256();
+    V bonuses = _mm256_setzero_si256();
+    V counts = _mm256_setzero_si256();
+    V activities = _mm256_setzero_si256();
+
+    double ss = 0.0;
+    U k = 0;
+    U h = seed + K64;
+
+    for (; k + 4 <= n; k += 4) {
+        V r = loadv(rows + k);
+        V present = eqv(andv(r, splat(PRESENT)), splat(PRESENT));
+        V raw = _mm256_srli_epi64(r, 32);
+        V biased = xorv(raw, splat(UINT64_C(0x80000000)));
+
+        weights = addv(weights, andv(r, splat(511)));
+        bonuses = addv(bonuses, andv(biased, present));
+        counts = subv(counts, present);
+        activities = addv(activities, andv(r, splat(ACTIVE)));
+
+        W a0 = active_at(h);
+        W a1 = active_at(h + K64);
+        W a2 = active_at(h + 2u * K64);
+        W a3 = active_at(h + 3u * K64);
+        W index = (W)k & 15u;
+
+        ss = ss + scale[((index + 1) & 15u) | (a0 << 4)];
+        ss = ss + scale[((index + 2) & 15u) | (a1 << 4)];
+        ss = ss + scale[((index + 3) & 15u) | (a2 << 4)];
+        ss = ss + scale[((index + 4) & 15u) | (a3 << 4)];
+
+        h += 4u * K64;
+    }
+
+    U sw = reducev(weights);
+    U bc = reducev(counts);
+    U sb = reducev(bonuses) - (bc << 31);
+    U ac = reducev(activities) >> 10;
+
+    for (; k < n; ++k) {
+        U r = rows[k];
+        sw += r & 511u;
+        bc += (W)r >> 31;
+        sb += bonus_value(r);
+        ac += (r >> 10) & 1u;
+        ss = ss + scale[((W)(k + 1) & 15u) | (active_at(h) << 4)];
+        h += K64;
+    }
+
+    RetainedOut result = {0};
+    result.sum_id = (int64_t)ids.sum_id;
+    result.sum_weight = (int64_t)sw;
+    result.sum_bonus = (int64_t)sb;
+    result.bonus_count = bc;
+    result.active_count = ac;
+    result.sum_scale = ss;
+
+    if (probe && probe <= n) {
+        U r = rows[probe - 1];
+        result.probe_present = 1;
+        result.probe_id = (int64_t)ids.probe_id;
+        result.probe_weight = (int64_t)(r & 511u);
+        result.probe_scale = scale[scale_index(probe, seed)];
+        result.probe_active = (uint8_t)((r >> 10) & 1u);
+        result.probe_bonus_present = (uint8_t)((W)r >> 31);
+        result.probe_bonus = (int64_t)bonus_value(r);
+    }
+
+    *out = result;
+}
+
+/* Scalar path for very short retained calls. */
+NOINLINE void small_retained(const RetainedIn *in, RetainedOut *out)
+{
+    U rows[32];
+    U n = in->n;
+    U seed = (U)in->seed;
+    U probe = (U)in->probe;
+    W passes = in->passes;
+    W full = in->flags;
+    double factor = in->factor;
+
+    U sid = 0;
+    U pid = 0;
+    U ac = 0;
+    double ss = 0.0;
+    double ps = 0.0;
+
+    U h = seed;
+    for (U i = 1; i <= n; ++i) {
+        h += K64;
+        U id = i + (seed & 255u);
+        U w = initial_weight(h);
+        U act = active_at(h);
+        U present = (h & 3072u) == 0;
+        U payload = present ? w * 3u + (i & 31u) : id;
+        U r = w | (act << 10) | ((id & 255u) << 16)
+              | (present << 31) | (payload << 32);
+
+        rows[i - 1] = r;
+        sid += id;
+        ac += act;
+
+        double x = (double)(int)((i & 15u) + 1) * factor;
+        if (act) {
+            for (W p = 0; p < passes; ++p)
+                x = x + factor;
+        } else if (full) {
+            for (W p = 0; p < passes; ++p)
+                x = x - factor;
+        }
+
+        ss = ss + x;
+        if (probe == i) {
+            pid = id;
+            ps = x;
+        }
+    }
+
+    for (W p = 1; p <= passes; ++p) {
+        for (U i = 1; i <= n; ++i) {
+            U r = rows[i - 1];
+            W act = (W)(r >> 10) & 1u;
+
+            if (full || act) {
+                if (((i + seed + p) & 7u) == 0) {
+                    U change = act ? 11u * p : 0u - 7u * p;
+                    r += change << 32;
+                    r ^= PRESENT;
+                } else if (r & PRESENT) {
+                    U change = act ? p : 0u - p;
+                    r += change << 32;
+                }
+                rows[i - 1] = r;
+            }
+        }
+
+        for (U i = 1; i <= n; ++i) {
+            U r = rows[i - 1];
+
+            if (full || (r & ACTIVE)) {
+                U mix = seed + i + p + (r & 511u) * 131u;
+                U j = (mix & POS) % n;
+                U other = rows[j];
+                U di;
+                rows[i - 1] = update_row(r, other, p, &di);
+                sid += di;
+                if (i == probe)
+                    pid += di;
+            }
+        }
+    }
+
+    U sw = 0;
+    U sb = 0;
+    U bc = 0;
+
+    for (U k = 0; k < n; ++k) {
+        U r = rows[k];
+        sw += r & 511u;
+        sb += bonus_value(r);
+        bc += (W)r >> 31;
+    }
+
+    RetainedOut result = {0};
+    result.sum_id = (int64_t)sid;
+    result.sum_weight = (int64_t)sw;
+    result.sum_bonus = (int64_t)sb;
+    result.bonus_count = bc;
+    result.active_count = ac;
+    result.sum_scale = ss;
+
+    if (probe && probe <= n) {
+        U r = rows[probe - 1];
+        result.probe_present = 1;
+        result.probe_id = (int64_t)pid;
+        result.probe_weight = (int64_t)(r & 511u);
+        result.probe_scale = ps;
+        result.probe_active = (uint8_t)((r >> 10) & 1u);
+        result.probe_bonus_present = (uint8_t)((W)r >> 31);
+        result.probe_bonus = (int64_t)bonus_value(r);
+    }
+
+    *out = result;
+}
+
+NOINLINE void run_retained(U *restrict rows, const RetainedIn *in,
+                            RetainedOut *out)
+{
+    U n = in->n;
+    U rounded = (n + 3u) & ~UINT64_C(3);
+    U seed = (U)in->seed;
+    U probe = (U)in->probe;
+    W passes = in->passes;
+    W full = in->flags;
+
+    IdDigest ids;
+    ids.sum_id = n * (n + 1) / 2 + n * (seed & 255u);
+    ids.probe_id = probe + (seed & 255u);
+
+    Partner d = make_partner(n, seed);
+    populate(rows, rounded, seed, full);
+
+    if (full) {
+        for (W p = 1; p <= passes; ++p) {
+            if (p > 1)
+                full_fields(rows, rounded, seed, p);
+            full_dependency(rows, n, probe, p, d, &ids);
+        }
+    } else {
+        ActiveList list;
+        make_active_list(&list, seed, n);
+
+        for (W p = 1; p <= passes; ++p) {
+            if (p > 1)
+                selective_fields(rows, &list, seed, p);
+            selective_dependency(rows, n, probe, p, d, &list, &ids);
+        }
+    }
+
+    finish_rows(rows, n, seed, probe, in->factor, passes, full, ids, out);
+}
+
+NOINLINE void local_retained(const RetainedIn *in, RetainedOut *out)
+{
+    U rounded = (in->n + 3u) & ~UINT64_C(3);
+    U rows[rounded];
+    run_retained(rows, in, out);
+}
+
+uint32_t record_retained(const RetainedIn *in, RetainedOut *out)
+{
+    if (in->passes - 1u >= 4u || in->flags > 1u)
+        return RECORD_BAD_ARGS;
+
+    U n = in->n;
+
+    if (n >> 58)
+        return RECORD_OVERFLOW;
+
+    if (!n) {
+        *out = (RetainedOut){0};
+        return RECORD_OK;
+    }
+
+    if (n <= 32) {
+        small_retained(in, out);
+        return RECORD_OK;
+    }
+
+    if (n <= LOCAL_ROWS) {
+        local_retained(in, out);
+        return RECORD_OK;
+    }
+
+    U bytes = ((n + 3u) & ~UINT64_C(3)) * sizeof(U);
+    long address = map_rows(bytes);
+
+    if ((U)address >= (U)-4095)
+        return RECORD_OOM;
+
+    U *rows = (U *)(uintptr_t)address;
+    run_retained(rows, in, out);
+    unmap_rows(rows, bytes);
+    return RECORD_OK;
+}
+
+/*
+ * Churn mode zero: the weight-dependent part of contrib, indexed
+ * by initial presence, activity and weight. The id-dependent part
+ * is either id or 2*id.
+ */
+#define WEIGHT_ROW(F) \
+    F(0),  F(1),  F(2),  F(3),  F(4),  F(5),  F(6),  F(7),  \
+    F(8),  F(9),  F(10), F(11), F(12), F(13), F(14), F(15), \
+    F(16), F(17), F(18), F(19), F(20), F(21), F(22), F(23), \
+    F(24), F(25), F(26), F(27), F(28), F(29), F(30), F(31)
+
+#define C7(x) (7 * (x))
+#define CNEW(x) (((x) & 3) == 0 ? 12 * (x) : 7 * (x))
+#define C10(x) (10 * (x))
+#define C11(x) (11 * (x))
+
+static const uint16_t churn_weight[128] = {
+    WEIGHT_ROW(C7),
+    WEIGHT_ROW(CNEW),
+    WEIGHT_ROW(C10),
+    WEIGHT_ROW(C11)
+};
+
+#undef C7
+#undef CNEW
+#undef C10
+#undef C11
+#undef WEIGHT_ROW
+
+/*
+ * For x < 2^63, ceil(2^68/31) has sufficiently small error to
+ * obtain floor(x/31) from the high multiply and a four-bit shift.
+ * Since 31 == -1 modulo 32, the remainder is (x+q) modulo 32.
+ */
+INLINE U churn_w(U m)
+{
+    const U magic = (U)((((D)1 << 68) + 30) / 31);
+    U q = high_product(m & POS, magic) >> 4;
+    return (m + q + 1) & 31u;
+}
+
+INLINE void churn_loop(U n, U seed, double factor, W mode, ChurnOut *out)
+{
+    U prev = seed;
+    U ac = 0;
+    U bc = 0;
+    U i = 0;
+    double sum = 0.0;
+    double last = 0.0;
+
+    double adjustment[2];
+    adjustment[0] = mode ? -factor : -0.0;
+    adjustment[1] = factor;
+
+    do {
+        ++i;
+        U m = (i ^ prev) * K64 + seed;
+        U id = i + (prev & 255u);
+        U active = (m >> 6) & 1u;
+        U present = (m & 384u) == 0;
+        U w = churn_w(m);
+        U contrib;
+
+        if (!mode) {
+            U index = w | (active << 5) | (present << 6);
+            U extra_id = id & (0 - present);
+            U create = active & (U)((w & 3u) == 0);
+
+            contrib = id + extra_id + churn_weight[index];
+            bc += present | create;
+            ac += active;
+        } else {
+            U keep = present ^ active;
+            U mask = 0 - keep;
+            U coefficient = 7u + ((3u - (active << 2)) & mask);
+
+            contrib = id + (id & mask) + coefficient * w;
+            bc += keep;
+            ac += active | ((w ^ 1u) & 1u);
+        }
+
+        prev += contrib;
+
+        double x = (double)(int)w * factor;
+        last = x + adjustment[active];
+        sum = sum + last;
+    } while (i != n);
+
+    out->sum_int = (int64_t)(prev - seed);
+    out->bonus_count = bc;
+    out->active_count = ac;
+    out->sum_scale = sum;
+    out->last_scale = last;
+}
+
+uint32_t record_churn(const ChurnIn *in, ChurnOut *out)
+{
+    if (in->mode > 1u)
+        return RECORD_BAD_ARGS;
+
+    if (!in->n) {
+        *out = (ChurnOut){0};
+        return RECORD_OK;
+    }
+
+    if (in->mode)
+        churn_loop(in->n, (U)in->seed, in->factor, 1, out);
+    else
+        churn_loop(in->n, (U)in->seed, in->factor, 0, out);
+
+    return RECORD_OK;
+}
