@@ -1,0 +1,604 @@
+-- Phase 2A record-shape-v1 end-to-end VM differential and resource checks.
+return function(root, compiler, invoke)
+    local F = require("aot.blind.files")
+
+    local function check(name, text, inputs)
+        local exe = root .. "/rec-" .. name
+        local source = exe .. ".lua"
+        F.write(source, text)
+        local map = invoke({ compiler, "--code-map", source })
+        assert(
+            not map:find("leaves", 1, true),
+            "record_shape fell back to legacy leaves on " .. name
+        )
+        for _, argv in ipairs(inputs) do
+            local vm_cmd = {
+                check = false,
+                timeout = 10,
+                max_bytes = 1048576,
+                "./zig-out/bin/mahina",
+                source,
+            }
+            local aot_cmd = { check = false, timeout = 10, max_bytes = 1048576, exe }
+            for _, a in ipairs(argv) do
+                vm_cmd[#vm_cmd + 1] = a
+                aot_cmd[#aot_cmd + 1] = a
+            end
+            local want = proc.run(vm_cmd)
+            local got = proc.run(aot_cmd)
+            assert(
+                not want.signal and not want.timed_out and not want.truncated,
+                "vm failed abnormally on " .. name
+            )
+            assert(
+                not got.signal and not got.timed_out and not got.truncated,
+                "aot failed abnormally on " .. name
+            )
+            assert(
+                got.code == want.code
+                    and string.decode(got.stdout) == string.decode(want.stdout)
+                    and string.decode(got.stderr) == string.decode(want.stderr),
+                string.format(
+                    "parity mismatch on %s: vm=(%d, %q, %q) aot=(%d, %q, %q)",
+                    name,
+                    want.code,
+                    string.decode(want.stdout),
+                    string.decode(want.stderr),
+                    got.code,
+                    string.decode(got.stdout),
+                    string.decode(got.stderr)
+                )
+            )
+        end
+        return exe
+    end
+
+    -- 1. Retained uniform int AoS (exact retained_records shape)
+    local rr_exe = check("retained", [[
+local n = math.floor(tonumber(arg[1]) or 0)
+local rows = {}
+for i = 1, n do
+    rows[i] = {sequence = i, weight = i % 17, balance = 2 * i + 1}
+end
+local sum = 0
+for i = 1, n do
+    local row = rows[i]
+    sum = sum + row.sequence + row.weight * row.balance
+end
+print(sum)
+]], {
+        {},
+        { "0" },
+        { "-5" },
+        { "1" },
+        { "10.5" },
+        { "1024" },
+        { "32768" },
+    })
+
+    -- 1b. Clean OOM under 1 GiB RLIMIT_AS + overflow guard
+    for _, huge in ipairs({ "100000000", "5000000000000000000" }) do
+        local oom = proc.run({
+            "prlimit",
+            "--as=1073741824",
+            rr_exe,
+            huge,
+            check = false,
+        })
+        assert(
+            oom.code == 1 and #oom.stdout == 0 and #oom.stderr > 0,
+            "oom check failed for " .. huge
+        )
+    end
+
+    -- 1c. Invalid UTF-8 argv diagnostic before stdout
+    local utf8_bad = proc.run({
+        "xargs",
+        "-0",
+        rr_exe,
+        "42",
+        stdin = { 237, 160, 128, 0 },
+        check = false,
+    })
+    assert(utf8_bad.code == 123 and #utf8_bad.stdout == 0)
+    assert(
+        string.decode(utf8_bad.stderr) == "mahina: error: command-line argument is not valid UTF-8\n"
+    )
+
+    -- 2. Short-lived scalar-replaced record churn via local helper
+    check("churn", [[
+local function contribution(i)
+    local row = {first = i, second = i % 31, third = i + 5}
+    return row.first + row.second * row.third
+end
+local n = math.floor(tonumber(arg[1]) or 0)
+local sum = 0
+for i = 1, n do
+    sum = sum + contribution(i)
+end
+print(sum)
+]], {
+        {},
+        { "0" },
+        { "1" },
+        { "10.5" },
+        { "4096" },
+    })
+
+    -- 3. Hot/cold split + optional nil clear + bool/nil/zero truthiness + random gather
+    check("hot_cold_opt", [[
+local n = math.floor(tonumber(arg[1]) or 100)
+local rows = {}
+for i = 1, n do
+    local r = { id = i, score = i * 1.5, weight = i % 17, active = (i % 3 ~= 0) }
+    if i % 5 == 0 then r.bonus = i * 2 end
+    rows[i] = r
+end
+local s = 0.0
+local k = 1
+for t = 1, n do
+    k = (k * 1103515245 + 12345) % n + 1
+    local r = rows[k]
+    if r.active then
+        s = s + r.score + (r.bonus or 0)
+    end
+    if t % 7 == 0 then r.bonus = nil end
+end
+local cnt = 0
+for i = 1, n do
+    if rows[i].bonus ~= nil then cnt = cnt + 1 end
+end
+print(s, cnt)
+]], {
+        { "0" },
+        { "500" },
+    })
+
+    -- 4. false vs nil vs 0 vs true + IEEE 754 (-0.0, NaN, Inf, subnormals) + i64 mininteger wrap
+    check("ieee_bool_nil", [[
+local r = { a = false, b = 0, c = true, nz = -0.0, nan = 0.0 / 0.0, inf = 1.0 / 0.0, mini = math.mininteger, sub = 5e-324 }
+local out = 0
+if r.a then out = out + 1 end
+if r.a == nil then out = out + 2 end
+if r.a == false then out = out + 4 end
+if r.d == nil then out = out + 8 end
+if r.d then out = out + 16 end
+if r.b then out = out + 32 end
+if r.c then out = out + 64 end
+print(out, r.a or 99, r.d or 88, r.b or 77, r.nz, -r.nz, r.nan ~= r.nan, r.inf, r.mini, r.mini - 1, r.sub > 0.0)
+]], {
+        {},
+    })
+
+    -- 5. Multi-shape retained arrays + sidecar primitive array
+    check("multi_sidecar", [[
+local n = math.floor(tonumber(arg[1]) or 50)
+local nodes = {}
+local edges = {}
+local mask = {}
+for i = 1, n do
+    nodes[i] = { x = i * 2, y = i * 3 }
+    edges[i] = { src = i, dst = (i % n) + 1, w = 0.5 * i }
+    mask[i] = (i % 2 == 0)
+end
+local total = 0.0
+for i = 1, n do
+    if mask[i] then
+        local e = edges[i]
+        total = total + (nodes[e.src].x + nodes[e.dst].y) * e.w
+    end
+end
+print(total)
+]], {
+        { "200" },
+    })
+
+    -- 6. Ping-pong swap + helper + OOB nil check
+    check("ping_pong", [[
+local function step(src, dst, n)
+    for i = 1, n do
+        local left = src[i - 1]
+        local right = src[i + 1]
+        local lv = left and left.v or 0
+        local rv = right ~= nil and right.v or 0
+        dst[i].v = (lv + src[i].v + rv) % 997
+    end
+end
+local n = math.floor(tonumber(arg[1]) or 100)
+local a = {}
+local b = {}
+for i = 1, n do
+    a[i] = { v = i % 97 }
+    b[i] = { v = 0 }
+end
+for t = 1, 6 do
+    step(a, b, n)
+    a, b = b, a
+end
+local s = 0
+for i = 1, n do s = s + a[i].v end
+print(s)
+]], {
+        { "300" },
+    })
+
+    -- 7. Single + shallow nested closed-shape records + aliased sub-reference mutation (inline and in array)
+    check("nested", [[
+local rec = { pos = { x = 10, y = 20 }, weight = 3 }
+local p = rec.pos
+p.x = p.x + 5
+rec.pos.y = rec.pos.y * 2
+local rows = {}
+for i = 1, 50 do
+    rows[i] = { pos = { x = i, y = i * 2 }, w = i % 7 }
+end
+local s = rec.pos.x + rec.pos.y + p.x + p.y + rec.weight
+for i = 1, 50 do
+    local sub = rows[i].pos
+    sub.x = sub.x + 1
+    s = s + rows[i].pos.x + rows[i].pos.y + rows[i].w
+end
+print(s)
+]], {
+        {},
+    })
+
+    -- 8. Helpers returning/mutating records + config record bounds + dynamic append + array literal
+    check("helpers_append", [[
+local function make(i)
+    return { a = i, b = i * 3 }
+end
+local function bump(row, d)
+    row.a = row.a + d
+end
+local init = { { a = 1, b = 2 }, { a = 3, b = 4 } }
+local rows = {}
+for i = 1, 80 do
+    if i % 2 == 0 then
+        rows[#rows + 1] = make(i)
+    end
+end
+local cfg = { lo = 1, hi = #rows, delta = 2 }
+local s = init[1].a + init[2].b
+for i = cfg.lo, cfg.hi do
+    bump(rows[i], cfg.delta)
+    s = s + rows[i].a + rows[i].b
+end
+print(#rows, s)
+]], {
+        {},
+    })
+
+    -- 9. Multi-byte ctrl + opt_bool + dyn_scalar + reverse/while + read-before-write
+    check("wide_ctrl_dyn", [[
+local r0 = { x = 1 }
+local old_y = r0.y
+r0.y = 5
+local rows = {}
+for i = 1, 120 do
+    local r = {
+        b1 = (i % 2 == 0), b2 = (i % 3 == 0), b3 = (i % 5 == 0), b4 = (i % 7 == 0),
+        b5 = (i % 11 == 0), b6 = (i % 13 == 0), b7 = (i % 17 == 0),
+        v = (i % 2 == 0) and i or (i * 0.5),
+    }
+    if i % 4 == 0 then r.ob = (i % 8 == 0) end
+    if i % 3 == 0 then r.oi = i * 10 end
+    rows[i] = r
+end
+local s = 0.0
+local tr, fl, ni = 0, 0, 0
+for i = 120, 1, -1 do
+    local r = rows[i]
+    if r.ob == true then tr = tr + 1
+    elseif r.ob == false then fl = fl + 1
+    else ni = ni + 1 end
+    if r.b1 and r.b7 then s = s + r.v + (r.oi or 0) end
+end
+print(old_y, r0.y, s, tr, fl, ni, math.abs(-7), math.sqrt(16))
+]], {
+        {},
+    })
+
+    -- 10. Exact VM runtime error parity (prior stdout flushed + exact message & line)
+    check(
+        "err_index_nil_local",
+        "print('before')\nlocal rows = {}\nfor i = 1, 5 do rows[i] = { a = i } end\nlocal r = rows[10]\nprint(r.a)\n",
+        {
+            {},
+        }
+    )
+    check(
+        "err_index_nil_fused",
+        "print('before')\nlocal rows = {}\nfor i = 1, 5 do rows[i] = { a = i } end\nprint(rows[10].a)\n",
+        {
+            {},
+        }
+    )
+    check(
+        "err_arith_nil",
+        "print('before')\nlocal rows = {}\nfor i = 1, 5 do\nlocal r = { a = i }\nif i < 5 then r.b = i end\nrows[i] = r\nend\nprint(rows[5].b + 1)\n",
+        {
+            {},
+        }
+    )
+    check("err_arith_bool", "print('before')\nlocal r = { f = false, x = 1 }\nprint(r.f + r.x)\n", {
+        {},
+    })
+    check(
+        "err_cmp_nil",
+        "print('before')\nlocal rows = {}\nfor i = 1, 5 do\nlocal r = { a = i }\nif i < 5 then r.b = i end\nrows[i] = r\nend\nprint(rows[5].b < 1)\n",
+        {
+            {},
+        }
+    )
+    check("err_cmp_bool", "print('before')\nlocal r = { f = false, x = 1 }\nprint(r.f < r.x)\n", {
+        {},
+    })
+    check("err_len_nil", "print('before')\nlocal r = { a = 1 }\nprint(#r.b)\n", {
+        {},
+    })
+
+    -- 11. Multi-return local helpers with short-lived param & intermediate records,
+    -- conditional negation (-field, including -0.0), branch merges, and variable arity.
+    check("multiret_i64_f64_neg", [[
+local function step(p, k)
+    local mid = { a = p.x + k, b = p.y * 0.5 + 1.25 }
+    if p.flip then
+        mid.b = -mid.b
+    end
+    return mid.a + p.x, mid.b
+end
+local n = math.floor(tonumber(arg[1]) or 10)
+local sa = 0
+local sb = 0.0
+for i = 1, n do
+    local a, b = step({ x = i, y = i * 1.5, flip = (i % 2 == 0) }, i % 5)
+    sa = sa + a
+    sb = sb + b
+end
+print(sa, sb)
+]], {
+        { "0" },
+        { "1" },
+        { "10" },
+        { "75" },
+    })
+
+    check("multiret_neg_zero_param_mutate", [[
+local function mutate_and_ret(rec, scale)
+    if rec.flag then
+        rec.v = -rec.v
+    else
+        rec.v = rec.v + 0.5
+    end
+    local out = { k = rec.k * scale, v = rec.v * 1.5 }
+    if out.k % 2 == 0 then
+        out.v = -out.v
+    end
+    return out.v, out.k
+end
+local function neg_zero(p)
+    local mid = { a = p.x, b = p.y }
+    if p.flip then
+        mid.b = -mid.b
+    end
+    return mid.a, mid.b
+end
+local a1, b1 = neg_zero({ x = 1, y = 0.0, flip = true })
+local a2, b2 = neg_zero({ x = 2, y = 0.0, flip = false })
+local a3, b3 = neg_zero({ x = 3, y = -2.5, flip = true })
+local sf, si = 0.0, 0
+for i = 1, 20 do
+    local f, k = mutate_and_ret({ k = i, v = i * 0.75, flag = (i % 2 == 1) }, 3)
+    sf = sf + f
+    si = si + k
+end
+print(a1, b1, a2, b2, a3, b3, sf, si)
+]], {
+        {},
+    })
+
+    check("multiret_3vals_opt_vararity", [[
+local function calc(p, k)
+    local tmp = { i = p.x * 2, f = p.y - 0.5 }
+    if p.neg then
+        tmp.f = -tmp.f
+        tmp.opt = tmp.f * 2.0
+    end
+    if k == 0 then
+        return tmp.i, tmp.f, p.neg, tmp.opt
+    else
+        return tmp.i + k, -tmp.f, not p.neg
+    end
+end
+local function pair(x)
+    local r = { a = x + 1, b = x * 0.5 }
+    return r.a, -r.b
+end
+local n = math.floor(tonumber(arg[1]) or 12)
+local si, sf, ct, so = 0, 0.0, 0, 0.0
+for i = 1, n do
+    local a, b, c, d = calc({ x = i, y = i * 0.25, neg = (i % 3 == 0) }, i % 2)
+    si = si + a
+    sf = sf + b
+    if c then
+        ct = ct + 1
+    end
+    if d ~= nil then
+        so = so + d
+    end
+end
+local only_first = pair(7)
+local p1, p2, p3 = pair(9)
+print(si, sf, ct, so, only_first, p1, p2, p3 == nil)
+]], {
+        { "0" },
+        { "12" },
+        { "40" },
+    })
+
+    check("multiret_nested_record", [[
+local function eval_rec(p)
+    local tmp = { pos = { x = p.pos.x + 1, y = p.pos.y * 0.5 }, flag = p.flag }
+    local pos = tmp.pos
+    if tmp.flag then
+        pos.y = -pos.y
+    end
+    return pos.x, pos.y
+end
+local sx, sy = 0, 0.0
+for i = 1, 25 do
+    local a, b = eval_rec({ pos = { x = i, y = i * 1.25 }, flag = (i % 2 == 0) })
+    sx = sx + a
+    sy = sy + b
+end
+print(sx, sy)
+]], {
+        {},
+    })
+
+    -- 12. Mixed retained record array (with optional/initially-nil field) + dense scalar
+    -- array populated in the same numeric for loop, passed to helpers with config-record
+    -- lo/hi/step bounds, OOB nil checks, multi-branch/merged-phi fills, and reverse steps.
+    check("mixed_init_cfg_helper_oob", [[
+local function step(rows, weights, lo, hi, st)
+    local acc = 0
+    for i = lo, hi, st do
+        local r = rows[i]
+        if r ~= nil then
+            local prev = rows[i - 1]
+            local next_r = rows[i + 1]
+            local pv = prev ~= nil and prev.val or 0
+            local nv = next_r ~= nil and next_r.val or 0
+            local bonus = r.bonus or 0
+            weights[i] = weights[i] + r.val + pv + nv + bonus
+            acc = acc + weights[i]
+        end
+    end
+    return acc
+end
+local n = math.floor(tonumber(arg[1]) or 0)
+local st = math.floor(tonumber(arg[2]) or 1)
+local rows = {}
+local weights = {}
+for i = 1, n do
+    local r = { val = i * 3 + 1 }
+    if i % 4 == 0 then
+        r.bonus = i % 7
+    end
+    rows[i] = r
+    weights[i] = i % 11
+end
+local cfg = { lo = 1, hi = n, st = st }
+if st < 0 then
+    cfg.lo = n
+    cfg.hi = 1
+end
+print(step(rows, weights, cfg.lo, cfg.hi, cfg.st))
+]], {
+        {},
+        { "0" },
+        { "1" },
+        { "10" },
+        { "10", "2" },
+        { "10", "-1" },
+        { "10", "-2" },
+        { "10.5" },
+    })
+
+    check("mixed_init_cfg_record_and_direct_write", [[
+local function step_rec(rows, weights, cfg)
+    local acc = 0
+    for i = cfg.lo, cfg.hi, cfg.st do
+        local r = rows[i]
+        if r ~= nil then
+            local prev = rows[i - 1]
+            if prev ~= nil and prev.opt ~= nil then
+                r.opt = (r.opt or 0) + prev.opt
+            end
+            weights[i] = weights[i] + r.val + (r.opt or 0)
+            acc = acc + weights[i]
+        end
+    end
+    return acc
+end
+local function step_direct(rows, weights, lo, hi, st)
+    local acc = 0
+    for i = lo, hi, st do
+        local r = rows[i]
+        local prev = rows[i - 1]
+        local pv = prev ~= nil and prev.val or 0
+        weights[i] = weights[i] + r.val + pv + (r.opt or 0)
+        acc = acc + weights[i]
+    end
+    return acc
+end
+local n = math.floor(tonumber(arg[1]) or 0)
+local rows, weights = {}, {}
+for i = 1, n do
+    local r = { val = i, opt = nil }
+    if i % 3 == 0 then
+        r.opt = i % 7
+    end
+    rows[i] = r
+    weights[i] = i * 2
+end
+local cfg = { lo = 1, hi = n, st = 1 }
+local a = step_rec(rows, weights, cfg)
+local b = step_direct(rows, weights, cfg.lo, cfg.hi, cfg.st)
+print(a, b)
+]], {
+        { "0" },
+        { "1" },
+        { "17" },
+    })
+
+    check("mixed_init_multi_branch_phi_and_oob_bounds", [[
+local function sweep(rows, weights, lo, hi, st)
+    local acc = 0
+    for i = lo, hi, st do
+        local r = rows[i]
+        if r ~= nil then
+            local p = rows[i - 1]
+            local q = rows[i + 1]
+            local d = (p ~= nil and p.val or 0) + (q ~= nil and q.val or 0)
+            weights[i] = (weights[i] + r.val + d + (r.bonus or 0)) % 1000003
+            acc = acc + weights[i]
+        end
+    end
+    return acc
+end
+local n = math.floor(tonumber(arg[1]) or 0)
+local rows, weights = {}, {}
+for i = 1, n do
+    local r
+    if i % 2 == 0 then
+        r = { val = i * 2, bonus = i % 5 }
+    else
+        r = { val = i + 1 }
+    end
+    rows[i] = r
+    weights[i] = i % 13
+end
+local fwd = { lo = 0, hi = n + 2, st = 1 }
+local rev = { lo = n + 1, hi = 0, st = -1 }
+print(sweep(rows, weights, fwd.lo, fwd.hi, fwd.st), sweep(rows, weights, rev.lo, rev.hi, rev.st))
+]], {
+        { "0" },
+        { "1" },
+        { "15" },
+    })
+
+    check("mixed_init_err_for_limit", [[
+local n = tonumber(arg[1])
+local rows, weights = {}, {}
+for i = 1, n do
+    rows[i] = { val = i }
+    weights[i] = i
+end
+print(#rows)
+]], {
+        {},
+        { "5" },
+    })
+end

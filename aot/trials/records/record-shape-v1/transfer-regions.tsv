@@ -1,0 +1,16 @@
+workload	n	cand_warm_ms	cand_cold_ms	jit_warm_ms	jit_cold_ms	speedup_warm	speedup_cold	cand_rss_kib	jit_rss_kib	marginal_b_per_rec	elf_bytes	syscalls	ref_note
+retained_records_small	1024	0.057	0.073	0.600	1.645	10.5x	22.5x	192	4814	0.0	10432	3	stack_scratch_24B_AoS
+retained_records_medium	32768	0.290	0.320	4.788	5.799	16.5x	18.1x	768	18350	18.0	10433	5	mmap_768KiB_no_madvise_24B_AoS
+retained_records_large	262144	1.511	1.811	63.179	64.169	41.8x	35.4x	6160	116846	23.3	10432	7	diag_asm=1.51ms_6348KiB_24.0B/rec
+churn_small	4096	0.062	0.079	0.881	1.760	14.2x	22.3x	192	4392	0.0	9174	3	scalar_replaced_0_alloc
+churn_medium	65536	0.290	0.307	6.416	7.225	22.1x	23.5x	192	4392	0.0	9175	3	scalar_replaced_0_alloc
+churn_large	524288	1.999	2.017	47.799	48.481	23.9x	24.0x	192	4392	0.0	9174	3	diag_asm=0.363ms_0B/rec_inline_magic31
+repro_retained_records	250000	0.904	1.223	46.721	47.395	51.7x	38.8x	5782	106898	22.9	6664	7	prev_lift=436ms_1078868KiB
+record_hot_cold	262144	2.728	4.651	106.762	107.368	39.1x	23.1x	8406	150246	32.1	12339	7	gate4_prefault=1.31ms_8448KiB_33B/rec
+record_ping_pong	65536	4.214	4.305	44.197	44.403	10.5x	10.3x	1920	60632	13.5	12279	7	2x_65536_swap_12_rounds_oob_nil
+record_nested_array	262144	1.790	2.078	134.966	134.477	75.4x	64.7x	6160	215134	23.3	10837	7	flattened_3x8B_aliased_subref
+record_multi_sidecar	262144	3.963	4.640	140.650	139.450	35.5x	30.1x	10260	233778	39.3	11421	15	2_shapes_plus_f64_sidecar
+record_helper_cfg	262144	1.826	2.047	71.596	72.127	39.2x	35.2x	4112	117160	15.3	10955	7	cfg_bounds_return_and_mut_helpers
+record_dynamic_append	262144	1.333	1.559	50.148	51.286	37.6x	32.9x	4108	86346	20.4	10411	19	196608_live_mremap_flat_AoS
+record_multiret_churn	524288	5.901	6.015	108.109	107.086	18.3x	17.8x	192	4642	0.0	9823	3	multiret_i64_f64_cond_neg_0_alloc
+record_mixed_helper_oob	262144	16.626	16.957	107.815	109.688	6.5x	6.5x	6420	118978	24.3	14752	11	mixed_rec_prim_init_cfg_helper_oob_8x

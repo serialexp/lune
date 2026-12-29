@@ -43,7 +43,9 @@ pub fn compile(gpa: std.mem.Allocator, source: [:0]const u8, path: []const u8, o
         if (try @import("cli_print.zig").compile(gpa, chunk.proto, options)) |image| return image;
         if (try @import("cli_number.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
         if (try @import("cli_arith.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
+        if (try @import("record_shape.zig").compilePureRecords(gpa, chunk.proto, path, options)) |image| return image;
         if (try @import("dense_loop.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
+        if (try @import("record_shape.zig").compile(gpa, chunk.proto, path, options)) |image| return image;
     }
     var out = Output{ .gpa = gpa };
     defer out.deinit();
