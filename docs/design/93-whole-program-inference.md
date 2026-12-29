@@ -1,6 +1,6 @@
 # 93 — Whole-program inference before representation selection
 
-Status: partial — Phase 1 + Phase 2A + Phase 2B sealed; Phase 2C and Phase 3 outstanding
+Status: partial — Phase 1 + Phase 2 (2A, 2B, 2C) sealed; Phase 3 outstanding
 Owner: Bart + AOT team
 Last updated: 2026-12-29
 
@@ -14,9 +14,9 @@ Last updated: 2026-12-29
 - [x] **Before Phase 2 trials.** Measured retained keyed records (`retained_records`) and short-lived table churn (`churn`, plus stack-struct control `churn_stack`) against handwritten x86-64 whole programs in [assembly.md](../../aot/diagnosis/assembly.md) ([phase2-prereq.tsv](../../aot/diagnosis/phase2-prereq.tsv), [phase2-effects.tsv](../../aot/diagnosis/phase2-effects.tsv)). Not trial evidence.
 - [x] **Phase 2A (`record-shape-v1`).** Sealed in `df3caead` (273 covers, 49/49 unseen private pass, 0 JIT losses, 0 private regressions; closed-shape records, AoS + hot/cold retained arrays, scalar replacement).
 - [x] **Phase 2B (`call-closure-v1`).** Sealed in `abf9b897` (414 covers, 50/50 unseen private pass, 0 JIT losses, 0 private regressions; lifetime-only capture cells & flat AoS slabs, guarded <=8-target dispatch, register-packed multi-returns, tail-call jumps, bounded inlining with tracebacks, preheader all-int loop versioning, inline tagged `%`/`//` magic-multiply).
+- [x] **Phase 2C (`table-fallback-v1`).** Sealed in `644bdd2e` (324 covers, 43/43 unseen private pass, 0 JIT losses, 0 private regressions; `1.25×–4.66×` warm, `1.26×–4.83×` cold, `1.7×–407.7×` smaller RSS, `5–42` vs `59–1,419` syscalls; 100% lifetime-based dynamic tables with zero tracing GC — 64 B stable headers, 9 B/entry split dense integer arrays, 18 B/slot AVX2 SwissTable hash parts with 6-slot inline micro-tables, stack-promoted loop/helper reset-in-place scratch, monotonic TableArena slabs with unique-owner overwrite drop, GP-only LoopRegCache + hoisted dense arrays, integer-specialized loop versioning, branchless exact floor `%`/`//`, and explicit refusal of unproved cycles/lifetimes).
 
 ### Outstanding
-- [ ] **Phase 2C (`table-fallback-v1`).** Trial Phase 2C lifetime-based generic table fallback (no tracing GC).
 - [ ] **Phase 3.** Trial loop and instruction selection across calls; measure compile time to the same image and document JIT candidates.
 - [ ] **Outside validation.** At every phase bind unseen results and non-wins to the candidate manifest; never promote a fixture-specific win.
 
