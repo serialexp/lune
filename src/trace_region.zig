@@ -243,7 +243,7 @@ pub const TopologyPresence = enum(u8) { unpublished, live, vanished };
 
 /// A discovered region definition (doc 17 §A3.1 / §A3.5). Proto/VM-lifetime: kept in
 /// `region_defs`, NEVER retirement-cleaned, cleared only on `clearCache`. Owns its
-/// `members`/`member_points`/`bridges` slices.
+/// `members`/`member_points`/`anchors`/`bridges` slices.
 pub const RegionDef = struct {
     /// The region's INTERNAL edges only (both endpoints in the SCC), canonical-sorted
     /// and deduped — the identity basis interned to the `RegionId`. Owned.
@@ -253,6 +253,10 @@ pub const RegionDef = struct {
     /// validated handoff endpoints, sorted + deduped. Owned. A-iv's tier-0 region
     /// observer keys on this; A-ii uses it for the def-consistency rebind check.
     member_points: []ProgramPoint,
+    /// Sorted SCC nodes, not the wider observer footprint. Derived once from
+    /// the immutable internal edges that identify this region. Null only for
+    /// hand-built definitions, which may supply a partial footprint.
+    anchors: ?[]const ProgramPoint = null,
     /// Gate/penalty blast-radius key = the region's loop-root `{proto, root_pc}`
     /// (doc 17 §A2.6). Borrows a `*Proto` that outlives the region (proto lifetime ≥
     /// trace lifetime; both bounded by the `clearCache` epoch that frees `region_defs`).
@@ -453,6 +457,34 @@ pub const RegionDef = struct {
         return 1;
     }
 
+    /// An armable, discovered region's footprint always includes all of its
+    /// SCC endpoints. A recorded body-only point is not an anchor.
+    pub fn hasArmableAnchor(self: *const RegionDef, point: ProgramPoint) bool {
+        if (!self.armable) return false;
+        if (self.anchors) |anchors| {
+            return std.sort.binarySearch(ProgramPoint, anchors, point, compareProgramPoints) != null;
+        }
+        // Hand-built defs can leave members empty or disagree with their
+        // footprint. Preserve the intersection used for those fixtures.
+        for (self.member_points) |p| {
+            if (p.proto_id != point.proto_id or p.source_pc != point.source_pc) continue;
+            if (self.members.len == 0) return true;
+            for (self.members) |e| {
+                if ((e.anchor_proto_id == p.proto_id and e.anchor_pc == p.source_pc) or
+                    (e.succ_anchor_proto_id == p.proto_id and e.succ_anchor_pc == p.source_pc)) return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    pub fn deinit(self: *const RegionDef, gpa: std.mem.Allocator) void {
+        gpa.free(self.members);
+        gpa.free(self.member_points);
+        if (self.anchors) |anchors| gpa.free(anchors);
+        freeRegionBridges(gpa, self.bridges);
+    }
+
     pub fn clearPromotionCandidate(self: *RegionDef) void {
         self.promotion_len = 0;
         self.promotion_streak = 0;
@@ -614,9 +646,14 @@ pub const RegionInternMap = struct {
     }
 };
 
+fn compareProgramPoints(a: ProgramPoint, b: ProgramPoint) std.math.Order {
+    if (a.proto_id != b.proto_id) return if (a.proto_id < b.proto_id) .lt else .gt;
+    if (a.source_pc != b.source_pc) return if (a.source_pc < b.source_pc) .lt else .gt;
+    return .eq;
+}
+
 pub fn programPointLess(_: void, a: ProgramPoint, b: ProgramPoint) bool {
-    if (a.proto_id != b.proto_id) return a.proto_id < b.proto_id;
-    return a.source_pc < b.source_pc;
+    return compareProgramPoints(a, b) == .lt;
 }
 
 pub fn programPointsEqual(a: []const ProgramPoint, b: []const ProgramPoint) bool {

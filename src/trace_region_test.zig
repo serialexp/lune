@@ -920,10 +920,9 @@ test "A-ii.4 finding-6: a region-rebuild OOM fails CLOSED — physical indices e
     try testing.expectEqual(rid, kit2.next().?.*);
 }
 
-/// One step of the region-rebuild OOM sweep: a good pass, then a second pass
-/// whose allocations (or resizes) fail from the `k`th on. Returns false once
-/// the second pass no longer reaches a `k`th one, i.e. the sweep is done.
-fn regionRebuildFailsClosedAt(k: usize, fail_resize: bool) !bool {
+/// One step of the region-rebuild OOM sweep. Fail the `k`th allocation (or
+/// resize) during a first mint or rebind; return false once none is reached.
+fn regionRebuildFailsClosedAt(k: usize, fail_resize: bool, first_mint: bool) !bool {
     var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var state = TraceState.init(fa.allocator());
     defer state.deinit();
@@ -933,10 +932,12 @@ fn regionRebuildFailsClosedAt(k: usize, fail_resize: bool) !bool {
     try g.attachAll(&state);
 
     state.rebuildEdgeCache();
-    state.rebuildRegions();
-    try testing.expectEqual(@as(usize, 1), state.region_policy.region_defs.count());
-    var kit = state.region_policy.region_defs.keyIterator();
-    const rid = kit.next().?.*;
+    const prior_id = if (first_mint) null else blk: {
+        state.rebuildRegions();
+        try testing.expectEqual(@as(usize, 1), state.region_policy.region_defs.count());
+        var kit = state.region_policy.region_defs.keyIterator();
+        break :blk kit.next().?.*;
+    };
 
     if (fail_resize) fa.resize_fail_index = fa.resize_index + k else fa.fail_index = fa.alloc_index + k;
     state.rebuildRegions();
@@ -944,38 +945,38 @@ fn regionRebuildFailsClosedAt(k: usize, fail_resize: bool) !bool {
     fa.resize_fail_index = std.math.maxInt(usize);
     if (!fa.has_induced_failure) return false;
 
-    // Failed closed: no physical index survives, the logical def does.
+    // Failed closed: no physical index survives and no new def is published.
     try testing.expectEqual(@as(u32, 0), state.region_policy.source_exit_regions.count());
     try testing.expectEqual(@as(u32, 0), state.region_policy.dest_entry_regions.count());
     try testing.expectEqual(@as(u32, 0), state.region_policy.arrival_entry_regions.count());
     try testing.expectEqual(@as(usize, 0), state.classifyExit(.{ .trace_id = 1, .exit_instr = 0 }).len);
-    try testing.expectEqual(@as(usize, 1), state.region_policy.region_defs.count());
-    try testing.expect(state.region_policy.region_defs.contains(rid));
+    try testing.expectEqual(@as(usize, if (first_mint) 0 else 1), state.region_policy.region_defs.count());
+    if (prior_id) |rid| try testing.expect(state.region_policy.region_defs.contains(rid));
 
-    // The next clean pass restores the same region.
+    // A clean retry mints or restores the region with its SCC-anchor index.
     state.rebuildRegions();
     try testing.expectEqual(@as(usize, 1), state.region_policy.region_defs.count());
-    try testing.expect(state.region_policy.region_defs.contains(rid));
+    var kit = state.region_policy.region_defs.keyIterator();
+    const rid = kit.next().?.*;
+    if (prior_id) |expected_id| try testing.expectEqual(expected_id, rid);
+    try testing.expect(state.region_policy.region_defs.get(rid).?.anchors != null);
     try testing.expectEqual(@as(usize, 1), state.classifyExit(.{ .trace_id = 1, .exit_instr = 0 }).len);
     return true;
 }
 
 test "phase Q: a region rebuild fails closed and leaks nothing at every allocation and resize" {
-    // Covers the indexed topology view (`by_id`, `inner_roots`), the build's
-    // scratch, and the reservation before publish: each failure point must
-    // leave empty physical indices, keep the logical def, free everything
-    // (std.testing.allocator checks), and recover on the next pass.
-    var points: usize = 0;
-    for ([_]bool{ false, true }) |fail_resize| {
-        var k: usize = 0;
-        while (try regionRebuildFailsClosedAt(k, fail_resize)) : (k += 1) {
-            points += 1;
-            try testing.expect(k < 10_000);
+    // Cover both ownership paths, including allocation of the anchor index on
+    // first mint and OOM after the definition has been staged but not published.
+    for ([_]bool{ false, true }) |first_mint| {
+        for ([_]bool{ false, true }) |fail_resize| {
+            var k: usize = 0;
+            while (try regionRebuildFailsClosedAt(k, fail_resize, first_mint)) : (k += 1) {
+                try testing.expect(k < 10_000);
+            }
+            // At least the view's arena, the build scratch, and the reservation.
+            if (!fail_resize) try testing.expect(k >= 3);
         }
-        // Allocations at least: the view's arena, the build scratch, the reservation.
-        if (!fail_resize) try testing.expect(k >= 3);
     }
-    try testing.expect(points >= 3);
 }
 
 test "A-ii.4 re-record stability: the same guest-logical graph (new Trace.ids) re-interns to the SAME RegionId" {
@@ -1598,6 +1599,10 @@ test "rebind monotone member_points extension: polymorphic sibling extends footp
     try testing.expect(!def_before.tombstoned);
     const epoch_before = def_before.defs_epoch;
     const points_before = def_before.member_points.len;
+    const anchors_before = def_before.anchors.?;
+    try testing.expectEqualSlices(ProgramPoint, &.{
+        .{ .proto_id = P_ID, .source_pc = 2 }, .{ .proto_id = P_ID, .source_pc = 7 },
+    }, anchors_before);
 
     // A second polymorphic sibling B2@7 realizes the same (7→2) edge while
     // inlining a different callee (proto 102): member_points grows monotonically.
@@ -1610,6 +1615,11 @@ test "rebind monotone member_points extension: polymorphic sibling extends footp
     try testing.expect(def_after.armable);
     try testing.expect(!def_after.tombstoned);
     try testing.expect(def_after.member_points.len > points_before);
+    try testing.expect(def_after.anchors.?.ptr == anchors_before.ptr);
+    try testing.expect(def_after.hasArmableAnchor(.{ .proto_id = P_ID, .source_pc = 2 }));
+    try testing.expect(def_after.hasArmableAnchor(.{ .proto_id = P_ID, .source_pc = 7 }));
+    try testing.expect(!def_after.hasArmableAnchor(.{ .proto_id = P_ID, .source_pc = 3 }));
+    try testing.expect(!def_after.hasArmableAnchor(.{ .proto_id = 102, .source_pc = 9 }));
     try testing.expect(def_after.defs_epoch != epoch_before);
     try testing.expectEqual(@as(usize, 1), state.classifyExit(.{ .trace_id = 4, .exit_instr = 0 }).len);
 

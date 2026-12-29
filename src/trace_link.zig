@@ -2363,33 +2363,16 @@ pub fn rowMatchesSilentKind(row: trace_exec.LedgerEntry, final: bool, edge_kind:
 /// Skipping the stamp check widens the trigger, and wider is the safe
 /// direction: the worst case is one extra demote-and-regrow round, whereas
 /// requiring the stamp would make every fresh bridge arm invisible to growth.
-/// Whether `(proto_id, pc)` is an SCC anchor node of `def.members`.
-/// `def.member_points` also includes `rec_path` body PCs (needed by the tier-0
-/// survival observer, e.g. a `1R1C` glue trace's caller loop body or an inlined
-/// callee body). An unrelated trace anchored at a `rec_path`-only PC is NOT a
-/// member of the SCC and must not be swept into this region's promoted set or
-/// dormant-admission probes. Hand-built unit tests that leave `members` empty
-/// fall back to `member_points` alone.
-fn regionMemberAnchor(def: *const RegionDef, proto_id: u32, pc: u32) bool {
-    if (def.members.len == 0) return true;
-    for (def.members) |m| {
-        if ((m.anchor_proto_id == proto_id and m.anchor_pc == pc) or
-            (m.succ_anchor_proto_id == proto_id and m.succ_anchor_pc == pc))
-            return true;
-    }
-    return false;
-}
-
 pub fn edgeMemberOfRegion(self: *TraceState, edge: PromotedEdge, region_id: RegionId, require_bridge_stamp: bool) bool {
     const def = self.region_policy.region_defs.getPtr(region_id) orelse return false;
+    return edgeMemberOfDef(self, edge, region_id, def, require_bridge_stamp);
+}
+
+fn edgeMemberOfDef(self: *TraceState, edge: PromotedEdge, region_id: RegionId, def: *const RegionDef, require_bridge_stamp: bool) bool {
     const p = edge.parent.code.anchor;
     const c = edge.child.code.anchor;
-    if (!self.regionMemberPoint(region_id, p.proto.id, p.pc) or
-        !self.regionMemberPoint(region_id, c.proto.id, c.pc))
-        return false;
-    if (!regionMemberAnchor(def, p.proto.id, p.pc) or
-        !regionMemberAnchor(def, c.proto.id, c.pc))
-        return false;
+    if (!def.hasArmableAnchor(.{ .proto_id = p.proto.id, .source_pc = p.pc }) or
+        !def.hasArmableAnchor(.{ .proto_id = c.proto.id, .source_pc = c.pc })) return false;
     if (edge.arm_kind == .region_bridge and require_bridge_stamp) {
         var matching: ?*const NativeLink = null;
         for (self.registry.native_physical.armedLinks()) |*link| {
@@ -2410,7 +2393,7 @@ pub fn promotionBelongsToRegion(self: *TraceState, edges: []const PromotedEdge, 
     const accum = self.region_policy.region_profit.get(key) orelse return false;
     if (!accum.frozen) return false;
     for (edges) |edge| {
-        if (!self.edgeMemberOfRegion(edge, key.region_id, true)) return false;
+        if (!edgeMemberOfDef(self, edge, key.region_id, def, true)) return false;
     }
     return true;
 }
@@ -2466,7 +2449,7 @@ pub fn detectPromotableSetMembers(
     var n: usize = 0;
     for (self.registry.native_physical.armedLinks()) |link| {
         const edge = promotedEdgeFromLinkHeld(self, link, 0, def.caller_keyed) orelse continue;
-        if (!self.edgeMemberOfRegion(edge, key.region_id, true)) continue;
+        if (!edgeMemberOfDef(self, edge, key.region_id, def, true)) continue;
         if (self.registry.native_physical.cellIsPromoted(edge.parent.id, edge.cell))
             continue;
         if (n == PROMOTED_SET_CAP) return self.rejectPromotion(.cap);
@@ -2614,7 +2597,7 @@ fn residentProof(self: *TraceState, edges: []const PromotedEdge, rid: RegionId, 
         return error.InvalidPromotionRegion;
     }
     for (edges) |edge| {
-        if (!self.edgeMemberOfRegion(edge, rid, true)) {
+        if (!edgeMemberOfDef(self, edge, rid, def, true)) {
             self.dbg("silent-resident: rid={d} edge t={d} ei={d} is not a member", .{ @backingInt(rid), edge.parent.id, edge.exit });
             return error.InvalidPromotionRegion;
         }

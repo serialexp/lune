@@ -483,11 +483,7 @@ pub const RegionPolicy = struct {
     /// Epoch teardown: coordinator demotes physical sets before this call.
     pub fn clearEpochTopology(self: *RegionPolicy, gpa: std.mem.Allocator) void {
         var it = self.region_defs.valueIterator();
-        while (it.next()) |def| {
-            gpa.free(def.members);
-            gpa.free(def.member_points);
-            region.freeRegionBridges(gpa, def.bridges);
-        }
+        while (it.next()) |def| def.deinit(gpa);
         self.region_defs.clearRetainingCapacity();
         self.region_defs_gen +%= 1;
         if (self.region_defs_gen == 0) self.region_defs_gen = 1;
@@ -632,14 +628,10 @@ pub const RegionPolicy = struct {
 
     pub fn deinit(self: *RegionPolicy, gpa: std.mem.Allocator) void {
         self.edge_cache.deinit(gpa); // A-ii.2 (values are plain structs; no per-entry free)
-        // A-ii.4: region model. `region_defs` values own members/member_points; the
-        // intern map owns its edge slices; the physical indices own their []RegionId.
+        // A-ii.4: definitions own their slices; the intern map owns separate
+        // edge slices, and the physical indices own their []RegionId.
         var rd_it = self.region_defs.valueIterator();
-        while (rd_it.next()) |d| {
-            gpa.free(d.members);
-            gpa.free(d.member_points);
-            region.freeRegionBridges(gpa, d.bridges);
-        }
+        while (rd_it.next()) |d| d.deinit(gpa);
         self.region_defs.deinit(gpa);
         self.region_intern.deinit(gpa);
         region.freeRegionSetMap(ExitKey, &self.source_exit_regions, gpa);

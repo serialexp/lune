@@ -4332,6 +4332,7 @@ test "doc 87: edgeMemberOfRegion rejects rec_path-only anchors outside def.membe
             .{ .proto_id = callee_proto.id, .source_pc = 5 },
             .{ .proto_id = caller_proto.id, .source_pc = 40 },
         }),
+        .anchors = try gpa.dupe(ProgramPoint, &.{.{ .proto_id = callee_proto.id, .source_pc = 5 }}),
         .owner = g_a.code.anchor,
         .classifier = .{ .kind = .self_loop, .member_count = 1 },
         .armable = true,
@@ -4354,14 +4355,6 @@ test "doc 87: edgeMemberOfRegion rejects rec_path-only anchors outside def.membe
         b3ObservedRow(g_a, 5, .deopt),
         g_last,
     };
-    const edges = state.detectPromotableSet(&g_ledger, key) orelse return error.ExpectedCalleeSet;
-    defer gpa.free(edges);
-    try testing.expectEqual(@as(usize, 2), edges.len);
-    for (edges) |edge| {
-        try testing.expectEqual(callee_proto.id, edge.parent.code.anchor.proto.id);
-        try testing.expectEqual(callee_proto.id, edge.child.code.anchor.proto.id);
-    }
-
     // Caller ledger at `caller_proto:40` must NOT match `callee`'s region
     // (blocks both false silent promotion and false dormant admission).
     var m_last = b3ObservedRow(m_b, 5, .deopt);
@@ -4370,5 +4363,18 @@ test "doc 87: edgeMemberOfRegion rejects rec_path-only anchors outside def.membe
         b3ObservedRow(m_a, 5, .deopt),
         m_last,
     };
-    try testing.expect(state.detectPromotableSet(&m_ledger, key) == null);
+    const def = state.region_policy.region_defs.getPtr(rid).?;
+    const anchors = def.anchors;
+    defer def.anchors = anchors;
+    for ([_]bool{ true, false }) |use_index| {
+        def.anchors = if (use_index) anchors else null;
+        const edges = state.detectPromotableSet(&g_ledger, key) orelse return error.ExpectedCalleeSet;
+        defer gpa.free(edges);
+        try testing.expectEqual(@as(usize, 2), edges.len);
+        for (edges) |edge| {
+            try testing.expectEqual(callee_proto.id, edge.parent.code.anchor.proto.id);
+            try testing.expectEqual(callee_proto.id, edge.child.code.anchor.proto.id);
+        }
+        try testing.expect(state.detectPromotableSet(&m_ledger, key) == null);
+    }
 }

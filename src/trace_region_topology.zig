@@ -124,11 +124,7 @@ pub const Rebuild = struct {
     next_id: u64,
     pub fn deinit(self: *Rebuild, gpa: std.mem.Allocator) void {
         for (self.staged_interns.items) |s| gpa.free(s.edges);
-        for (self.staged_defs.items) |s| {
-            gpa.free(s.def.members);
-            gpa.free(s.def.member_points);
-            region.freeRegionBridges(gpa, s.def.bridges);
-        }
+        for (self.staged_defs.items) |s| s.def.deinit(gpa);
         for (self.staged_bridge_updates.items) |s| region.freeRegionBridges(gpa, s.bridges);
         for (self.staged_member_points_updates.items) |s| gpa.free(s.member_points);
         self.staged_interns.deinit(gpa);

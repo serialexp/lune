@@ -912,11 +912,7 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
     }
     var staged_defs: std.ArrayListUnmanaged(StagedDef) = .empty;
     errdefer {
-        for (staged_defs.items) |s| {
-            gpa.free(s.def.members);
-            gpa.free(s.def.member_points);
-            freeRegionBridges(gpa, s.def.bridges);
-        }
+        for (staged_defs.items) |s| s.def.deinit(gpa);
         staged_defs.deinit(gpa);
     }
     var staged_bridge_updates: std.ArrayListUnmanaged(StagedBridgeUpdate) = .empty;
@@ -1025,27 +1021,42 @@ pub fn build(gpa: std.mem.Allocator, view: api.View, old: api.Previous, edge_cac
             errdefer gpa.free(members_copy);
             const points_copy = try gpa.dupe(ProgramPoint, cand.member_points);
             errdefer gpa.free(points_copy);
+            // Components hold unique logical anchor IDs. Sort once when the
+            // region is minted; the same interned edges imply the same nodes
+            // on a rebind even if the broader recorded footprint grows.
+            const component_nodes = comp_nodes[comp_node_off[cand.comp]..comp_node_off[cand.comp + 1]];
+            const anchors = try gpa.alloc(ProgramPoint, component_nodes.len);
+            errdefer gpa.free(anchors);
+            for (component_nodes, anchors) |index, *point| {
+                const anchor = nodes.items[index];
+                point.* = .{ .proto_id = anchor.proto_id, .source_pc = anchor.pc };
+            }
+            std.mem.sort(ProgramPoint, anchors, {}, programPointLess);
             const bridge_copy = try cloneRegionBridges(gpa, cand.bridges);
             errdefer freeRegionBridges(gpa, bridge_copy);
             const mt_copy = try gpa.dupe(u32, cand.member_trace_ids);
             errdefer gpa.free(mt_copy);
             staged_interns.appendAssumeCapacity(.{ .edges = edges_copy, .id = new_id });
-            staged_defs.appendAssumeCapacity(.{ .id = new_id, .def = .{
-                .members = members_copy,
-                .member_points = points_copy,
-                .owner = cand.owner,
-                .owner_loop = cand.owner_loop,
-                .classifier = cand.classifier,
-                .bridges = bridge_copy,
-                .armable = first_armable,
-                .fallback_owner = cand.fallback_owner,
-                .caller_keyed = cand.caller_keyed,
-                // Demand-driven admission: fallback regions mint dormant and
-                // stay out of the receipt maps until a full-cap yielded ledger
-                // proves a promotable set (`tryDormantAdmission`).
-                .dormant = cand.fallback_owner,
-                .topology = .live,
-            } });
+            staged_defs.appendAssumeCapacity(.{
+                .id = new_id,
+                .def = .{
+                    .members = members_copy,
+                    .member_points = points_copy,
+                    .anchors = anchors,
+                    .owner = cand.owner,
+                    .owner_loop = cand.owner_loop,
+                    .classifier = cand.classifier,
+                    .bridges = bridge_copy,
+                    .armable = first_armable,
+                    .fallback_owner = cand.fallback_owner,
+                    .caller_keyed = cand.caller_keyed,
+                    // Demand-driven admission: fallback regions mint dormant and
+                    // stay out of the receipt maps until a full-cap yielded ledger
+                    // proves a promotable set (`tryDormantAdmission`).
+                    .dormant = cand.fallback_owner,
+                    .topology = .live,
+                },
+            });
             active_regions.appendAssumeCapacity(.{ .id = new_id, .comp = cand.comp, .armable = first_armable, .quiet = cand.fallback_owner, .member_trace_ids = mt_copy });
             new_id_counter += 1;
         }
