@@ -19,15 +19,24 @@ pub fn regionMemberPoint(self: *const RegionPolicy, rid: RegionId, point: Progra
 pub fn qualifiedActiveMember(self: *RegionPolicy, point: ProgramPoint) ?MemberAccum {
     const ctx = self.regionContext() orelse return null;
     self.refreshActCache(ctx.call_seq);
-    const m = self.act_cache orelse return null;
-    if (!self.regionMemberPoint(m.key.region_id, point)) return null;
-    return m;
+    if (self.act_cache) |m| {
+        if (self.regionMemberPoint(m.key.region_id, point)) return m;
+    }
+    if (self.callerContext()) |cctx| {
+        if (self.activeRegionForKind(cctx.call_seq, true)) |a| {
+            if (self.region_profit.getPtr(a)) |accum| {
+                if (accum.useful_window_seen and self.regionMemberPoint(a.region_id, point))
+                    return .{ .key = a, .accum = accum };
+            }
+        }
+    }
+    return null;
 }
 
 pub fn refreshActCache(self: *RegionPolicy, call_seq: u64) void {
     if (self.act_cache_gen == self.region_defs_gen and self.act_cache_seq == call_seq) return;
     self.act_cache = blk: {
-        const a = self.activeRegionFor(call_seq) orelse break :blk null;
+        const a = self.activeRegionForKind(call_seq, false) orelse break :blk null;
         const accum = self.region_profit.getPtr(a) orelse break :blk null;
         if (!accum.useful_window_seen) break :blk null;
         break :blk .{ .key = a, .accum = accum };

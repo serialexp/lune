@@ -11805,11 +11805,7 @@ pub const Vm = struct {
                 }) or
                 (ts.region_policy.callerContext() != null and blk: {
                     const cctx = ts.region_policy.callerContext().?;
-                    if (ts.activeRegionFor(cctx.call_seq)) |ak| {
-                        if (ts.region_policy.region_defs.getPtr(ak.region_id)) |d| {
-                            if (d.caller_keyed) break :blk true;
-                        }
-                    }
+                    if (ts.region_policy.activeRegionForKind(cctx.call_seq, true) != null) break :blk true;
                     break :blk false;
                 });
             if (owner.code.isGlue()) {
@@ -11887,9 +11883,9 @@ pub const Vm = struct {
         // yielded glue bursts, then flush any deferred topology/disarm work.
         if (safe_to_arm) {
             ts.considerSilentPromotion(ledger);
-            ts.drainPendingRegionRebuild();
-            ts.applyPendingDisarms();
         }
+        ts.drainPendingRegionRebuild();
+        ts.applyPendingDisarms();
         const last = ledger[ledger.len - 1];
         const last_owner = ts.traceById(last.id) orelse @panic("glue burst: last owner did not resolve");
         if (last_owner.code.isGlue()) {

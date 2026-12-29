@@ -4295,3 +4295,80 @@ test "drainGlueSilentPrefix: barren exhaustion defers set demotion across replay
     try testing.expectEqual(@as(usize, 0), state.registry.native_physical.promotedSets().len);
     try testing.expectEqual(@as(usize, 0), state.registry.native_physical.pending_demote.items.len);
 }
+
+test "doc 87: edgeMemberOfRegion rejects rec_path-only anchors outside def.members SCC" {
+    if (comptime !nativegen.is_x64_linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+
+    const callee_proto = Proto{ .id = 1801, .code = &.{}, .name = "callee-scc", .num_registers = 4 };
+    const caller_proto = Proto{ .id = 1802, .code = &.{}, .name = "caller-recpath", .num_registers = 4 };
+
+    const g_a = try makeB3LoopDoneTrace(gpa, &state, &callee_proto, 101, 5);
+    const g_b = try makeB3LoopDoneTrace(gpa, &state, &callee_proto, 102, 5);
+    const m_a = try makeB3LoopDoneTrace(gpa, &state, &caller_proto, 103, 40);
+    const m_b = try makeB3LoopDoneTrace(gpa, &state, &caller_proto, 104, 40);
+
+    try testing.expect(try state.armNativeLink(g_a, 5, g_b, .sibling_handoff));
+    try testing.expect(try state.armNativeLink(g_b, 5, g_a, .sibling_handoff));
+    try testing.expect(try state.armNativeLink(m_a, 5, m_b, .sibling_handoff));
+    try testing.expect(try state.armNativeLink(m_b, 5, m_a, .sibling_handoff));
+
+    // Caller-keyed callee SCC whose `def.members` contains ONLY `callee_proto:5`,
+    // while `member_points` also contains `caller_proto:40` (from a 1R1C glue
+    // trace's `rec_path` spanning the caller loop body).
+    const rid: RegionId = @enumFromInt(1801);
+    const key: RegionKey = .{ .region_id = rid, .activation = 7 };
+    try state.region_policy.region_defs.put(gpa, rid, .{
+        .members = try gpa.dupe(StructuralEdgeId, &.{.{
+            .anchor_proto_id = callee_proto.id,
+            .anchor_pc = 5,
+            .exit = .{ .link_terminal = .{ .source_proto_id = callee_proto.id, .source_pc = 5 } },
+            .succ_anchor_proto_id = callee_proto.id,
+            .succ_anchor_pc = 5,
+        }}),
+        .member_points = try gpa.dupe(ProgramPoint, &.{
+            .{ .proto_id = callee_proto.id, .source_pc = 5 },
+            .{ .proto_id = caller_proto.id, .source_pc = 40 },
+        }),
+        .owner = g_a.code.anchor,
+        .classifier = .{ .kind = .self_loop, .member_count = 1 },
+        .armable = true,
+        .caller_keyed = true,
+        .bridges = try gpa.alloc(RegionBridgeDef, 0),
+    });
+    try state.region_policy.region_profit.put(gpa, key, .{
+        .root_frame_depth = 1,
+        .root_call_seq = key.activation,
+        .useful_window_seen = true,
+        .useful_streak = state.config.freeze_windows,
+        .frozen = true,
+    });
+
+    // Callee ledger promotes ONLY the 2 callee edges — caller sibling-handoff
+    // edges at rec_path-only anchor `caller_proto:40` must NOT be swept in.
+    var g_last = b3ObservedRow(g_b, 5, .deopt);
+    g_last.outcome = .yielded;
+    const g_ledger = [_]trace_exec.LedgerEntry{
+        b3ObservedRow(g_a, 5, .deopt),
+        g_last,
+    };
+    const edges = state.detectPromotableSet(&g_ledger, key) orelse return error.ExpectedCalleeSet;
+    defer gpa.free(edges);
+    try testing.expectEqual(@as(usize, 2), edges.len);
+    for (edges) |edge| {
+        try testing.expectEqual(callee_proto.id, edge.parent.code.anchor.proto.id);
+        try testing.expectEqual(callee_proto.id, edge.child.code.anchor.proto.id);
+    }
+
+    // Caller ledger at `caller_proto:40` must NOT match `callee`'s region
+    // (blocks both false silent promotion and false dormant admission).
+    var m_last = b3ObservedRow(m_b, 5, .deopt);
+    m_last.outcome = .yielded;
+    const m_ledger = [_]trace_exec.LedgerEntry{
+        b3ObservedRow(m_a, 5, .deopt),
+        m_last,
+    };
+    try testing.expect(state.detectPromotableSet(&m_ledger, key) == null);
+}

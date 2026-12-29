@@ -3556,7 +3556,205 @@ test "sibling_handoff cap-yield: armed exit is not waiting or revived, zero-prog
             .outcome = if (idx == trace_exec.LEDGER_CAP - 1) .yielded else .normal,
         };
     }
+    b.consec_refusals = 4;
     const r1 = state.driveDispatcherLedger(&a, &prod_entries, &proto, tr_regs.view(), false);
     try testing.expectEqual(@as(?u32, 10), r1.resume_pc);
     try testing.expectEqual(@as(?u32, null), state.penalty.get(b.code.anchor));
+    try testing.expectEqual(@as(u8, 0), b.consec_refusals);
+}
+
+test "803a1eaa: productive cap-yield resets consec_refusals on linked inner body deopt" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+
+    const proto = Proto{
+        .id = 48,
+        .code = &.{ Instr.op0(.for_loop), Instr.op0(.ret), Instr.op0(.ret) },
+        .name = "inner-cap-yield-refusal",
+        .num_registers = 1,
+    };
+    const cont_instrs = [_]IrInstr{.{ .op = .link, .aux = 10 }};
+    var cont: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 1, .proto_id = proto.id },
+            .instrs = @constCast(&cont_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 481,
+    };
+    const inner_instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 2 },
+        .{ .op = .guard_true, .a = 0, .aux = 1 },
+        .{ .op = .loop },
+    };
+    var inner: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&inner_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 482,
+        .consec_refusals = 5,
+    };
+    try state.registry.attach(&cont);
+    try state.registry.attach(&inner);
+
+    // Full LEDGER_CAP ledger alternating cont(.link_terminal) -> inner(.loop_done_linked),
+    // ending with inner(.deopt, outcome=.yielded, local=0) after productive earlier laps.
+    var entries: [trace_exec.LEDGER_CAP]trace_exec.LedgerEntry = undefined;
+    var cum: usize = 0;
+    for (&entries, 0..) |*ent, idx| {
+        if (idx % 2 == 0) {
+            ent.* = .{ .cum = cum, .id = cont.id, .exit = 0, .reason = .normal, .kind = .link_terminal, .outcome = .normal };
+        } else if (idx == trace_exec.LEDGER_CAP - 1) {
+            ent.* = .{ .cum = cum, .id = inner.id, .exit = 0, .reason = .normal, .kind = .deopt, .outcome = .yielded };
+        } else {
+            cum += 1;
+            ent.* = .{ .cum = cum, .id = inner.id, .exit = 1, .reason = .normal, .kind = .loop_done_linked, .outcome = .normal };
+        }
+    }
+    var regs = [_]Value{Value.int(0)};
+    var tr_regs = TestRegs{ .regs = &regs };
+    var linked_completed: usize = 0;
+    var resume_pc: u32 = 0;
+    var hops: usize = 0;
+    const rep = state.replayLedger(&entries, &cont, 10, &proto, &linked_completed, &resume_pc, &hops, 64, .continuation_call, false, tr_regs.view());
+    switch (rep) {
+        .return_result => |rr| {
+            try testing.expectEqual(cum, rr.completed);
+            try testing.expectEqual(@as(u32, 10), rr.resume_pc);
+        },
+        else => return error.UnexpectedReplayResult,
+    }
+    try testing.expectEqual(@as(u8, 0), inner.consec_refusals);
+    try testing.expectEqual(@as(?u32, null), state.penalty.get(inner.code.anchor));
+}
+
+test "803a1eaa: exit-side revival waiter survives ordinaryArmLive and revives after disarm" {
+    const gpa = testing.allocator;
+    var state = TraceState.init(gpa);
+    defer state.deinit();
+    defer state.registry.detachAll();
+    state.config.exit_side = true;
+    state.config.exit_side_native = true;
+
+    const proto = Proto{
+        .id = 49,
+        .code = &.{ Instr.op0(.ret), Instr.op0(.loop), Instr.op0(.ret), Instr.op0(.ret) },
+        .name = "waiter-survives-ordinary-arm",
+        .num_registers = 1,
+    };
+    const instrs = [_]IrInstr{
+        .{ .op = .guard_true, .a = 0, .aux = 1 },
+        .{ .op = .loop },
+    };
+    const exit_facts = [_]@import("trace_code.zig").ExitFacts{
+        .{ .attachable = true, .resume_pc = 1 },
+        .{},
+    };
+    const a_slots = try gpa.alloc(usize, instrs.len);
+    defer gpa.free(a_slots);
+    @memset(a_slots, 0);
+    var a: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_facts = @constCast(&exit_facts),
+            .exit_facts_built = true,
+        },
+        .id = 491,
+        .native = .{ .compiled = .{ .page = undefined, .slots = a_slots, .gpa = gpa, .ordinary_entry = 0xA001 } },
+    };
+
+    const b_slots = try gpa.alloc(usize, instrs.len);
+    defer gpa.free(b_slots);
+    defer state.disarmAllLinks();
+    @memset(b_slots, 0);
+    var b_exit_side = [_]trace.ExitSide{ .gave_up, .none };
+    var b_exit_counts = [_]u8{ 50, 0 };
+    var b: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 10, .proto_id = proto.id },
+            .instrs = @constCast(&instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+            .exit_facts = @constCast(&exit_facts),
+            .exit_facts_built = true,
+        },
+        .id = 492,
+        .exit_side = &b_exit_side,
+        .exit_counts = &b_exit_counts,
+        .native = .{ .compiled = .{ .page = undefined, .slots = b_slots, .gpa = gpa, .ordinary_entry = 0xB002 } },
+    };
+
+    const root_instrs = [_]IrInstr{.{ .op = .loop }};
+    var root: Trace = .{
+        .code = .{
+            .anchor = .{ .proto = &proto, .pc = 2, .proto_id = proto.id },
+            .instrs = @constCast(&root_instrs),
+            .consts = &.{},
+            .entry_slots = &.{},
+            .entry_guards = &.{},
+        },
+        .id = 493,
+    };
+
+    try state.registry.attach(&a);
+    try state.registry.attach(&b);
+    try state.registry.attach(&root);
+
+    // (1) `reviveExitSideAt`: waiter is retained while ordinary arm is live,
+    // then revives once the ordinary arm is disarmed and a commit arrives.
+    try testing.expect(state.publishSiblingArm(&b, 0, &a));
+    try state.exit_side_waiting.append(gpa, .{
+        .proto_id = proto.id,
+        .pc = 1,
+        .exit = .{ .trace_id = b.id, .exit_instr = 0 },
+    });
+    state.reviveExitSideAt(&root);
+    try testing.expectEqual(trace.ExitSide.gave_up, b.exit_side[0]);
+    try testing.expectEqual(@as(u8, 50), b.exit_counts[0]);
+    try testing.expectEqual(@as(u64, 0), state.exit_side_revivals);
+    try testing.expectEqual(@as(usize, 1), state.exit_side_waiting.items.len);
+
+    state.disarmAllLinks();
+    try testing.expect(!state.ordinaryArmLive(&b, 0));
+    state.reviveExitSideAt(&root);
+    try testing.expectEqual(trace.ExitSide.none, b.exit_side[0]);
+    try testing.expectEqual(@as(u8, 0), b.exit_counts[0]);
+    try testing.expectEqual(@as(u64, 1), state.exit_side_revivals);
+    try testing.expectEqual(@as(usize, 0), state.exit_side_waiting.items.len);
+
+    // (2) `reviveExitSideForAnchor`: same guarantee on glue target commit path.
+    b.exit_side[0] = .gave_up;
+    b.exit_counts[0] = 50;
+    try testing.expect(state.publishSiblingArm(&b, 0, &a));
+    try state.exit_side_waiting.append(gpa, .{
+        .proto_id = proto.id,
+        .pc = 1,
+        .exit = .{ .trace_id = b.id, .exit_instr = 0 },
+    });
+    const wait_anchor = trace.AnchorKey{ .proto = &proto, .pc = 1, .proto_id = proto.id };
+    @import("trace_link.zig").reviveExitSideForAnchor(&state, wait_anchor);
+    try testing.expectEqual(trace.ExitSide.gave_up, b.exit_side[0]);
+    try testing.expectEqual(@as(u8, 50), b.exit_counts[0]);
+    try testing.expectEqual(@as(u64, 1), state.exit_side_revivals);
+    try testing.expectEqual(@as(usize, 1), state.exit_side_waiting.items.len);
+
+    state.disarmAllLinks();
+    @import("trace_link.zig").reviveExitSideForAnchor(&state, wait_anchor);
+    try testing.expectEqual(trace.ExitSide.none, b.exit_side[0]);
+    try testing.expectEqual(@as(u8, 0), b.exit_counts[0]);
+    try testing.expectEqual(@as(u64, 2), state.exit_side_revivals);
+    try testing.expectEqual(@as(usize, 0), state.exit_side_waiting.items.len);
 }

@@ -1261,8 +1261,8 @@ pub fn driveSilentBurst(
     // panic moved into the per-set loop (nothing gets weaker for the existing
     // path: a fired activation set with no activation, or with a key ≠
     // active, still panics).
-    const active_cur = if (self.region_policy.regionContext()) |ctx| self.activeRegionFor(ctx.call_seq) else null;
-    const active_caller = if (self.region_policy.callerContext()) |cctx| self.activeRegionFor(cctx.call_seq) else null;
+    const active_cur = if (self.region_policy.regionContext()) |ctx| self.region_policy.activeRegionForKind(ctx.call_seq, false) else null;
+    const active_caller = if (self.region_policy.callerContext()) |cctx| self.region_policy.activeRegionForKind(cctx.call_seq, true) else null;
 
     // Doc 52 P1: the fired activation set's accumulator — unique (at most one
     // activation set is live at native-call time, and every fired activation
@@ -1615,8 +1615,8 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
     if (total_firings != result.silent_transitions)
         @panic("drainGlueSilentPrefix: summary firings disagree with transition count");
 
-    const active_cur = if (self.region_policy.regionContext()) |ctx| self.activeRegionFor(ctx.call_seq) else null;
-    const active_caller = if (self.region_policy.callerContext()) |cctx| self.activeRegionFor(cctx.call_seq) else null;
+    const active_cur = if (self.region_policy.regionContext()) |ctx| self.region_policy.activeRegionForKind(ctx.call_seq, false) else null;
+    const active_caller = if (self.region_policy.callerContext()) |cctx| self.region_policy.activeRegionForKind(cctx.call_seq, true) else null;
     var fired_activation_accum: ?*RegionAccum = null;
     var fired_activation_key: RegionKey = undefined;
 
@@ -1683,8 +1683,10 @@ pub fn drainGlueSilentPrefix(self: *TraceState, result: trace_exec.ExecResult) u
         }
         const is_caller_keyed = if (self.region_policy.region_defs.getPtr(c.region_key.region_id)) |rd| rd.caller_keyed else false;
         const active = if (is_caller_keyed) active_caller else active_cur;
-        if (active == null or !std.meta.eql(active.?, c.region_key))
+        if (active == null or !std.meta.eql(active.?, c.region_key)) {
+            self.dbg("silent-glue: set={any} caller_keyed={} current={any} caller={any} pushed={d} popped={d}", .{ c.region_key, is_caller_keyed, self.region_policy.regionContext(), self.region_policy.callerContext(), result.pushed_frames, result.popped_frames });
             @panic("drainGlueSilentPrefix: promoted set activation is not active");
+        }
         const c_accum = self.region_policy.region_profit.getPtr(c.region_key) orelse
             @panic("drainGlueSilentPrefix: promoted set accumulator is missing");
         if (!c_accum.frozen)
@@ -2129,7 +2131,7 @@ pub fn replayLedger(
 ) LedgerReplay {
     var frozen_fast: ?FrozenFast = null;
     if (self.region_policy.regionContext()) |rctx| {
-        if (self.activeRegionFor(rctx.call_seq)) |akey| {
+        if (self.region_policy.activeRegionForContext(rctx)) |akey| {
             if (self.region_policy.region_profit.getPtr(akey)) |accum| {
                 if (accum.frozen) frozen_fast = .{ .key = akey, .accum = accum };
             }
@@ -2163,7 +2165,7 @@ pub fn replayLedgerSuffix(
         @panic("replayLedgerSuffix: first entry owner id did not resolve");
     var frozen_fast: ?FrozenFast = null;
     if (self.region_policy.regionContext()) |rctx| {
-        if (self.activeRegionFor(rctx.call_seq)) |akey| {
+        if (self.region_policy.activeRegionForContext(rctx)) |akey| {
             if (self.region_policy.region_profit.getPtr(akey)) |accum| {
                 if (accum.frozen) frozen_fast = .{ .key = akey, .accum = accum };
             }
@@ -3177,6 +3179,7 @@ pub fn replayLedgerFrom(
                     const productive_cap_yield = e.outcome == .yielded and local == 0 and (e.cum > 0 or linked_completed.* > 0);
                     if (productive_cap_yield or ((entered_via_exit_side or entered_via_handoff) and !entered_via_bridge and ends_link)) {
                         self.accountTraceRun(owner, local);
+                        if (productive_cap_yield) accountCandidateCharge(owner, .entered);
                     } else {
                         self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
                     }
@@ -3210,6 +3213,7 @@ pub fn replayLedgerFrom(
                     @panic("replayLedger: ordinary-mode inner loop-done in a linked fusion is unmodeled");
                 if (e.outcome == .yielded and local == 0 and (e.cum > 0 or linked_completed.* > 0)) {
                     self.accountTraceRun(owner, 0);
+                    accountCandidateCharge(owner, .entered);
                 } else {
                     self.accountLedgerRow(owner, local, e.exit, region_consumed, .entered);
                 }

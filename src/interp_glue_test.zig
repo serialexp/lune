@@ -1901,8 +1901,13 @@ test "doc 87: glue silent prefix barren exhaustion settles cleanly without UAF" 
     try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
 
     const S = struct {
+        fn setup(vm: *Vm) !void {
+            // Keep the caller-keyed glue region activation-scoped rather than
+            // resident so barren exhaustion runs through `drainGlueSilentPrefix`.
+            vm.trace.config.recurrence_probe_cap = 0;
+        }
         fn inspect(vm: *Vm, mode: TraceMode) !void {
-            if (mode == .record_execute_native) {
+            if (nativegen.is_x64_linux and mode == .record_execute_native) {
                 try testing.expect(vm.trace.silent_barren_exhaustions > 0);
             }
         }
@@ -1914,7 +1919,81 @@ test "doc 87: glue silent prefix barren exhaustion settles cleanly without UAF" 
         .hotguard = 2,
         .committed_exits = false,
         .exit_side_native = false,
+        .setup = &S.setup,
         .inspect = &S.inspect,
     });
     try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+}
+
+test "doc 87: caller loop sibling handoff does not fire callee caller_keyed silent set" {
+    const src =
+        \\local t = { 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8 }
+        \\local p = {} for i = 1, 32 do p[i] = (i % 3 == 0) end
+        \\local h = { a = 1, b = 2, c = 3, m = 0 }
+        \\local x, c, f = 0, 0, 0.0
+        \\local function g(r, x0)
+        \\  local lx = x0
+        \\  for i = 1, 5 do
+        \\    if (i + r) % 4 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 1 end
+        \\    if i % 2 == 0 then lx = lx + t[(i % 12) + 1] else lx = lx + 2 end
+        \\    p[i] = not p[i]
+        \\  end
+        \\  return lx
+        \\end
+        \\for r = 1, 1800 do
+        \\  local v = g(r, (r % 1 == 0 and x or 1))
+        \\  if r > 350 and r <= 900 then
+        \\    if r % 4 == 0 then x = (x + v) % 2003 else c = (c + v) % 2003 end
+        \\  elseif r > 900 then
+        \\    x = (x + v) % 2003
+        \\  else
+        \\    if r % 3 == 0 then x = (x + v) % 2003 end
+        \\  end
+        \\end
+        \\local ps = 0 for i = 1, 32 do if p[i] then ps = ps + i end end
+        \\local _ = tostring({})
+        \\print(x, c, f, h.a, h.m, ps)
+    ;
+    const gpa = testing.allocator;
+    var buf0: [4096]u8 = undefined;
+    var w0 = io.Writer.fixed(&buf0);
+    try util.runCapturedTuned(gpa, src, &w0, false, .off, .{});
+
+    const SetupNoLane = struct {
+        fn run(vm: *Vm) !void {
+            vm.trace.config.silent_budget = 4096;
+            vm.trace.config.snapshot_budget.max_slots = 64;
+            vm.trace.config.loop_lane = false;
+        }
+    };
+    const SetupLane = struct {
+        fn run(vm: *Vm) !void {
+            vm.trace.config.silent_budget = 4096;
+            vm.trace.config.snapshot_budget.max_slots = 64;
+            vm.trace.config.loop_lane = true;
+        }
+    };
+
+    inline for (.{ SetupNoLane.run, SetupLane.run }) |setup_fn| {
+        var buf_n: [4096]u8 = undefined;
+        var wn = io.Writer.fixed(&buf_n);
+        try util.runCapturedTuned(gpa, src, &wn, false, .record_execute_native, .{
+            .hotloop = (trace.TraceConfig{}).hotloop,
+            .hotguard = 3,
+            .setup = setup_fn,
+        });
+        try testing.expectEqualStrings(w0.buffered(), wn.buffered());
+    }
+
+    // Also exercise depth >= 2 (`outer` has a non-null `callerContext()` = main)
+    // so `caller_keyed` resolution cannot open/alias on the grandcaller.
+    const wrapped = "local function outer()\n" ++ src ++ "\nend\nouter()\n";
+    var buf_w: [4096]u8 = undefined;
+    var ww = io.Writer.fixed(&buf_w);
+    try util.runCapturedTuned(gpa, wrapped, &ww, false, .record_execute_native, .{
+        .hotloop = (trace.TraceConfig{}).hotloop,
+        .hotguard = 3,
+        .setup = SetupNoLane.run,
+    });
+    try testing.expectEqualStrings(w0.buffered(), ww.buffered());
 }

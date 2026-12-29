@@ -1568,8 +1568,15 @@ pub fn reviveExitSideForAnchor(self: *TraceState, anchor: AnchorKey) void {
             i += 1;
             continue;
         }
+        const gave_up = parent.exitSideAt(e) == .gave_up;
+        // An ordinary arm serves this exit for now. Keep its waiter so a
+        // later commit can revive it if that arm has since been disarmed.
+        if (gave_up and ordinaryArmLive(self, parent, e)) {
+            i += 1;
+            continue;
+        }
         _ = self.exit_side_waiting.swapRemove(i);
-        if (parent.exitSideAt(e) != .gave_up or ordinaryArmLive(self, parent, e)) continue;
+        if (!gave_up) continue;
         reviveExitSide(self, parent, e);
         self.dbg("exit-side: trace={d} exit={d} revived by glue target commit at pc={d}", .{ parent.id, e, anchor.pc });
     }
@@ -1592,8 +1599,15 @@ pub fn reviveExitSideAt(self: *TraceState, t: *const Trace) void {
             i += 1;
             continue;
         }
+        const gave_up = parent.exitSideAt(e) == .gave_up;
+        // An ordinary arm serves this exit for now. Keep its waiter so a
+        // later commit can revive it if that arm has since been disarmed.
+        if (gave_up and ordinaryArmLive(self, parent, e)) {
+            i += 1;
+            continue;
+        }
         _ = self.exit_side_waiting.swapRemove(i);
-        if (parent.exitSideAt(e) != .gave_up or ordinaryArmLive(self, parent, e)) continue;
+        if (!gave_up) continue;
         reviveExitSide(self, parent, e);
         self.dbg("exit-side: trace={d} exit={d} revived by t={d} at pc={d}", .{ parent.id, e, t.id, w.pc });
     }
@@ -2349,9 +2363,32 @@ pub fn rowMatchesSilentKind(row: trace_exec.LedgerEntry, final: bool, edge_kind:
 /// Skipping the stamp check widens the trigger, and wider is the safe
 /// direction: the worst case is one extra demote-and-regrow round, whereas
 /// requiring the stamp would make every fresh bridge arm invisible to growth.
+/// Whether `(proto_id, pc)` is an SCC anchor node of `def.members`.
+/// `def.member_points` also includes `rec_path` body PCs (needed by the tier-0
+/// survival observer, e.g. a `1R1C` glue trace's caller loop body or an inlined
+/// callee body). An unrelated trace anchored at a `rec_path`-only PC is NOT a
+/// member of the SCC and must not be swept into this region's promoted set or
+/// dormant-admission probes. Hand-built unit tests that leave `members` empty
+/// fall back to `member_points` alone.
+fn regionMemberAnchor(def: *const RegionDef, proto_id: u32, pc: u32) bool {
+    if (def.members.len == 0) return true;
+    for (def.members) |m| {
+        if ((m.anchor_proto_id == proto_id and m.anchor_pc == pc) or
+            (m.succ_anchor_proto_id == proto_id and m.succ_anchor_pc == pc))
+            return true;
+    }
+    return false;
+}
+
 pub fn edgeMemberOfRegion(self: *TraceState, edge: PromotedEdge, region_id: RegionId, require_bridge_stamp: bool) bool {
-    if (!self.regionMemberPoint(region_id, edge.parent.code.anchor.proto.id, edge.parent.code.anchor.pc) or
-        !self.regionMemberPoint(region_id, edge.child.code.anchor.proto.id, edge.child.code.anchor.pc))
+    const def = self.region_policy.region_defs.getPtr(region_id) orelse return false;
+    const p = edge.parent.code.anchor;
+    const c = edge.child.code.anchor;
+    if (!self.regionMemberPoint(region_id, p.proto.id, p.pc) or
+        !self.regionMemberPoint(region_id, c.proto.id, c.pc))
+        return false;
+    if (!regionMemberAnchor(def, p.proto.id, p.pc) or
+        !regionMemberAnchor(def, c.proto.id, c.pc))
         return false;
     if (edge.arm_kind == .region_bridge and require_bridge_stamp) {
         var matching: ?*const NativeLink = null;

@@ -771,7 +771,7 @@ pub fn tryArmRegionBridge(self: *TraceState, failed: *Trace, exit_instr: u32) vo
         self.dbg("bridge-arm: decline t={d} ei={d} rid={d} (no activation context)", .{ failed.id, exit_instr, @intFromEnum(id) });
         return;
     };
-    const active = self.activeRegionFor(ctx.call_seq) orelse {
+    const active = self.region_policy.activeRegionForContext(ctx) orelse {
         self.dbg("bridge-arm: decline t={d} ei={d} rid={d} (no active region for seq={d})", .{ failed.id, exit_instr, @intFromEnum(id), ctx.call_seq });
         return;
     };
@@ -1484,7 +1484,7 @@ pub fn accountRegionProfit(self: *TraceState, key: ?ExitKey, work: usize, dest: 
     if (self.region_policy.receiptsInert()) return false;
     const candidates = self.classifyExit(exit_key);
     if (comptime @import("jitdbg.zig").enabled) {
-        if (self.activeRegionFor(ctx.call_seq)) |active| {
+        if (self.region_policy.activeRegionForContext(ctx)) |active| {
             if (candidates.len > 0 and std.mem.indexOfScalar(RegionId, candidates, active.region_id) == null)
                 self.dbg("close-reason: source_outside rid={d} trace={d} exit={d} work={d} candidate rid={d}", .{
                     @intFromEnum(active.region_id), exit_key.trace_id, exit_key.exit_instr, work, @intFromEnum(candidates[0]),

@@ -12,6 +12,7 @@ const ObserverFast = region.ObserverFast;
 const ObserverHot = region.ObserverHot;
 const ObserverSpan = region.ObserverSpan;
 const ExitKey = types.ExitKey;
+const ProgramPoint = types.ProgramPoint;
 const StructuralEdgeId = types.StructuralEdgeId;
 pub const MemberAccum = struct { key: RegionKey, accum: *RegionAccum };
 
@@ -210,14 +211,13 @@ pub const RegionPolicy = struct {
         }
         return fallback_ctx;
     }
+    /// Resolve the active region for `ctx` (the current frame, matching `regionContext()`):
+    /// a `!caller_keyed` activation on `ctx.call_seq`, or else a `caller_keyed` activation
+    /// on `callerContext().call_seq`.
     pub fn activeRegionForContext(self: *const RegionPolicy, ctx: RegionContext) ?RegionKey {
-        if (self.activeRegionFor(ctx.call_seq)) |active| return active;
+        if (self.activeRegionForKind(ctx.call_seq, false)) |active| return active;
         if (self.callerContext()) |cctx| {
-            if (self.activeRegionFor(cctx.call_seq)) |active| {
-                if (self.region_defs.getPtr(active.region_id)) |d| {
-                    if (d.caller_keyed) return active;
-                }
-            }
+            if (self.activeRegionForKind(cctx.call_seq, true)) |active| return active;
         }
         return null;
     }
@@ -748,6 +748,23 @@ pub const RegionPolicy = struct {
         }
         return best;
     }
+
+    /// Resolve the lowest-id open activation on `activation` matching `caller_keyed`.
+    /// Prevents a callee's `caller_keyed` region from matching when executing in the
+    /// caller frame itself, and prevents a caller's own `!caller_keyed` region from
+    /// shadowing a coexisting `caller_keyed` region on the same activation key.
+    pub fn activeRegionForKind(self: *const RegionPolicy, activation: u64, caller_keyed: bool) ?RegionKey {
+        var best: ?RegionKey = null;
+        var it = self.region_profit.keyIterator();
+        while (it.next()) |key| {
+            if (key.activation != activation) continue;
+            const is_ck = if (self.region_defs.getPtr(key.region_id)) |d| d.caller_keyed else false;
+            if (is_ck != caller_keyed) continue;
+            if (best == null or @intFromEnum(key.region_id) < @intFromEnum(best.?.region_id))
+                best = key.*;
+        }
+        return best;
+    }
 };
 
 test "policy window missing definition is diagnostic only; zero is inert" {
@@ -1061,4 +1078,92 @@ test "policy open OOM invalidates cached accumulator before attempted map growth
     try std.testing.expectEqual(policy.region_profit.getPtr(initial).?, policy.act_cache.?.accum);
     policy.finishClose(gpa, initial);
     try std.testing.expect(policy.act_cache == null);
+}
+
+test "policy activeRegionForContext separates caller_keyed from caller frame and coexisting regions" {
+    const gpa = std.testing.allocator;
+    var policy: RegionPolicy = .{};
+    defer policy.deinit(gpa);
+
+    var caller_proto: @import("bytecode.zig").Proto = undefined;
+    caller_proto.id = 101;
+    var callee_proto: @import("bytecode.zig").Proto = undefined;
+    callee_proto.id = 102;
+
+    const ck_low: RegionId = @enumFromInt(1);
+    const local_mid: RegionId = @enumFromInt(2);
+    const ck_high: RegionId = @enumFromInt(3);
+
+    var def_ck_low = testDefinition(.{ .proto = &callee_proto, .pc = 5, .proto_id = callee_proto.id });
+    def_ck_low.caller_keyed = true;
+    def_ck_low.member_points = try gpa.dupe(ProgramPoint, &.{
+        .{ .proto_id = caller_proto.id, .source_pc = 40 },
+        .{ .proto_id = callee_proto.id, .source_pc = 5 },
+    });
+    try policy.region_defs.put(gpa, ck_low, def_ck_low);
+
+    var def_local = testDefinition(.{ .proto = &caller_proto, .pc = 40, .proto_id = caller_proto.id });
+    def_local.member_points = try gpa.dupe(ProgramPoint, &.{
+        .{ .proto_id = caller_proto.id, .source_pc = 40 },
+    });
+    try policy.region_defs.put(gpa, local_mid, def_local);
+
+    var def_ck_high = testDefinition(.{ .proto = &callee_proto, .pc = 12, .proto_id = callee_proto.id });
+    def_ck_high.caller_keyed = true;
+    def_ck_high.member_points = try gpa.dupe(ProgramPoint, &.{
+        .{ .proto_id = callee_proto.id, .source_pc = 12 },
+    });
+    try policy.region_defs.put(gpa, ck_high, def_ck_high);
+
+    const caller_ctx: RegionContext = .{ .depth = 1, .call_seq = 10 };
+    const callee_ctx: RegionContext = .{ .depth = 2, .call_seq = 20 };
+
+    // Case 1: Only callee's caller_keyed region (id=1) is open on activation 10.
+    const k_ck_low = policy.openRegion(gpa, ck_low, caller_ctx).?;
+    policy.region_profit.getPtr(k_ck_low).?.useful_window_seen = true;
+
+    // Executing in the caller frame itself must NOT resolve callee's caller_keyed region.
+    policy.setContext(caller_ctx.depth, caller_ctx.call_seq);
+    policy.clearCallerContext();
+    try std.testing.expect(policy.activeRegionForContext(caller_ctx) == null);
+    try std.testing.expect(policy.qualifiedActiveMember(.{ .proto_id = caller_proto.id, .source_pc = 40 }) == null);
+
+    // Executing in the callee frame resolves callee's caller_keyed region via callerContext.
+    policy.setContext(callee_ctx.depth, callee_ctx.call_seq);
+    policy.setCallerContext(caller_ctx.depth, caller_ctx.call_seq);
+    try std.testing.expectEqual(k_ck_low, policy.activeRegionForContext(callee_ctx).?);
+    try std.testing.expectEqual(k_ck_low, policy.qualifiedActiveMember(.{ .proto_id = callee_proto.id, .source_pc = 5 }).?.key);
+
+    // Case 2: Caller ALSO opens its own !caller_keyed region (id=2 > id=1) on activation 10.
+    const k_local = policy.openRegion(gpa, local_mid, caller_ctx).?;
+    policy.region_profit.getPtr(k_local).?.useful_window_seen = true;
+
+    // Caller frame resolves its own !caller_keyed region (not shadowed by lower-id caller_keyed id=1).
+    policy.setContext(caller_ctx.depth, caller_ctx.call_seq);
+    policy.clearCallerContext();
+    try std.testing.expectEqual(k_local, policy.activeRegionForContext(caller_ctx).?);
+    try std.testing.expectEqual(k_local, policy.qualifiedActiveMember(.{ .proto_id = caller_proto.id, .source_pc = 40 }).?.key);
+
+    // Callee frame resolves its caller_keyed region (id=1).
+    policy.setContext(callee_ctx.depth, callee_ctx.call_seq);
+    policy.setCallerContext(caller_ctx.depth, caller_ctx.call_seq);
+    try std.testing.expectEqual(k_ck_low, policy.activeRegionForContext(callee_ctx).?);
+
+    // Case 3: Reverse id order — !caller_keyed (id=2) coexists with higher-id caller_keyed (id=3).
+    policy.finishClose(gpa, k_ck_low);
+    const k_ck_high = policy.openRegion(gpa, ck_high, caller_ctx).?;
+    policy.region_profit.getPtr(k_ck_high).?.useful_window_seen = true;
+
+    // Callee frame must resolve caller_keyed id=3, not be shadowed by lower-id !caller_keyed id=2.
+    policy.setContext(callee_ctx.depth, callee_ctx.call_seq);
+    policy.setCallerContext(caller_ctx.depth, caller_ctx.call_seq);
+    try std.testing.expectEqual(k_ck_high, policy.activeRegionForContext(callee_ctx).?);
+    try std.testing.expectEqual(k_ck_high, policy.qualifiedActiveMember(.{ .proto_id = callee_proto.id, .source_pc = 12 }).?.key);
+
+    // Teardown lookup (`activeRegionFor`) still sees all activations on seq=10.
+    try std.testing.expectEqual(k_local, policy.activeRegionFor(caller_ctx.call_seq).?);
+    policy.finishClose(gpa, k_local);
+    try std.testing.expectEqual(k_ck_high, policy.activeRegionFor(caller_ctx.call_seq).?);
+    policy.finishClose(gpa, k_ck_high);
+    try std.testing.expect(policy.activeRegionFor(caller_ctx.call_seq) == null);
 }
