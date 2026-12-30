@@ -1,0 +1,556 @@
+-- Unit tests for aot/check/preseal.mah: proves fail-closed enforcement on every
+-- missing, stale, tampered, or failing Stage 1-3 receipt and private score check.
+
+local function die(msg)
+    io.stderr:write("test_preseal FAIL: " .. msg .. "\n")
+    os.exit(1)
+end
+
+local function check(cond, msg)
+    if not cond then
+        die(msg)
+    end
+end
+
+local function write_file(path, data)
+    local f = assert(io.open(path, "w"))
+    f:write(data)
+    f:close()
+end
+
+local function sha256_file(path)
+    local r = proc.run({
+        "/usr/bin/sha256sum",
+        "--",
+        path,
+        check = false,
+        timeout = 15,
+    })
+    check(r.ok, "sha256sum failed on " .. path)
+    return string.decode(r.stdout):match("^([0-9a-f]+)")
+end
+
+local vm = "./zig-out/bin/mahina"
+local mk = proc.run({
+    "mktemp",
+    "-d",
+    ".zig-cache/test-preseal.XXXXXXXX",
+    check = false,
+    timeout = 15,
+})
+check(mk.ok, "mktemp failed")
+local root = (string.decode(mk.stdout):gsub("\n$", ""))
+
+local function cleanup()
+    proc.run({
+        "rm",
+        "-rf",
+        "--",
+        root,
+        check = false,
+        timeout = 30,
+    })
+end
+
+local HISTORY_10 = table.concat(
+    {
+        "cli-startup-v1",
+        "cli-print-v2",
+        "cli-number-v1",
+        "int-arith-v1",
+        "dense-alloc-v1",
+        "dense-loop-v1",
+        "record-shape-v1",
+        "call-closure-v1",
+        "table-fallback-v1",
+        "cross-call-loop-v1",
+    },
+    ","
+)
+
+local DUMMY_HEX_A = ("a"):rep(64)
+local DUMMY_HEX_B = ("b"):rep(64)
+local DUMMY_HEX_C = ("c"):rep(64)
+local DUMMY_HEX_D = ("d"):rep(64)
+local DUMMY_HEX_E = ("e"):rep(64)
+local DUMMY_HEX_F = ("f"):rep(64)
+
+local function build_fixture(case_name)
+    local dir = root .. "/" .. case_name
+    local rdir = dir .. "/preseal"
+    proc.run({ "mkdir", "-p", rdir, check = true })
+
+    local safe_bin = dir .. "/aot-compile"
+    local fast_bin = dir .. "/aot-compile-peer"
+    write_file(safe_bin, "SAFE_BIN_CONTENT_" .. case_name)
+    write_file(fast_bin, "FAST_BIN_CONTENT_" .. case_name)
+    local safe_sha = sha256_file(safe_bin)
+    local fast_sha = sha256_file(fast_bin)
+
+    local cand_path = dir .. "/candidate.tsv"
+    write_file(cand_path, "binary\t" .. safe_sha .. "\nabi.A\t" .. DUMMY_HEX_A .. "\n")
+    local cand_sha = sha256_file(cand_path)
+
+    local priv_tsv = dir .. "/private.tsv"
+    write_file(
+        priv_tsv,
+        table.concat(
+            {
+                "priv_0001\tcandidate\t1000000\t1100000\t196608\t24000\t7\t500000",
+                "priv_0001\tprevious\t2000000\t2100000\t393216\t32000\t9\t600000",
+                "priv_0001\ttier0\t10000000\t10500000\t3000000\t40000000\t60\t0",
+                "priv_0001\tjit\t5000000\t5200000\t6000000\t40000000\t90\t0",
+                "priv_0002\tcandidate\t2000000\t2200000\t262144\t28000\t8\t520000",
+                "priv_0002\tprevious\t3000000\t3200000\t524288\t34000\t10\t610000",
+                "priv_0002\ttier0\t12000000\t12500000\t3200000\t40000000\t62\t0",
+                "priv_0002\tjit\t4000000\t4300000\t6200000\t40000000\t95\t0",
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+    local priv_tsv_sha = sha256_file(priv_tsv)
+
+    local priv_sha = dir .. "/private.sha256"
+    write_file(
+        priv_sha,
+        string.format("sha256 %s\ncandidate %s\nids priv_0001,priv_0002\n", priv_tsv_sha, cand_sha)
+    )
+
+    write_file(
+        rdir .. "/arch-gate.tsv",
+        table.concat(
+            {
+                "cohort\tunified-pipeline-v1",
+                "status\tPASS",
+                "candidate_sha256\t" .. cand_sha,
+                "violations\t0",
+                "positive_fixtures_passed\t1",
+                "negative_fixtures_passed\t4",
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    write_file(
+        rdir .. "/aot-test.tsv",
+        table.concat(
+            {
+                "cohort\tunified-pipeline-v1",
+                "status\tPASS",
+                "candidate_sha256\t" .. cand_sha,
+                "binary_sha256\t" .. safe_sha,
+                "failures\t0",
+                "repros_total\t75",
+                "repros_passed\t75",
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    write_file(
+        rdir .. "/gate5-parity.tsv",
+        table.concat(
+            {
+                "cohort\tunified-pipeline-v1",
+                "status\tPASS",
+                "candidate_sha256\t" .. cand_sha,
+                "safe_sha256\t" .. safe_sha,
+                "fast_sha256\t" .. fast_sha,
+                "safe_fast_identical\ttrue",
+                "leaks\t0",
+                "fixtures_checked\t24",
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    write_file(
+        rdir .. "/fuzz.tsv",
+        table.concat(
+            {
+                "status\tPASS",
+                "profile\taot",
+                "binary_sha256\t" .. safe_sha,
+                "no_opt_checked\ttrue",
+                "distinct_executed\t10500",
+                "witness_distinct\t22",
+                "expected_refusals\t5",
+                "unexpected_refusals\t0",
+                "compiler_panics\t0",
+                "crashes\t0",
+                "timeouts\t0",
+                "truncations\t0",
+                "mismatches\t0",
+                "failures\t0",
+                "F1\t1200",
+                "F2\t1100",
+                "F3\t900",
+                "F4\t1000",
+                "F5\t1300",
+                "F6\t1400",
+                "F7\t1000",
+                "F8\t1500",
+                "F9\t800",
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    write_file(
+        rdir .. "/gate6-profile.tsv",
+        table.concat(
+            {
+                "cohort\tunified-pipeline-v1",
+                "status\tPASS",
+                "candidate_sha256\t" .. cand_sha,
+                "binary_sha256\t" .. safe_sha,
+                "cold_compile_profiled\ttrue",
+                "same_output_verified\ttrue",
+                "jit_transfer_recorded\ttrue",
+                "profile_sha256\t" .. DUMMY_HEX_B,
+                "rule_md_sha256\t" .. DUMMY_HEX_C,
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    write_file(
+        rdir .. "/wtf-audit.tsv",
+        table.concat(
+            {
+                "cohort\tunified-pipeline-v1",
+                "status\tPASS",
+                "candidate_sha256\t" .. cand_sha,
+                "implementer_provider\tantigravity-neon",
+                "reviewer_provider\tcodex-sol",
+                "rounds\t1",
+                "open_critical\t0",
+                "open_high\t0",
+                "report_sha256\t" .. DUMMY_HEX_D,
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    write_file(
+        rdir .. "/private-holdout.tsv",
+        table.concat(
+            {
+                "cohort\tunified-pipeline-v1",
+                "status\tPASS",
+                "candidate_sha256\t" .. cand_sha,
+                "binary_sha256\t" .. safe_sha,
+                "private_tsv_sha256\t" .. priv_tsv_sha,
+                "checks_total\t50",
+                "checks_passed\t50",
+                "failures\t0",
+                "refusals\t0",
+                "mismatches\t0",
+                "jit_process_failures\t0",
+                "tier0_regressions\t0",
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    write_file(
+        rdir .. "/regression-3cohort.tsv",
+        table.concat(
+            {
+                "cohort\tunified-pipeline-v1",
+                "status\tPASS",
+                "candidate_sha256\t" .. cand_sha,
+                "binary_sha256\t" .. safe_sha,
+                "sealed_history\t" .. HISTORY_10,
+                "sealed_history_count\t10",
+                "cohort_row\tcli-number-v1\tPASS\t0\t0\ttrue\ttrue\t" .. DUMMY_HEX_D,
+                "cohort_row\tdense-loop-v1\tPASS\t0\t0\ttrue\ttrue\t" .. DUMMY_HEX_E,
+                "cohort_row\tcross-call-loop-v1\tPASS\t0\t0\ttrue\ttrue\t" .. DUMMY_HEX_F,
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+
+    return {
+        dir = dir,
+        rdir = rdir,
+        safe_bin = safe_bin,
+        cand_path = cand_path,
+        cand_sha = cand_sha,
+        safe_sha = safe_sha,
+        priv_tsv = priv_tsv,
+        priv_sha = priv_sha,
+    }
+end
+
+local function run_preseal(fx)
+    local r = proc.run({
+        vm,
+        "aot/check/preseal.mah",
+        "unified-pipeline-v1",
+        "--receipts",
+        fx.rdir,
+        "--candidate",
+        fx.cand_path,
+        "--binary",
+        fx.safe_bin,
+        "--private-tsv",
+        fx.priv_tsv,
+        "--private-sha",
+        fx.priv_sha,
+        check = false,
+        timeout = 15,
+    })
+    return r.ok, string.decode(r.stdout), string.decode(r.stderr)
+end
+
+local cases_checked = 0
+
+local function expect_fail(name, mutate)
+    local fx = build_fixture(name)
+    mutate(fx)
+    local passed, _, stderr = run_preseal(fx)
+    check(not passed, "expected FAIL on negative case '" .. name .. "', but got PASS")
+    check(stderr:find("preseal-check FAIL:", 1, true) ~= nil, "missing diagnostic on " .. name)
+    cases_checked = cases_checked + 1
+end
+
+local ok, err = pcall(function()
+    -- Positive case: complete valid bundle MUST pass
+    local fx_ok = build_fixture("valid")
+    local passed, stdout, stderr = run_preseal(fx_ok)
+    check(passed, "valid bundle should PASS, got stderr: " .. stderr)
+    check(stdout:find("preseal-check PASS:", 1, true) ~= nil, "missing PASS summary")
+    cases_checked = cases_checked + 1
+
+    -- Missing each of the 8 receipts
+    for _, fname in ipairs({
+        "arch-gate.tsv",
+        "aot-test.tsv",
+        "gate5-parity.tsv",
+        "fuzz.tsv",
+        "gate6-profile.tsv",
+        "wtf-audit.tsv",
+        "private-holdout.tsv",
+        "regression-3cohort.tsv",
+    }) do
+        expect_fail("missing_" .. fname, function(fx)
+            os.remove(fx.rdir .. "/" .. fname)
+        end)
+    end
+
+    -- Live ReleaseSafe binary drift
+    expect_fail("binary_drift", function(fx)
+        write_file(fx.safe_bin, "MUTATED_BINARY")
+    end)
+
+    -- Tampered candidate_sha256
+    expect_fail("stale_candidate_sha", function(fx)
+        local p = fx.rdir .. "/arch-gate.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub(fx.cand_sha, DUMMY_HEX_A))
+    end)
+
+    -- AST violations > 0
+    expect_fail("arch_violations", function(fx)
+        local p = fx.rdir .. "/arch-gate.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("violations\t0", "violations\t1"))
+    end)
+
+    -- Audited repros < 75
+    expect_fail("repros_short", function(fx)
+        local p = fx.rdir .. "/aot-test.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("repros_passed\t75", "repros_passed\t74"))
+    end)
+
+    -- Gate 5 leaks > 0
+    expect_fail("gate5_leaks", function(fx)
+        local p = fx.rdir .. "/gate5-parity.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("leaks\t0", "leaks\t1"))
+    end)
+
+    -- Fuzz distinct < 10000
+    expect_fail("fuzz_under_10k", function(fx)
+        local p = fx.rdir .. "/fuzz.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("distinct_executed\t10500", "distinct_executed\t9999"))
+    end)
+
+    -- Fuzz family F5 < 500
+    expect_fail("fuzz_f5_under_500", function(fx)
+        local p = fx.rdir .. "/fuzz.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("F5\t1300", "F5\t499"))
+    end)
+
+    -- Fuzz missing --no-opt
+    expect_fail("fuzz_no_opt_false", function(fx)
+        local p = fx.rdir .. "/fuzz.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("no_opt_checked\ttrue", "no_opt_checked\tfalse"))
+    end)
+
+    -- Gate 6 conflated with Gate 5 parity file hash
+    expect_fail("gate6_conflates_gate5", function(fx)
+        local g5_sha = sha256_file(fx.rdir .. "/gate5-parity.tsv")
+        local p = fx.rdir .. "/gate6-profile.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("profile_sha256\t" .. DUMMY_HEX_B, "profile_sha256\t" .. g5_sha))
+    end)
+
+    -- WTF audit open_high > 0
+    expect_fail("wtf_open_high", function(fx)
+        local p = fx.rdir .. "/wtf-audit.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("open_high\t0", "open_high\t1"))
+    end)
+
+    -- WTF audit same provider
+    expect_fail("wtf_same_provider", function(fx)
+        local p = fx.rdir .. "/wtf-audit.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(
+            p,
+            s:gsub("reviewer_provider\tcodex%-sol", "reviewer_provider\tantigravity-neon")
+        )
+    end)
+
+    -- WTF audit rounds > 3 (Rule Z-9 cap)
+    expect_fail("wtf_rounds_4", function(fx)
+        local p = fx.rdir .. "/wtf-audit.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("rounds\t1", "rounds\t4"))
+    end)
+
+    -- private.tsv JIT PROCESS FAILURE (even with matching private.sha256!)
+    expect_fail("private_jit_loss", function(fx)
+        write_file(
+            fx.priv_tsv,
+            table.concat(
+                {
+                    "priv_0001\tcandidate\t6000000\t1100000\t196608\t24000\t7\t500000",
+                    "priv_0001\tjit\t5000000\t5200000\t6000000\t40000000\t90\t0",
+                    "priv_0002\tcandidate\t2000000\t2200000\t262144\t28000\t8\t520000",
+                    "priv_0002\tjit\t4000000\t4300000\t6200000\t40000000\t95\t0",
+                },
+                "\n"
+            )
+                .. "\n"
+        )
+        local new_sha = sha256_file(fx.priv_tsv)
+        write_file(
+            fx.priv_sha,
+            string.format(
+                "sha256 %s\ncandidate %s\nids priv_0001,priv_0002\n",
+                new_sha,
+                fx.cand_sha
+            )
+        )
+    end)
+
+    -- private.tsv candidate refused (even with matching private.sha256!)
+    expect_fail("private_refused", function(fx)
+        write_file(
+            fx.priv_tsv,
+            table.concat(
+                {
+                    "priv_0001\tcandidate\trefused",
+                    "priv_0001\tjit\t5000000\t5200000\t6000000\t40000000\t90\t0",
+                    "priv_0002\tcandidate\t2000000\t2200000\t262144\t28000\t8\t520000",
+                    "priv_0002\tjit\t4000000\t4300000\t6200000\t40000000\t95\t0",
+                },
+                "\n"
+            )
+                .. "\n"
+        )
+        local new_sha = sha256_file(fx.priv_tsv)
+        write_file(
+            fx.priv_sha,
+            string.format(
+                "sha256 %s\ncandidate %s\nids priv_0001,priv_0002\n",
+                new_sha,
+                fx.cand_sha
+            )
+        )
+    end)
+
+    -- Regression cohort wrong spacing (does not match floor(k * N / 3))
+    expect_fail("reg_wrong_cohort", function(fx)
+        local p = fx.rdir .. "/regression-3cohort.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("cli%-number%-v1", "cli-print-v2", 1))
+    end)
+
+    -- Regression cohort missing vs_previous_recorded
+    expect_fail("reg_missing_vs_prev", function(fx)
+        local p = fx.rdir .. "/regression-3cohort.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("true\ttrue\t" .. DUMMY_HEX_D, "true\tfalse\t" .. DUMMY_HEX_D))
+    end)
+
+    -- Regression cohort JIT process failure
+    expect_fail("reg_jit_loss", function(fx)
+        local p = fx.rdir .. "/regression-3cohort.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(
+            p,
+            s:gsub(
+                "PASS\t0\t0\ttrue\ttrue\t" .. DUMMY_HEX_F,
+                "PASS\t0\t1\ttrue\ttrue\t" .. DUMMY_HEX_F
+            )
+        )
+    end)
+end)
+
+cleanup()
+if not ok then
+    die(tostring(err))
+end
+print(
+    string.format(
+        "test_preseal: PASS (%d/%d cases: 1 valid + %d fail-closed negatives)",
+        cases_checked,
+        cases_checked,
+        cases_checked - 1
+    )
+)

@@ -1,0 +1,816 @@
+-- Shared Differential Fuzzer Runner (Stage 1, pure Mahina).
+-- Drives tools/fuzz_gen.zig (Zig generator) across 9 shapes and 9 bug families
+-- (F1..F9) with 3-way differential oracles:
+--   * AOT mode (--aot <bin>): tier-0 VM == AOT(--no-opt) == AOT(full-opt)
+--   * JIT mode (--jit):       tier-0 VM == --trace == --trace --jit-native
+-- Tracks distinct executed source hashes, per-family counts, reachability
+-- witnesses, and a separate expected-refusal bucket for untrialed features.
+
+local FAMILY_NAMES = { "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9" }
+
+local EXPECTED_REFUSAL_PROBES = {
+    { name = "untrialed_io_write", source = "io.write('hello\\n')\n" },
+    { name = "untrialed_string_format", source = "print(string.format('%d', 42))\n" },
+    {
+        name = "untrialed_pairs",
+        source = "local t = { a = 1 }\nfor k, v in pairs(t) do print(k, v) end\n",
+    },
+    { name = "untrialed_varargs", source = "local function f(...) return ... end\nprint(f(1, 2))\n" },
+    { name = "untrialed_close_attr", source = "do local x <close> = nil end\nprint(1)\n" },
+}
+
+local function die(msg)
+    io.stderr:write("fuzz.mah: " .. msg .. "\n")
+    os.exit(1)
+end
+
+local function read_all(path)
+    local ok, f = pcall(io.open, path, "r")
+    if not ok or not f then
+        return nil
+    end
+    local data = f:read("a")
+    f:close()
+    return data
+end
+
+local function write_all(path, data)
+    local ok, f = pcall(io.open, path, "w")
+    if not ok or not f then
+        die("cannot write " .. path .. ": " .. tostring(f))
+    end
+    f:write(data)
+    f:close()
+end
+
+local function file_exists(path)
+    local ok, f = pcall(io.open, path, "r")
+    if ok and f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function rm_if_exists(path)
+    pcall(os.remove, path)
+end
+
+local function mkdir_p(dir)
+    local r = proc.run({
+        "mkdir",
+        "-p",
+        "--",
+        dir,
+        check = false,
+        timeout = 15,
+    })
+    if not r.ok then
+        die("mkdir -p failed for " .. dir)
+    end
+end
+
+local function sha256_file(path)
+    local r = proc.run({
+        "/usr/bin/sha256sum",
+        "--",
+        path,
+        check = false,
+        timeout = 30,
+    })
+    if not r.ok then
+        die("sha256sum failed on " .. path)
+    end
+    local out = string.decode(r.stdout)
+    local hex = out:match("^([0-9a-f]+)")
+    if not hex or #hex ~= 64 then
+        die("bad sha256sum output for " .. path)
+    end
+    return hex
+end
+
+local function ensure_gen(gen_path)
+    if file_exists(gen_path) then
+        return
+    end
+    mkdir_p(".zig-cache")
+    local r = proc.run({
+        "env",
+        "ZIG_LOCAL_CACHE_DIR=.zig-cache/whole-local",
+        "zig",
+        "build-exe",
+        "tools/fuzz_gen.zig",
+        "-O",
+        "ReleaseFast",
+        "-femit-bin=" .. gen_path,
+        check = false,
+        timeout = 120,
+    })
+    if not r.ok then
+        die("failed to build tools/fuzz_gen.zig:\n" .. string.decode(r.stderr))
+    end
+end
+
+local function list_shapes(gen_path)
+    local r = proc.run({ gen_path, "--list-shapes", check = false, timeout = 15 })
+    if not r.ok then
+        die("fuzz-gen --list-shapes failed: " .. string.decode(r.stderr))
+    end
+    local shapes = {}
+    for line in string.decode(r.stdout):gmatch("[^\n]+") do
+        if #line > 0 then
+            shapes[#shapes + 1] = line
+        end
+    end
+    return shapes
+end
+
+local function parse_args(argv)
+    local opts = {
+        aot = nil,
+        vm = "./zig-out/bin/mahina",
+        gen = ".zig-cache/fuzz-gen",
+        profile = nil,
+        jit = false,
+        no_opt = nil,
+        shapes = {},
+        seed_start = 0,
+        seed_end = 9,
+        min_distinct = 0,
+        min_per_family = 0,
+        expected_refusal_check = false,
+        timeout = 10,
+        show = false,
+        out_dir = ".zig-cache/fuzz-repros",
+        report = nil,
+        gate = false,
+    }
+    local i = 1
+    while i <= #argv do
+        local a = argv[i]
+        local function take_val()
+            i = i + 1
+            if i > #argv then
+                die("missing value for " .. a)
+            end
+            return argv[i]
+        end
+        if a == "--aot" then
+            opts.aot = take_val()
+        elseif a == "--vm" then
+            opts.vm = take_val()
+        elseif a == "--gen" then
+            opts.gen = take_val()
+        elseif a == "--profile" then
+            opts.profile = take_val()
+        elseif a:sub(1, 10) == "--profile=" then
+            opts.profile = a:sub(11)
+        elseif a == "--jit" then
+            opts.jit = true
+        elseif a == "--no-opt" then
+            opts.no_opt = true
+        elseif a == "--single-aot" then
+            opts.no_opt = false
+        elseif a == "--shape" then
+            opts.shapes[#opts.shapes + 1] = take_val()
+        elseif a == "--seed" then
+            local n = tonumber(take_val())
+            if not n then
+                die("invalid --seed")
+            end
+            opts.seed_start = n
+            opts.seed_end = n
+        elseif a == "--seeds" then
+            local spec = take_val()
+            local lo, hi = spec:match("^(%d+)%-(%d+)$")
+            if not lo then
+                die("invalid --seeds range (expected START-END): " .. spec)
+            end
+            opts.seed_start = tonumber(lo)
+            opts.seed_end = tonumber(hi)
+            if opts.seed_end < opts.seed_start then
+                die("--seeds end < start")
+            end
+        elseif a == "--gate" then
+            opts.gate = true
+            opts.profile = "aot"
+            opts.seed_start = 0
+            opts.seed_end = 1199
+            opts.min_distinct = 10000
+            opts.min_per_family = 500
+            opts.no_opt = true
+            opts.expected_refusal_check = true
+        elseif a == "--min-distinct" then
+            opts.min_distinct = assert(tonumber(take_val()), "invalid --min-distinct")
+        elseif a == "--min-per-family" then
+            opts.min_per_family = assert(tonumber(take_val()), "invalid --min-per-family")
+        elseif a == "--expected-refusal-check" then
+            opts.expected_refusal_check = true
+        elseif a == "--timeout" then
+            opts.timeout = assert(tonumber(take_val()), "invalid --timeout")
+        elseif a == "--show" then
+            opts.show = true
+        elseif a == "--out" then
+            opts.out_dir = take_val()
+        elseif a == "--report" then
+            opts.report = take_val()
+        else
+            die("unknown argument: " .. a)
+        end
+        i = i + 1
+    end
+    if not opts.profile then
+        opts.profile = opts.aot and "aot" or "jit"
+    end
+    if opts.profile ~= "aot" and opts.profile ~= "jit" then
+        die("invalid --profile (expected aot or jit): " .. tostring(opts.profile))
+    end
+    if opts.no_opt == nil then
+        opts.no_opt = opts.aot ~= nil
+    end
+    return opts
+end
+
+local function is_compiler_panic(r)
+    if r.signal or r.timed_out or r.truncated then
+        return true
+    end
+    local err = r.stderr
+    if err:find("panic:", 1, true)
+        or err:find("reached unreachable", 1, true)
+        or err:find("Segmentation fault", 1, true)
+        or err:find("AddressSanitizer", 1, true)
+        or err:find("thread %d+ panic") then
+        return true
+    end
+    return false
+end
+
+local function exe_for_script(path)
+    if path:sub(-4) == ".lua" or path:sub(-4) == ".mah" then
+        return path:sub(1, -5)
+    end
+    return path .. ".out"
+end
+
+local function run_prog(argv, timeout_sec)
+    argv.check = false
+    argv.timeout = timeout_sec
+    argv.max_bytes = 1048576
+    local r = proc.run(argv)
+    return {
+        ok = r.ok,
+        code = r.code,
+        signal = r.signal,
+        timed_out = r.timed_out,
+        truncated = r.truncated,
+        stdout = string.decode(r.stdout),
+        stderr = string.decode(r.stderr),
+    }
+end
+
+local function same_result(a, b)
+    return a.code == b.code and a.stdout == b.stdout and a.stderr == b.stderr
+end
+
+local function save_repro(out_dir, shape, seed, src_path, reason, detail)
+    mkdir_p(out_dir)
+    local base = string.format("%s/%s_%d", out_dir, shape, seed)
+    local src = read_all(src_path) or ""
+    write_all(base .. ".mah", src)
+    write_all(base .. ".diff", reason .. "\n" .. detail .. "\n")
+end
+
+local function write_report(path, fields)
+    local lines = {}
+    for _, kv in ipairs(fields) do
+        lines[#lines + 1] = kv[1] .. "\t" .. tostring(kv[2])
+    end
+    write_all(path, table.concat(lines, "\n") .. "\n")
+end
+
+local function main()
+    local opts = parse_args(arg)
+    ensure_gen(opts.gen)
+
+    if opts.show then
+        local shape = opts.shapes[1] or "general"
+        local r = proc.run({
+            opts.gen,
+            "--shape",
+            shape,
+            "--seed",
+            tostring(opts.seed_start),
+            "--profile=" .. opts.profile,
+            check = false,
+            timeout = 15,
+        })
+        if not r.ok then
+            die("fuzz-gen failed: " .. string.decode(r.stderr))
+        end
+        io.stdout:write(string.decode(r.stdout))
+        return
+    end
+
+    if not file_exists(opts.vm) then
+        die("VM binary not found: " .. opts.vm)
+    end
+    local vm_sha = sha256_file(opts.vm)
+    local aot_sha = "none"
+    if opts.aot then
+        if not file_exists(opts.aot) then
+            die("AOT binary not found: " .. opts.aot)
+        end
+        aot_sha = sha256_file(opts.aot)
+    end
+
+    local shapes = opts.shapes
+    if #shapes == 0 then
+        shapes = list_shapes(opts.gen)
+    end
+
+    mkdir_p(".zig-cache")
+    local mk = proc.run({
+        "mktemp",
+        "-d",
+        ".zig-cache/fuzz-work.XXXXXXXX",
+        check = false,
+        timeout = 15,
+    })
+    if not mk.ok then
+        die("mktemp failed")
+    end
+    local work_dir = (string.decode(mk.stdout):gsub("\n$", ""))
+
+    local seen_hash = {}
+    local fam_counts = { 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    local witnesses = {}
+    local witness_distinct = 0
+
+    local stats = {
+        total_generated = 0,
+        duplicates_skipped = 0,
+        distinct_executed = 0,
+        expected_refusals = 0,
+        unexpected_refusals = 0,
+        compiler_panics = 0,
+        crashes = 0,
+        timeouts = 0,
+        truncations = 0,
+        mismatches = 0,
+        failures = 0,
+    }
+
+    local count = opts.seed_end - opts.seed_start + 1
+
+    for _, shape in ipairs(shapes) do
+        local manifest_file = work_dir .. "/_manifest_" .. shape .. ".tsv"
+        local gen_r = proc.run({
+            opts.gen,
+            "--batch",
+            "--shape",
+            shape,
+            "--start",
+            tostring(opts.seed_start),
+            "--count",
+            tostring(count),
+            "--profile=" .. opts.profile,
+            "--out-dir",
+            work_dir,
+            "--manifest",
+            manifest_file,
+            check = false,
+            timeout = 60,
+        })
+        if not gen_r.ok then
+            proc.run({
+                "rm",
+                "-rf",
+                "--",
+                work_dir,
+                check = false,
+            })
+            die("fuzz-gen --batch failed on shape " .. shape .. ": " .. string.decode(gen_r.stderr))
+        end
+        local manifest_text = read_all(manifest_file)
+        if not manifest_text then
+            proc.run({
+                "rm",
+                "-rf",
+                "--",
+                work_dir,
+                check = false,
+            })
+            die("missing manifest file for shape " .. shape)
+        end
+
+        for line in manifest_text:gmatch("[^\n]+") do
+            local seed_s, sh, mask_s, witness, sha, exp_ref_s, src_path = line:match(
+                "^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]+)$"
+            )
+            if seed_s then
+                stats.total_generated = stats.total_generated + 1
+                if seen_hash[sha] then
+                    stats.duplicates_skipped = stats.duplicates_skipped + 1
+                else
+                    seen_hash[sha] = true
+                    local seed = tonumber(seed_s)
+                    local mask = tonumber(mask_s) or 0
+                    local exp_ref = exp_ref_s == "1"
+                    local failed = false
+
+                    -- 1. Tier-0 VM reference run
+                    local vm_res = run_prog({ opts.vm, src_path }, opts.timeout)
+                    if vm_res.timed_out then
+                        stats.timeouts = stats.timeouts + 1
+                        stats.failures = stats.failures + 1
+                        failed = true
+                        save_repro(opts.out_dir, sh, seed, src_path, "vm_timeout", "")
+                    elseif vm_res.truncated then
+                        stats.truncations = stats.truncations + 1
+                        stats.failures = stats.failures + 1
+                        failed = true
+                        save_repro(opts.out_dir, sh, seed, src_path, "vm_truncated", "")
+                    elseif vm_res.signal then
+                        stats.crashes = stats.crashes + 1
+                        stats.failures = stats.failures + 1
+                        failed = true
+                        save_repro(
+                            opts.out_dir,
+                            sh,
+                            seed,
+                            src_path,
+                            "vm_signal",
+                            "signal=" .. tostring(vm_res.signal)
+                        )
+                    end
+
+                    -- 2. Optional 3-way JIT oracle
+                    if not failed and opts.jit then
+                        for _, mode in ipairs({
+                            {
+                                label = "trace",
+                                argv = { opts.vm, "--trace", src_path },
+                            },
+                            {
+                                label = "jit-native",
+                                argv = { opts.vm, "--trace", "--jit-native", src_path },
+                            },
+                        }) do
+                            local jr = run_prog(mode.argv, opts.timeout)
+                            if jr.timed_out then
+                                stats.timeouts = stats.timeouts + 1
+                                stats.failures = stats.failures + 1
+                                failed = true
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    mode.label .. "_timeout",
+                                    ""
+                                )
+                                break
+                            elseif jr.truncated then
+                                stats.truncations = stats.truncations + 1
+                                stats.failures = stats.failures + 1
+                                failed = true
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    mode.label .. "_truncated",
+                                    ""
+                                )
+                                break
+                            elseif jr.signal then
+                                stats.crashes = stats.crashes + 1
+                                stats.failures = stats.failures + 1
+                                failed = true
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    mode.label .. "_signal",
+                                    "signal=" .. tostring(jr.signal)
+                                )
+                                break
+                            elseif not same_result(vm_res, jr) then
+                                stats.mismatches = stats.mismatches + 1
+                                stats.failures = stats.failures + 1
+                                failed = true
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    mode.label .. "_mismatch",
+                                    string.format(
+                                        "vm=(%s, %q, %q)\n%s=(%s, %q, %q)",
+                                        tostring(vm_res.code),
+                                        vm_res.stdout,
+                                        vm_res.stderr,
+                                        mode.label,
+                                        tostring(jr.code),
+                                        jr.stdout,
+                                        jr.stderr
+                                    )
+                                )
+                                break
+                            end
+                        end
+                    end
+
+                    -- 3. Optional AOT oracle (3-way with --no-opt, or 2-way with --single-aot)
+                    if not failed and opts.aot then
+                        local exe = exe_for_script(src_path)
+                        local exe_noopt = exe .. ".noopt"
+
+                        local function compile_and_run(label, extra_flag)
+                            rm_if_exists(exe)
+                            local c_argv = { opts.aot }
+                            if extra_flag then
+                                c_argv[#c_argv + 1] = extra_flag
+                            end
+                            c_argv[#c_argv + 1] = src_path
+                            local cr = run_prog(c_argv, opts.timeout)
+                            if not cr.ok then
+                                if is_compiler_panic(cr) then
+                                    stats.compiler_panics = stats.compiler_panics + 1
+                                    stats.failures = stats.failures + 1
+                                    save_repro(
+                                        opts.out_dir,
+                                        sh,
+                                        seed,
+                                        src_path,
+                                        label .. "_compiler_panic",
+                                        "sig=" .. tostring(cr.signal) .. "\n" .. cr.stderr
+                                    )
+                                    return nil, "fail"
+                                elseif exp_ref then
+                                    return nil, "expected_refusal"
+                                else
+                                    stats.unexpected_refusals = stats.unexpected_refusals + 1
+                                    stats.failures = stats.failures + 1
+                                    save_repro(
+                                        opts.out_dir,
+                                        sh,
+                                        seed,
+                                        src_path,
+                                        label .. "_unexpected_refusal",
+                                        cr.stderr
+                                    )
+                                    return nil, "fail"
+                                end
+                            end
+                            if exp_ref then
+                                stats.failures = stats.failures + 1
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    label .. "_expected_refusal_compiled",
+                                    ""
+                                )
+                                rm_if_exists(exe)
+                                return nil, "fail"
+                            end
+                            local run_path = exe
+                            if extra_flag then
+                                rm_if_exists(exe_noopt)
+                                os.rename(exe, exe_noopt)
+                                run_path = exe_noopt
+                            end
+                            local ar = run_prog({ run_path }, opts.timeout)
+                            rm_if_exists(run_path)
+                            if ar.timed_out then
+                                stats.timeouts = stats.timeouts + 1
+                                stats.failures = stats.failures + 1
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    label .. "_timeout",
+                                    ""
+                                )
+                                return nil, "fail"
+                            elseif ar.truncated then
+                                stats.truncations = stats.truncations + 1
+                                stats.failures = stats.failures + 1
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    label .. "_truncated",
+                                    ""
+                                )
+                                return nil, "fail"
+                            elseif ar.signal then
+                                stats.crashes = stats.crashes + 1
+                                stats.failures = stats.failures + 1
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    label .. "_signal",
+                                    "signal=" .. tostring(ar.signal)
+                                )
+                                return nil, "fail"
+                            elseif not same_result(vm_res, ar) then
+                                stats.mismatches = stats.mismatches + 1
+                                stats.failures = stats.failures + 1
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    label .. "_mismatch",
+                                    string.format(
+                                        "vm=(%s, %q, %q)\n%s=(%s, %q, %q)",
+                                        tostring(vm_res.code),
+                                        vm_res.stdout,
+                                        vm_res.stderr,
+                                        label,
+                                        tostring(ar.code),
+                                        ar.stdout,
+                                        ar.stderr
+                                    )
+                                )
+                                return nil, "fail"
+                            end
+                            return ar, "ok"
+                        end
+
+                        local r_full, st_full = compile_and_run("aot_full", nil)
+                        if st_full == "expected_refusal" then
+                            stats.expected_refusals = stats.expected_refusals + 1
+                            failed = true -- do not count toward distinct_executed
+                        elseif st_full ~= "ok" then
+                            failed = true
+                        elseif opts.no_opt then
+                            local r_noopt, st_noopt = compile_and_run("aot_noopt", "--no-opt")
+                            if st_noopt ~= "ok" then
+                                failed = true
+                            elseif not same_result(r_full, r_noopt) then
+                                stats.mismatches = stats.mismatches + 1
+                                stats.failures = stats.failures + 1
+                                failed = true
+                                save_repro(
+                                    opts.out_dir,
+                                    sh,
+                                    seed,
+                                    src_path,
+                                    "aot_full_vs_noopt_mismatch",
+                                    ""
+                                )
+                            end
+                        end
+                    end
+
+                    if not failed then
+                        stats.distinct_executed = stats.distinct_executed + 1
+                        for f_idx = 1, 9 do
+                            if (mask & (1 << (f_idx - 1))) ~= 0 then
+                                fam_counts[f_idx] = fam_counts[f_idx] + 1
+                            end
+                        end
+                        if not witnesses[witness] then
+                            witnesses[witness] = 0
+                            witness_distinct = witness_distinct + 1
+                        end
+                        witnesses[witness] = witnesses[witness] + 1
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. Separate expected-refusal probe bucket (untrialed features: io.write, string.format, pairs, ..., <close>)
+    if opts.aot and opts.expected_refusal_check then
+        for _, probe in ipairs(EXPECTED_REFUSAL_PROBES) do
+            local p_src = work_dir .. "/" .. probe.name .. ".mah"
+            local p_exe = exe_for_script(p_src)
+            write_all(p_src, probe.source)
+            rm_if_exists(p_exe)
+            local cr = run_prog({ opts.aot, p_src }, opts.timeout)
+            rm_if_exists(p_exe)
+            if cr.ok then
+                stats.failures = stats.failures + 1
+                save_repro(
+                    opts.out_dir,
+                    probe.name,
+                    0,
+                    p_src,
+                    "expected_refusal_unexpectedly_compiled",
+                    ""
+                )
+            elseif is_compiler_panic(cr) then
+                stats.compiler_panics = stats.compiler_panics + 1
+                stats.failures = stats.failures + 1
+                save_repro(
+                    opts.out_dir,
+                    probe.name,
+                    0,
+                    p_src,
+                    "expected_refusal_compiler_panic",
+                    cr.stderr
+                )
+            else
+                stats.expected_refusals = stats.expected_refusals + 1
+            end
+        end
+    end
+
+    proc.run({
+        "rm",
+        "-rf",
+        "--",
+        work_dir,
+        check = false,
+        timeout = 30,
+    })
+
+    -- 5. Enforce quotas
+    local quota_errors = {}
+    if stats.distinct_executed < opts.min_distinct then
+        quota_errors[#quota_errors + 1] = string.format(
+            "distinct_executed %d < min_distinct %d",
+            stats.distinct_executed,
+            opts.min_distinct
+        )
+    end
+    if opts.min_per_family > 0 then
+        for f_idx = 1, 9 do
+            if fam_counts[f_idx] < opts.min_per_family then
+                quota_errors[#quota_errors + 1] = string.format(
+                    "%s %d < min_per_family %d",
+                    FAMILY_NAMES[f_idx],
+                    fam_counts[f_idx],
+                    opts.min_per_family
+                )
+            end
+        end
+    end
+
+    local ok = stats.failures == 0 and #quota_errors == 0
+    local status = ok and "PASS" or "FAIL"
+
+    local report_fields = {
+        { "status", status },
+        { "profile", opts.profile },
+        { "binary_sha256", aot_sha },
+        { "vm_sha256", vm_sha },
+        { "no_opt_checked", tostring(opts.aot ~= nil and opts.no_opt) },
+        { "jit_checked", tostring(opts.jit) },
+        { "total_generated", stats.total_generated },
+        { "duplicates_skipped", stats.duplicates_skipped },
+        { "distinct_executed", stats.distinct_executed },
+        { "witness_distinct", witness_distinct },
+        { "expected_refusals", stats.expected_refusals },
+        { "unexpected_refusals", stats.unexpected_refusals },
+        { "compiler_panics", stats.compiler_panics },
+        { "crashes", stats.crashes },
+        { "timeouts", stats.timeouts },
+        { "truncations", stats.truncations },
+        { "mismatches", stats.mismatches },
+        { "failures", stats.failures },
+    }
+    for f_idx = 1, 9 do
+        report_fields[#report_fields + 1] = { FAMILY_NAMES[f_idx], fam_counts[f_idx] }
+    end
+
+    if opts.report then
+        write_report(opts.report, report_fields)
+    end
+
+    io.stdout:write(
+        string.format(
+            "fuzz(%s): status=%s distinct=%d witnesses=%d expected_refusals=%d failures=%d (mismatches=%d unexpected_refusals=%d panics=%d crashes=%d timeouts=%d)\n",
+            opts.profile,
+            status,
+            stats.distinct_executed,
+            witness_distinct,
+            stats.expected_refusals,
+            stats.failures,
+            stats.mismatches,
+            stats.unexpected_refusals,
+            stats.compiler_panics,
+            stats.crashes,
+            stats.timeouts
+        )
+    )
+    if not ok then
+        for _, qe in ipairs(quota_errors) do
+            io.stderr:write("fuzz.mah: quota unmet: " .. qe .. "\n")
+        end
+        os.exit(1)
+    end
+end
+
+main()

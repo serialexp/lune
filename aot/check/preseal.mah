@@ -1,0 +1,502 @@
+-- Canonical Fail-Closed Pre-Seal Gate (`just aot-preseal-check <cohort>`).
+-- Enforces SKILL.md §5B Stage 4 and doc 94 §Gates 5–6 before committing
+-- `seal.tsv` and `aot/trials/ledger.tsv`:
+--   * Cryptographically binds every Stage 1–3 receipt to the exact frozen
+--     `candidate.tsv` SHA-256 and the live ReleaseSafe binary SHA-256.
+--   * Verifies `private.tsv` and `private.sha256` directly (zero refusals,
+--     zero JIT PROCESS FAILUREs, exact digest match).
+--   * Keeps Gate 5 Safe/Fast parity strictly distinct from genuine Gate 6.
+--   * Verifies O(1) 3-cohort equally-spaced previously sealed regression checks
+--     (`i_k = floor(k * N / 3)`) with BOTH vs-JIT and vs-previous recorded.
+--   * Fails closed on ANY missing, stale, tampered, malformed, or failing item.
+
+local function die(msg)
+    io.stderr:write("preseal-check FAIL: " .. msg .. "\n")
+    os.exit(1)
+end
+
+local function check(cond, msg)
+    if not cond then
+        die(msg)
+    end
+end
+
+local function is_hex64(s)
+    return type(s) == "string" and #s == 64 and s:match("^[0-9a-f]+$") ~= nil
+end
+
+local function read_file(path)
+    local ok, f = pcall(io.open, path, "r")
+    check(ok and f ~= nil, "missing required file: " .. path)
+    local data = f:read("a")
+    f:close()
+    check(data and #data > 0, "empty file: " .. path)
+    return data
+end
+
+local function sha256_file(path)
+    local ok, f = pcall(io.open, path, "r")
+    check(ok and f ~= nil, "missing file for sha256: " .. path)
+    f:close()
+    local r = proc.run({
+        "/usr/bin/sha256sum",
+        "--",
+        path,
+        check = false,
+        timeout = 30,
+    })
+    check(r.ok, "sha256sum failed on " .. path)
+    local hex = string.decode(r.stdout):match("^([0-9a-f]+)")
+    check(is_hex64(hex), "invalid sha256 output for " .. path)
+    return hex
+end
+
+local function parse_kv_tsv(path)
+    local text = read_file(path)
+    local kv = {}
+    local rows = {}
+    local line_no = 0
+    for line in text:gmatch("[^\n]+") do
+        line_no = line_no + 1
+        if line:sub(1, 1) ~= "#" and line:match("%S") then
+            local cols = {}
+            for col in (line .. "\t"):gmatch("([^\t]*)\t") do
+                cols[#cols + 1] = col
+            end
+            check(#cols >= 2, string.format("%s:%d: expected key\\tvalue", path, line_no))
+            if cols[1] == "cohort_row" then
+                rows[#rows + 1] = cols
+            else
+                check(
+                    kv[cols[1]] == nil,
+                    string.format("%s:%d: duplicate key '%s'", path, line_no, cols[1])
+                )
+                kv[cols[1]] = cols[2]
+            end
+        end
+    end
+    return kv, rows
+end
+
+local function req_eq(kv, path, key, expected)
+    local v = kv[key]
+    check(
+        v == expected,
+        string.format(
+            "%s: key '%s' expected '%s', got '%s'",
+            path,
+            key,
+            tostring(expected),
+            tostring(v)
+        )
+    )
+end
+
+local function req_hex64(kv, path, key)
+    local v = kv[key]
+    check(
+        is_hex64(v),
+        string.format(
+            "%s: key '%s' must be 64-char lowercase hex, got '%s'",
+            path,
+            key,
+            tostring(v)
+        )
+    )
+    return v
+end
+
+local function req_int(kv, path, key)
+    local v = kv[key]
+    check(
+        v ~= nil and v:match("^%d+$") ~= nil,
+        string.format("%s: key '%s' must be non-negative int, got '%s'", path, key, tostring(v))
+    )
+    return tonumber(v)
+end
+
+local function parse_args(argv)
+    check(
+        #argv >= 1,
+        "usage: preseal.mah <cohort> [--receipts <dir>] [--candidate <path>] [--binary <path>] [--private-tsv <path>] [--private-sha <path>]"
+    )
+    local cohort = argv[1]
+    check(cohort:match("^[a-z0-9][a-z0-9-]*$") ~= nil, "invalid cohort name: " .. cohort)
+    local records_dir = "aot/trials/records/" .. cohort
+    local opts = {
+        cohort = cohort,
+        receipts_dir = records_dir .. "/preseal",
+        candidate_path = records_dir .. "/candidate.tsv",
+        binary_path = ".zig-cache/aot-compile",
+        private_tsv = records_dir .. "/private.tsv",
+        private_sha = records_dir .. "/private.sha256",
+    }
+    local i = 2
+    while i <= #argv do
+        local a = argv[i]
+        i = i + 1
+        check(i <= #argv, "missing value for " .. a)
+        local v = argv[i]
+        if a == "--receipts" then
+            opts.receipts_dir = v
+        elseif a == "--candidate" then
+            opts.candidate_path = v
+        elseif a == "--binary" then
+            opts.binary_path = v
+        elseif a == "--private-tsv" then
+            opts.private_tsv = v
+        elseif a == "--private-sha" then
+            opts.private_sha = v
+        else
+            die("unknown argument: " .. a)
+        end
+        i = i + 1
+    end
+    return opts
+end
+
+local function parse_candidate_binary_hash(candidate_path)
+    local text = read_file(candidate_path)
+    local first_line = text:match("^([^\n]+)")
+    check(first_line ~= nil, "empty candidate.tsv")
+    local bin_hash = first_line:match("^binary\t([0-9a-f]+)$")
+    check(is_hex64(bin_hash), "candidate.tsv line 1 must be 'binary\\t<64-hex>'")
+    return bin_hash
+end
+
+local function verify_private_score(private_tsv_path, private_sha_path, candidate_sha)
+    local tsv_sha = sha256_file(private_tsv_path)
+    local sha_text = read_file(private_sha_path)
+    local got_tsv_sha = sha_text:match("sha256 ([0-9a-f]+)")
+    local got_cand_sha = sha_text:match("candidate ([0-9a-f]+)")
+    local ids_csv = sha_text:match("ids ([^\n]+)")
+    check(got_tsv_sha == tsv_sha, "private.sha256 digest mismatch against private.tsv")
+    check(got_cand_sha == candidate_sha, "private.sha256 candidate mismatch against candidate.tsv")
+    check(ids_csv ~= nil and #ids_csv > 0, "private.sha256 missing ids")
+
+    local expected_ids = {}
+    local expected_count = 0
+    for id in (ids_csv .. ","):gmatch("([^,]+),") do
+        expected_ids[id] = true
+        expected_count = expected_count + 1
+    end
+    check(expected_count >= 1, "private.sha256 has 0 workload ids")
+
+    -- Independently parse private.tsv for refusals/failures and JIT PROCESS FAILUREs
+    local tsv_text = read_file(private_tsv_path)
+    local cand_rows = {}
+    local jit_rows = {}
+    local line_no = 0
+    for line in tsv_text:gmatch("[^\n]+") do
+        line_no = line_no + 1
+        local cols = {}
+        for col in (line .. "\t"):gmatch("([^\t]*)\t") do
+            cols[#cols + 1] = col
+        end
+        check(
+            #cols >= 3,
+            string.format("%s:%d: malformed private.tsv row", private_tsv_path, line_no)
+        )
+        local wid, role = cols[1], cols[2]
+        if role == "candidate" then
+            check(
+                cols[3] ~= "refused" and cols[3] ~= "failed" and cols[3] ~= "absent",
+                string.format("private.tsv: workload '%s' candidate status '%s'", wid, cols[3])
+            )
+            local warm = tonumber(cols[3])
+            local cold = tonumber(cols[4])
+            check(
+                warm ~= nil and cold ~= nil,
+                string.format("private.tsv: workload '%s' non-numeric candidate timing", wid)
+            )
+            cand_rows[wid] = { warm = warm, cold = cold }
+        elseif role == "jit" then
+            local warm = tonumber(cols[3])
+            local cold = tonumber(cols[4])
+            if warm and cold then
+                jit_rows[wid] = { warm = warm, cold = cold }
+            end
+        end
+    end
+
+    for id in pairs(expected_ids) do
+        local c = cand_rows[id]
+        check(c ~= nil, "private.tsv missing candidate row for " .. id)
+        local j = jit_rows[id]
+        if j then
+            check(
+                c.warm <= j.warm,
+                string.format(
+                    "private.tsv JIT PROCESS FAILURE (warm): %s cand=%d > jit=%d",
+                    id,
+                    c.warm,
+                    j.warm
+                )
+            )
+            check(
+                c.cold <= j.cold,
+                string.format(
+                    "private.tsv JIT PROCESS FAILURE (cold): %s cand=%d > jit=%d",
+                    id,
+                    c.cold,
+                    j.cold
+                )
+            )
+        end
+    end
+
+    return tsv_sha, expected_count
+end
+
+local function compute_spaced_cohorts(history_csv)
+    local items = {}
+    for name in (history_csv .. ","):gmatch("([^,]+),") do
+        local trimmed = name:match("^%s*(.-)%s*$")
+        if #trimmed > 0 then
+            items[#items + 1] = trimmed
+        end
+    end
+    local n = #items
+    check(n >= 1, "sealed_history must contain at least 1 prior cohort")
+    local selected = {}
+    if n <= 3 then
+        for i = 1, n do
+            selected[#selected + 1] = items[i]
+        end
+    else
+        for k = 1, 3 do
+            local idx = math.floor(k * n / 3)
+            selected[#selected + 1] = items[idx]
+        end
+    end
+    return n, selected
+end
+
+local function main()
+    local opts = parse_args(arg)
+
+    -- 0. Frozen candidate.tsv + live ReleaseSafe binary cryptographic binding
+    local candidate_sha = sha256_file(opts.candidate_path)
+    local expected_bin_sha = parse_candidate_binary_hash(opts.candidate_path)
+    local live_bin_sha = sha256_file(opts.binary_path)
+    check(
+        live_bin_sha == expected_bin_sha,
+        string.format(
+            "live ReleaseSafe binary drift: %s has sha256 %s, candidate.tsv expects %s",
+            opts.binary_path,
+            live_bin_sha,
+            expected_bin_sha
+        )
+    )
+
+    local dir = opts.receipts_dir
+
+    -- 1. Stage 1: External AST Architecture Gate
+    local p_arch = dir .. "/arch-gate.tsv"
+    local arch = parse_kv_tsv(p_arch)
+    req_eq(arch, p_arch, "cohort", opts.cohort)
+    req_eq(arch, p_arch, "status", "PASS")
+    req_eq(arch, p_arch, "candidate_sha256", candidate_sha)
+    check(req_int(arch, p_arch, "violations") == 0, p_arch .. ": violations must be 0")
+    check(
+        req_int(arch, p_arch, "positive_fixtures_passed") >= 1,
+        p_arch .. ": positive_fixtures_passed must be >= 1"
+    )
+    check(
+        req_int(arch, p_arch, "negative_fixtures_passed") >= 1,
+        p_arch .. ": negative_fixtures_passed must be >= 1"
+    )
+
+    -- 2. Stage 1: Unit & Audited Repro Gate (`just aot-test`)
+    local p_test = dir .. "/aot-test.tsv"
+    local atest = parse_kv_tsv(p_test)
+    req_eq(atest, p_test, "cohort", opts.cohort)
+    req_eq(atest, p_test, "status", "PASS")
+    req_eq(atest, p_test, "candidate_sha256", candidate_sha)
+    req_eq(atest, p_test, "binary_sha256", expected_bin_sha)
+    check(req_int(atest, p_test, "failures") == 0, p_test .. ": failures must be 0")
+    local r_tot = req_int(atest, p_test, "repros_total")
+    local r_pass = req_int(atest, p_test, "repros_passed")
+    check(
+        r_tot >= 75 and r_pass == r_tot,
+        string.format("%s: repros %d/%d (need >= 75/75)", p_test, r_pass, r_tot)
+    )
+
+    -- 3. Stage 1: Gate 5 Safe/Fast Determinism & Leak Check
+    local p_g5 = dir .. "/gate5-parity.tsv"
+    local g5_file_sha = sha256_file(p_g5)
+    local g5 = parse_kv_tsv(p_g5)
+    req_eq(g5, p_g5, "cohort", opts.cohort)
+    req_eq(g5, p_g5, "status", "PASS")
+    req_eq(g5, p_g5, "candidate_sha256", candidate_sha)
+    req_eq(g5, p_g5, "safe_sha256", expected_bin_sha)
+    local fast_sha = req_hex64(g5, p_g5, "fast_sha256")
+    check(
+        fast_sha ~= expected_bin_sha,
+        p_g5 .. ": fast_sha256 must be a distinct ReleaseFast peer binary"
+    )
+    req_eq(g5, p_g5, "safe_fast_identical", "true")
+    check(req_int(g5, p_g5, "leaks") == 0, p_g5 .. ": leaks must be 0")
+    check(req_int(g5, p_g5, "fixtures_checked") >= 1, p_g5 .. ": fixtures_checked must be >= 1")
+
+    -- 4. Stage 1: Differential Fuzzer Gate (>= 10,000 distinct, >= 500 per F1..F9, --no-opt checked)
+    local p_fuzz = dir .. "/fuzz.tsv"
+    local fuzz = parse_kv_tsv(p_fuzz)
+    req_eq(fuzz, p_fuzz, "status", "PASS")
+    req_eq(fuzz, p_fuzz, "profile", "aot")
+    req_eq(fuzz, p_fuzz, "binary_sha256", expected_bin_sha)
+    req_eq(fuzz, p_fuzz, "no_opt_checked", "true")
+    check(
+        req_int(fuzz, p_fuzz, "distinct_executed") >= 10000,
+        p_fuzz .. ": distinct_executed must be >= 10000"
+    )
+    check(
+        req_int(fuzz, p_fuzz, "witness_distinct") >= 9,
+        p_fuzz .. ": witness_distinct must be >= 9"
+    )
+    for fi = 1, 9 do
+        local fk = "F" .. tostring(fi)
+        check(req_int(fuzz, p_fuzz, fk) >= 500, p_fuzz .. ": " .. fk .. " must be >= 500")
+    end
+    for _, zero_k in ipairs({
+        "failures",
+        "timeouts",
+        "truncations",
+        "mismatches",
+        "crashes",
+        "compiler_panics",
+        "unexpected_refusals",
+    }) do
+        check(req_int(fuzz, p_fuzz, zero_k) == 0, p_fuzz .. ": " .. zero_k .. " must be 0")
+    end
+
+    -- 5. Stage 1: Genuine Gate 6 (strictly distinct from Gate 5 parity)
+    local p_g6 = dir .. "/gate6-profile.tsv"
+    local g6 = parse_kv_tsv(p_g6)
+    req_eq(g6, p_g6, "cohort", opts.cohort)
+    req_eq(g6, p_g6, "status", "PASS")
+    req_eq(g6, p_g6, "candidate_sha256", candidate_sha)
+    req_eq(g6, p_g6, "binary_sha256", expected_bin_sha)
+    req_eq(g6, p_g6, "cold_compile_profiled", "true")
+    req_eq(g6, p_g6, "same_output_verified", "true")
+    req_eq(g6, p_g6, "jit_transfer_recorded", "true")
+    local prof_sha = req_hex64(g6, p_g6, "profile_sha256")
+    check(
+        prof_sha ~= g5_file_sha,
+        p_g6 .. ": profile_sha256 duplicates gate5-parity.tsv (Gate 6 must be distinct)"
+    )
+    req_hex64(g6, p_g6, "rule_md_sha256")
+
+    -- 6. Stage 1: Independent LLM "WTF?!" Sanity Audit (Rule Z-9 bounded <= 3 rounds)
+    local p_wtf = dir .. "/wtf-audit.tsv"
+    local wtf = parse_kv_tsv(p_wtf)
+    req_eq(wtf, p_wtf, "cohort", opts.cohort)
+    req_eq(wtf, p_wtf, "status", "PASS")
+    req_eq(wtf, p_wtf, "candidate_sha256", candidate_sha)
+    local impl_p = wtf["implementer_provider"]
+    local rev_p = wtf["reviewer_provider"]
+    check(
+        impl_p and #impl_p > 0 and rev_p and #rev_p > 0,
+        p_wtf .. ": missing implementer/reviewer provider"
+    )
+    check(impl_p ~= rev_p, p_wtf .. ": reviewer_provider must differ from implementer_provider")
+    local rounds = req_int(wtf, p_wtf, "rounds")
+    check(rounds >= 1 and rounds <= 3, p_wtf .. ": rounds must be in 1..3 (Rule Z-9)")
+    check(req_int(wtf, p_wtf, "open_critical") == 0, p_wtf .. ": open_critical must be 0")
+    check(req_int(wtf, p_wtf, "open_high") == 0, p_wtf .. ": open_high must be 0")
+    req_hex64(wtf, p_wtf, "report_sha256")
+
+    -- 7. Stage 3: Independent Unseen Private Holdout (`private.tsv` + `private.sha256` + `private-holdout.tsv`)
+    local priv_tsv_sha, priv_ids = verify_private_score(
+        opts.private_tsv,
+        opts.private_sha,
+        candidate_sha
+    )
+    local p_priv = dir .. "/private-holdout.tsv"
+    local priv = parse_kv_tsv(p_priv)
+    req_eq(priv, p_priv, "cohort", opts.cohort)
+    req_eq(priv, p_priv, "status", "PASS")
+    req_eq(priv, p_priv, "candidate_sha256", candidate_sha)
+    req_eq(priv, p_priv, "binary_sha256", expected_bin_sha)
+    req_eq(priv, p_priv, "private_tsv_sha256", priv_tsv_sha)
+    local c_tot = req_int(priv, p_priv, "checks_total")
+    local c_pass = req_int(priv, p_priv, "checks_passed")
+    check(
+        c_tot >= priv_ids and c_pass == c_tot,
+        string.format("%s: checks %d/%d", p_priv, c_pass, c_tot)
+    )
+    for _, zero_k in ipairs({
+        "failures",
+        "refusals",
+        "mismatches",
+        "jit_process_failures",
+        "tier0_regressions",
+    }) do
+        check(req_int(priv, p_priv, zero_k) == 0, p_priv .. ": " .. zero_k .. " must be 0")
+    end
+
+    -- 8. Stage 3: O(1) 3-Cohort Equally-Spaced Previously Sealed Regression Checks
+    local p_reg = dir .. "/regression-3cohort.tsv"
+    local reg, reg_rows = parse_kv_tsv(p_reg)
+    req_eq(reg, p_reg, "cohort", opts.cohort)
+    req_eq(reg, p_reg, "status", "PASS")
+    req_eq(reg, p_reg, "candidate_sha256", candidate_sha)
+    req_eq(reg, p_reg, "binary_sha256", expected_bin_sha)
+    check(reg["sealed_history"] ~= nil, p_reg .. ": missing sealed_history")
+    local hist_n, want_cohorts = compute_spaced_cohorts(reg["sealed_history"])
+    check(
+        req_int(reg, p_reg, "sealed_history_count") == hist_n,
+        p_reg .. ": sealed_history_count mismatch"
+    )
+    check(
+        #reg_rows == #want_cohorts,
+        string.format("%s: expected %d cohort_row entries, got %d", p_reg, #want_cohorts, #reg_rows)
+    )
+    local seen_reg = {}
+    for idx, row in ipairs(reg_rows) do
+        -- cohort_row <prior_cohort> <status> <failures> <jit_process_failures> <vs_jit_recorded> <vs_previous_recorded> <tsv_sha256>
+        check(#row == 8, string.format("%s: cohort_row #%d must have 8 columns", p_reg, idx))
+        local prior = row[2]
+        check(prior ~= opts.cohort, p_reg .. ": regression cohort cannot be the new cohort itself")
+        check(
+            prior == want_cohorts[idx],
+            string.format(
+                "%s: cohort_row #%d expected '%s' (floor(k*N/3)), got '%s'",
+                p_reg,
+                idx,
+                want_cohorts[idx],
+                prior
+            )
+        )
+        check(not seen_reg[prior], p_reg .. ": duplicate regression cohort " .. prior)
+        seen_reg[prior] = true
+        check(row[3] == "PASS", p_reg .. ": regression cohort " .. prior .. " status is " .. row[3])
+        check(row[4] == "0", p_reg .. ": regression cohort " .. prior .. " failures=" .. row[4])
+        check(
+            row[5] == "0",
+            p_reg .. ": regression cohort " .. prior .. " jit_process_failures=" .. row[5]
+        )
+        check(
+            row[6] == "true",
+            p_reg .. ": regression cohort " .. prior .. " missing vs_jit_recorded=true"
+        )
+        check(
+            row[7] == "true",
+            p_reg .. ": regression cohort " .. prior .. " missing vs_previous_recorded=true"
+        )
+        check(is_hex64(row[8]), p_reg .. ": regression cohort " .. prior .. " invalid tsv_sha256")
+    end
+
+    io.stdout:write(
+        string.format(
+            "preseal-check PASS: cohort=%s candidate=%s binary=%s private_ids=%d regression_cohorts=%d\n",
+            opts.cohort,
+            candidate_sha:sub(1, 12),
+            expected_bin_sha:sub(1, 12),
+            priv_ids,
+            #reg_rows
+        )
+    )
+end
+
+main()

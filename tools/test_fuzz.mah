@@ -1,0 +1,279 @@
+-- Tests for tools/fuzz.mah and tools/fuzz_gen.zig (Stage 1 Shared Differential Fuzzer).
+
+local function die(msg)
+    io.stderr:write("test_fuzz FAIL: " .. msg .. "\n")
+    os.exit(1)
+end
+
+local function check(cond, msg)
+    if not cond then
+        die(msg)
+    end
+end
+
+local function write_file(path, data)
+    local f = assert(io.open(path, "w"))
+    f:write(data)
+    f:close()
+end
+
+local function read_file(path)
+    local f = assert(io.open(path, "r"))
+    local data = f:read("a")
+    f:close()
+    return data
+end
+
+local function sha256_file(path)
+    local r = proc.run({
+        "/usr/bin/sha256sum",
+        "--",
+        path,
+        check = false,
+        timeout = 15,
+    })
+    check(r.ok, "sha256sum failed on " .. path)
+    return string.decode(r.stdout):match("^([0-9a-f]+)")
+end
+
+local function run(argv)
+    argv.check = false
+    argv.timeout = 60
+    argv.max_bytes = 1048576
+    local r = proc.run(argv)
+    return r, string.decode(r.stdout), string.decode(r.stderr)
+end
+
+local vm = "./zig-out/bin/mahina"
+local mk = proc.run({
+    "mktemp",
+    "-d",
+    ".zig-cache/test-fuzz.XXXXXXXX",
+    check = false,
+    timeout = 15,
+})
+check(mk.ok, "mktemp failed")
+local tmp = (string.decode(mk.stdout):gsub("\n$", ""))
+
+local function cleanup()
+    proc.run({
+        "rm",
+        "-rf",
+        "--",
+        tmp,
+        check = false,
+        timeout = 30,
+    })
+end
+
+local ok, err = pcall(function()
+    -- 1. --show determinism
+    local r1, out1, err1 = run({
+        vm,
+        "tools/fuzz.mah",
+        "--show",
+        "--profile=aot",
+        "--shape",
+        "aot_arith_edge",
+        "--seed",
+        "7",
+    })
+    check(r1.ok, "--show #1 failed: " .. err1)
+    local r2, out2 = run({
+        vm,
+        "tools/fuzz.mah",
+        "--show",
+        "--profile=aot",
+        "--shape",
+        "aot_arith_edge",
+        "--seed",
+        "7",
+    })
+    check(r2.ok and out1 == out2, "--show not deterministic")
+    check(out1:find("-- witness:", 1, true) ~= nil, "--show missing reachability witness comment")
+
+    -- 2. --jit 3-way oracle across all 9 shapes (seeds 0-2 -> 27 distinct programs)
+    local rep_jit = tmp .. "/jit.tsv"
+    local rj, outj, errj = run({
+        vm,
+        "tools/fuzz.mah",
+        "--vm",
+        vm,
+        "--jit",
+        "--profile=jit",
+        "--seeds",
+        "0-2",
+        "--min-distinct",
+        "27",
+        "--report",
+        rep_jit,
+        "--out",
+        tmp .. "/repros-jit",
+    })
+    check(rj.ok, "3-way --jit smoke failed:\n" .. outj .. "\n" .. errj)
+    local jit_text = read_file(rep_jit)
+    check(jit_text:find("status\tPASS", 1, true) ~= nil, "jit report missing status PASS")
+    check(jit_text:find("jit_checked\ttrue", 1, true) ~= nil, "jit report missing jit_checked=true")
+    check(jit_text:find("failures\t0", 1, true) ~= nil, "jit report has failures")
+
+    -- 3. Mock AOT compiler wrapper (compiles via #!/bin/sh forwarding to VM; refuses untrialed features)
+    local mock_ok = tmp .. "/mock_aot_ok.sh"
+    write_file(mock_ok, [=[#!/bin/sh
+set -e
+if [ "$1" = "--no-opt" ]; then shift; fi
+src="$1"
+if grep -qE 'io\.write|string\.format|pairs\(|\.\.\.|<close>' "$src"; then
+  echo "$src:1: UnsupportedOperation (untrialed)" >&2
+  exit 1
+fi
+exe="${src%.mah}"
+cat > "$exe" <<EOF
+#!/bin/sh
+exec ./zig-out/bin/mahina "$src" "\$@"
+EOF
+chmod +x "$exe"
+]=])
+    proc.run({ "chmod", "+x", mock_ok, check = true })
+    local mock_ok_sha = sha256_file(mock_ok)
+
+    -- 3a. 3-way AOT oracle (tier-0 == --no-opt == full-opt) + expected-refusal bucket + report binding
+    local rep_aot = tmp .. "/aot.tsv"
+    local ra, outa, erra = run({
+        vm,
+        "tools/fuzz.mah",
+        "--vm",
+        vm,
+        "--aot",
+        mock_ok,
+        "--profile=aot",
+        "--seeds",
+        "0-2",
+        "--min-distinct",
+        "27",
+        "--expected-refusal-check",
+        "--report",
+        rep_aot,
+        "--out",
+        tmp .. "/repros-aot",
+    })
+    check(ra.ok, "3-way --aot mock run failed:\n" .. outa .. "\n" .. erra)
+    local aot_text = read_file(rep_aot)
+    check(aot_text:find("status\tPASS", 1, true) ~= nil, "aot report missing status PASS")
+    check(
+        aot_text:find("binary_sha256\t" .. mock_ok_sha, 1, true) ~= nil,
+        "aot report not bound to binary sha256"
+    )
+    check(
+        aot_text:find("no_opt_checked\ttrue", 1, true) ~= nil,
+        "aot report missing no_opt_checked=true"
+    )
+    check(
+        aot_text:find("expected_refusals\t5", 1, true) ~= nil,
+        "expected_refusals must be 5:\n" .. aot_text
+    )
+    check(
+        aot_text:find("distinct_executed\t27", 1, true) ~= nil,
+        "distinct_executed must be 27 (refusals separate):\n" .. aot_text
+    )
+
+    -- 4. Intentional mismatch detection (mock AOT prints wrong output)
+    local mock_bad = tmp .. "/mock_aot_bad.sh"
+    write_file(mock_bad, [=[#!/bin/sh
+set -e
+if [ "$1" = "--no-opt" ]; then shift; fi
+src="$1"
+exe="${src%.mah}"
+cat > "$exe" <<'EOF'
+#!/bin/sh
+echo "WRONG_OUTPUT"
+EOF
+chmod +x "$exe"
+]=])
+    proc.run({ "chmod", "+x", mock_bad, check = true })
+    local rep_bad = tmp .. "/bad.tsv"
+    local repro_bad_dir = tmp .. "/repros-bad"
+    local rb = run({
+        vm,
+        "tools/fuzz.mah",
+        "--vm",
+        vm,
+        "--aot",
+        mock_bad,
+        "--profile=aot",
+        "--shape",
+        "general",
+        "--seed",
+        "0",
+        "--report",
+        rep_bad,
+        "--out",
+        repro_bad_dir,
+    })
+    check(not rb.ok, "mock mismatch should fail closed")
+    local bad_text = read_file(rep_bad)
+    check(bad_text:find("status\tFAIL", 1, true) ~= nil, "mismatch report must have status FAIL")
+    check(bad_text:find("mismatches\t1", 1, true) ~= nil, "mismatch report must have mismatches=1")
+    local diff_saved = read_file(repro_bad_dir .. "/general_0.diff")
+    check(diff_saved:find("aot_full_mismatch", 1, true) ~= nil, "missing saved mismatch diff")
+
+    -- 5. Compiler panic detection (must NOT be classified as expected refusal)
+    local mock_panic = tmp .. "/mock_aot_panic.sh"
+    write_file(mock_panic, [=[#!/bin/sh
+echo "thread 1 panic: reached unreachable code" >&2
+exit 1
+]=])
+    proc.run({ "chmod", "+x", mock_panic, check = true })
+    local rep_panic = tmp .. "/panic.tsv"
+    local rp = run({
+        vm,
+        "tools/fuzz.mah",
+        "--vm",
+        vm,
+        "--aot",
+        mock_panic,
+        "--profile=aot",
+        "--shape",
+        "general",
+        "--seed",
+        "0",
+        "--expected-refusal-check",
+        "--report",
+        rep_panic,
+        "--out",
+        tmp .. "/repros-panic",
+    })
+    check(not rp.ok, "compiler panic should fail closed")
+    local panic_text = read_file(rep_panic)
+    check(
+        panic_text:find("compiler_panics\t6", 1, true) ~= nil,
+        "compiler_panics should count seed + 5 refusal probes:\n" .. panic_text
+    )
+    check(
+        panic_text:find("expected_refusals\t0", 1, true) ~= nil,
+        "panics must never count as expected_refusals"
+    )
+
+    -- 6. Unmet quota fails closed even with 0 failures
+    local rq = run({
+        vm,
+        "tools/fuzz.mah",
+        "--vm",
+        vm,
+        "--profile=aot",
+        "--shape",
+        "general",
+        "--seed",
+        "0",
+        "--min-distinct",
+        "10000",
+    })
+    check(not rq.ok, "unmet --min-distinct must fail closed")
+end)
+
+cleanup()
+if not ok then
+    die(tostring(err))
+end
+print(
+    "test_fuzz: PASS (6/6 suites: determinism, 3-way jit, 3-way aot+refusal+sha, mismatch, panic, quota)"
+)

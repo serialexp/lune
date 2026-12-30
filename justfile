@@ -441,6 +441,20 @@ aot-trial-gate:
     zig test aot/trials/inventory.zig
     ./zig-out/bin/mahina aot/trials/test.mah
 
+# External AST architectural gate for the unified AOT pipeline (doc 94).
+aot-arch-gate dir="aot/whole":
+    zig test aot/check/arch_gate.zig
+    zig run aot/check/arch_gate.zig -- {{quote(dir)}}
+
+# Shared differential fuzzer Stage 1 (Zig generator + Mahina 3-way runner).
+aot-fuzz *args: build
+    zig build-exe tools/fuzz_gen.zig -O ReleaseFast -femit-bin=.zig-cache/fuzz-gen
+    ./zig-out/bin/mahina tools/fuzz.mah {{args}}
+
+# Canonical fail-closed pre-seal gate (SKILL.md §5B Stage 4, doc 94).
+aot-preseal-check cohort *args: build
+    ./zig-out/bin/mahina aot/check/preseal.mah {{quote(cohort)}} {{args}}
+
 aot-source-test: build aot-parity-build aot-trial-gate
     ./zig-out/bin/mahina aot/cost/test_source.mah
 
