@@ -1,0 +1,1417 @@
+7f23880fa0d128dcc2176e38a6f7f244e1a18e1b85e0a1d4e85a35588132437f
+entry.c
+/* entry.c */
+#include "unified.h"
+
+#pragma GCC optimize ("O2", "no-tree-loop-distribute-patterns", "fp-contract=off")
+
+typedef uint64_t u64;
+typedef int64_t i64;
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef u64 __attribute__((may_alias)) u64a;
+typedef double v4d __attribute__((vector_size(32)));
+typedef double v4du __attribute__((vector_size(32), aligned(8), may_alias));
+typedef u64 v4u __attribute__((vector_size(32)));
+typedef u64 v4uu __attribute__((vector_size(32), aligned(8), may_alias));
+typedef i64 v4i __attribute__((vector_size(32)));
+typedef long long v4ll __attribute__((vector_size(32)));
+
+#define NOINL static __attribute__((noinline))
+#define INL static inline __attribute__((always_inline))
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+
+#define K1 0x9e3779b185ebca87ULL
+#define K2 0x517cc1b727220a95ULL
+#define SGN 0x8000000000000000ULL
+#define INFB 0x7ff0000000000000ULL
+#define QNANB 0x7ff8000000000000ULL
+#define ONEB 0x3ff0000000000000ULL
+
+#define U4(x) ((v4u){(x), (x), (x), (x)})
+#define I4(x) ((v4i){(x), (x), (x), (x)})
+#define D4(x) ((v4d){(x), (x), (x), (x)})
+#define LD4(p) ((v4d)*(const v4du *)(p))
+#define ST4(p, v) (*(v4du *)(p) = (v))
+#define LU4(p) ((v4u)*(const v4uu *)(p))
+#define MSK4(m) ((u32)__builtin_ia32_movmskpd256((v4d)(m)))
+
+INL u64 mix64(u64 h, u64 x) { return (h ^ x) * K1 + K2; }
+INL u64 dbits(double d) { union { double d; u64 u; } v; v.d = d; return v.u; }
+INL double fromb(u64 u) { union { double d; u64 u; } v; v.u = u; return v.d; }
+
+/* ---------- system calls and block helpers ---------- */
+
+INL long sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "cc", "memory");
+    return ret;
+}
+
+NOINL void *map_get(u64 size)
+{
+    long p = sys6(9, 0, (long)size, 3, 0x22, -1, 0);
+    return (u64)p > (u64)-4096L ? (void *)0 : (void *)p;
+}
+
+NOINL void map_put(void *p, u64 size)
+{
+    sys6(11, (long)p, (long)size, 0, 0, 0, 0);
+}
+
+INL void zero_words(void *p, u64 words)
+{
+    __asm__ volatile("rep stosq" : "+D"(p), "+c"(words) : "a"(0ULL) : "memory", "cc");
+}
+
+INL void copy_words(void *d, const void *s, u64 words)
+{
+    __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(words) : : "memory", "cc");
+}
+
+INL double dfloor(double x)
+{
+    double r;
+    __asm__("vroundsd $9, %1, %1, %0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INL double dceil(double x)
+{
+    double r;
+    __asm__("vroundsd $10, %1, %1, %0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INL double dsqrt(double x)
+{
+    double r;
+    __asm__("vsqrtsd %1, %1, %0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+/* Hardware conversion: out-of-range inputs give INT64_MIN, never UB. */
+INL i64 cvt64(double x)
+{
+    i64 r;
+    __asm__("vcvttsd2si %1, %0" : "=r"(r) : "x"(x));
+    return r;
+}
+
+/* ---------- pow: table-driven log/exp with a double-double middle ---------- */
+
+typedef struct { double invc, logc, tail; } LogT;
+typedef struct { double tail, v; } ExpT;
+
+#define PM(i) (0x69555 / 1048576.0 + ((i) + 0.5) / 128.0)
+#define PIC(i) (PM(i) < 1.0 ? (double)(int)(256.0 / (1.0 + PM(i)) + 0.5) / 128.0 \
+                            : (double)(int)(256.0 / PM(i) + 0.5) / 256.0)
+#define PLL(i) (-__builtin_logl(PIC(i)))
+#define PLC(i) ((double)(long long)(PLL(i) * 0x1p43L) * 0x1p-43)
+#define LOGE(i) { PIC(i), PLC(i), (double)(PLL(i) - (long double)PLC(i)) }
+
+#define PEL(i) (__builtin_exp2l((i) / 128.0L))
+#define PEH(i) ((double)PEL(i))
+#define EXPE(i) { (double)((PEL(i) - (long double)PEH(i)) / (long double)PEH(i)), PEH(i) }
+
+#define X2(F, i) F(i), F((i) + 1)
+#define X4(F, i) X2(F, i), X2(F, (i) + 2)
+#define X8(F, i) X4(F, i), X4(F, (i) + 4)
+#define X16(F, i) X8(F, i), X8(F, (i) + 8)
+#define X32(F, i) X16(F, i), X16(F, (i) + 16)
+#define X64(F, i) X32(F, i), X32(F, (i) + 32)
+#define X128(F, i) X64(F, i), X64(F, (i) + 64)
+
+static const LogT log_tab[128] = { X128(LOGE, 0) };
+static const ExpT exp_tab[128] = { X128(EXPE, 0) };
+
+/* ix: bits of a positive, finite, nonzero double; y finite and nonzero. */
+INL double pow_core(u64 ix, double y)
+{
+    if (UNLIKELY(!(ix >> 52))) {
+        ix = dbits(fromb(ix) * 0x1p52);
+        ix -= 52ULL << 52;
+    }
+    u64 tmp = ix - 0x3fe6955500000000ULL;
+    const LogT *lt = &log_tab[(tmp >> 45) & 127];
+    double kd = (double)((i64)tmp >> 52);
+    u64 iz = ix - (tmp & (0xfffULL << 52));
+    double z = fromb(iz);
+    double zhi = fromb((iz + (1ULL << 31)) & (~0ULL << 32));
+    double zlo = z - zhi;
+    double rhi = zhi * lt->invc - 1.0;
+    double rlo = zlo * lt->invc;
+    double r = rhi + rlo;
+    double t1 = kd * 0x1.62e42fefa3800p-1 + lt->logc;
+    double t2 = t1 + r;
+    double lo1 = kd * 0x1.ef35793c76730p-45 + lt->tail;
+    double lo2 = t1 - t2 + r;
+    double ar = -0.5 * r;
+    double arhi = -0.5 * rhi;
+    double arhi2 = rhi * arhi;
+    double h = t2 + arhi2;
+    double lo3 = rlo * (ar + arhi);
+    double lo4 = t2 - h + arhi2;
+    double r2 = r * r;
+    double p = (r * r2) * ((1.0 / 3.0 - r * 0.25) +
+               r2 * ((0.2 - r * (1.0 / 6.0)) +
+               r2 * ((1.0 / 7.0 - r * 0.125) + r2 * (1.0 / 9.0))));
+    double lo = lo1 + lo2 + lo3 + lo4 + p;
+    double lh = h + lo;
+    double ll = h - lh + lo;
+
+    double yhi = fromb(dbits(y) & (~0ULL << 27));
+    double ylo = y - yhi;
+    double lhi = fromb(dbits(lh) & (~0ULL << 27));
+    double llo = lh - lhi + ll;
+    double ehi = yhi * lhi;
+    double elo = ylo * lhi + y * llo;
+
+    u32 at = (u32)(dbits(ehi) >> 52) & 0x7ff;
+    if (UNLIKELY(at >= 0x409)) return ehi < 0.0 ? 0.0 : fromb(INFB);
+
+    double kz = ehi * 0x1.71547652b82fep7 + 0x1.8p52;
+    u64 ki = dbits(kz);
+    kz -= 0x1.8p52;
+    double q = ehi + kz * -0x1.62e42fefa0000p-8 + kz * -0x1.cf79abc9e3b39p-47;
+    q += elo;
+    const ExpT *et = &exp_tab[ki & 127];
+    u64 sb = dbits(et->v) + ((ki & ~127ULL) << 45);
+    double q2 = q * q;
+    double t = et->tail + q + q2 * (0.5 + q * (1.0 / 6.0)) +
+               q2 * q2 * (1.0 / 24.0 + q * (1.0 / 120.0));
+    if (LIKELY(at < 0x408)) {
+        double s = fromb(sb);
+        return s + s * t;
+    }
+    if (ehi > 0.0) {
+        double s = fromb(sb - (1009ULL << 52));
+        return 0x1p1009 * (s + s * t);
+    }
+    double s = fromb(sb + (1022ULL << 52));
+    double v = s + s * t;
+    if (v < 1.0) {
+        double l = s - v + s * t;
+        double hh = 1.0 + v;
+        l = 1.0 - hh + v + l;
+        v = (hh + l) - 1.0;
+    }
+    return 0x1p-1022 * v;
+}
+
+/* 0: not an integer, 1: odd, 2: even */
+INL int int_kind(u64 ay)
+{
+    u32 e = (u32)(ay >> 52);
+    if (e < 0x3ff) return 0;
+    if (e > 0x3ff + 52) return 2;
+    u64 one = 1ULL << (0x3ff + 52 - e);
+    if (ay & (one - 1)) return 0;
+    if (e == 0x3ff) return 1;
+    return (ay & one) ? 1 : 2;
+}
+
+NOINL double pow_f64(double x, double y)
+{
+    u64 ix = dbits(x), iy = dbits(y);
+    u64 ax = ix & ~SGN, ay = iy & ~SGN;
+    if (ay == 0 || ix == ONEB) return 1.0;
+    if (UNLIKELY(ax > INFB || ay > INFB)) return fromb(QNANB);
+    if (iy == ONEB) return x;
+    if (UNLIKELY(ay == INFB)) {
+        if (ax == ONEB) return 1.0;
+        return ((ax > ONEB) == !(iy >> 63)) ? fromb(INFB) : 0.0;
+    }
+    int yi = int_kind(ay);
+    u64 sign = (yi == 1) ? (ix & SGN) : 0;
+    if (UNLIKELY(ax == 0 || ax == INFB)) {
+        int big = (ax != 0) ^ (int)(iy >> 63);
+        return fromb(sign | (big ? INFB : 0));
+    }
+    if (!yi) {
+        if (ix >> 63) return fromb(QNANB);
+        if (ay == 0x3fe0000000000000ULL) {
+            double s = dsqrt(x);
+            return (iy >> 63) ? 1.0 / s : s;
+        }
+    } else if (ay <= 0x4030000000000000ULL) {
+        u32 n = (u32)fromb(ay);
+        u32 sig = 53 - (u32)__builtin_ctzll(ax | (1ULL << 52));
+        /* All partial powers are exact here, or there is a single rounding. */
+        if (sig * n <= 53 || n == 1 || (n == 2 && !(iy >> 63))) {
+            double p = 1.0, b = fromb(ax);
+            for (;;) {
+                if (n & 1) p = p * b;
+                n >>= 1;
+                if (!n) break;
+                b = b * b;
+            }
+            if (!(iy >> 63)) return fromb(dbits(p) | sign);
+            if (p >= 0x1p-1022 && p < fromb(INFB)) return fromb(dbits(1.0 / p) | sign);
+        }
+    }
+    return fromb(dbits(pow_core(ax, y)) | sign);
+}
+
+/* Four-lane pow_core for normal positive x. Lanes whose result might leave
+   the normal range are reported as not ok. Same operations as the scalar. */
+INL v4d core4(v4u ix, v4d y, v4u *ok)
+{
+    v4u tmp = ix - U4(0x3fe6955500000000ULL);
+    v4u li = (tmp >> 45) & U4(127ULL);
+    const LogT *a = &log_tab[li[0]], *b = &log_tab[li[1]];
+    const LogT *c = &log_tab[li[2]], *d = &log_tab[li[3]];
+    v4d invc = {a->invc, b->invc, c->invc, d->invc};
+    v4d logc = {a->logc, b->logc, c->logc, d->logc};
+    v4d ltail = {a->tail, b->tail, c->tail, d->tail};
+    v4d kd = (v4d)(((tmp >> 52) ^ U4(0x800ULL)) | U4(0x4330000000000000ULL))
+             - D4(0x1p52 + 2048.0);
+    v4u iz = ix - (tmp & U4(0xfffULL << 52));
+    v4d z = (v4d)iz;
+    v4d zhi = (v4d)((iz + U4(1ULL << 31)) & U4(~0ULL << 32));
+    v4d zlo = z - zhi;
+    v4d rhi = zhi * invc - D4(1.0);
+    v4d rlo = zlo * invc;
+    v4d r = rhi + rlo;
+    v4d t1 = kd * D4(0x1.62e42fefa3800p-1) + logc;
+    v4d t2 = t1 + r;
+    v4d lo1 = kd * D4(0x1.ef35793c76730p-45) + ltail;
+    v4d lo2 = t1 - t2 + r;
+    v4d ar = D4(-0.5) * r;
+    v4d arhi = D4(-0.5) * rhi;
+    v4d arhi2 = rhi * arhi;
+    v4d h = t2 + arhi2;
+    v4d lo3 = rlo * (ar + arhi);
+    v4d lo4 = t2 - h + arhi2;
+    v4d r2 = r * r;
+    v4d p = (r * r2) * ((D4(1.0 / 3.0) - r * D4(0.25)) +
+            r2 * ((D4(0.2) - r * D4(1.0 / 6.0)) +
+            r2 * ((D4(1.0 / 7.0) - r * D4(0.125)) + r2 * D4(1.0 / 9.0))));
+    v4d lo = lo1 + lo2 + lo3 + lo4 + p;
+    v4d lh = h + lo;
+    v4d ll = h - lh + lo;
+
+    v4d yhi = (v4d)((v4u)y & U4(~0ULL << 27));
+    v4d ylo = y - yhi;
+    v4d lhi = (v4d)((v4u)lh & U4(~0ULL << 27));
+    v4d llo = lh - lhi + ll;
+    v4d ehi = yhi * lhi;
+    v4d elo = ylo * lhi + y * llo;
+    *ok = (v4u)((v4i)((v4u)ehi & U4(~SGN)) < I4(0x4080000000000000LL));
+
+    v4d kz = ehi * D4(0x1.71547652b82fep7) + D4(0x1.8p52);
+    v4u ki = (v4u)kz;
+    kz = kz - D4(0x1.8p52);
+    v4d q = ehi + kz * D4(-0x1.62e42fefa0000p-8) + kz * D4(-0x1.cf79abc9e3b39p-47);
+    q = q + elo;
+    v4u ei = ki & U4(127ULL);
+    const ExpT *e0 = &exp_tab[ei[0]], *e1 = &exp_tab[ei[1]];
+    const ExpT *e2 = &exp_tab[ei[2]], *e3 = &exp_tab[ei[3]];
+    v4d etail = {e0->tail, e1->tail, e2->tail, e3->tail};
+    v4d ev = {e0->v, e1->v, e2->v, e3->v};
+    v4d s = (v4d)((v4u)ev + ((ki & U4(~127ULL)) << 45));
+    v4d q2 = q * q;
+    v4d t = etail + q + q2 * (D4(0.5) + q * D4(1.0 / 6.0)) +
+            q2 * q2 * (D4(1.0 / 24.0) + q * D4(1.0 / 120.0));
+    return s + s * t;
+}
+
+/* 11 + 53/n: shifting |x| left by this leaves zero exactly when the
+   significand is narrow enough for x^n to be exact. */
+static const uint8_t pow_sh[32] = {
+    64, 64, 37, 28, 24, 21, 19, 18, 17, 16, 16, 15, 15, 15, 14, 14, 14
+};
+
+INL void pow4(const double *xs, const double *ys, double *out)
+{
+    const v4u xi = LU4(xs), yi = LU4(ys);
+    const v4u ax = xi & U4(~SGN), ay = yi & U4(~SGN);
+    const v4d y = (v4d)yi;
+    const v4u xn = (v4u)((v4i)ax > I4(0x000fffffffffffffLL)) &
+                   (v4u)((v4i)ax < I4(0x7ff0000000000000LL));
+    const v4d yf = __builtin_ia32_roundpd256(y, 9);
+    const v4u isint = (v4u)(yf == y) & xn &
+                      (v4u)((v4i)ay < I4(0x4030000000000001LL));
+    const v4u frac = (v4u)(yf < y) & xn & (v4u)((v4i)xi > I4(0LL)) &
+                     ~(v4u)(ay == U4(0x3fe0000000000000ULL));
+    v4u have = U4(0ULL), sign = U4(0ULL);
+    v4d res = D4(0.0);
+
+    if (MSK4(isint)) {
+        const v4u ni = (v4u)((v4d)ay + D4(0x1p52)) & U4(31ULL);
+        const v4u sh = {pow_sh[ni[0]], pow_sh[ni[1]], pow_sh[ni[2]], pow_sh[ni[3]]};
+        v4d p = D4(1.0), b = (v4d)ax;
+        p = __builtin_ia32_blendvpd256(p, p * b, (v4d)(ni << 63));
+        b = b * b;
+        p = __builtin_ia32_blendvpd256(p, p * b, (v4d)(ni << 62));
+        b = b * b;
+        p = __builtin_ia32_blendvpd256(p, p * b, (v4d)(ni << 61));
+        b = b * b;
+        p = __builtin_ia32_blendvpd256(p, p * b, (v4d)(ni << 60));
+        b = b * b;
+        p = __builtin_ia32_blendvpd256(p, p * b, (v4d)(ni << 59));
+
+        const v4u rest = (v4u)__builtin_ia32_psllv4di((v4ll)ax, (v4ll)sh);
+        v4u good = (v4u)(rest == U4(0ULL)) |
+                   (v4u)(yi == U4(0x4000000000000000ULL));
+        const v4u neg = (v4u)((v4i)yi < I4(0LL));
+        if (MSK4(neg & isint)) {
+            const v4u pok = (v4u)(p >= D4(0x1p-1022)) &
+                            (v4u)((v4i)(v4u)p < I4(0x7ff0000000000000LL));
+            good &= ~neg | pok;
+            p = __builtin_ia32_blendvpd256(p, D4(1.0) / p, (v4d)neg);
+        }
+        sign = (ni << 63) & xi & isint;
+        have = good & isint;
+        res = (v4d)((v4u)p | sign);
+    }
+
+    const v4u need = (isint | frac) & ~have;
+    if (MSK4(need)) {
+        v4u ok;
+        v4d c = core4(ax, y, &ok);
+        c = (v4d)((v4u)c | sign);
+        res = __builtin_ia32_blendvpd256(c, res, (v4d)have);
+        have |= need & ok;
+    }
+    ST4(out, res);
+    u32 m = MSK4(have) ^ 15u;
+    while (UNLIKELY(m)) {
+        u32 k = (u32)__builtin_ctz(m);
+        out[k] = pow_f64(xs[k], ys[k]);
+        m &= m - 1;
+    }
+}
+
+/* ---------- generated record words, ready for hashing ---------- */
+
+#define ABW(k) (0xA5A50000ULL | (k))
+#define TAW(k) (((u64)(k) << 56) ^ ABW(k))
+
+/* x[k] = present ? bits(k) ^ (k << 56) : absent marker */
+INL void gen_x(u64 *x, u32 mask, u64 ival, double fval)
+{
+    const v4u b0 = {1, 2, 4, 8}, b1 = {16, 32, 64, 128};
+    const v4u b2 = {256, 512, 1024, 2048}, b3 = {4096, 8192, 16384, 32768};
+    const v4u i0 = {0, 17, 34, 51}, i1 = {68, 85, 102, 119};
+    const v4d d0 = {0.0, 0.25, 0.5, 0.75}, d1 = {1.0, 1.25, 1.5, 1.75};
+    const v4u a0 = {ABW(0), ABW(1), ABW(2), ABW(3)};
+    const v4u a1 = {ABW(4), ABW(5), ABW(6), ABW(7)};
+    const v4u a2 = {ABW(8), ABW(9), ABW(10), ABW(11)};
+    const v4u a3 = {ABW(12), ABW(13), ABW(14), ABW(15)};
+    const v4u t0 = {TAW(0), TAW(1), TAW(2), TAW(3)};
+    const v4u t1 = {TAW(4), TAW(5), TAW(6), TAW(7)};
+    const v4u t2 = {TAW(8), TAW(9), TAW(10), TAW(11)};
+    const v4u t3 = {TAW(12), TAW(13), TAW(14), TAW(15)};
+    const u64 mm = mask;
+    const v4u f = U4(mm), iv = U4(ival);
+    const v4d fv = D4(fval);
+    *(v4uu *)(x + 0) = (((iv + i0) ^ t0) & (v4u)((f & b0) == b0)) ^ a0;
+    *(v4uu *)(x + 4) = (((iv + i1) ^ t1) & (v4u)((f & b1) == b1)) ^ a1;
+    *(v4uu *)(x + 8) = (((v4u)(fv + d0) ^ t2) & (v4u)((f & b2) == b2)) ^ a2;
+    *(v4uu *)(x + 12) = (((v4u)(fv + d1) ^ t3) & (v4u)((f & b3) == b3)) ^ a3;
+}
+
+/* ---------- 1. record store ---------- */
+
+/* Creation operations supply initial field values lazily. Each record owns
+   at most one override node per field. Records grow up from the start of the
+   arena and nodes grow down from its end; every op adds at most one item. */
+
+typedef struct { u64 ci; double cf; } Cell;
+
+typedef union {
+    struct { u32 org; u16 mask, chg; u32 head, pad; } r;
+    struct { u64 bits; u32 fld, next; } n;
+} Item;
+
+#define LITEMS 1792u
+
+INL Item *node_find(const Item *a, u32 k, Item *top)
+{
+    Item *e = top - a->r.head;
+    while (e->n.fld != k) e = top - e->n.next;
+    return e;
+}
+
+INL u64 rget(const Item *a, u32 k, const UpRecOp *ops, Item *top, u64 *ab)
+{
+    const u32 p = ((u32)a->r.mask >> k) & 1u;
+    u64 v;
+    if (UNLIKELY(((u32)a->r.chg >> k) & 1u)) {
+        v = node_find(a, k, top)->n.bits;
+    } else {
+        const UpRecOp *o = ops + a->r.org;
+        if (k < 8) v = (u64)o->ival + (u64)k * 17;
+        else v = dbits(o->fval + (double)((int)k - 8) * 0.25);
+    }
+    *ab += p ^ 1u;
+    return v & (0 - (u64)p);
+}
+
+NOINL void rput(Item *a, u32 k, u64 bits, Item *top, u32 *edits)
+{
+    const u32 bit = 1u << k;
+    a->r.mask |= (u16)bit;
+    if (a->r.chg & bit) {
+        node_find(a, k, top)->n.bits = bits;
+        return;
+    }
+    const u32 h = ++*edits;
+    Item *e = top - h;
+    e->n.bits = bits;
+    e->n.fld = k;
+    e->n.next = a->r.head;
+    a->r.head = h;
+    a->r.chg |= (u16)bit;
+}
+
+uint32_t up_record_store(const UpRecordIn *in, UpRecordOut *out)
+{
+    if (!in || !out) return UP_BAD_ARGS;
+    const UpRecOp *ops = in->ops;
+    const u32 count = in->count, max_recs = in->max_recs;
+    const u32 cells = in->cells, rounds = in->rounds;
+    if (count > 262144 || max_recs == 0 || max_recs > 65536 || cells == 0 ||
+        cells > 64 || rounds == 0 || rounds > 16 ||
+        (u64)rounds * count > 524288 || (count > 0 && !ops))
+        return UP_BAD_ARGS;
+
+    Item local[LITEMS];
+    Cell cell[64];
+    u32 cap = count < LITEMS ? count : LITEMS;
+    Item *base = local, *top = local + cap;
+    void *map = 0;
+    u64 msz = 0;
+    u64 ph = 0, ab = 0, al = 0, cd = 0;
+    u32 st = UP_OK, live = 0, edits = 0, i = 0;
+
+/* Make room for one more item; happens at most once per session. */
+#define NEED_ITEM() do {                                                  \
+        if (UNLIKELY(live + edits == cap)) {                              \
+            msz = ((u64)count * sizeof(Item) + 4095) & ~4095ULL;          \
+            map = map_get(msz);                                           \
+            if (!map) { st = UP_OOM; goto done; }                         \
+            Item *nb = (Item *)map, *nt = nb + count;                     \
+            copy_words(nb, base, (u64)live * 2);                          \
+            copy_words(nt - edits, top - edits, (u64)edits * 2);          \
+            base = nb; top = nt; cap = count;                             \
+        }                                                                 \
+    } while (0)
+
+    for (u32 r = 0; r < rounds; r++) {
+        live = 0;
+        edits = 0;
+        for (u32 k = 0; k < cells; k++) { cell[k].ci = 0; cell[k].cf = 0.0; }
+        for (i = 0; i < count; i++) {
+            const UpRecOp *o = ops + i;
+            const u32 id = o->id, fd = o->field;
+            switch (o->kind) {
+            case UP_REC_CREATE: {
+                if (live >= max_recs || fd > 0xFFFF) goto bad;
+                NEED_ITEM();
+                Item *a = base + live++;
+                a->r.org = i;
+                a->r.mask = (u16)fd;
+                a->r.chg = 0;
+                a->r.head = 0;
+                break;
+            }
+            case UP_REC_SET_I64:
+                if (id >= live || fd > 7) goto bad;
+                NEED_ITEM();
+                rput(base + id, fd, (u64)o->ival, top, &edits);
+                break;
+            case UP_REC_SET_F64:
+                if (id >= live || fd - 8u > 7u) goto bad;
+                NEED_ITEM();
+                rput(base + id, fd, *(const u64a *)&o->fval, top, &edits);
+                break;
+            case UP_REC_CLEAR:
+                if (id >= live || fd > 15) goto bad;
+                base[id].r.mask &= (u16)~(1u << fd);
+                break;
+            case UP_REC_APPLY: {
+                const u32 aux = o->aux, ar = aux & 0xFFFFu, c = (aux >> 16) & 63u;
+                if (id >= live || ar >= live || c >= cells || (aux >> 22)) goto bad;
+                if (fd >= 4) { st = UP_BAD_HANDLER; goto done; }
+                Cell *cl = &cell[c];
+                if (fd == 3) {
+                    u64 x[16] __attribute__((aligned(32)));
+                    const Item *a = base + id;
+                    const UpRecOp *src = ops + a->r.org;
+                    const u32 m = a->r.mask;
+                    al += (id == ar);
+                    gen_x(x, m, (u64)src->ival, src->fval);
+                    for (u32 h = a->r.head; h;) {
+                        const Item *e = top - h;
+                        const u32 k = e->n.fld;
+                        if ((m >> k) & 1u) x[k] = e->n.bits ^ ((u64)k << 56);
+                        h = e->n.next;
+                    }
+                    for (u32 k = 0; k < 16; k++) ph = mix64(ph, x[k]);
+                    ab += 16 - (u32)__builtin_popcount(m);
+                    cd = mix64(cd, cl->ci);
+                    cd = mix64(cd, dbits(cl->cf));
+                    break;
+                }
+                NEED_ITEM();
+                al += (id == ar);
+                Item *a = base + id, *b = base + ar;
+                Item *dst;
+                u32 k;
+                u64 v;
+                if (fd == 0) {
+                    v = rget(a, 0, ops, top, &ab);
+                    v += rget(a, 7, ops, top, &ab);
+                    v += cl->ci;
+                    cl->ci = v;
+                    dst = b;
+                    k = 1;
+                } else if (fd == 1) {
+                    const double f8 = fromb(rget(a, 8, ops, top, &ab));
+                    const double f15 = fromb(rget(a, 15, ops, top, &ab));
+                    double t = f8 * 1.25;
+                    t = t + f15;
+                    cl->cf = cl->cf + t;
+                    v = dbits(cl->cf);
+                    dst = b;
+                    k = 9;
+                } else {
+                    v = rget(a, 3, ops, top, &ab) * 3;
+                    v += rget(b, 1, ops, top, &ab);
+                    v += cl->ci;
+                    cl->ci ^= v;
+                    dst = a;
+                    k = 4;
+                }
+                rput(dst, k, v, top, &edits);
+                break;
+            }
+            default:
+                goto bad;
+            }
+        }
+        cd = mix64(cd, live);
+        for (u32 k = 0; k < cells; k++) {
+            cd = mix64(cd, cell[k].ci);
+            cd = mix64(cd, dbits(cell[k].cf));
+        }
+    }
+    goto done;
+bad:
+    st = UP_BAD_ARGS;
+done:
+    if (map) map_put(map, msz);
+    out->present_hash = ph;
+    out->absent_count = ab;
+    out->alias_hits = al;
+    out->cell_digest = cd;
+    out->live_recs = live;
+    out->completed = i;
+    return st;
+}
+
+/* ---------- 2. sparse map ---------- */
+
+/* A slot is hash(32) | code(7) << 19 | (index of latest writing op + 1).
+   The operation stream itself owns keys and values. Zero means vacant. */
+
+#define LSLOTS 2048u
+#define IDXM 0x7ffffu
+
+typedef struct {
+    u32 bin[19];
+    u32 small;
+    u64 cached;
+    u32 valid, pad;
+} Border;
+
+typedef struct {
+    u64 *s;
+    const UpTblOp *ops;
+    void *map;
+    u64 msz;
+    u32 mask, used;
+} Tab;
+
+INL u64 slot_want(u64 key, u32 code)
+{
+    u64 x = key ^ (key >> 32);
+    x *= K1;
+    x ^= x >> 29;
+    const u32 h = (u32)(x >> 32) + code * 0x85ebca87u;
+    return ((u64)h << 32) | ((u64)code << 19);
+}
+
+INL const UpTblOp *slot_op(const UpTblOp *ops, u64 v)
+{
+    return ops + (((u32)v & IDXM) - 1u);
+}
+
+INL u64 slot_key(const UpTblOp *ops, u64 v)
+{
+    const UpTblOp *o = slot_op(ops, v);
+    u64 k = o->key.bits;
+    if (UNLIKELY(o->key.tag == UP_F64) && ((v >> 19) & 7) == UP_I64)
+        k = (u64)cvt64(fromb(k));
+    return k;
+}
+
+INL u32 tab_find(const Tab *t, u64 key, u64 want)
+{
+    const u64 *s = t->s;
+    const u32 mask = t->mask;
+    u32 i = (u32)(want >> 32) & mask;
+    for (;;) {
+        const u64 v = s[i];
+        if (!v) return i;
+        if (!((v ^ want) >> 19) && LIKELY(slot_key(t->ops, v) == key)) return i;
+        i = (i + 1) & mask;
+    }
+}
+
+NOINL int tab_grow(Tab *t, u32 remaining)
+{
+    const u32 old = t->mask + 1;
+    u32 nc = old * 2;
+    if (remaining > nc && old < 131072u) nc *= 2;
+    const u64 sz = (u64)nc * 8;
+    u64 *ns = (u64 *)map_get(sz);
+    if (!ns) return 0;
+    const u32 mask = nc - 1;
+    for (u32 i = 0; i < old; i++) {
+        const u64 v = t->s[i];
+        if (!v) continue;
+        u32 j = (u32)(v >> 32) & mask;
+        while (ns[j]) j = (j + 1) & mask;
+        ns[j] = v;
+    }
+    if (t->map) map_put(t->map, t->msz);
+    t->s = ns;
+    t->map = ns;
+    t->msz = sz;
+    t->mask = mask;
+    return 1;
+}
+
+/* Backward-shift deletion: no tombstones, so churn never grows storage. */
+NOINL void tab_erase(Tab *t, u32 hole)
+{
+    u64 *s = t->s;
+    const u32 mask = t->mask;
+    u32 j = hole;
+    for (;;) {
+        j = (j + 1) & mask;
+        const u64 v = s[j];
+        if (!v) break;
+        const u32 h = (u32)(v >> 32) & mask;
+        if (((j - h) & mask) >= ((j - hole) & mask)) { s[hole] = v; hole = j; }
+    }
+    s[hole] = 0;
+    t->used--;
+}
+
+INL void border_change(Border *b, u64 key, u32 delta)
+{
+    if ((i64)key <= 0) return;
+    b->valid = 0;
+    if (key < 262144u) {
+        b->bin[32u - (u32)__builtin_clz((u32)key)] += delta;
+        b->small += delta;
+    }
+}
+
+NOINL int tab_has(const Tab *t, u32 code, u64 key)
+{
+    return t->s[tab_find(t, key, slot_want(key, code))] != 0;
+}
+
+NOINL u64 tab_border(const Tab *t, Border *b, u32 table)
+{
+    const u32 code = (table << 3) | UP_I64;
+    u32 total = b->small;
+    u64 p = 0, lo, hi;
+    for (u32 k = 18; k >= 3; k--) {
+        if (total > (1u << (k - 1))) { p = 1ULL << k; break; }
+        total -= b->bin[k];
+    }
+    if (p && !tab_has(t, code, p - 1)) {
+        lo = 0;
+        hi = p - 1;
+    } else {
+        lo = p ? p - 1 : 0;
+        hi = lo + 1;
+        while (tab_has(t, code, hi)) {
+            lo = hi;
+            if (hi > 0x3fffffffffffffffULL) {
+                while (lo != 0x7fffffffffffffffULL && tab_has(t, code, lo + 1)) lo++;
+                hi = lo;
+                break;
+            }
+            hi *= 2;
+        }
+    }
+    while (hi - lo > 1 && hi > lo) {
+        const u64 mid = lo + (hi - lo) / 2;
+        if (tab_has(t, code, mid)) lo = mid; else hi = mid;
+    }
+    b->cached = lo;
+    b->valid = 1;
+    return lo;
+}
+
+INL u32 val_bad(u64 bits, u64 tag)
+{
+    return (u32)(tag > UP_STR) | ((u32)(tag == UP_NIL) & (u32)(bits != 0)) |
+           ((u32)(tag == UP_BOOL) & (u32)(bits > 1));
+}
+
+#define TBLK 16u
+
+uint32_t up_table_sparse(const UpTableIn *in)
+{
+    if (!in) return UP_BAD_ARGS;
+    const UpTblOp *ops = in->ops;
+    UpTblObs *obs = in->obs;
+    const u32 count = in->count, tables = in->tables;
+    if (tables == 0 || tables > 16 || count > 262144 || (count > 0 && (!ops || !obs)))
+        return UP_BAD_ARGS;
+    if (!count) return UP_OK;
+
+    u64 local[LSLOTS];
+    Border bd[16];
+    u64 keys[TBLK], want[TBLK];
+    u32 st = UP_OK, lg = 4;
+    while (lg < 11 && (3u << lg) / 4 < count) lg++;
+    zero_words(local, 1ULL << lg);
+    zero_words(bd, (u64)tables * (sizeof(Border) / 8));
+    Tab t;
+    t.s = local;
+    t.ops = ops;
+    t.map = 0;
+    t.msz = 0;
+    t.mask = (1u << lg) - 1;
+    t.used = 0;
+
+    for (u32 i = 0; i < count;) {
+        const u32 lim = count - i < TBLK ? count - i : TBLK;
+        u32 m;
+        /* Validate, normalize, hash and prefetch a short block. */
+        for (m = 0; m < lim; m++) {
+            const UpTblOp *o = ops + i + m;
+            const u32 tb = o->target, act = o->action;
+            if (UNLIKELY(tb >= tables || act > UP_TBL_BORDER)) break;
+            if (act == UP_TBL_BORDER) continue;
+            u64 kb = o->key.bits, kt = o->key.tag;
+            u32 bad = val_bad(kb, kt);
+            if (act == UP_TBL_WRITE) bad |= val_bad(o->value.bits, o->value.tag);
+            if (UNLIKELY(bad)) break;
+            if (kt == UP_F64) {
+                const double x = fromb(kb);
+                if (x != x) {
+                    kt = 7;
+                } else if (x >= -0x1p63 && x < 0x1p63) {
+                    const i64 k = (i64)x;
+                    if ((double)k == x) { kb = (u64)k; kt = UP_I64; }
+                }
+            }
+            const u64 w = slot_want(kb, (tb << 3) | (u32)kt);
+            keys[m] = kb;
+            want[m] = w;
+            if (t.mask >= 4095u)
+                __builtin_prefetch(t.s + ((u32)(w >> 32) & t.mask));
+        }
+
+        for (u32 j = 0; j < m; j++) {
+            const UpTblOp *o = ops + i + j;
+            UpTblObs *res = obs + i + j;
+            const u32 act = o->action;
+            u64 rb = 0, rt = UP_NIL, rs = UP_OK;
+            Border *b = bd + o->target;
+            if (act == UP_TBL_BORDER) {
+                rb = b->valid ? b->cached : tab_border(&t, b, o->target);
+                rt = UP_I64;
+            } else {
+                const u64 w = want[j], kb = keys[j];
+                const u32 kt = (u32)(w >> 19) & 7u;
+                if (UNLIKELY(kt == UP_NIL || kt == 7u)) {
+                    if (act == UP_TBL_WRITE) rs = kt ? UP_KEY_NAN : UP_KEY_NIL;
+                } else {
+                    u32 p = tab_find(&t, kb, w);
+                    const u64 v = t.s[p];
+                    if (act == UP_TBL_READ) {
+                        if (v) {
+                            const UpTblOp *src = slot_op(ops, v);
+                            rb = src->value.bits;
+                            rt = src->value.tag;
+                        }
+                    } else if (o->value.tag != UP_NIL) {
+                        if (!v) {
+                            if (UNLIKELY((t.used + 1) * 4 > (t.mask + 1) * 3)) {
+                                if (!tab_grow(&t, count - i - j)) {
+                                    st = UP_OOM;
+                                    goto done;
+                                }
+                                p = (u32)(w >> 32) & t.mask;
+                                while (t.s[p]) p = (p + 1) & t.mask;
+                            }
+                            t.used++;
+                            if (kt == UP_I64) border_change(b, kb, 1u);
+                        }
+                        t.s[p] = w | (i + j + 1u);
+                    } else if (v) {
+                        if (kt == UP_I64) border_change(b, kb, ~0u);
+                        tab_erase(&t, p);
+                    }
+                }
+            }
+            res->value.bits = rb;
+            res->value.tag = rt;
+            res->status = rs;
+        }
+        if (UNLIKELY(m < lim)) { st = UP_BAD_ARGS; break; }
+        i += m;
+    }
+done:
+    if (t.map) map_put(t.map, t.msz);
+    return st;
+}
+
+/* ---------- 3. array stencil ---------- */
+
+/* Accumulate the digest of dst[b..e). */
+NOINL void arr_digest(const double *d, u64 b, u64 e, u64 *acc)
+{
+    v4u sum = U4(0ULL), xr = U4(0ULL);
+    v4u w = {(b + 1) * K1, (b + 2) * K1, (b + 3) * K1, (b + 4) * K1};
+    const v4u step = U4(4 * K1);
+    u64 i = b;
+    for (; i + 4 <= e; i += 4) {
+        const v4u v = LU4(d + i);
+        sum += v;
+        xr ^= v ^ w;
+        w += step;
+    }
+    u64 s = acc[0] + sum[0] + sum[1] + sum[2] + sum[3];
+    u64 x = acc[1] ^ xr[0] ^ xr[1] ^ xr[2] ^ xr[3];
+    for (; i < e; i++) {
+        const u64 v = dbits(d[i]);
+        s += v;
+        x ^= v ^ ((i + 1) * K1);
+    }
+    acc[0] = s;
+    acc[1] = x;
+}
+
+uint32_t up_array_stencil(const UpArrayIn *in, UpArrayOut *out)
+{
+    if (!in || !out) return UP_BAD_ARGS;
+    const double *src = in->src, *aux = in->aux;
+    double *dst = in->dst;
+    const u64 n = in->n;
+    const u32 passes = in->passes, mode = in->mode;
+    if (in->pad != 0 || n > 262144 || passes == 0 || passes > 32 ||
+        (u64)passes * n > 2097152 || mode > UP_ARR_BACKWARD_DIFF ||
+        (n > 0 && (!src || !aux || !dst)))
+        return UP_BAD_ARGS;
+    const double alpha = in->alpha, beta = in->beta, gamma = in->gamma;
+    const double lo = in->lo, hi = in->hi;
+    double acc = 0.0;
+    u64 dg[2] = {0, 0};
+
+    const u64 S = (u64)src, A = (u64)aux, D = (u64)dst, N = 8 * n;
+    const u64 dls = D - S, dla = D - A;
+    const int ds = S + N <= D || D + N <= S;
+    const int da = A + N <= D || D + N <= A;
+    /* Elementwise independent: passes can be tiled. */
+    const int indep = (ds || S == D) && (da || A == D);
+
+    if (mode == UP_ARR_STENCIL) {
+        /* If every input element is either never written or was already
+           rewritten earlier in the same pass, all passes are identical. */
+        const int same = (D >= S + 8 || S >= D + N) && (D >= A + 8 || A >= D + N);
+        const u32 P = same ? 1 : passes;
+        const u64 step = (P == 1 || indep) ? 1024 : n;
+        const int vec = dls - 1 >= 31 && dla - 1 >= 31;
+        const int carry = dls == 8;
+        const v4d va = D4(alpha), vb = D4(beta), vg = D4(gamma);
+        const v4d vl = D4(lo), vh = D4(hi);
+        for (u64 b = 0; b < n; b += step) {
+            const u64 e = b + step < n ? b + step : n;
+            for (u32 p = 0; p < P; p++) {
+                u64 i = b;
+                if (vec) {
+                    for (; i + 4 <= e; i += 4) {
+                        v4d t = LD4(src + i) * va;
+                        t = t + LD4(aux + i);
+                        t = t * vb;
+                        t = t + vg;
+                        t = __builtin_ia32_maxpd256(vl, t);
+                        t = __builtin_ia32_minpd256(vh, t);
+                        ST4(dst + i, t);
+                    }
+                }
+                if (i >= e) continue;
+                double x = src[i];
+                for (;;) {
+                    double t = x * alpha;
+                    t = t + aux[i];
+                    t = t * beta;
+                    t = t + gamma;
+                    t = (t < lo) ? lo : t;
+                    t = (hi < t) ? hi : t;
+                    dst[i] = t;
+                    if (++i >= e) break;
+                    x = carry ? t : src[i];
+                }
+            }
+            arr_digest(dst, b, e, dg);
+        }
+    } else if (mode == UP_ARR_ORDERED_RED) {
+        acc = in->init_acc;
+        for (u32 p = 0; p < passes; p++) {
+            for (u64 i = 0; i < n; i++) {
+                double t = src[i] * alpha;
+                t = t + aux[i];
+                t = t * beta;
+                acc = acc + t;
+                dst[i] = acc;
+            }
+        }
+        arr_digest(dst, 0, n, dg);
+    } else {
+        const int same = (S >= D + 8 || D >= S + N) && (A >= D + 8 || D >= A + N);
+        const u32 P = same ? 1 : passes;
+        const u64 step = indep ? 1024 : n;
+        const int vec = (0 - dls) - 1 >= 31 && (0 - dla) - 1 >= 31;
+        const int carry = dls == (u64)-8;
+        const v4d va = D4(alpha), vz = D4(0.0);
+        const v4u vs = U4(SGN);
+        for (u64 b = 0; b < n; b += step) {
+            const u64 e = b + step < n ? b + step : n;
+            for (u32 p = 0; p < P; p++) {
+                u64 i = e;
+                if (vec) {
+                    for (; i >= b + 4; i -= 4) {
+                        v4d t = LD4(src + i - 4) * va;
+                        t = t - LD4(aux + i - 4);
+                        const v4u neg = (v4u)(t < vz) & vs;
+                        ST4(dst + i - 4, (v4d)((v4u)t ^ neg));
+                    }
+                }
+                if (i <= b) continue;
+                double x = src[i - 1];
+                for (;;) {
+                    --i;
+                    double t = x * alpha;
+                    t = t - aux[i];
+                    t = (t < 0.0) ? -t : t;
+                    dst[i] = t;
+                    if (i <= b) break;
+                    x = carry ? t : src[i - 1];
+                }
+            }
+            arr_digest(dst, b, e, dg);
+        }
+    }
+
+    out->ordered_acc = acc;
+    out->bit_sum = dg[0];
+    out->bit_xor = dg[1];
+    out->count = (u64)passes * n;
+    return UP_OK;
+}
+
+/* ---------- 4. numeric edges ---------- */
+
+INL int in_i64(double v) { return v >= -0x1p63 && v < 0x1p63; }
+
+/* pow_f64 and pow4 only ever produce the canonical NaN, whose bit pattern
+   is also unchanged by the FRAC rounding mask. */
+NOINL void pow_run(const UpNumericIn *in, UpNumericOut *out)
+{
+    const double *xs = in->xs, *ys = in->ys;
+    double *df = in->dst_f;
+    const u32 n = in->n;
+    const u64 add = in->mode == UP_NUM_POW_FRAC ? 0x800ULL : 0;
+    const u64 msk = in->mode == UP_NUM_POW_FRAC ? ~0xFFFULL : ~0ULL;
+    u64 hf = 0, ec = 0;
+    u32 i = 0;
+    for (; i + 4 <= n; i += 4) {
+        double *d = df + i;
+        pow4(xs + i, ys + i, d);
+        const v4d r = LD4(d);
+        const v4u e = (v4u)(r >= D4(-0x1p63)) & (v4u)(r < D4(0x1p63)) &
+                      (v4u)(__builtin_ia32_roundpd256(r, 11) == r);
+        ec += (u32)__builtin_popcount(MSK4(e));
+        const u64a *u = (const u64a *)d;
+        hf = mix64(hf, (u[0] + add) & msk);
+        hf = mix64(hf, (u[1] + add) & msk);
+        hf = mix64(hf, (u[2] + add) & msk);
+        hf = mix64(hf, (u[3] + add) & msk);
+    }
+    for (; i < n; i++) {
+        const double r = pow_f64(xs[i], ys[i]);
+        df[i] = r;
+        hf = mix64(hf, (dbits(r) + add) & msk);
+        if (in_i64(r) && (double)(i64)r == r) ec++;
+    }
+    out->hash_f = hf;
+    out->hash_i = 0;
+    out->exact_int_count = ec;
+    out->completed = n;
+    out->pad = 0;
+}
+
+NOINL u32 int_run(const UpNumericIn *in, UpNumericOut *out)
+{
+    const double *xs = in->xs;
+    const i64 *ia = in->ia, *ib = in->ib;
+    double *df = in->dst_f;
+    i64 *di = in->dst_i;
+    const u32 n = in->n;
+    u64 hf = 0, hi = 0, ec = 0;
+    u32 st = UP_OK, i;
+
+    for (i = 0; i < n; i++) {
+        const i64 a = ia[i], b = ib[i];
+        const double x = xs[i];
+        if (UNLIKELY(b == 0)) { st = UP_DIV_ZERO; break; }
+        const double fl = dfloor(x), ce = dceil(x);
+        const double sum = fl + ce;
+        /* Doubles are integers near +-2^63, so floor and ceil are in
+           range exactly when x is. */
+        const u64 ge = (u64)(x >= -0x1p63), lt = (u64)(x < 0x1p63);
+        const u64 fits = ge & lt, fm = 0 - fits;
+        const u64 fi = (u64)cvt64(fl) & fm, ci = (u64)cvt64(ce) & fm;
+        const u64 s = (u64)(b >> 63);          /* all ones when b < 0 */
+
+        const u64 lim0 = fi ^ ((fi ^ ci) & s);
+        const u64 limx = 0x7fffffffffffffffULL ^ s;
+        const u64 lim = (lim0 & fm) | (limx & ~fm);
+        const u64 diff = ((lim - (u64)a) ^ s) - s;
+        const u64 mag = ((u64)b ^ s) - s;
+        const u64 up = ge & (u64)(a <= (i64)lim);
+        const u64 dn = lt & (u64)(a >= (i64)lim);
+        const u64 valid = (up & ~s) | (dn & s);
+        const u64 trips = (diff / mag + 1) & (0 - valid);
+
+        const i64 rs = b > 63 ? 63 : b;
+        const u64 sr = (u64)(a >> ((u32)rs & 63u));
+        const u64 sl = ((u64)a << ((u32)mag & 63u)) & (0 - (u64)(b > -64));
+        const u64 sh = (sr & ~s) | (sl & s);
+
+        const u64 res = (sh ^ (fi * 3) ^ (ci * 5) ^ trips) + fits * 3;
+        ec += fits * 2;
+        df[i] = sum;
+        di[i] = (i64)res;
+        hi = mix64(hi, res);
+        hf = mix64(hf, UNLIKELY(sum != sum) ? QNANB : dbits(sum));
+    }
+    out->hash_f = hf;
+    out->hash_i = hi;
+    out->exact_int_count = ec;
+    out->completed = i;
+    out->pad = 0;
+    return st;
+}
+
+uint32_t up_numeric_edges(const UpNumericIn *in, UpNumericOut *out)
+{
+    if (!in || !out) return UP_BAD_ARGS;
+    const u32 n = in->n, mode = in->mode;
+    if (n > 65536 || mode > UP_NUM_INT_EDGES) return UP_BAD_ARGS;
+    if (n > 0) {
+        if (!in->xs || !in->dst_f) return UP_BAD_ARGS;
+        if (mode == UP_NUM_INT_EDGES) {
+            if (!in->ia || !in->ib || !in->dst_i) return UP_BAD_ARGS;
+        } else if (!in->ys) {
+            return UP_BAD_ARGS;
+        }
+    }
+    if (mode == UP_NUM_INT_EDGES) return int_run(in, out);
+    pow_run(in, out);
+    return UP_OK;
+}
+
+/* ---------- 5. composed session ---------- */
+
+/* Positive integer keys left after the insert and delete waves:
+   {2..m} minus multiples of 11 that are <= m/2. */
+INL int wave_has(u32 m, u32 k)
+{
+    return k >= 2 && k <= m && !(k <= m / 2 && k % 11 == 0);
+}
+
+NOINL u32 wave_border(u32 m)
+{
+    u32 p = 0, lo, hi;
+    for (u32 c = 256; c >= 8; c >>= 1) {
+        const u32 end = m < c ? m : c - 1;
+        const u32 del = end < m / 2 ? end : m / 2;
+        const u32 cnt = end >= 2 ? end - 1 - del / 11 : 0;
+        if (cnt > c / 2) { p = c; break; }
+    }
+    if (p && !wave_has(m, p - 1)) {
+        lo = 0;
+        hi = p - 1;
+    } else {
+        lo = p ? p - 1 : 0;
+        hi = lo + 1;
+        while (wave_has(m, hi)) { lo = hi; hi *= 2; }
+    }
+    while (hi - lo > 1) {
+        const u32 mid = lo + (hi - lo) / 2;
+        if (wave_has(m, mid)) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+INL double small_f(u64 v) { return (double)((int32_t)(v & 255) - 128) * 0.25; }
+
+typedef struct {
+    u64 ci[4];
+    double cf[4];
+    u64 ab, cd, f1;
+} Lane;
+
+/* Object-store step for rounds r0..r0+3 at once. Each apply touches only
+   its own record and one neighbour; the sole long-range read is field 1 of
+   record 0. The four serial hash chains are interleaved. */
+NOINL void object_batch(u64 seed, u64 r0, u32 n, u64 *res)
+{
+    u64 x[4][16] __attribute__((aligned(32)));
+    Lane s[4];
+    u64 p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+    for (u32 l = 0; l < 4; l++) {
+        for (u32 k = 0; k < 4; k++) { s[l].ci[k] = 0; s[l].cf[k] = 0.0; }
+        s[l].ab = 0;
+        s[l].cd = 0;
+        s[l].f1 = 0;
+    }
+    for (u64 j = 0; j < n; j += 4) {
+        const u32 c = (u32)(j >> 2) & 3;
+        const int full = j + 3 < n;
+        for (u32 l = 0; l < 4; l++) {
+            Lane *q = s + l;
+            const u64 r = r0 + l;
+            const u64 m = seed + r * 31 + j * 13;
+            const u64 iv = seed + r * 17 + j * 5;
+            const u64 fs = seed + r * 11 + j * 3;
+            const u64 b0 = m & 1, b7 = (m >> 7) & 1;
+            u64 ab = q->ab + 2 - b0 - b7;
+            u64 ci = q->ci[c] + (iv & (0 - b0)) + ((iv + 119) & (0 - b7));
+            if (!j) q->f1 = ci;
+            if (j + 1 < n) {
+                const u64 m1 = m + 13;
+                const u64 b8 = (m1 >> 8) & 1, b15 = (m1 >> 15) & 1;
+                const double fv = small_f(fs + 3);
+                const double f8 = fromb(dbits(fv + 0.0) & (0 - b8));
+                const double f15 = fromb(dbits(fv + 1.75) & (0 - b15));
+                double t = f8 * 1.25;
+                t = t + f15;
+                q->cf[c] = q->cf[c] + t;
+                ab += 2 - b8 - b15;
+            }
+            if (j + 2 < n) {
+                const u64 b3 = ((m + 26) >> 3) & 1;
+                const u64 a = (iv + 61) & (0 - b3);
+                u64 b = q->f1;
+                ab += 1 - b3;
+                if (full) {
+                    const u64 b1 = ((m + 39) >> 1) & 1;
+                    b = (iv + 32) & (0 - b1);
+                    ab += 1 - b1;
+                }
+                ci ^= a * 3 + b + ci;
+            }
+            q->ci[c] = ci;
+            if (full) {
+                const u32 mk = (u32)(m + 39) & 0xFFFFu;
+                gen_x(x[l], mk, iv + 15, small_f(fs + 9));
+                ab += 16 - (u32)__builtin_popcount(mk);
+                q->cd = mix64(mix64(q->cd, ci), dbits(q->cf[c]));
+            }
+            q->ab = ab;
+        }
+        if (full) {
+            for (u32 k = 0; k < 16; k++) {
+                p0 = mix64(p0, x[0][k]);
+                p1 = mix64(p1, x[1][k]);
+                p2 = mix64(p2, x[2][k]);
+                p3 = mix64(p3, x[3][k]);
+            }
+        }
+    }
+    res[0] = p0;
+    res[1] = p1;
+    res[2] = p2;
+    res[3] = p3;
+    for (u32 l = 0; l < 4; l++) {
+        u64 cd = mix64(s[l].cd, n);
+        for (u32 k = 0; k < 4; k++) {
+            cd = mix64(cd, s[l].ci[k]);
+            cd = mix64(cd, dbits(s[l].cf[k]));
+        }
+        res[l] ^= cd ^ s[l].ab ^ (u64)((n + 3) / 4);
+    }
+}
+
+/* Stencil sums, sixteen independent rounds at a time. Within each round
+   the additions keep their strict ascending order. */
+NOINL void stencil_sums(u64 seed, u32 rounds, u32 n, double *acc)
+{
+    const v4d A = D4(0.75), B = D4(0.125);
+    for (u32 r0 = 0; r0 < rounds; r0 += 16) {
+        double t[16] __attribute__((aligned(32)));
+        for (u32 k = 0; k < 16; k++)
+            t[k] = (double)((int32_t)((seed + (u64)(r0 + k + 1) * 29) & 1023ULL) - 512)
+                   * 0.125;
+        v4d b0 = LD4(t), b1 = LD4(t + 4), b2 = LD4(t + 8), b3 = LD4(t + 12);
+        v4d s0 = D4(0.0), s1 = s0, s2 = s0, s3 = s0;
+        u32 j = 0, h = n < 256 ? n : 256;
+        for (;;) {
+            for (; j < h; j++) {
+                s0 = s0 + b0;
+                s1 = s1 + b1;
+                s2 = s2 + b2;
+                s3 = s3 + b3;
+                b0 = b0 * A;
+                b1 = b1 * A;
+                b2 = b2 * A;
+                b3 = b3 * A;
+                b0 = b0 + B;
+                b1 = b1 + B;
+                b2 = b2 + B;
+                b3 = b3 + B;
+            }
+            if (j >= n) break;
+            const v4d c0 = b0 * A, c1 = b1 * A, c2 = b2 * A, c3 = b3 * A;
+            const v4u ne = (v4u)(c0 + B != b0) | (v4u)(c1 + B != b1) |
+                           (v4u)(c2 + B != b2) | (v4u)(c3 + B != b3);
+            if (MSK4(ne)) { h = n; continue; }
+            for (; j < n; j++) {      /* recurrence reached its fixed point */
+                s0 = s0 + b0;
+                s1 = s1 + b1;
+                s2 = s2 + b2;
+                s3 = s3 + b3;
+            }
+            break;
+        }
+        ST4(acc + r0, s0);
+        ST4(acc + r0 + 4, s1);
+        ST4(acc + r0 + 8, s2);
+        ST4(acc + r0 + 12, s3);
+    }
+}
+
+uint32_t up_composed_session(const UpComposedIn *in, UpComposedOut *out)
+{
+    if (!in || !out) return UP_BAD_ARGS;
+    const u32 rounds = in->rounds, n = in->n, depth = in->req_depth;
+    const u32 limit = in->depth_limit, fault = in->fault;
+    const u64 seed = in->seed;
+    if (rounds > 256 || n > 4096 || (u64)rounds * n > 262144 || limit > 256 ||
+        depth > 512 || fault > 3)
+        return UP_BAD_ARGS;
+    out->digest_a = 0;
+    out->digest_b = 0;
+    out->digest_c = 0;
+    out->digest_d = 0;
+    out->border_sum = 0;
+    out->rec_fold = 0;
+    if (depth > limit) return UP_DEPTH_LIMIT;
+    if (!rounds) return UP_OK;
+    if (fault == 1) return UP_KEY_NIL;
+    if (fault == 2) return UP_KEY_NAN;
+    if (fault == 3) {
+        void *p = map_get(256 * 1024);
+        if (!p) return UP_OOM;
+        map_put(p, 256 * 1024);
+    }
+
+    /* Round-independent values. */
+    const u32 m = n < 256 ? n : 256;
+    const u64 border = wave_border(m);
+    const u32 q = n < 32 ? n : 32;
+    u64 pw[32];
+    double sums[256];
+    for (u32 k = 0; k < q; k++) {
+        double base, ex;
+        if (k % 7 == 6) {
+            base = (double)(int)(((k & 3u) + 1u) * ((k & 3u) + 1u));
+            ex = 0.5;
+        } else {
+            base = (double)(int)((k & 7u) + 1u) * 0.5;
+            ex = (double)((int32_t)(k % 7u) - 3);
+        }
+        pw[k] = dbits(pow_f64(base, ex));
+    }
+    u64 la = 1, lb = 0;   /* composed affine step of the recursion argument */
+    for (u32 d = 0; d < depth; d++) {
+        la *= 6364136223846793005ULL;
+        lb = lb * 6364136223846793005ULL + 1442695040888963407ULL;
+    }
+    stencil_sums(seed, rounds, n, sums);
+
+    u64 da = 0, db = 0, dc = 0, dd = 0, rf = 0;
+    const u64 ti = (u64)UP_I64 << 56;
+    for (u32 r0 = 1; r0 <= rounds; r0 += 4) {
+        u64 oa[4], h[4];
+        object_batch(seed, r0, n, oa);
+
+        u64 h0 = ((seed ^ ((u64)r0 * 0x9e3779b1ULL)) * la + lb) ^ K2;
+        u64 h1 = ((seed ^ ((u64)(r0 + 1) * 0x9e3779b1ULL)) * la + lb) ^ K2;
+        u64 h2 = ((seed ^ ((u64)(r0 + 2) * 0x9e3779b1ULL)) * la + lb) ^ K2;
+        u64 h3 = ((seed ^ ((u64)(r0 + 3) * 0x9e3779b1ULL)) * la + lb) ^ K2;
+        for (u64 d = 1; d <= depth; d++) {
+            h0 = mix64(h0, d);
+            h1 = mix64(h1, d);
+            h2 = mix64(h2, d);
+            h3 = mix64(h3, d);
+        }
+        h[0] = h0;
+        h[1] = h1;
+        h[2] = h2;
+        h[3] = h3;
+
+        for (u32 l = 0; l < 4 && r0 + l <= rounds; l++) {
+            const u64 r = r0 + l;
+            const u64 vb = seed + r * 17;
+            da = mix64(da, oa[l]);
+
+            db = mix64(db, border);
+            db = mix64(db, 0);
+            db = mix64(db, m >= 2 ? (vb + 10) ^ ti : 0);
+            db = mix64(db, m >= 2 ? (vb + (u64)m * 5) ^ ti : 0);
+            db = mix64(db, m >= 4 ? 3 ^ ti : 0);
+
+            dc = mix64(dc, dbits(sums[r - 1]));
+
+            u64 a = (seed + r * 19) * (0ULL - 97);
+            int sc = -5;
+            for (u32 k = 0; k < q; k++) {
+                const u64 sh = sc < 0 ? a << (u32)(-sc) : (u64)((i64)a >> (u32)sc);
+                dd = mix64(mix64(dd, pw[k]), sh);
+                a -= 97;
+                if (++sc == 10) sc = -5;
+            }
+            rf = mix64(rf, h[l]);
+        }
+    }
+    out->digest_a = da;
+    out->digest_b = db;
+    out->digest_c = dc;
+    out->digest_d = dd;
+    out->border_sum = border * rounds;
+    out->rec_fold = rf;
+    return UP_OK;
+}

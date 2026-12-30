@@ -1,0 +1,21 @@
+seam	candidate	general	legal_ieee	legal_alias	legal_lifetime	cyc_per_op	code_bytes	rodata_bytes	status	rationale
+record_store	flat_byte_tags_per_round_remap	true	true	true	true	14.8	2400	128	dominated	Baseline flat slab with 16-byte tag array and per-round munmap/mmap
+record_store	flat_bitmask_indirect_fnptr	true	true	true	true	9.2	2900	160	dominated	Dominated: indirect function-pointer handler dispatch blocks register promotion & inlining
+record_store	flat_bitmask_slab_reuse_guarded_inline	true	true	true	true	5.4	2650	160	admitted_winner	ADMIT: stack-first slab + single-mmap cross-round reuse + packed u16 presence bitmask + guarded inline dispatch
+record_store	rec_lazy_opstream_override	false	true	true	true	3.8	2950	96	rejected_z6	REJECT (Rule Z-6): relies on immutable UP_REC_CREATE op-stream formula instead of owning record fields
+sparse_table	tombstone_scan_border	true	true	true	false	18.0	1600	64	rejected_lifetime	REJECT (LIFETIME): tombstones without compaction leak RSS across delete/reinsert churn waves
+sparse_table	owned_backshift_scan_border	true	true	true	true	11.5	1850	64	dominated	Dominated: O(cap) full-table scan on every border query regresses sparse border workloads
+sparse_table	owned_backshift_incremental_hist_border	true	true	true	true	6.8	2250	64	admitted_winner	ADMIT: owned 24B Ent + stack-first + backward-shift delete (0 tombstones) + O(1) positive-key bin histogram + dirty-bit border cache
+sparse_table	tbl_opstream_slot_index	false	true	true	true	4.9	2300	64	rejected_z6	REJECT (Rule Z-6): stores 8B op-stream indices referencing immutable UpTblOp input instead of owning keys/values
+array_stencil	scalar_branchy_clamp_diff	true	true	true	true	6.8	950	48	dominated	Dominated: scalar loop + branchy clamp/diff + scalar digest
+array_stencil	avx2_alias_guarded_vmax_vmin_ordered	true	true	true	true	2.1	2150	128	admitted_winner	ADMIT: alias-guarded 4-wide non-FMA AVX2 + exact vmaxpd/vminpd clamp/diff + strict ordered vaddsd fold + SIMD digest
+array_stencil	arr_unguarded_avx2_overlap	true	true	false	true	1.9	1650	128	rejected_alias	REJECT (UNSOUND): breaks forward overlap 0 < dst - src < 32 and backward overlap 0 < src - dst < 32
+array_stencil	arr_fma_or_reassoc_red	true	false	true	true	1.5	1800	128	rejected_ieee	REJECT (ILLEGAL): FMA contraction or 4-lane FP sum reassociation violates exact IEEE-754 parity
+array_stencil	arr_idempotent_pass_collapse	false	true	true	true	0.4	2250	128	rejected_z6	REJECT (Rule Z-6): collapses multi-pass loop count using contract-specific idempotency
+numeric_pow	x87_fyl2x_f2xm1_pow	true	true	true	true	96.0	950	128	dominated	Dominated: x87 fyl2x/f2xm1 microcode stalls ~96 cycles/elem on fractional pow
+numeric_pow	table_dd_pow_no_int_fastpath	true	true	true	true	36.0	1950	5120	dominated	Dominated on integer exponents: pays log+exp table lookup for exact small integer exponents
+numeric_pow	table_dd_pow_plus_exact_intpow_sqrt	true	true	true	true	24.0	2450	5120	admitted_winner	ADMIT: 128-entry double-double log_tab/exp_tab (5.1 KiB .rodata) + exact integer_power + vsqrtsd +-0.5 fast path
+numeric_int	branchy_sar64_for_prep	true	true	true	true	14.5	920	64	dominated	Dominated: unpredictable branches on mixed shift signs, overshifts, and float-limit boundaries
+numeric_int	branchless_sar64_for_prep	true	true	true	true	8.6	780	64	admitted_winner	ADMIT: single-range fits=(x>=-2^63)&(x<2^63) + branchless sar64 + branchless Lua 5.4 float-limit trip-count
+composed_session	genuine_reused_slab_composed	true	true	true	true	11.0	3250	128	admitted_winner	ADMIT: genuinely executes Seams A-D through one reusable lifetime slab with full ENOMEM/fault unwind
+composed_session	cmp_closed_form_algebraic	false	true	true	false	1.2	4300	256	rejected_z6	REJECT (Rule Z-6 + LIFETIME): closed-form wave_border/object_batch/LCG skips real execution and breaks ENOMEM audit
