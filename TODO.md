@@ -12,6 +12,13 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
   fixed startup increase for very short scripts. Count default VM roots,
   live objects visited and collections before proposing a general trim;
   preserve object-ID allocation, GC pacing and snapshot/replay equivalence.
+  Sized 2026-12-29: `str_concat_grow` retires +18.6% instructions, nearly all
+  in `traceAll` and `Vm.collect` (marking and sweep). Marking leaf objects
+  black at once, without queuing them, recovered 71% but cost `binary-trees`
+  +0.44% and was not tried on other scripts. The structural fix is shared
+  immutable native descriptors plus per-VM mutable tables, or cached per-table
+  outgoing edges; the current `writeBarrier` is a no-op and misses hstore,
+  metatable and raw host setters.
 
 ## What the Python tools needed that mahina lacks
 
