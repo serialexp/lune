@@ -336,7 +336,7 @@ pub fn build(b: *std.Build) void {
             trial_tools.dependOn(&b.addInstallFile(launch.getEmittedBin(), name).step);
         }
         const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
-        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "dense-loop-v1", "dense-alloc-v1", "record-shape-v1", "call-closure-v1", "table-fallback-v1", "cross-call-loop-v1", "cli-print-v1", "cli-startup-v1", "cli-number-v1", "int-arith-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
+        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "dense-loop-v1", "dense-alloc-v1", "record-shape-v1", "call-closure-v1", "table-fallback-v1", "cross-call-loop-v1", "unified-pipeline-v1", "cli-print-v1", "cli-startup-v1", "cli-number-v1", "int-arith-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
             const judge_module = b.createModule(.{
                 .root_source_file = b.path("aot/blind/" ++ id ++ "/judge.zig"),
                 .target = target,
@@ -362,6 +362,7 @@ pub fn build(b: *std.Build) void {
                 judge_module.addImport("float_judge", float_judge);
             }
             if (comptime std.mem.eql(u8, id, "cli-print-v1") or std.mem.eql(u8, id, "int-arith-v1")) judge_module.addImport("mahina", mod);
+            if (comptime std.mem.eql(u8, id, "unified-pipeline-v1")) judge_module.linkSystemLibrary("m", .{});
             runner.addImports(judge_module);
             const judge = b.addObject(.{ .name = "trial-" ++ id, .root_module = judge_module });
             trial_tools.dependOn(&b.addInstallFile(judge.getEmittedBin(), "trial-" ++ id ++ ".o").step);

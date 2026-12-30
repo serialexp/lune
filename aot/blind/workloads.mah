@@ -784,6 +784,34 @@ specs["cross-call-loop-v1"] = {
     archive = "cross-call-loop-v1-trial-runs",
     coverage = require("aot.blind.cross-call-loop-v1.scripts").coverage,
 }
+specs["unified-pipeline-v1"] = {
+    packet = root .. "unified-pipeline-v1",
+    header = "unified.h",
+    local_only = true,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    strict_fp = true,
+    hashes = {
+        ["TASK.md"] = "ff36d6344fbe375b301ea69f5a4fe7200dc115413ad63991a4246666bef2c2ca",
+        ["unified.h"] = "b8281a81c58edb8a41c9a648cff8ef784b9f1fcfbdf87c5c8eb41adb2966921e",
+    },
+    reference = root .. "unified-pipeline-v1/reference/entry.S",
+    judge = root .. "unified-pipeline-v1/judge.zig",
+    object = ".zig-cache/trial-unified-pipeline-v1.o",
+    exports = {
+        "up_record_store",
+        "up_table_sparse",
+        "up_array_stencil",
+        "up_numeric_edges",
+        "up_composed_session",
+    },
+    sizes = { 1 },
+    unit = "session",
+    archive = "unified-pipeline-v1-trial-runs",
+    coverage = require("aot.blind.unified-pipeline-v1.scripts").coverage,
+}
 local M = {}
 
 function M.get(id)

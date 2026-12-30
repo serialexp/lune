@@ -1,0 +1,247 @@
+local F = require("aot.blind.files")
+local plan = require("aot.blind.unified-pipeline-v1.scripts")
+local modes = require("aot.blind.coverage").modes(plan.coverage)
+local corpus = "../aot-open-corpus/"
+local h = dofile(corpus .. "capability/host.lua")
+local archive = "/home/bart/Projects/unified-pipeline-v1-trial-runs/"
+local pinned = "/home/bart/Projects/cli-number-v1-trial-runs/gate1-vm/mahina"
+assert(F.cmd({
+        "sha256sum",
+        pinned,
+    }):sub(1, 64) == "95d357f227346b07384ea296eb7f8457f2f3b0e5fb278b0f08cc2554c37d15e7")
+
+local action, root, seed = arg[1], assert(arg[2]), assert(tonumber(arg[3]))
+assert(action == "verify" or action == "verify-full" or action == "measure")
+root = F.cmd({ "realpath", "-e", root })
+assert(root:sub(1, #archive) == archive, root)
+assert(math.type(seed) == "integer" and seed > 0 and seed <= 4294967295)
+local cpu = action == "measure" and assert(tonumber(arg[4])) or nil
+local selected = action ~= "measure" and arg[4] and assert(tonumber(arg[4])) or nil
+assert(not selected or modes[selected])
+local vm = root .. "/vm"
+F.cmd({ "cp", "--reflink=never", pinned, vm })
+local script = root .. "/program.lua"
+F.publish(script, plan.source)
+local native = root .. "/native"
+local judge = root .. "/judge"
+local usage = root .. "/usage"
+local engines = { "assembly", "tier0", "jit" }
+if cpu then
+    for _, name in ipairs({ "measure", "cold" }) do
+        F.cmd({
+            "gcc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O2",
+            "-o",
+            root .. "/" .. name,
+            corpus .. "memory/" .. name .. ".c",
+        })
+    end
+    local spec = {
+        sizes = { 1 },
+        modes = modes,
+    }
+    local text = F.cmd({
+        "taskset",
+        "-c",
+        tostring(cpu),
+        judge,
+        tostring(seed),
+    })
+    local scores = require("aot.blind.scores").summarize(spec, text)
+    F.publish(root .. "/callable.json", require("aot.blind.records").encode(scores))
+end
+
+local function append(to, values)
+    for _, value in ipairs(values) do
+        to[#to + 1] = value
+    end
+end
+
+local function run(engine, phase, path, output)
+    local useVM = engine ~= "assembly"
+    local exe = useVM and vm or native
+    local bindings = {
+        "--unshare-user",
+        "--disable-userns",
+        "--proc",
+        "/proc",
+        "--ro-bind",
+        exe,
+        "/work/program",
+    }
+    local cmd = {}
+    if cpu and phase ~= "verify" then
+        append(cmd, { "/usr/bin/taskset", "-c", tostring(cpu) })
+    end
+    if phase == "warm" or phase == "cold" then
+        h.write(usage, string.encode(""))
+        append(bindings, {
+            "--ro-bind",
+            root .. "/measure",
+            "/tools/measure",
+            "--bind",
+            usage,
+            "/tmp/usage",
+        })
+        append(cmd, { "/tools/measure", "/tmp/usage" })
+    elseif phase == "trace" then
+        append(cmd, { "/usr/bin/strace", "-qq", "-c", "--" })
+    end
+    cmd[#cmd + 1] = "/work/program"
+    if useVM then
+        append(bindings, {
+            "--ro-bind",
+            script,
+            "/work/program.lua",
+            "--ro-bind",
+            path,
+            "/work/input",
+        })
+        if engine == "jit" then
+            cmd[#cmd + 1] = "--jit-native"
+        end
+        append(cmd, { "program.lua", "input" })
+    end
+    if output then
+        cmd[#cmd + 1] = "/work/" .. output
+    end
+    if phase == "cold" then
+        local check = { root .. "/cold", exe, path }
+        if useVM then
+            check[4] = script
+        end
+        check.check = false
+        for attempt = 1, 3 do
+            local evict = proc.run(check)
+            if evict.ok then
+                break
+            end
+            local detail = h.text(evict.stderr)
+            assert(
+                attempt < 3 and evict.code == 1 and detail == "cold pages could not be verified\n",
+                detail
+            )
+        end
+    end
+    local stdin
+    if not useVM then
+        stdin = { file = path }
+    end
+    local work = output and root or nil
+    local r = h.run(work, bindings, cmd, stdin, { cpu = "--cpu=20:20", wall = 30 })
+    local err = h.text(r.stderr)
+    assert(
+        not h.fault(r) and r.code == 0,
+        engine .. " " .. phase .. " " .. tostring(r.code) .. " " .. err
+    )
+    assert(phase == "trace" or #r.stderr == 0, err)
+    if phase == "verify" then
+        return r.stdout
+    end
+    if phase == "trace" then
+        local calls = err:match("([^\n]+)%s+total%s*$")
+        local values = {}
+        for value in assert(calls, err):gmatch("%S+") do
+            values[#values + 1] = value
+        end
+        return r.stdout, assert(tonumber(values[4]), err), tonumber(F.cmd({ "stat", "-c%s", exe }))
+    end
+    local us, kb = h.text(h.read(usage)):match("^(%d+) (%d+) 0\n$")
+    return r.stdout, assert(tonumber(us)) * 1000, assert(tonumber(kb)) * 1024
+end
+
+local parity = assert(io.open(root .. "/parity.tsv", "w"))
+local samples = cpu and assert(io.open(root .. "/samples.tsv", "w"))
+local n = 0
+for i, mode in ipairs(modes) do
+    if not selected or i == selected then
+        local path = root .. "/input-" .. i
+        local input = {
+            judge,
+            tostring(seed),
+            "input",
+            tostring(i),
+            path,
+        }
+        local full = action == "verify-full"
+        if full then
+            input[6] = "full"
+        end
+        F.cmd(input)
+        local byteCount, want
+        if full then
+            local expected, actual = "expected-" .. i, "actual-" .. i
+            assert(#run("tier0", "verify", path, expected) == 0)
+            assert(#run("assembly", "verify", path, actual) == 0)
+            local a, b = root .. "/" .. expected, root .. "/" .. actual
+            local same = proc.run({
+                "cmp",
+                "--",
+                a,
+                b,
+                check = false,
+            })
+            assert(same.ok, mode .. " raw output mismatch " .. h.text(same.stdout))
+            byteCount = assert(tonumber(F.cmd({ "stat", "-c%s", a })))
+            assert(os.remove(a) and os.remove(b))
+        else
+            want = run("tier0", "verify", path)
+            byteCount = #want
+        end
+        local function equal(out, engine, phase)
+            if not h.same(out, want) then
+                h.write(root .. "/expected", want)
+                h.write(root .. "/actual", out)
+                error(mode .. " " .. engine .. " " .. phase .. " output mismatch")
+            end
+        end
+        if not full then
+            equal(run("assembly", "verify", path), "assembly", "verify")
+        end
+        parity:write(i, "\t", mode, "\t", byteCount, "\n")
+        parity:flush()
+        n = n + 1
+        if samples then
+            for _, engine in ipairs(engines) do
+                local out, calls, bytes = run(engine, "trace", path)
+                equal(out, engine, "trace")
+                samples:write(
+                    string.format("%s\t%s\ttrace\t1\t%d\t%d\n", mode, engine, calls, bytes)
+                )
+            end
+            for _, phase in ipairs({ "warm", "cold" }) do
+                for rep = 1, 3 do
+                    for offset = 0, #engines - 1 do
+                        local engine = engines[(rep - 1 + offset) % #engines + 1]
+                        local out, ns, peak = run(engine, phase, path)
+                        equal(out, engine, phase)
+                        samples:write(
+                            string.format(
+                                "%s\t%s\t%s\t%d\t%d\t%d\n",
+                                mode,
+                                engine,
+                                phase,
+                                rep,
+                                ns,
+                                peak
+                            )
+                        )
+                    end
+                end
+            end
+            samples:flush()
+        else
+            assert(os.remove(path))
+        end
+    end
+end
+parity:close()
+if samples then
+    samples:close()
+end
+print(
+    string.format("%d/%d regions matched pinned tier-0 byte for byte", n, selected and 1 or #modes)
+)

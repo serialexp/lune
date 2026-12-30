@@ -402,7 +402,8 @@ local function prepare(spec, source, callback, inspectOnly)
         assert(version == "13.3.0", "wrong trial toolchain")
         local table_fallback = spec.id == "table-fallback-v1"
         local cross_call_loop = spec.id == "cross-call-loop-v1"
-        local freestanding_v3 = table_fallback or cross_call_loop
+        local unified_pipeline = spec.id == "unified-pipeline-v1"
+        local freestanding_v3 = table_fallback or cross_call_loop or unified_pipeline
         local gccFlags = { table.unpack(flags) }
         if spec.freestanding_flags then
             assert(not spec.zig)

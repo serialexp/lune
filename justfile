@@ -264,6 +264,7 @@ trial-test: _trial-tools
     ./zig-out/bin/mahina aot/blind/test_call_closure.mah
     ./zig-out/bin/mahina aot/blind/test_table_fallback.mah
     ./zig-out/bin/mahina aot/blind/test_cross_call_loop.mah
+    ./zig-out/bin/mahina aot/blind/test_unified_pipeline.mah
     ./zig-out/bin/mahina aot/blind/test_cli_print.mah
     ./zig-out/bin/mahina aot/blind/test_cli_print_v2.mah
     ./zig-out/bin/mahina aot/blind/test_cli_startup.mah
