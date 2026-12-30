@@ -167,6 +167,82 @@ Do not chase a residual that cannot change the decision. Run applicable `just`
 gates (`aot-test`, `aot-source-test`, `cost-test`, `test`); never use wall-clock
 assertions as correctness tests.
 
+### 5B. Mandatory pre-freeze, private-scoring & canonical pre-seal gates (STRICT ORDER, BLOCKING)
+
+Every Gate 5A candidate MUST progress through these four strictly ordered,
+non-circular stages (no exceptions, no prose-only waivers). Keep **Gate 5
+Safe/Fast parity & leak checks** strictly distinct from **genuine Gate 6**
+(below: cold compile-time profiling, same-output optimization, and documented
+JIT transfer candidates):
+
+1. **Pre-Freeze Gate (MUST pass BEFORE freezing `gate5-candidate/`):**
+   - **External AST & unit gates:** `aot/check/arch_gate.zig` (outside
+     `aot/whole/`, verifying single-pipeline `compile.zig`, strict multi-stratum
+     acyclic stage-import DAG with `u_cache` strictly earlier than `u_avx2`,
+     true `opaque {}` `CheckedAsm` isolation from raw `x64`/`rt.raw`/`elf.alignLeaf`
+     outside `u_cache.zig` + allowlisted Phase 1 leaves + test-only allowlist,
+     zero `[256]` reg arrays / `u256` reg bitsets / `u8` offset muls /
+     unguarded reachable `unreachable`, with BOTH positive DAG-mirroring and
+     negative rejection fixtures) and `just aot-test` (including audited
+     repros, fixed-seed fuzzer, and edge-case matrix) MUST pass.
+   - **Gate 5 determinism & leak checks:** ReleaseSafe and ReleaseFast
+     candidate binaries emit bit-identical ELFs across fixtures with `0` leaks.
+   - **Differential Fuzzer Gate (`>= 10,000` distinct admitted & executed seeds):**
+     Run the shared Mahina/Zig fuzzer in `--aot <aot-compile>` mode (using
+     AOT-compatible profile flags that omit untrialed `pcall`/metamethods/
+     coroutines) comparing `tier-0 VM == AOT(--no-opt) == AOT(full-opt)` on
+     stdout, stderr/traceback, and exit code. Require `>= 10,000` **distinct**
+     admitted & executed programs with fixed per-family minimums and
+     reachability witnesses (track independently-expected untrialed refusals
+     separately; any compiler panic, binary crash/signal, timeout, truncation,
+     or unexpected refusal is a hard failure) and bind the report to the
+     candidate binary SHA-256.
+   - **Genuine Gate 6 (Section 6 below):** cold compile-time profiling,
+     same-output compile-speed optimization, and documented determinism/
+     replay-safe JIT transfer candidates recorded in `rule.md`.
+   - **Independent LLM "WTF?!" Architectural & Process Sanity Audit (BLOCKING):**
+     An independent LLM (different provider/model family from the implementer,
+     fresh context) conducts a hostile **"WTF?!" audit** of the full diff, file
+     layout, compiler structure, AST gates, and trial process. Any Critical or
+     High boneheaded architectural, structural, or process shortcut
+     (duplication, multi-arm dispatch, hacks, skipped gates, benchmark
+     overfitting, unsound assumptions) **BLOCKS freeze**; resolve findings
+     under **Rule Z-9** bounded rounds (max 3 rounds, settled by concrete
+     evidence — no unlimited veto loops).
+2. **Immutable Freeze (`gate5-candidate/`):**
+   - Build and freeze ReleaseSafe `aot-compile`, ReleaseFast `aot-compile-peer`,
+     `candidate.tsv`, and `SHA256SUMS` with zero subsequent compiler edits.
+3. **Independent Unseen Private Scoring (`@stormy-wolf`):**
+   - **New unseen cohort holdout:** score the new cohort's unseen private
+     holdout preset (`0` failures, `0` `JIT PROCESS FAILURE`s, `0` `tier0`/`jit`
+     regressions).
+   - **O(1) 3-cohort previously sealed regression checks** (explicitly labeled
+     **regression checks**, not fresh unseen holdouts — an explicit O(1) sample
+     bound rather than exhaustive O(N) re-timing): run 3 previously sealed
+     presets spaced equally across **chronological first-seal commit order**
+     (tie-breaking same-commit cohorts alphabetically): `i_k = floor(k * N / 3)`
+     for `k = 1, 2, 3` when `N > 3` (or all `N` when `N <= 3`) — at `N = 10`:
+     `#3 cli-number-v1`, `#6 dense-loop-v1`, and `#10 cross-call-loop-v1`.
+     Record **BOTH** `vs --jit-native` (`0` correctness/refusal failures and
+     `0` `JIT PROCESS FAILURE`s, where `JIT PROCESS FAILURE` = `warm_ns` or
+     `cold_ns` strictly slower than `--jit-native` per
+     `aot/trials/score.mah:83–95`) **AND** `vs previous sealed binary` per
+     metric (`warm_ns`, `cold_ns`, `peak_bytes`, `image_bytes`, `syscall_count`,
+     `compile_ns`). Earlier cohorts' correctness checks remain covered locally
+     in `just aot-test`.
+4. **Canonical Fail-Closed Pre-Seal Gate (`just aot-preseal-check <cohort>`):**
+   - Wired directly into the canonical `justfile` release/trial validation
+     path (NOT an optional manual wrapper!), alongside frozen
+     `aot/trials/record.mah`. Fails closed before committing `seal.tsv` and
+     `aot/trials/ledger.tsv` unless ALL Stage 1–3 artifacts (AST gate, Gate 5
+     Safe/Fast parity & leak checks, `>= 10,000` distinct admitted/executed
+     fuzz report, genuine Gate 6 compile-time profile & JIT transfer notes,
+     resolved "WTF?!" audit record, attested `private.tsv` / `private.sha256`,
+     and 3-cohort `vs-jit` + `vs-previous` regression receipts) exist, report
+     **zero failed checks and zero `JIT PROCESS FAILURE`s** (failing closed
+     whenever any receipt reports a failure), and match the exact frozen
+     `candidate.tsv` and live ReleaseSafe binary SHA-256.
+
 ### 6. Compile faster with the same output and record potential JIT uses
 
 Every workload round includes this gate after the general rule lands. Freeze
