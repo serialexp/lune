@@ -1,0 +1,1215 @@
+4dcf9aeb4145c1efd533fd9ece53b5e5197b867e24b99d82365dba0092791c2a
+entry.c
+/* entry.c */
+#include "unified.h"
+
+typedef uint64_t U;
+typedef int64_t I;
+typedef uint32_t W;
+
+#define MUL64 0x9e3779b185ebca87ULL
+#define ADD64 0x517cc1b727220a95ULL
+#define SIGN64 0x8000000000000000ULL
+#define INF64 0x7ff0000000000000ULL
+#define NAN64 0x7ff8000000000000ULL
+#define NOINLINE __attribute__((noinline))
+#define INLINE static inline __attribute__((always_inline))
+
+INLINE U mix64(U h, U x)
+{
+    return (h ^ x) * MUL64 + ADD64;
+}
+
+INLINE U dbits(double x)
+{
+    union { double f; U u; } v = { .f = x };
+    return v.u;
+}
+
+INLINE double frombits(U x)
+{
+    union { double f; U u; } v = { .u = x };
+    return v.f;
+}
+
+INLINE U canonical(double x)
+{
+    U u = dbits(x);
+    return (u & ~SIGN64) > INF64 ? NAN64 : u;
+}
+
+INLINE void zero_words(void *p, U n)
+{
+    __asm__ volatile("rep stosq"
+                     : "+D"(p), "+c"(n)
+                     : "a"((U)0)
+                     : "memory");
+}
+
+static NOINLINE void *map_rw(U bytes)
+{
+    register U flags __asm__("r10") = 0x22;
+    register U fd __asm__("r8") = ~(U)0;
+    register U off __asm__("r9") = 0;
+    U result;
+    __asm__ volatile("syscall"
+                     : "=a"(result)
+                     : "a"((U)9), "D"((U)0), "S"(bytes),
+                       "d"((U)3), "r"(flags), "r"(fd), "r"(off)
+                     : "rcx", "r11", "cc", "memory");
+    return result >= (U)-4095 ? (void *)0 : (void *)result;
+}
+
+static NOINLINE void unmap_rw(void *p, U bytes)
+{
+    U result;
+    __asm__ volatile("syscall"
+                     : "=a"(result)
+                     : "a"((U)11), "D"(p), "S"(bytes)
+                     : "rcx", "r11", "cc", "memory");
+}
+
+typedef struct {
+    W mx;
+    unsigned short cw;
+} FPState;
+
+INLINE FPState fp_enter(void)
+{
+    FPState s;
+    W mx;
+    unsigned short cw;
+
+    __asm__ volatile("stmxcsr %0\n\tfnstcw %1"
+                     : "=m"(s.mx), "=m"(s.cw)
+                     :
+                     : "memory");
+    mx = (s.mx & ~0xe040u) | 0x1f80u;
+    cw = (unsigned short)((s.cw & ~0x0f00u) | 0x033fu);
+    __asm__ volatile("ldmxcsr %0\n\tfldcw %1"
+                     :
+                     : "m"(mx), "m"(cw)
+                     : "memory");
+    return s;
+}
+
+INLINE void fp_leave(FPState s)
+{
+    __asm__ volatile("ldmxcsr %0\n\tfldcw %1\n\tvzeroupper"
+                     :
+                     : "m"(s.mx), "m"(s.cw)
+                     : "memory");
+}
+
+INLINE double floor64(double x)
+{
+    double r;
+    __asm__("vroundsd $9,%1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE double ceil64(double x)
+{
+    double r;
+    __asm__("vroundsd $10,%1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE double trunc64(double x)
+{
+    double r;
+    __asm__("vroundsd $11,%1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE double sqrt64(double x)
+{
+    double r;
+    __asm__("vsqrtsd %1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE int in_i64(double x)
+{
+    return x >= -0x1p63 && x < 0x1p63;
+}
+
+INLINE U sar64(I a, I b)
+{
+    if (b >= 63)
+        return a < 0 ? ~(U)0 : 0;
+    if (b >= 0)
+        return (U)(a >> (W)b);
+    if (b <= -64)
+        return 0;
+    return (U)a << (W)(-b);
+}
+
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+
+/* Record storage */
+
+typedef struct {
+    U v[16];
+    U mask;
+} Record;
+
+typedef struct {
+    U ci;
+    double cf;
+} Cell;
+
+#define LOCAL_RECORDS 192u
+
+static NOINLINE void record_create(Record *a, W mask, U iv, double fv)
+{
+    a->mask = mask;
+    W m = mask & 255u;
+    while (m) {
+        W k = (W)__builtin_ctz(m);
+        a->v[k] = iv + (U)k * 17;
+        m &= m - 1;
+    }
+    m = mask >> 8;
+    while (m) {
+        W k = (W)__builtin_ctz(m);
+        a->v[8 + k] = dbits(fv + (double)k * 0.25);
+        m &= m - 1;
+    }
+}
+
+INLINE U record_read(const Record *a, W k, UpRecordOut *o)
+{
+    if (a->mask & ((U)1 << k))
+        return a->v[k];
+    ++o->absent_count;
+    return 0;
+}
+
+INLINE void record_write(Record *a, W k, U v)
+{
+    a->v[k] = v;
+    a->mask |= (U)1 << k;
+}
+
+static NOINLINE void record_apply(Record *a, Record *b, W h,
+                                  Cell *c, UpRecordOut *o)
+{
+    o->alias_hits += a == b;
+
+    if (h == 0) {
+        U x = record_read(a, 0, o);
+        U y = record_read(a, 7, o);
+        c->ci += x + y;
+        record_write(b, 1, c->ci);
+    } else if (h == 1) {
+        double x = frombits(record_read(a, 8, o));
+        double y = frombits(record_read(a, 15, o));
+        double t = x * 1.25;
+        t = t + y;
+        c->cf = c->cf + t;
+        record_write(b, 9, dbits(c->cf));
+    } else if (h == 2) {
+        U x = record_read(a, 3, o);
+        U y = record_read(b, 1, o);
+        U v = x * 3 + y + c->ci;
+        c->ci ^= v;
+        record_write(a, 4, v);
+    } else {
+        U hash = o->present_hash;
+        U absent = o->absent_count;
+        for (W k = 0; k < 16; ++k) {
+            U x;
+            if (a->mask & ((U)1 << k))
+                x = a->v[k] ^ ((U)k << 56);
+            else {
+                ++absent;
+                x = 0xa5a50000ULL | k;
+            }
+            hash = mix64(hash, x);
+        }
+        o->present_hash = hash;
+        o->absent_count = absent;
+        o->cell_digest = mix64(mix64(o->cell_digest, c->ci),
+                               dbits(c->cf));
+    }
+}
+
+static NOINLINE U fold_cells(U h, W live, const Cell *c, W count)
+{
+    h = mix64(h, live);
+    for (W j = 0; j < count; ++j) {
+        h = mix64(h, c[j].ci);
+        h = mix64(h, dbits(c[j].cf));
+    }
+    return h;
+}
+
+INLINE Record *record_at(Record *local, Record *extra, W id)
+{
+    return id < LOCAL_RECORDS ? local + id :
+                                extra + (id - LOCAL_RECORDS);
+}
+
+static NOINLINE W record_run(const UpRecordIn *in, UpRecordOut *o)
+{
+    Record local[LOCAL_RECORDS];
+    Cell cells[64];
+    const UpRecOp *ops = in->ops;
+    W count = in->count;
+    W live = 0;
+
+    for (W round = 0; round < in->rounds; ++round) {
+        Record *extra = 0;
+        U bytes = 0;
+        W status = UP_OK;
+        W i = 0;
+        live = 0;
+        zero_words(cells, (U)in->cells * 2);
+
+        for (; i < count; ++i) {
+            const UpRecOp *op = ops + i;
+            W f = op->field;
+            W id = op->id;
+            W kind = op->kind;
+            Record *a;
+
+            if (kind == UP_REC_CREATE) {
+                if (live >= in->max_recs || f > 65535u)
+                    goto bad;
+
+                if (live == LOCAL_RECORDS) {
+                    W capacity = 0;
+                    W limit = in->max_recs - LOCAL_RECORDS;
+                    for (W j = i; j < count && capacity < limit; ++j)
+                        capacity += ops[j].kind == UP_REC_CREATE;
+                    bytes = (U)capacity * sizeof(Record);
+                    extra = map_rw(bytes);
+                    if (!extra) {
+                        status = UP_OOM;
+                        goto finish_round;
+                    }
+                }
+                a = record_at(local, extra, live++);
+                record_create(a, f, (U)op->ival, op->fval);
+                continue;
+            }
+
+            if (id >= live)
+                goto bad;
+            a = record_at(local, extra, id);
+
+            switch (kind) {
+            case UP_REC_SET_I64:
+                if (f > 7)
+                    goto bad;
+                record_write(a, f, (U)op->ival);
+                break;
+
+            case UP_REC_SET_F64:
+                if (f < 8 || f > 15)
+                    goto bad;
+                record_write(a, f, dbits(op->fval));
+                break;
+
+            case UP_REC_CLEAR:
+                if (f > 15)
+                    goto bad;
+                a->mask &= ~((U)1 << f);
+                break;
+
+            case UP_REC_APPLY: {
+                W aux = op->aux;
+                W other = aux & 65535u;
+                W c = aux >> 16;
+                if (other >= live || c >= in->cells)
+                    goto bad;
+                if (f >= 4) {
+                    status = UP_BAD_HANDLER;
+                    goto finish_round;
+                }
+                record_apply(a, record_at(local, extra, other),
+                             f, cells + c, o);
+                break;
+            }
+
+            default:
+                goto bad;
+            }
+        }
+
+        o->cell_digest = fold_cells(o->cell_digest, live,
+                                    cells, in->cells);
+        goto finish_round;
+
+bad:
+        status = UP_BAD_ARGS;
+
+finish_round:
+        if (extra)
+            unmap_rw(extra, bytes);
+        if (status != UP_OK) {
+            o->live_recs = live;
+            o->completed = i;
+            return status;
+        }
+    }
+    o->live_recs = live;
+    o->completed = count;
+    return UP_OK;
+}
+
+W up_record_store(const UpRecordIn *in, UpRecordOut *out)
+{
+    if (!in || !out || in->count > 262144u ||
+        !in->max_recs || in->max_recs > 65536u ||
+        !in->cells || in->cells > 64u ||
+        !in->rounds || in->rounds > 16u ||
+        (U)in->rounds * in->count > 524288u ||
+        (in->count && !in->ops))
+        return UP_BAD_ARGS;
+
+    zero_words(out, sizeof(*out) / 8);
+    FPState fp = fp_enter();
+    W status = record_run(in, out);
+    fp_leave(fp);
+    return status;
+}
+
+/* Sparse tables. The low byte of meta contains the table and key tag.
+   A zero meta marks a vacant slot. */
+
+typedef struct {
+    U key;
+    U value;
+    U meta;
+} Slot;
+
+typedef struct {
+    W bin[19];
+    W small;
+    W valid;
+    U cached;
+} BorderInfo;
+
+typedef struct {
+    Slot *slots;
+    Slot *local;
+    W capacity;
+    W used;
+    BorderInfo *border;
+} Map;
+
+#define LOCAL_SLOTS 1024u
+
+INLINE U keycode(W table, U tag)
+{
+    return ((U)table << 3) | tag;
+}
+
+INLINE U keyhash(U key, U code)
+{
+    U x = key ^ (code * MUL64);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+INLINE W locate(const Slot *s, W mask, U key, U code)
+{
+    W i = (W)keyhash(key, code) & mask;
+    while (s[i].meta &&
+           (s[i].key != key || (s[i].meta & 255u) != code))
+        i = (i + 1) & mask;
+    return i;
+}
+
+INLINE void map_init(Map *m, Slot *local, W capacity,
+                     BorderInfo *border, W tables)
+{
+    m->slots = local;
+    m->local = local;
+    m->capacity = capacity;
+    m->used = 0;
+    m->border = border;
+    zero_words(local, (U)capacity * sizeof(Slot) / 8);
+    zero_words(border, (U)tables * sizeof(BorderInfo) / 8);
+}
+
+INLINE void map_release(Map *m)
+{
+    if (m->slots != m->local)
+        unmap_rw(m->slots, (U)m->capacity * sizeof(Slot));
+}
+
+static NOINLINE int map_grow(Map *m)
+{
+    W next = m->capacity * 2;
+    Slot *fresh = map_rw((U)next * sizeof(Slot));
+    if (!fresh)
+        return 0;
+
+    for (W i = 0; i < m->capacity; ++i) {
+        Slot s = m->slots[i];
+        if (s.meta) {
+            W j = locate(fresh, next - 1, s.key, s.meta & 255u);
+            fresh[j] = s;
+        }
+    }
+
+    map_release(m);
+    m->slots = fresh;
+    m->capacity = next;
+    return 1;
+}
+
+INLINE void border_change(Map *m, U key, U code, W delta)
+{
+    if ((code & 7u) != UP_I64 || !key || key >= SIGN64)
+        return;
+
+    BorderInfo *b = m->border + (code >> 3);
+    b->valid = 0;
+    if (key < 262144u) {
+        W bin = 64u - (W)__builtin_clzll(key);
+        b->bin[bin] += delta;
+        b->small += delta;
+    }
+}
+
+static NOINLINE void map_delete(Map *m, W hole)
+{
+    Slot *s = m->slots;
+    W mask = m->capacity - 1;
+    W j = (hole + 1) & mask;
+
+    border_change(m, s[hole].key, s[hole].meta & 255u, (W)-1);
+    --m->used;
+
+    while (s[j].meta) {
+        W home = (W)keyhash(s[j].key, s[j].meta & 255u) & mask;
+        if (((hole - home) & mask) < ((j - home) & mask)) {
+            s[hole] = s[j];
+            hole = j;
+        }
+        j = (j + 1) & mask;
+    }
+    s[hole].meta = 0;
+}
+
+static NOINLINE int map_write(Map *m, U key, U code, UpVal value)
+{
+    W i = locate(m->slots, m->capacity - 1, key, code);
+
+    if (!value.tag) {
+        if (m->slots[i].meta)
+            map_delete(m, i);
+        return 1;
+    }
+
+    if (!m->slots[i].meta) {
+        if (m->used >= m->capacity - m->capacity / 4) {
+            if (!map_grow(m))
+                return 0;
+            i = locate(m->slots, m->capacity - 1, key, code);
+        }
+        ++m->used;
+        border_change(m, key, code, 1);
+        m->slots[i].key = key;
+    }
+
+    m->slots[i].value = value.bits;
+    m->slots[i].meta = code | (value.tag << 8);
+    return 1;
+}
+
+INLINE UpVal map_read(const Map *m, U key, U code)
+{
+    W i = locate(m->slots, m->capacity - 1, key, code);
+    const Slot *s = m->slots + i;
+    if (!s->meta)
+        return (UpVal){0, UP_NIL};
+    return (UpVal){s->value, s->meta >> 8};
+}
+
+INLINE int has_integer(const Map *m, U code, U key)
+{
+    W i = locate(m->slots, m->capacity - 1, key, code);
+    return m->slots[i].meta != 0;
+}
+
+static NOINLINE U map_border(Map *m, W table)
+{
+    BorderInfo *b = m->border + table;
+    if (b->valid)
+        return b->cached;
+
+    U code = keycode(table, UP_I64);
+    W total = b->small;
+    U p = 0;
+
+    for (W k = 18; k >= 3; --k) {
+        if (total > (1u << (k - 1))) {
+            p = (U)1 << k;
+            break;
+        }
+        total -= b->bin[k];
+    }
+
+    U lo, hi;
+    if (p && !has_integer(m, code, p - 1)) {
+        lo = 0;
+        hi = p - 1;
+    } else {
+        lo = p ? p - 1 : 0;
+        hi = lo + 1;
+        while (has_integer(m, code, hi)) {
+            lo = hi;
+            if (hi > 0x3fffffffffffffffULL) {
+                do {
+                    ++hi;
+                } while (hi < SIGN64 && has_integer(m, code, hi));
+                lo = hi - 1;
+                goto done;
+            }
+            hi <<= 1;
+        }
+    }
+
+    while (hi - lo > 1) {
+        U mid = lo + ((hi - lo) >> 1);
+        if (has_integer(m, code, mid))
+            lo = mid;
+        else
+            hi = mid;
+    }
+
+done:
+    b->cached = lo;
+    b->valid = 1;
+    return lo;
+}
+
+INLINE int valid_value(UpVal v)
+{
+    return v.tag <= UP_STR &&
+           (v.tag != UP_NIL || v.bits == 0) &&
+           (v.tag != UP_BOOL || v.bits <= 1);
+}
+
+INLINE W normalize_key(UpVal *k)
+{
+    if (k->tag == UP_NIL)
+        return UP_KEY_NIL;
+
+    if (k->tag == UP_F64) {
+        U mag = k->bits & ~SIGN64;
+        if (mag > INF64)
+            return UP_KEY_NAN;
+
+        double x = frombits(k->bits);
+        if (in_i64(x) && trunc64(x) == x) {
+            k->bits = (U)(I)x;
+            k->tag = UP_I64;
+        }
+    }
+    return UP_OK;
+}
+
+static NOINLINE W table_run(const UpTableIn *in)
+{
+    Slot slots[LOCAL_SLOTS];
+    BorderInfo border[16];
+    Map m;
+    W status = UP_OK;
+
+    map_init(&m, slots, LOCAL_SLOTS, border, in->tables);
+
+    for (W i = 0; i < in->count; ++i) {
+        const UpTblOp *op = in->ops + i;
+        W action = op->action;
+        W table = op->target;
+        UpTblObs result = {{0, UP_NIL}, UP_OK};
+
+        if (table >= in->tables || action > UP_TBL_BORDER) {
+            status = UP_BAD_ARGS;
+            break;
+        }
+
+        if (action == UP_TBL_BORDER) {
+            result.value.bits = map_border(&m, table);
+            result.value.tag = UP_I64;
+        } else {
+            UpVal key = op->key;
+            if (!valid_value(key) ||
+                (action == UP_TBL_WRITE && !valid_value(op->value))) {
+                status = UP_BAD_ARGS;
+                break;
+            }
+
+            W error = normalize_key(&key);
+            if (error) {
+                if (action == UP_TBL_WRITE)
+                    result.status = error;
+            } else {
+                U code = keycode(table, key.tag);
+                if (action == UP_TBL_READ) {
+                    result.value = map_read(&m, key.bits, code);
+                } else if (!map_write(&m, key.bits, code, op->value)) {
+                    status = UP_OOM;
+                    break;
+                }
+            }
+        }
+
+        in->obs[i] = result;
+    }
+
+    map_release(&m);
+    return status;
+}
+
+W up_table_sparse(const UpTableIn *in)
+{
+    if (!in || !in->tables || in->tables > 16 ||
+        in->count > 262144u ||
+        (in->count && (!in->ops || !in->obs)))
+        return UP_BAD_ARGS;
+    if (!in->count)
+        return UP_OK;
+
+    FPState fp = fp_enter();
+    W status = table_run(in);
+    fp_leave(fp);
+    return status;
+}
+
+#pragma GCC pop_options
+
+/* Directional floating-point array kernel */
+
+static NOINLINE void array_run(const UpArrayIn *in, UpArrayOut *out)
+{
+    const double *s = in->src;
+    const double *a = in->aux;
+    double *d = in->dst;
+    W n = in->n;
+    W passes = in->passes;
+    double alpha = in->alpha;
+    double beta = in->beta;
+    double acc = 0.0;
+
+    if (in->mode == UP_ARR_STENCIL) {
+        double gamma = in->gamma;
+        double lo = in->lo;
+        double hi = in->hi;
+
+        for (W p = 0; p < passes; ++p) {
+            for (W j = 0; j < n; ++j) {
+                double x = s[j] * alpha;
+                x = x + a[j];
+                x = x * beta;
+                x = x + gamma;
+                x = x < lo ? lo : x;
+                x = hi < x ? hi : x;
+                d[j] = x;
+            }
+        }
+    } else if (in->mode == UP_ARR_ORDERED_RED) {
+        acc = in->init_acc;
+        for (W p = 0; p < passes; ++p) {
+            for (W j = 0; j < n; ++j) {
+                double x = s[j] * alpha;
+                x = x + a[j];
+                x = x * beta;
+                acc = acc + x;
+                d[j] = acc;
+            }
+        }
+    } else {
+        for (W p = 0; p < passes; ++p) {
+            for (W j = n; j != 0;) {
+                --j;
+                double x = s[j] * alpha;
+                x = x - a[j];
+                d[j] = x < 0.0 ? -x : x;
+            }
+        }
+    }
+
+    U sum = 0, xr = 0;
+    for (W j = 0; j < n; ++j) {
+        U x = dbits(d[j]);
+        sum += x;
+        xr ^= x ^ ((U)(j + 1) * MUL64);
+    }
+
+    out->ordered_acc = acc;
+    out->bit_sum = sum;
+    out->bit_xor = xr;
+    out->count = (U)n * passes;
+}
+
+W up_array_stencil(const UpArrayIn *in, UpArrayOut *out)
+{
+    if (!in || !out || in->pad || in->n > 262144u ||
+        !in->passes || in->passes > 32 ||
+        (U)in->passes * in->n > 2097152u ||
+        in->mode > UP_ARR_BACKWARD_DIFF ||
+        (in->n && (!in->src || !in->aux || !in->dst)))
+        return UP_BAD_ARGS;
+
+    FPState fp = fp_enter();
+    array_run(in, out);
+    fp_leave(fp);
+    return UP_OK;
+}
+
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+
+/* Numeric kernels */
+
+INLINE int odd_integer(double y)
+{
+    U u = dbits(y) & ~SIGN64;
+    W e = (W)(u >> 52);
+    if (e < 1023 || e > 1075)
+        return 0;
+    W shift = 1075u - e;
+    U significand = (u & 0x000fffffffffffffULL) |
+                    0x0010000000000000ULL;
+    return (significand & (((U)2 << shift) - 1)) ==
+           ((U)1 << shift);
+}
+
+/* Keep the logarithm, exponent reduction and exponential in extended
+   precision. FYL2XP1 avoids cancellation for arguments close to one. */
+static NOINLINE double positive_power(double x, double y)
+{
+    long double z;
+
+    if (x >= 0.75 && x <= 1.25) {
+        double delta = x - 1.0;
+        __asm__ volatile(
+            "fldl %[y]\n\t"
+            "fldl %[x]\n\t"
+            "fyl2xp1"
+            : "=t"(z)
+            : [x] "m"(delta), [y] "m"(y)
+            : "st(1)");
+    } else {
+        __asm__ volatile(
+            "fldl %[y]\n\t"
+            "fldl %[x]\n\t"
+            "fyl2x"
+            : "=t"(z)
+            : [x] "m"(x), [y] "m"(y)
+            : "st(1)");
+    }
+
+    if (z >= 1025.0L)
+        return frombits(INF64);
+    if (z < -1076.0L)
+        return 0.0;
+
+    double r;
+    __asm__ volatile(
+        "fld %%st(0)\n\t"
+        "frndint\n\t"
+        "fxch %%st(1)\n\t"
+        "fsub %%st(1),%%st(0)\n\t"
+        "f2xm1\n\t"
+        "fld1\n\t"
+        "faddp\n\t"
+        "fscale\n\t"
+        "fstpl %[r]\n\t"
+        "fstp %%st(0)"
+        : [r] "=m"(r)
+        : "t"(z)
+        : "st", "st(1)", "st(2)", "memory");
+    return r;
+}
+
+static NOINLINE double pow_f64(double x, double y)
+{
+    U xb = dbits(x);
+    U yb = dbits(y);
+    U ax = xb & ~SIGN64;
+    U ay = yb & ~SIGN64;
+    const U one = 0x3ff0000000000000ULL;
+
+    if (!ay || xb == one)
+        return 1.0;
+    if (ax > INF64 || ay > INF64)
+        return frombits(NAN64);
+    if (yb == one)
+        return x;
+
+    if (ay == INF64) {
+        if (ax == one)
+            return 1.0;
+        int infinite = (ax > one) != (int)(yb >> 63);
+        return frombits(infinite ? INF64 : 0);
+    }
+
+    int odd = odd_integer(y);
+    U sign = (xb & SIGN64) && odd ? SIGN64 : 0;
+
+    if (!ax || ax == INF64) {
+        int infinite = (ax == INF64) != (int)(yb >> 63);
+        return frombits(sign | (infinite ? INF64 : 0));
+    }
+
+    if ((xb & SIGN64) && trunc64(y) != y)
+        return frombits(NAN64);
+
+    double a = frombits(ax);
+    if (a == 1.0)
+        return frombits(one | sign);
+
+    if (y == 0.5)
+        return sqrt64(a);
+    if (y == -0.5)
+        return 1.0 / sqrt64(a);
+
+    if (y == -1.0)
+        return 1.0 / x;
+
+    double r;
+    if (ay <= 0x4030000000000000ULL && trunc64(y) == y) {
+        W k = (W)(y < 0.0 ? -y : y);
+        long double f = (long double)a;
+        long double v = 1.0L;
+        while (k) {
+            if (k & 1u)
+                v = v * f;
+            k >>= 1;
+            if (k)
+                f = f * f;
+        }
+        if (y < 0.0)
+            v = 1.0L / v;
+        r = (double)v;
+    } else {
+        r = positive_power(a, y);
+    }
+
+    return frombits(dbits(r) | sign);
+}
+
+static NOINLINE W numeric_run(const UpNumericIn *in, UpNumericOut *o)
+{
+    U hf = 0, hi = 0, exact = 0;
+    W n = in->n;
+    W i = 0;
+    W status = UP_OK;
+
+    if (in->mode != UP_NUM_INT_EDGES) {
+        for (; i < n; ++i) {
+            double r = pow_f64(in->xs[i], in->ys[i]);
+            U u = canonical(r);
+            in->dst_f[i] = frombits(u);
+
+            if (in_i64(r) && trunc64(r) == r)
+                ++exact;
+
+            if (in->mode == UP_NUM_POW_FRAC &&
+                (u & ~SIGN64) <= INF64)
+                u = (u + 0x800ULL) & ~0xfffULL;
+
+            hf = mix64(hf, u);
+        }
+    } else {
+        for (; i < n; ++i) {
+            I a = in->ia[i];
+            I b = in->ib[i];
+            if (!b) {
+                status = UP_DIV_ZERO;
+                break;
+            }
+
+            double x = in->xs[i];
+            double fl = floor64(x);
+            double ce = ceil64(x);
+            double sum = fl + ce;
+            int fe = in_i64(fl);
+            int cex = in_i64(ce);
+            I fi = fe ? (I)fl : 0;
+            I ci = cex ? (I)ce : 0;
+            U tag = (U)fe | ((U)cex << 1);
+            exact += (U)fe + (U)cex;
+
+            U trips = 0;
+            if (b > 0) {
+                if (x >= -0x1p63) {
+                    I limit = x >= 0x1p63 ? INT64_MAX : fi;
+                    if (a <= limit)
+                        trips = ((U)limit - (U)a) / (U)b + 1;
+                }
+            } else {
+                if (x < 0x1p63) {
+                    I limit = x < -0x1p63 ? INT64_MIN : ci;
+                    if (a >= limit)
+                        trips = ((U)a - (U)limit) / (0ULL - (U)b) + 1;
+                }
+            }
+
+            U res = (sar64(a, b) ^ ((U)fi * 3) ^
+                     ((U)ci * 5) ^ trips) + tag;
+            in->dst_f[i] = sum;
+            in->dst_i[i] = (I)res;
+            hi = mix64(hi, res);
+            hf = mix64(hf, canonical(sum));
+        }
+    }
+
+    o->hash_f = hf;
+    o->hash_i = hi;
+    o->exact_int_count = exact;
+    o->completed = i;
+    return status;
+}
+
+W up_numeric_edges(const UpNumericIn *in, UpNumericOut *out)
+{
+    if (!in || !out || in->n > 65536u ||
+        in->mode > UP_NUM_INT_EDGES)
+        return UP_BAD_ARGS;
+
+    if (in->n) {
+        if (!in->xs || !in->dst_f)
+            return UP_BAD_ARGS;
+        if (in->mode == UP_NUM_INT_EDGES) {
+            if (!in->ia || !in->ib || !in->dst_i)
+                return UP_BAD_ARGS;
+        } else if (!in->ys) {
+            return UP_BAD_ARGS;
+        }
+    }
+
+    zero_words(out, sizeof(*out) / 8);
+    FPState fp = fp_enter();
+    W status = numeric_run(in, out);
+    fp_leave(fp);
+    return status;
+}
+
+/* Composed session */
+
+typedef union {
+    Record records[LOCAL_RECORDS];
+    Slot slots[512];
+} RoundSpace;
+
+static NOINLINE U composed_records(Record *records, W n, U seed, U r)
+{
+    Cell cells[4];
+    UpRecordOut o;
+    zero_words(cells, sizeof(cells) / 8);
+    zero_words(&o, sizeof(o) / 8);
+
+    for (W j = 0; j < n; ++j) {
+        U mask = (seed + r * 31 + (U)j * 13) & 65535u;
+        U iv = seed + r * 17 + (U)j * 5;
+        double fv = (double)((int)((seed + r * 11 +
+                                    (U)j * 3) & 255u) - 128) * 0.25;
+        record_create(records + j, (W)mask, iv, fv);
+    }
+
+    for (W j = 0; j < n; ++j) {
+        W h = j & 3u;
+        W other = h ? (j ^ 1u) : j;
+        if (other >= n)
+            other = 0;
+        record_apply(records + j, records + other, h,
+                     cells + ((j >> 2) & 3u), &o);
+    }
+
+    U digest = fold_cells(o.cell_digest, n, cells, 4);
+    return o.present_hash ^ digest ^ o.absent_count ^ o.alias_hits;
+}
+
+static NOINLINE W composed_table(Slot *slots, W n, U seed, U r,
+                                 W fault, UpComposedOut *o)
+{
+    W m = n < 256 ? n : 256;
+    BorderInfo border;
+    Map t;
+    map_init(&t, slots, 512, &border, 1);
+
+    for (W k = 2; k <= m; ++k) {
+        UpVal v = {seed + r * 17 + (U)k * 5, UP_I64};
+        if (!map_write(&t, k, UP_I64, v))
+            goto oom;
+    }
+
+    for (W k = 1; k <= m / 4; ++k) {
+        UpVal a = {(U)k * 3, UP_I64};
+        UpVal b = {k & 1u, UP_BOOL};
+        if (!map_write(&t, 0ULL - (U)4099 * k, UP_I64, a) ||
+            !map_write(&t, k, UP_STR, b))
+            goto oom;
+    }
+
+    for (W k = 11; k <= m / 2; k += 11)
+        map_write(&t, k, UP_I64, (UpVal){0, UP_NIL});
+
+    U b = map_border(&t, 0);
+    o->border_sum += b;
+    U digest = mix64(o->digest_b, b);
+
+    for (W j = 0; j < 4; ++j) {
+        U key;
+        switch (j) {
+        case 0: key = 1; break;
+        case 1: key = 2; break;
+        case 2: key = m; break;
+        default: key = 0ULL - 4099; break;
+        }
+        UpVal v = map_read(&t, key, UP_I64);
+        digest = mix64(digest, v.bits ^ (v.tag << 56));
+    }
+    o->digest_b = digest;
+
+    map_release(&t);
+
+    if (fault == 1 || fault == 2) {
+        UpVal key = fault == 1 ? (UpVal){0, UP_NIL} :
+                                (UpVal){NAN64, UP_F64};
+        return normalize_key(&key);
+    }
+    return UP_OK;
+
+oom:
+    map_release(&t);
+    return UP_OOM;
+}
+
+static NOINLINE U composed_stencil(W n, U seed, U r)
+{
+    double acc = 0.0;
+
+    if (n) {
+        double v = (double)((int)((seed + r * 29) & 1023u) - 512)
+                   * 0.125;
+        acc = acc + v;
+
+        /* Each ascending write replaces the next initial value before
+           that value can be read. Only the current element is live. */
+        for (W j = 1; j < n; ++j) {
+            v = v * 0.75;
+            v = v + 0.125;
+            acc = acc + v;
+        }
+    }
+    return dbits(acc);
+}
+
+static NOINLINE U composed_numeric(U digest, W n, U seed, U r)
+{
+    W q = n < 32 ? n : 32;
+    for (W k = 0; k < q; ++k) {
+        double base, exponent;
+        W rem = k % 7u;
+        if (rem == 6) {
+            W a = (k & 3u) + 1;
+            base = (double)(a * a);
+            exponent = 0.5;
+        } else {
+            base = (double)((k & 7u) + 1) * 0.5;
+            exponent = (double)((int)rem - 3);
+        }
+
+        double p = pow_f64(base, exponent);
+        U a = (seed + r * 19 + k) * (0ULL - 97);
+        U sh = sar64((I)a, (I)(k % 15u) - 5);
+        digest = mix64(mix64(digest, dbits(p)), sh);
+    }
+    return digest;
+}
+
+INLINE U bounded_rec(W depth, U s)
+{
+    for (W i = 0; i < depth; ++i)
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+    s ^= ADD64;
+    for (W i = 1; i <= depth; ++i)
+        s = mix64(s, i);
+    return s;
+}
+
+static NOINLINE W composed_run(const UpComposedIn *in, UpComposedOut *o)
+{
+    RoundSpace space;
+    W n = in->n;
+    U seed = in->seed;
+    U bytes = (U)n * sizeof(Record);
+    Record *mapped = 0;
+    Record *records = space.records;
+    W status = UP_OK;
+
+    if (n > LOCAL_RECORDS) {
+        mapped = map_rw(bytes);
+        if (!mapped)
+            return UP_OOM;
+        records = mapped;
+    }
+
+    for (W r = 1; r <= in->rounds; ++r) {
+        U a = composed_records(records, n, seed, r);
+        o->digest_a = mix64(o->digest_a, a);
+
+        status = composed_table(space.slots, n, seed, r, in->fault, o);
+        if (status)
+            break;
+
+        o->digest_c = mix64(o->digest_c, composed_stencil(n, seed, r));
+        o->digest_d = composed_numeric(o->digest_d, n, seed, r);
+
+        U s = seed ^ ((U)r * 0x9e3779b1ULL);
+        o->rec_fold = mix64(o->rec_fold, bounded_rec(in->req_depth, s));
+
+        if (in->fault == 3 && r == 1) {
+            void *scratch = map_rw(262144);
+            if (!scratch) {
+                status = UP_OOM;
+                break;
+            }
+            unmap_rw(scratch, 262144);
+        }
+    }
+
+    if (mapped)
+        unmap_rw(mapped, bytes);
+    return status;
+}
+
+W up_composed_session(const UpComposedIn *in, UpComposedOut *out)
+{
+    if (!in || !out || in->rounds > 256 ||
+        in->n > 4096 || (U)in->rounds * in->n > 262144 ||
+        in->depth_limit > 256 || in->req_depth > 512 ||
+        in->fault > 3)
+        return UP_BAD_ARGS;
+
+    zero_words(out, sizeof(*out) / 8);
+
+    if (in->req_depth > in->depth_limit)
+        return UP_DEPTH_LIMIT;
+    if (!in->rounds)
+        return UP_OK;
+
+    FPState fp = fp_enter();
+    W status = composed_run(in, out);
+    fp_leave(fp);
+
+    if (status != UP_OK)
+        zero_words(out, sizeof(*out) / 8);
+    return status;
+}
+
+#pragma GCC pop_options
