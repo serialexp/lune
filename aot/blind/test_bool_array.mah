@@ -1,0 +1,431 @@
+-- Untimed Gate 1 checks for bool-array-v1. No provider calls or CPU-3 timing runs.
+local F = require("aot.blind.files")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local plan = require("aot.blind.bool-array-v1.scripts")
+local workloads = require("aot.blind.workloads")
+local modes = require("aot.blind.coverage").modes(plan.coverage)
+local base = "/home/bart/Projects/bool-array-v1-trial-runs"
+local packet = "aot/blind/bool-array-v1/"
+local vm = "/home/bart/Projects/cli-number-v1-trial-runs/gate1-vm/mahina"
+local spec = workloads.get("bool-array-v1")
+assert(not spec.local_only and spec.mask_agy and spec.freestanding_flags and spec.strict_fp)
+F.packet(spec)
+assert(#modes == 58 and modes[11] == "bulk-small-256" and modes[21] == "dyn-sparse-jump")
+assert(F.cmd({
+        "sha256sum",
+        vm,
+    }):sub(1, 64) == "95d357f227346b07384ea296eb7f8457f2f3b0e5fb278b0f08cc2554c37d15e7")
+assert(F.cmd({ "gcc", "-dumpfullversion" }) == "13.3.0")
+
+-- 0. Zero-leak scan on public packet files
+local forbidden = {
+    "%f[%a]mahina%f[%A]",
+    "%f[%a]lua%f[%A]",
+    "%f[%a]luajit%f[%A]",
+    "%f[%a]aot%f[%A]",
+    "%f[%a]jit%f[%A]",
+    "%f[%a]compiler%f[%A]",
+    "%f[%a]seating%f[%A]",
+    "%f[%a]frames%f[%A]",
+    "%f[%a]dirty%f[%A]",
+    "%f[%a]nsieve%f[%A]",
+    "%f[%a]stosb%f[%A]",
+    "dense_bool",
+    "1%-byte",
+    "1%-bit",
+    "bitset",
+    "vmovdqu",
+    "%f[%a]avx2%f[%A]",
+    "tier%-0",
+    "tier0",
+    "holdout",
+    "benchmark",
+    "%f[%a]cohort%f[%A]",
+    "%f[%a]zig%f[%A]",
+    "%f[%a]gate%f[%A]",
+}
+for _, p in ipairs({ packet .. "TASK.md", packet .. "bool_arr.h" }) do
+    local s = F.read(p):lower()
+    for _, pat in ipairs(forbidden) do
+        assert(not s:match(pat), "leak in " .. p .. ": " .. pat)
+    end
+end
+print("zero-leak scan: 0 hits on TASK.md and bool_arr.h")
+
+F.private(base)
+local root = F.cmd({ "mktemp", "-d", base .. "/checks.XXXXXXXX" })
+local cache = base .. "/zig-cache"
+print(root)
+
+local function run(argv, timeout)
+    argv.timeout = timeout or 45
+    argv.check = false
+    local r = proc.run(argv)
+    assert(
+        r.ok and not r.truncated,
+        tostring(r.code) .. " " .. h.text(r.stderr) .. " " .. h.text(r.stdout)
+    )
+    return h.text(r.stdout)
+end
+
+local function zig(action, options, source)
+    local cmd = {
+        "env",
+        "ZIG_LOCAL_CACHE_DIR=.zig-cache/bool-array-local",
+        "TMPDIR=" .. root,
+        "zig",
+        action,
+        "--cache-dir",
+        cache,
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    cmd[#cmd + 1] = source
+    return run(cmd)
+end
+
+local function judgeCmd(action, options)
+    local cmd = {
+        "env",
+        "ZIG_LOCAL_CACHE_DIR=.zig-cache/bool-array-local",
+        "TMPDIR=" .. root,
+        "zig",
+        action,
+        "--cache-dir",
+        cache,
+        "-lc",
+        "-O",
+        "ReleaseFast",
+        "-mcpu=x86_64_v3",
+        "-fno-stack-protector",
+        "--dep",
+        "ring_common",
+        "--dep",
+        "jit_unwind",
+        "-Mroot=" .. packet .. "judge.zig",
+        "-Mring_common=aot/blind/ring/common.zig",
+        "-Mjit_unwind=src/jit_unwind.zig",
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    return run(cmd)
+end
+
+local function gcc(options)
+    local cmd = {
+        "env",
+        "TMPDIR=" .. root,
+        "gcc",
+        "-O3",
+        "-std=gnu17",
+        "-march=x86-64-v3",
+        "-fno-pie",
+        "-no-pie",
+        "-ffreestanding",
+        "-fno-stack-protector",
+        "-fno-tree-loop-distribute-patterns",
+        "-ffp-contract=off",
+    }
+    for _, option in ipairs(options) do
+        cmd[#cmd + 1] = option
+    end
+    return run(cmd)
+end
+
+local function linkJudge(name, entry)
+    gcc({
+        "-static",
+        "-Wl,-z,noexecstack",
+        root .. "/judge.o",
+        entry,
+        "-o",
+        root .. "/" .. name,
+    })
+end
+
+-- 1. Zig unit tests + build judge.o
+zig("test", {}, packet .. "cases.zig")
+judgeCmd("test", {})
+judgeCmd("build-obj", { "-femit-bin=" .. root .. "/judge.o" })
+
+-- 2. C17 _Static_assert ABI check on bool_arr.h
+local abi_c = root .. "/abi_check.c"
+F.publish(abi_c, [[
+#include <stddef.h>
+#include "bool_arr.h"
+_Static_assert(sizeof(BaFillCmd) == 16, "BaFillCmd");
+_Static_assert(sizeof(BaPatch) == 16, "BaPatch");
+_Static_assert(sizeof(BaBulkIn) == 40, "BaBulkIn");
+_Static_assert(sizeof(BaBulkOut) == 40, "BaBulkOut");
+_Static_assert(sizeof(BaSweep) == 24, "BaSweep");
+_Static_assert(sizeof(BaStrideIn) == 32, "BaStrideIn");
+_Static_assert(sizeof(BaStrideOut) == 40, "BaStrideOut");
+_Static_assert(sizeof(BaDynOp) == 24, "BaDynOp");
+_Static_assert(sizeof(BaDynObs) == 16, "BaDynObs");
+_Static_assert(sizeof(BaDynIn) == 24, "BaDynIn");
+_Static_assert(sizeof(BaChurnIn) == 24, "BaChurnIn");
+_Static_assert(sizeof(BaChurnOut) == 40, "BaChurnOut");
+_Static_assert(offsetof(BaBulkIn, n) == 24, "BaBulkIn.n");
+_Static_assert(offsetof(BaStrideIn, init_val) == 28, "BaStrideIn.init_val");
+_Static_assert(offsetof(BaDynOp, target) == 8, "BaDynOp.target");
+_Static_assert(offsetof(BaDynObs, status) == 8, "BaDynObs.status");
+_Static_assert(offsetof(BaChurnIn, flags) == 16, "BaChurnIn.flags");
+int ba_abi_ok(void) { return 0; }
+]])
+gcc({
+    "-I" .. packet,
+    "-c",
+    abi_c,
+    "-o",
+    root .. "/abi_check.o",
+})
+print("C17 _Static_assert ABI check: OK")
+
+-- 3. Reference assembly symbols & section budgets (<= 12 KiB .text, <= 4 KiB .rodata, 0 B writable)
+local entry = root .. "/reference.o"
+gcc({ "-c", packet .. "reference/entry.S", "-o", entry })
+local defined = F.cmd({ "nm", "-g", "--defined-only", entry })
+local exportCount = 0
+for line in defined:gmatch("[^\n]+") do
+    if #line > 0 then
+        exportCount = exportCount + 1
+    end
+end
+assert(exportCount == 4, "expected exactly 4 exports, got " .. exportCount .. "\n" .. defined)
+for _, sym in ipairs({ "ba_bulk_fill", "ba_strided_sweep", "ba_dynamic_ops", "ba_round_churn" }) do
+    assert(defined:find("T " .. sym, 1, true), "missing export " .. sym)
+end
+assert(F.cmd({ "nm", "-u", entry }) == "", "undefined symbols in reference/entry.S")
+
+local sections = F.cmd({ "readelf", "-SW", entry })
+local code, rodata, writable = 0, 0, 0
+for size, attr in sections:gmatch("%s%x+%s+%x+%s+(%x+)%s+%x+%s+([A-Z]+)%s+%d+%s+%d+%s+%d+%s*\n") do
+    if attr:find("A", 1, true) then
+        local n = tonumber(size, 16)
+        if attr:find("W", 1, true) then
+            writable = writable + n
+        elseif attr:find("X", 1, true) then
+            code = code + n
+        else
+            rodata = rodata + n
+        end
+    end
+end
+assert(code > 0 and code <= 12288 and rodata <= 4096 and writable == 0, "section budget exceeded")
+print(
+    string.format(
+        "reference sections: .text=%d B .rodata=%d B writable=%d B",
+        code,
+        rodata,
+        writable
+    )
+)
+
+linkJudge("judge", entry)
+gcc({
+    "-static",
+    "-nostdlib",
+    "-s",
+    "-Wl,-z,noexecstack,-z,noseparate-code",
+    packet .. "caller.S",
+    entry,
+    "-o",
+    root .. "/native",
+})
+gcc({
+    "-static",
+    "-nostdlib",
+    "-s",
+    "-Wl,-z,noexecstack",
+    packet .. "audit.S",
+    entry,
+    "-o",
+    root .. "/audit",
+})
+
+local function isolated(binary, seed)
+    return h.run(
+        nil,
+        {
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            root .. "/" .. binary,
+            "/judge",
+        },
+        { "/judge", tostring(seed), "verify" },
+        nil,
+        { wall = 60 }
+    )
+end
+
+-- 4. Isolated Bubblewrap judge at seeds 1 and 4294967295
+for _, seed in ipairs({ 1, 4294967295 }) do
+    local r = isolated("judge", seed)
+    assert(
+        not h.fault(r) and r.code == 0 and #r.stderr == 0,
+        tostring(seed) .. " " .. tostring(r.code) .. " " .. h.text(r.stderr)
+    )
+    assert(h.text(r.stdout):find("58 regions and argument/ABI/fuzz checks passed", 1, true))
+end
+print("isolated Bubblewrap judge (seeds 1 and 4294967295): PASS")
+
+-- 5. Negative controls: WrongNullError, BadAbi, 32 KiB stack guard (SIGSEGV), seccomp (SIGSYS)
+local function negControl(name, body)
+    local src = root .. "/" .. name .. ".S"
+    local obj = root .. "/" .. name .. ".o"
+    F.publish(
+        src,
+        ".intel_syntax noprefix\n.text\n" .. body .. '\n.section .note.GNU-stack,"",@progbits\n'
+    )
+    gcc({ "-c", src, "-o", obj })
+    linkJudge("neg_" .. name, obj)
+    return isolated("neg_" .. name, 1)
+end
+
+local rNull = negControl("wrong_null", [[
+.globl ba_bulk_fill, ba_strided_sweep, ba_dynamic_ops, ba_round_churn
+ba_bulk_fill:
+ba_strided_sweep:
+ba_dynamic_ops:
+ba_round_churn:
+    xor eax, eax
+    ret
+]])
+assert(
+    rNull.code ~= 0 and h.text(rNull.stderr):find("WrongNullError", 1, true),
+    h.text(rNull.stderr)
+)
+
+local rAbi = negControl("bad_abi", [[
+.globl ba_bulk_fill, ba_strided_sweep, ba_dynamic_ops, ba_round_churn
+ba_bulk_fill:
+    mov rbx, 12345
+    mov eax, 1
+    ret
+ba_strided_sweep:
+ba_dynamic_ops:
+ba_round_churn:
+    mov eax, 1
+    ret
+]])
+assert(rAbi.code ~= 0 and h.text(rAbi.stderr):find("BadAbi", 1, true), h.text(rAbi.stderr))
+
+local rStack = negControl("stack_guard", [[
+.globl ba_bulk_fill, ba_strided_sweep, ba_dynamic_ops, ba_round_churn
+ba_bulk_fill:
+    sub rsp, 36864
+    mov byte ptr [rsp], 1
+    add rsp, 36864
+    mov eax, 1
+    ret
+ba_strided_sweep:
+ba_dynamic_ops:
+ba_round_churn:
+    mov eax, 1
+    ret
+]])
+assert(
+    rStack.signal == 11 or rStack.code == 139,
+    "expected SIGSEGV on stack guard, got "
+        .. tostring(rStack.code)
+        .. " sig="
+        .. tostring(rStack.signal)
+)
+
+local rSec = negControl("seccomp", [[
+.globl ba_bulk_fill, ba_strided_sweep, ba_dynamic_ops, ba_round_churn
+ba_bulk_fill:
+    mov eax, 39
+    syscall
+    mov eax, 1
+    ret
+ba_strided_sweep:
+ba_dynamic_ops:
+ba_round_churn:
+    mov eax, 1
+    ret
+]])
+assert(
+    rSec.signal == 31 or rSec.code == 159,
+    "expected SIGSYS on seccomp, got " .. tostring(rSec.code) .. " sig=" .. tostring(rSec.signal)
+)
+print("4 negative controls (WrongNullError, BadAbi, SIGSEGV stack guard, SIGSYS seccomp): PASS")
+
+-- 6. Same-process memory / RSS / ENOMEM / zero-syscall audit
+print((run({ vm, packet .. "audit.mah", root }, 60):gsub("\n$", "")))
+
+-- 7. Full byte-for-byte pinned tier-0 parity across all 58 regions
+local parity = root .. "/parity"
+F.cmd({ "mkdir", "-m700", parity })
+F.cmd({ "ln", root .. "/native", parity .. "/native" })
+F.cmd({ "ln", root .. "/judge", parity .. "/judge" })
+print(
+    (run(
+        {
+            vm,
+            packet .. "process.mah",
+            "verify-full",
+            parity,
+            "1",
+        },
+        240
+    ):gsub("\n$", ""))
+)
+
+-- 8. Check report.mah reducer with synthetic samples (zero timing!)
+local mock = root .. "/mock-report"
+F.cmd({ "mkdir", "-m700", mock })
+local timelines, groups = {}, {}
+for _, mode in ipairs(modes) do
+    groups[mode] = { 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13 }
+    for _, engine in ipairs({ "assembly", "tier0", "jit" }) do
+        timelines[#timelines + 1] = table.concat(
+            {
+                mode,
+                engine,
+                "trace",
+                1,
+                4,
+                4096,
+            },
+            "\t"
+        )
+        local baseNs = engine == "assembly" and 500 or 1000
+        for _, phase in ipairs({ "warm", "cold" }) do
+            for rep = 1, 3 do
+                timelines[#timelines + 1] = table.concat(
+                    {
+                        mode,
+                        engine,
+                        phase,
+                        rep,
+                        baseNs + rep,
+                        8192,
+                    },
+                    "\t"
+                )
+            end
+        end
+    end
+end
+local records = require("aot.blind.records")
+F.publish(mock .. "/parity.tsv", F.read(parity .. "/parity.tsv"))
+F.publish(mock .. "/samples.tsv", table.concat(timelines, "\n") .. "\n")
+F.publish(mock .. "/callable.json", records.encode({
+        ["1"] = { raw_batch_ns = groups },
+    }))
+assert(run({
+        vm,
+        packet .. "report.mah",
+        mock,
+        mock .. "/regions.tsv",
+    }):find("58 measured regions, 0 JIT process losses", 1, true))
+local lines = 0
+for _ in F.read(mock .. "/regions.tsv"):gmatch("[^\n]+") do
+    lines = lines + 1
+end
+assert(lines == #modes * 3 + 1)
+print("report reducer checked with synthetic samples")

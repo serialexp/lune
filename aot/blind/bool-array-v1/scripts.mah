@@ -1,0 +1,337 @@
+local coverage = {
+    axes = {
+        { "bulk-n", 0, 2000000 },
+        { "stride-n", 0, 524288 },
+        { "dyn-ops", 0, 131072 },
+        { "churn-rounds", 0, 512 },
+    },
+    mixed = {
+        "bulk-small-256",
+        "bulk-med-4096",
+        "bulk-med-65536",
+        "bulk-false-only",
+        "bulk-edges",
+        "stride-single-3",
+        "stride-single-7",
+        "stride-multi-16",
+        "stride-multi-64",
+        "stride-edges",
+        "dyn-sparse-jump",
+        "dyn-border-hole1",
+        "dyn-holes-refill",
+        "dyn-multi-16",
+        "dyn-edges",
+        "churn-vary-small",
+        "churn-vary-large",
+        "churn-suffix-holes",
+    },
+}
+
+-- Pure Mahina whole-process reference matching the exact 32-byte input header
+-- and 48-byte (+ optional observations) output wire format of caller.S,
+-- backed by native Mahina tables (true / false / nil and #t).
+local source = [==[
+local file = assert(io.open(arg[1], "rb"))
+local data = file:read("a")
+file:close()
+local stdout = assert(io.open(arg[2] or "/proc/self/fd/1", "wb"))
+
+local out_buf = {}
+local out_n = 0
+local function flushOut()
+    if out_n > 0 then
+        stdout:write(out_buf)
+        out_buf = {}
+        out_n = 0
+    end
+end
+local function put64(v)
+    out_buf[out_n + 1] = v & 255
+    out_buf[out_n + 2] = (v >> 8) & 255
+    out_buf[out_n + 3] = (v >> 16) & 255
+    out_buf[out_n + 4] = (v >> 24) & 255
+    out_buf[out_n + 5] = (v >> 32) & 255
+    out_buf[out_n + 6] = (v >> 40) & 255
+    out_buf[out_n + 7] = (v >> 48) & 255
+    out_buf[out_n + 8] = (v >> 56) & 255
+    out_n = out_n + 8
+    if out_n >= 32768 then
+        flushOut()
+    end
+end
+local function get32(at)
+    return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24)
+end
+local function get64(at)
+    return get32(at) | (get32(at + 4) << 32)
+end
+
+local function mix64(h, x)
+    return ((h ~ x) * 0x9e3779b185ebca87) + 0x517cc1b727220a95
+end
+
+local function toLuaVal(code)
+    if code == 2 then
+        return true
+    elseif code == 1 then
+        return false
+    end
+    return nil
+end
+
+local function fromLuaVal(v)
+    if v == true then
+        return 2
+    elseif v == false then
+        return 1
+    end
+    return 0
+end
+
+local kind = get32(1)
+local w0 = get32(5)
+local w1 = get32(9)
+local w2 = get32(13)
+local w3 = get32(17)
+local w4 = get32(21)
+
+if kind == 0 then
+    -- ba_bulk_fill
+    local n, fill_count, patch_count, query_count = w0, w1, w2, w3
+    local pos = 33
+    local t = {}
+    local writes = 0
+    for _ = 1, fill_count do
+        local start = get32(pos)
+        local stop = get32(pos + 4)
+        local val = toLuaVal(get32(pos + 8))
+        pos = pos + 16
+        if start <= stop then
+            for idx = start, stop do
+                t[idx] = val
+            end
+            writes = writes + (stop - start + 1)
+        end
+    end
+    for _ = 1, patch_count do
+        local idx = get64(pos)
+        local val = toLuaVal(get32(pos + 8))
+        pos = pos + 16
+        t[idx] = val
+        writes = writes + 1
+    end
+    local true_count, false_count = 0, 0
+    for idx = 1, n do
+        local v = t[idx]
+        if v == true then
+            true_count = true_count + 1
+        elseif v == false then
+            false_count = false_count + 1
+        end
+    end
+    local border = #t
+    local h = 0
+    for _ = 1, query_count do
+        local q = get64(pos)
+        pos = pos + 8
+        local s = 0
+        if q >= 1 and q <= n then
+            s = fromLuaVal(t[q])
+        end
+        h = mix64(h, s)
+    end
+    put64(0)
+    put64(border)
+    put64(true_count)
+    put64(false_count)
+    put64(h)
+    put64(writes)
+elseif kind == 1 then
+    -- ba_strided_sweep
+    local n, sweep_count, query_count, init_code = w0, w1, w2, w3
+    local pos = 33
+    local t = {}
+    local writes = 0
+    if n > 0 and init_code ~= 0 then
+        local iv = toLuaVal(init_code)
+        for idx = 1, n do
+            t[idx] = iv
+        end
+        writes = n
+    end
+    for _ = 1, sweep_count do
+        local start = get32(pos)
+        local stop = get32(pos + 4)
+        local step = get32(pos + 8)
+        local val = toLuaVal(get32(pos + 12))
+        local cond_idx = get32(pos + 16)
+        pos = pos + 24
+        if cond_idx == 0 or t[cond_idx] == true then
+            if start <= stop then
+                local idx = start
+                while idx <= stop do
+                    t[idx] = val
+                    writes = writes + 1
+                    idx = idx + step
+                end
+            end
+        end
+    end
+    local true_count, false_count = 0, 0
+    for idx = 1, n do
+        local v = t[idx]
+        if v == true then
+            true_count = true_count + 1
+        elseif v == false then
+            false_count = false_count + 1
+        end
+    end
+    local border = #t
+    local h = 0
+    for _ = 1, query_count do
+        local q = get64(pos)
+        pos = pos + 8
+        local s = 0
+        if q >= 1 and q <= n then
+            s = fromLuaVal(t[q])
+        end
+        h = mix64(h, s)
+    end
+    put64(0)
+    put64(border)
+    put64(true_count)
+    put64(false_count)
+    put64(h)
+    put64(writes)
+elseif kind == 2 then
+    -- ba_dynamic_ops
+    local seq_count, count, full = w0, w1, w2
+    local seqs = {}
+    for s = 0, seq_count - 1 do
+        seqs[s] = {}
+    end
+    local pos = 33
+    local val_digest = 0
+    local status_digest = 0
+    local border_last = 0
+    local read_true = 0
+    local read_false = 0
+    local obs_vals = full ~= 0 and {} or nil
+    for i = 1, count do
+        local idx = get64(pos)
+        local target = get32(pos + 8)
+        local action = get32(pos + 12)
+        local val_code = get32(pos + 16)
+        pos = pos + 24
+        local seq = seqs[target]
+        local out_v = 0
+        if action == 0 then
+            if idx >= 1 then
+                out_v = fromLuaVal(seq[idx])
+            end
+            if out_v == 2 then
+                read_true = read_true + 1
+            elseif out_v == 1 then
+                read_false = read_false + 1
+            end
+        elseif action == 1 then
+            seq[idx] = toLuaVal(val_code)
+            out_v = 0
+        else
+            out_v = #seq
+            border_last = out_v
+        end
+        val_digest = mix64(val_digest, out_v)
+        status_digest = mix64(status_digest, 0)
+        if obs_vals then
+            obs_vals[i] = out_v
+        end
+    end
+    put64(0)
+    put64(val_digest)
+    put64(status_digest)
+    put64(border_last)
+    put64(read_true)
+    put64(read_false)
+    if obs_vals then
+        for i = 1, count do
+            put64(obs_vals[i])
+            put64(0)
+        end
+    end
+elseif kind == 3 then
+    -- ba_round_churn
+    local rounds, max_n, strides, seed, flags = w0, w1, w2, w3, w4
+    local digest, border_sum, true_sum, false_sum, completed = 0, 0, 0, 0, 0
+    if rounds > 0 and max_n > 0 then
+        local vary = (flags & 1) ~= 0 and max_n >= 4
+        local clear_holes = (flags & 2) ~= 0
+        local lo = max_n // 4
+        local span = max_n - lo + 1
+        for r = 1, rounds do
+            local n_r = max_n
+            if vary then
+                n_r = lo + ((r * 997 + seed) % span)
+            end
+            local t = {}
+            local init_v = (((r ~ seed) & 1) ~= 0) and true or false
+            for idx = 1, n_r do
+                t[idx] = init_v
+            end
+            for k = 1, strides do
+                local step = k + 1
+                local odd = (k & 1) ~= 0
+                local start = odd and step or (step * 2)
+                local v = not odd
+                local idx = start
+                while idx <= n_r do
+                    t[idx] = v
+                    idx = idx + step
+                end
+            end
+            if clear_holes and n_r >= 8 then
+                local drop = (r % 5) + 1
+                for idx = n_r - drop + 1, n_r do
+                    t[idx] = nil
+                end
+            end
+            local t_cnt, f_cnt = 0, 0
+            for idx = 1, n_r do
+                local v = t[idx]
+                if v == true then
+                    t_cnt = t_cnt + 1
+                elseif v == false then
+                    f_cnt = f_cnt + 1
+                end
+            end
+            local b = #t
+            local s1 = fromLuaVal(t[1])
+            local s2 = (n_r >= 2) and fromLuaVal(t[n_r // 2]) or 0
+            local s3 = (n_r >= 2) and fromLuaVal(t[n_r - 1]) or 0
+            local s4 = fromLuaVal(t[n_r])
+            local pack = s1 | (s2 << 2) | (s3 << 4) | (s4 << 6)
+            digest = mix64(digest, b)
+            digest = mix64(digest, t_cnt)
+            digest = mix64(digest, f_cnt)
+            digest = mix64(digest, pack)
+            border_sum = border_sum + b
+            true_sum = true_sum + t_cnt
+            false_sum = false_sum + f_cnt
+            completed = completed + 1
+        end
+    end
+    put64(0)
+    put64(digest)
+    put64(border_sum)
+    put64(true_sum)
+    put64(false_sum)
+    put64(completed)
+else
+    error("unknown kind")
+end
+
+flushOut()
+stdout:close()
+]==]
+
+return { coverage = coverage, source = source }

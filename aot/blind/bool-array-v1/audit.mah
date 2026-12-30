@@ -1,0 +1,121 @@
+local F = require("aot.blind.files")
+local h = dofile("../aot-open-corpus/capability/host.lua")
+local root = F.cmd({ "realpath", "-e", assert(arg[1]) })
+assert(root:match("^/home/bart/Projects/bool%-array%-v1%-trial%-runs/"), root)
+
+local function ledger(trace)
+    local live, current, peak, maps, drops, errors = {}, 0, 0, 0, 0, 0
+    for line in trace:gmatch("[^\n]+") do
+        local size, address = line:match(
+            "^mmap%(NULL, (%d+), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, %-1, 0%)%s+= (0x%x+)$"
+        )
+        if size then
+            size = tonumber(size)
+            assert(not live[address], line)
+            live[address] = size
+            current = current + ((size + 4095) // 4096) * 4096
+            peak = math.max(peak, current)
+            maps = maps + 1
+        else
+            address, size = line:match("^munmap%((0x%x+), (%d+)%)%s+= 0$")
+            if address then
+                size = tonumber(size)
+                assert(live[address] == size, line)
+                live[address] = nil
+                current = current - ((size + 4095) // 4096) * 4096
+                drops = drops + 1
+            elseif line:match("^mmap.* = %-1 ENOMEM .*%(INJECTED%)$") then
+                errors = errors + 1
+            else
+                address, size = line:match("^madvise%((0x%x+), (%d+), MADV_[%u_]+%)%s+= 0$")
+                assert(
+                    address and live[address] == tonumber(size) and tonumber(size) >= 2097152,
+                    line
+                )
+            end
+        end
+    end
+    assert(current == 0 and maps == drops, trace)
+    return { maps = maps, peak = peak, errors = errors }
+end
+
+local function audit(mode, samples, fail)
+    local trace = "trace-" .. mode
+    local cmd = {
+        "/usr/bin/prlimit",
+        "--as=134217728:134217728",
+        "--nofile=32:32",
+        "--",
+        "/usr/bin/strace",
+        "-qq",
+        "-e",
+        "trace=mmap,munmap,madvise,brk,mremap",
+        "-o",
+        "/work/" .. trace,
+    }
+    if fail then
+        cmd[#cmd + 1] = "-e"
+        cmd[#cmd + 1] = "inject=mmap:error=ENOMEM:when=2"
+    end
+    cmd[#cmd + 1] = "/work/audit"
+    cmd[#cmd + 1] = mode
+    local r = h.run(
+        root,
+        { "--unshare-user", "--disable-userns", "--proc", "/proc" },
+        cmd,
+        nil,
+        { wall = 20 }
+    )
+    assert(
+        not h.fault(r) and r.code == 0 and #r.stderr == 0,
+        mode .. " " .. tostring(r.code) .. " " .. h.text(r.stderr)
+    )
+    local out = h.text(r.stdout)
+    local pages, seen = nil, 0
+    for amount in out:gmatch("Anonymous:%s+(%d+) kB") do
+        assert(not pages or amount == pages, mode .. " leaked anonymous memory")
+        pages, seen = amount, seen + 1
+    end
+    assert(seen == samples, mode .. " samples " .. seen)
+    local result = ledger(h.text(h.read(root .. "/" .. trace)))
+    result.hwm = assert(tonumber(out:match("VmHWM:%s+(%d+) kB")), out)
+    assert(result.errors == (fail and 1 or 0))
+    print(
+        string.format(
+            "%s: %d maps, peak %d KiB, %d KiB HWM, %d KiB anon (%d samples)",
+            mode,
+            result.maps,
+            result.peak // 1024,
+            result.hwm,
+            tonumber(pages),
+            seen
+        )
+    )
+    return result
+end
+
+local bulk256 = audit("a", 2)
+local bulk4k = audit("b", 2)
+local bulk128k = audit("c", 2)
+local stride4k = audit("d", 2)
+local dynStack = audit("e", 2)
+local dynOom = audit("f", 2, true)
+local dynBad = audit("g", 17)
+local churnStack = audit("h", 2)
+local churnLo, churnHi = audit("i", 2), audit("j", 2)
+local churnOom = audit("k", 2, true)
+
+assert(
+    bulk256.maps == 0
+        and bulk4k.maps == 0
+        and stride4k.maps == 0
+        and dynStack.maps == 0
+        and churnStack.maps == 0
+)
+assert(bulk128k.maps >= 1)
+assert(dynOom.maps == 1 and dynOom.errors == 1)
+assert(dynBad.maps >= 16)
+assert(churnLo.maps > 0 and churnLo.maps == churnHi.maps and churnLo.peak == churnHi.peak)
+assert(math.abs(churnLo.hwm - churnHi.hwm) <= 64)
+assert(churnOom.maps == 1 and churnOom.errors == 1)
+print("All 11 memory/RSS/ENOMEM/zero-syscall audits passed")

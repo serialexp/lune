@@ -812,6 +812,28 @@ specs["unified-pipeline-v1"] = {
     archive = "unified-pipeline-v1-trial-runs",
     coverage = require("aot.blind.unified-pipeline-v1.scripts").coverage,
 }
+specs["bool-array-v1"] = {
+    packet = root .. "bool-array-v1",
+    header = "bool_arr.h",
+    local_only = false,
+    mask_agy = true,
+    dense_routes = true,
+    rejection_feedback = true,
+    freestanding_flags = true,
+    strict_fp = true,
+    hashes = {
+        ["TASK.md"] = "1989049f985bbe09f121e3df92874db558ee4f4a3e883cd69f72940031371dcf",
+        ["bool_arr.h"] = "a147c1d15c9aea3f502f332b4e7e0bbffd15a6eeaad542186dd45f534624e6e5",
+    },
+    reference = root .. "bool-array-v1/reference/entry.S",
+    judge = root .. "bool-array-v1/judge.zig",
+    object = ".zig-cache/trial-bool-array-v1.o",
+    exports = { "ba_bulk_fill", "ba_strided_sweep", "ba_dynamic_ops", "ba_round_churn" },
+    sizes = { 1 },
+    unit = "session",
+    archive = "bool-array-v1-trial-runs",
+    coverage = require("aot.blind.bool-array-v1.scripts").coverage,
+}
 local M = {}
 
 function M.get(id)

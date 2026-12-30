@@ -403,7 +403,8 @@ local function prepare(spec, source, callback, inspectOnly)
         local table_fallback = spec.id == "table-fallback-v1"
         local cross_call_loop = spec.id == "cross-call-loop-v1"
         local unified_pipeline = spec.id == "unified-pipeline-v1"
-        local freestanding_v3 = table_fallback or cross_call_loop or unified_pipeline
+        local bool_array = spec.id == "bool-array-v1"
+        local freestanding_v3 = table_fallback or cross_call_loop or unified_pipeline or bool_array
         local gccFlags = { table.unpack(flags) }
         if spec.freestanding_flags then
             assert(not spec.zig)
@@ -466,8 +467,9 @@ local function prepare(spec, source, callback, inspectOnly)
                 end
             end
             local max_code = startup and 4096
+                or bool_array and 12288
                 or ((record_shape or call_closure or freestanding_v3) and 16384 or 8192)
-            local max_data = startup and 4096
+            local max_data = (startup or bool_array) and 4096
                 or ((record_shape or call_closure or freestanding_v3) and 16384 or 12288)
             assert(code > 0 and code <= max_code and data <= max_data, "object budget")
         end
