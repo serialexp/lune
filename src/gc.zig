@@ -1669,7 +1669,9 @@ pub const Heap = struct {
                 slot = &h.next;
             }
         }
-        // Count the survivors rather than trusting the pre-sweep figure.
+        // The pre-sweep count is the high-water mark since the last sweep:
+        // only a sweep removes strings. Keep it for the resize decision.
+        const peak_strings = self.strtab_count;
         self.strtab_count = live_str;
         if (self.strtab_any_dense) self.strtabResettle(dense, dense_n) else std.debug.assert(dense_n == 0);
         self.object_count = live;
@@ -1679,7 +1681,7 @@ pub const Heap = struct {
         // destroyed strings their bytes, so the debt is what the survivors
         // hold.
         self.setGcTarget(@max(initial_gc_threshold, (live +| self.debt()) *| heap_growth));
-        self.strtabMaybeShrink();
+        self.strtabMaybeShrink(peak_strings);
         if (gen.pending or gen.rebuilding) gen.certify(self);
         if (!gen.valid and gen.tables != 0) gen.capture(self);
         // Doc 73: stacks pooled since the last collection hand their pages
@@ -1688,14 +1690,15 @@ pub const Heap = struct {
     }
 
     /// Optional post-sweep maintenance: halve the bucket array when live entries
-    /// fall below a quarter of it (hysteresis against grow's 100%-load trigger:
-    /// a shrink needs the population to halve twice, a re-grow needs it to double
-    /// twice — sawtooth populations near a boundary do not thrash). One halving
+    /// fall below a quarter of it AND this cycle's peak fits in half. With
+    /// short-lived strings a low survivor count alone can shrink immediately
+    /// after every grow, rebuilding both the chains and the bootstrap image
+    /// twice per cycle. One quiet cycle releases the extra space. One halving
     /// per sweep. OOM keeps the current (larger) table — geometry is runtime-
     /// private, so this costs memory, never correctness or determinism of output.
-    fn strtabMaybeShrink(self: *Heap) void {
+    fn strtabMaybeShrink(self: *Heap, peak_strings: usize) void {
         if (self.strtab.len <= strtab_min_size) return;
-        if (self.strtab_count >= self.strtab.len / 4) return;
+        if (self.strtab_count >= self.strtab.len / 4 or peak_strings > self.strtab.len / 2) return;
         const new_len = @max(strtab_min_size, self.strtab.len / 2);
         // strtabRebuild re-chains without touching strtab_count, which the sweep
         // walk above has just recounted.
@@ -2344,7 +2347,7 @@ test "strtab: mass death shrinks the table back to minimum without losing surviv
     }
     try testing.expect(heap.strtab.len >= 4096);
 
-    // Each sweep halves at most once (hysteresis): 4096 → 2048 → 1024 → 512.
+    // The peak holds 4096 once, then quiet sweeps halve to 2048 → 1024 → 512.
     var roots: [10]*GcHeader = undefined;
     for (keep, 0..) |s, i| roots[i] = &s.header;
     for (0..4) |_| try collectWithRoots(&heap, &roots);
@@ -2823,5 +2826,20 @@ test "doc 98: intern image survives young death, promotion, growth and shrink" {
         try strtabCheckIntegrity(heap);
     }
     try testing.expect(heap.bootstrap.valid);
+    try testing.expectEqual(Heap.strtab_min_size, heap.strtab.len);
+}
+test "doc 98: intern churn retains capacity until a quiet cycle" {
+    var heap = Heap.init(testing.allocator);
+    defer heap.deinit();
+    for (0..3) |_| {
+        for (0..Heap.strtab_min_size + 1) |i| {
+            const spelling = [3]u8{ 'a', @truncate(i >> 8), @truncate(i) };
+            _ = try heap.intern(&spelling);
+        }
+        try collectWithRoots(&heap, &.{});
+        try testing.expectEqual(0, heap.strtab_count);
+        try testing.expectEqual(2 * Heap.strtab_min_size, heap.strtab.len);
+    }
+    try collectWithRoots(&heap, &.{});
     try testing.expectEqual(Heap.strtab_min_size, heap.strtab.len);
 }

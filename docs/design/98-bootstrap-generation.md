@@ -1,6 +1,6 @@
 # 98 — A collectible bootstrap generation
 
-Status: draft, not yet implemented
+Status: implemented; final performance and verification runs in progress
 Owner: @brave-owl
 Last updated: 2026-12-30
 
@@ -10,10 +10,12 @@ Last updated: 2026-12-30
 
 - [x] **Census.** Measure roots, traced objects and cycle counts.
 
+- [x] **Installation.** Batch native storage, intern field names and provision module maps from the registry.
+- [x] **Collection.** Certify and skip leaf-only hash parts and the corresponding leaf suffix; revoke on change.
+- [x] **Intern churn.** Test the peak-occupancy rule for shrink.
+
 ### Outstanding
 
-- [ ] **Installation.** Batch native storage, intern field names and provision module maps from the registry.
-- [ ] **Collection.** Certify and skip leaf-only hash parts and the corresponding leaf suffix; revoke on change.
 - [ ] **Verification.** Exercise mutations, identity, restore, OOM, modes and the board.
 
 ## Why this exists
@@ -46,10 +48,10 @@ Use full VM teardown on partial construction; no shared allocator or singleton.
 ## Proof of life
 
 After the first **successful** ordinary sweep, build a bounded, optional
-certificate. Only consider the bootstrap prefix (bound it by registry size and
-an explicit object-id ceiling recorded at installation; never scan an unbounded
-user hash for certification). For a reached bootstrap table whose hash contains
-only scalar or leaf keys/values (strings and unbound, host-free natives), mark
+certificate. Consider only new module tables tagged by registry installation
+before this first sweep. Use provenance, not an id ceiling: a late system
+install can encounter guest tables. Cap candidate maps at 512 slots. For a
+reached candidate with string keys and only scalars or slab natives as values, mark
 its hash clean. Only those leaves qualify. Never certify the globals, mixed maps, bound cells,
 arrays, files or metatable edges. Marking and sweep on this cycle are ordinary.
 Partition qualifying live leaves into a contiguous suffix of the existing
@@ -116,7 +118,8 @@ check the proof against the live hash contents. No dependence on the no-op
 
 ## Scale budget and tests
 
-One bounded pass over the bootstrap population and maps, one native slab,
+Two linear walks of the surviving list on certification (select tables, then
+partition leaves), with bounded hash scans of registry tables only. One native slab,
 one capped head image (4–32 KiB on 64-bit), no per-cycle allocation, no change in ordinary
 object size. No per-item cache for arbitrary user tables. A normal cycle costs
 O(young objects + unspecialized edges + buckets + roots), not O(fields in
@@ -140,7 +143,29 @@ Grok round 2: specified the head copy on every sweep and preserving clean
 candidates across restart; the active flag, not clearing those bits, selects
 the ordinary re-mark.
 
-Grok round 3: both blockers resolved.
+Grok round 3: both blockers resolved. One post-implementation review by Grok
+found no correctness issues in the generation, installer or store guards.
+
+## Measurements and follow-up
+
+The instrumented shadow counts calls of the root visitor and pops from the
+gray worklist. Fresh VM and CLI roots, object counts and strings were unchanged.
+The CLI certified 279 objects via 15 tables. Gray pops fell from 8,864,295 to
+3,545,997 on growing strings (19,063 collections, 467 objects at exit) and
+84,600 to 34,659 on scalar (180 collections, 750 at exit).
+
+The first board exposed an intern call boundary in the general path: keeping
+`internHashed` inline removed it. A longer string-churn profile then showed
+`strtabRebuild` accounting for 53% of branch misses: shrinking on *survivors*
+alone can undo every grow, which also invalidates the generation image. Since
+only sweep removes strings, the pre-sweep count already measures peak occupancy
+for that cycle. Require that peak to fit in half before halving. This retains
+at most one extra doubling after a burst, with no new counter or per-insert
+work. The next quiet cycle can shrink normally. On 4M scalar iterations,
+branch misses fell from 6.91M on master (8.70M before this follow-up) to
+3.37M, and elapsed time went from 206 ms (228 ms) to 181 ms. The same
+policy cut instructions in `io_lines` by 3.04% against the initial generation.
+No change to the census, allocation sequence or GC thresholds.
 
 ## References
 
