@@ -9,7 +9,7 @@ local base = "/home/bart/Projects/unified-pipeline-v1-trial-runs"
 local packet = "aot/blind/unified-pipeline-v1/"
 local vm = "/home/bart/Projects/cli-number-v1-trial-runs/gate1-vm/mahina"
 local spec = workloads.get("unified-pipeline-v1")
-assert(spec.local_only and spec.mask_agy and spec.freestanding_flags and spec.strict_fp)
+assert(not spec.local_only and spec.mask_agy and spec.freestanding_flags and spec.strict_fp)
 F.packet(spec)
 assert(#modes == 70 and modes[11] == "rec-optional-edges" and modes[16] == "tbl-border-hole1")
 assert(F.cmd({
