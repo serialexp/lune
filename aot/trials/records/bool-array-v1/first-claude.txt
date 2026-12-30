@@ -1,0 +1,974 @@
+I wrote this without a compiler or any way to run it, so it is **not compiled or tested**. Run it through your harness before relying on it.
+
+```c
+/* entry.c - freestanding 3-state boolean sequences (GNU C17, x86-64-v3) */
+#include "bool_arr.h"
+
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint16_t u16;
+
+#define ALWAYS static inline __attribute__((always_inline))
+#define NOINL  static __attribute__((noinline))
+#define LIKELY(x)   __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define ONES (~0ULL)
+
+typedef char v32qi __attribute__((vector_size(32)));
+typedef u64  v4u   __attribute__((vector_size(32)));
+typedef u64  v4uu  __attribute__((vector_size(32), aligned(8), may_alias));
+
+#define STACK_WORDS 3072u /* 24 KiB scratch */
+
+/* ------------------------------------------------------------------ */
+/* System calls                                                       */
+/* ------------------------------------------------------------------ */
+
+ALWAYS void *map_pages(u64 bytes)
+{
+    register long r10 __asm__("r10") = 0x22; /* MAP_PRIVATE|MAP_ANONYMOUS */
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(9L), "D"(0L), "S"(bytes), "d"(3L), "r"(r10),
+                       "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    if ((u64)ret > (u64)-4096L)
+        return 0;
+    return (void *)ret;
+}
+
+ALWAYS void unmap_pages(void *p, u64 bytes)
+{
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(11L), "D"(p), "S"(bytes)
+                     : "rcx", "r11", "memory");
+    (void)ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* Bit helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+ALWAYS u64 mix64(u64 h, u64 x)
+{
+    return (h ^ x) * 0x9e3779b185ebca87ULL + 0x517cc1b727220a95ULL;
+}
+
+ALWAYS u64 pop1(u64 x) { return (u64)__builtin_popcountll(x); }
+
+/* mask of bits 0..b inclusive, b in 0..63 */
+ALWAYS u64 mask_to(u64 b) { return ONES >> (63 - (b & 63)); }
+
+NOINL u64 popn(const u64 *p, u64 n)
+{
+    u64 c = 0;
+    if (n >= 16) {
+        const v32qi lut = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+                           0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
+        const u64 lowc = 0x0f0f0f0f0f0f0f0fULL;
+        const v4u low = {lowc, lowc, lowc, lowc};
+        const v32qi zero = {0};
+        v4u tot = {0, 0, 0, 0};
+        while (n >= 4) {
+            u64 k = n >> 2;
+            v32qi acc = {0};
+            if (k > 31)
+                k = 31;
+            n -= k * 4;
+            do {
+                v4u x = (v4u)*(const v4uu *)p;
+                v4u lo = x & low;
+                v4u hi = (x >> 4) & low;
+                acc += (v32qi)__builtin_ia32_pshufb256(lut, (v32qi)lo);
+                acc += (v32qi)__builtin_ia32_pshufb256(lut, (v32qi)hi);
+                p += 4;
+            } while (--k);
+            tot += (v4u)__builtin_ia32_psadbw256(acc, zero);
+        }
+        c = tot[0] + tot[1] + tot[2] + tot[3];
+    }
+    while (n--)
+        c += pop1(*p++);
+    return c;
+}
+
+/* Assign bits lo..hi (inclusive) to s (all-ones or zero). */
+NOINL void fill_range(u64 *x, u64 lo, u64 hi, u64 s)
+{
+    u64 a = lo >> 6, z = hi >> 6;
+    u64 m0 = ONES << (lo & 63), m1 = mask_to(hi);
+    if (a == z) {
+        m0 &= m1;
+        x[a] = (x[a] & ~m0) | (m0 & s);
+        return;
+    }
+    x[a] = (x[a] & ~m0) | (m0 & s);
+    for (u64 i = a + 1; i < z; i++)
+        x[i] = s;
+    x[z] = (x[z] & ~m1) | (m1 & s);
+}
+
+ALWAYS void set_words(u64 *x, u64 n, u64 v)
+{
+    for (u64 i = 0; i < n; i++)
+        x[i] = v;
+}
+
+/* Bits 1..n set, everything else in the plane clear. */
+ALWAYS void set_full(u64 *x, u64 n)
+{
+    u64 last = n >> 6;
+    set_words(x, last + 1, ONES);
+    x[0] &= ~1ULL;
+    x[last] &= mask_to(n);
+}
+
+/* Distance between planes, avoiding 4 KiB aliasing. */
+ALWAYS u64 plane_off(u64 words)
+{
+    u64 off = (words + 3) & ~3ULL;
+    if (((off * 8 + 256) & 4095) < 512)
+        off += 64;
+    return off;
+}
+
+/* ------------------------------------------------------------------ */
+/* Strided assignment on one or two bit planes; step >= 2             */
+/* ------------------------------------------------------------------ */
+
+#define PUT(X, w, m, s) ((X)[w] = ((X)[w] | (m)) ^ ((m) & ~(s)))
+
+ALWAYS void stride_core(u64 *A, u64 *B, u32 start, u32 stop, u32 step,
+                        u64 cnt, u64 sa, u64 sb, int two)
+{
+    u64 w0 = start >> 6, w1 = stop >> 6;
+
+    if (step > 128 || cnt * 3 < (w1 - w0) + step + 16) {
+        u64 idx = start;
+        do {
+            u64 b = 1ULL << (idx & 63), w = idx >> 6;
+            PUT(A, w, b, sa);
+            if (two)
+                PUT(B, w, b, sb);
+            idx += step;
+        } while (--cnt);
+        return;
+    }
+
+    /* The mask sequence repeats every `step` words. */
+    u64 tab[136];
+    u64 K = step < 4 ? (u64)step * 2 : step;
+    if (step < 64) {
+        u64 m0 = 1;
+        for (u32 s = step; s < 64; s <<= 1)
+            m0 |= m0 << s;
+        u32 ph = (start & 63) % step, r = 64 % step;
+        for (u64 i = 0; i < K; i++) {
+            tab[i] = m0 << ph;
+            ph = ph >= r ? ph - r : ph + step - r;
+        }
+    } else {
+        for (u64 i = 0; i < K; i++)
+            tab[i] = 0;
+        for (u64 bit = start & 63; bit < K * 64; bit += step)
+            tab[bit >> 6] |= 1ULL << (bit & 63);
+    }
+    tab[K] = tab[0];
+    tab[K + 1] = tab[1];
+    tab[K + 2] = tab[2];
+
+    u64 m = tab[0] & (ONES << (start & 63));
+    if (w0 == w1)
+        m &= mask_to(stop);
+    PUT(A, w0, m, sa);
+    if (two)
+        PUT(B, w0, m, sb);
+    if (w0 == w1)
+        return;
+
+    u64 w = w0 + 1, pos = 1;
+    while (w < w1 && (w & 3)) {
+        m = tab[pos];
+        PUT(A, w, m, sa);
+        if (two)
+            PUT(B, w, m, sb);
+        w++;
+        if (++pos == K)
+            pos = 0;
+    }
+    {
+        const v4u ia = {~sa, ~sa, ~sa, ~sa};
+        const v4u ib = {~sb, ~sb, ~sb, ~sb};
+        while (w + 4 <= w1) {
+            v4u vm = (v4u)*(const v4uu *)(tab + pos);
+            v4u va = (v4u)*(const v4uu *)(A + w);
+            *(v4uu *)(A + w) = (v4uu)((va | vm) ^ (vm & ia));
+            if (two) {
+                v4u vb = (v4u)*(const v4uu *)(B + w);
+                *(v4uu *)(B + w) = (v4uu)((vb | vm) ^ (vm & ib));
+            }
+            w += 4;
+            pos += 4;
+            pos = pos >= K ? pos - K : pos;
+        }
+    }
+    while (w < w1) {
+        m = tab[pos];
+        PUT(A, w, m, sa);
+        if (two)
+            PUT(B, w, m, sb);
+        w++;
+        if (++pos == K)
+            pos = 0;
+    }
+    m = tab[pos] & mask_to(stop);
+    PUT(A, w1, m, sa);
+    if (two)
+        PUT(B, w1, m, sb);
+}
+
+NOINL void stride1(u64 *A, u32 start, u32 stop, u32 step, u64 cnt, u64 sa)
+{
+    stride_core(A, 0, start, stop, step, cnt, sa, 0, 0);
+}
+
+NOINL void stride2(u64 *A, u64 *B, u32 start, u32 stop, u32 step, u64 cnt,
+                   u64 sa, u64 sb)
+{
+    stride_core(A, B, start, stop, step, cnt, sa, sb, 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* Border                                                             */
+/* ------------------------------------------------------------------ */
+
+typedef u64 (*pres_fn)(const void *, u64);
+
+ALWAYS u64 border_search(u64 best, pres_fn pres, const void *ctx)
+{
+    u64 i, j;
+    if (best && !pres(ctx, best - 1)) {
+        u64 lo = 0, hi = best - 1;
+        while (hi - lo > 1) {
+            u64 mid = (lo + hi) >> 1;
+            if (pres(ctx, mid))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+    i = best ? best - 1 : 0;
+    j = i + 1;
+    while (pres(ctx, j)) {
+        i = j;
+        j *= 2;
+    }
+    while (j - i > 1) {
+        u64 mid = i + ((j - i) >> 1);
+        if (pres(ctx, mid))
+            i = mid;
+        else
+            j = mid;
+    }
+    return i;
+}
+
+/* Largest qualifying power of two <= 64, from the word for indices 0..63. */
+ALWAYS u64 small_best(u64 w0)
+{
+    u64 best = 0;
+    if (pop1(w0 & 0xffULL) > 4)
+        best = 8;
+    if (pop1(w0 & 0xffffULL) > 8)
+        best = 16;
+    if (pop1(w0 & 0xffffffffULL) > 16)
+        best = 32;
+    if (pop1(w0) > 32)
+        best = 64;
+    return best;
+}
+
+typedef struct {
+    const u64 *P;
+    u64 n;
+} PlaneCtx;
+
+ALWAYS u64 plane_pres(const void *c, u64 idx)
+{
+    const PlaneCtx *p = (const PlaneCtx *)c;
+    return idx <= p->n && ((p->P[idx >> 6] >> (idx & 63)) & 1);
+}
+
+NOINL u64 plane_border(const u64 *P, u64 n, u64 *present)
+{
+    u64 words = (n >> 6) + 1;
+    u64 c = pop1(P[0]);
+    u64 best = small_best(P[0]);
+    for (u64 w = 1; w < words; w <<= 1) {
+        u64 e = 2 * w < words ? 2 * w : words;
+        c += popn(P + w, e - w);
+        if (c > 64 * w)
+            best = 128 * w;
+    }
+    *present = c;
+    PlaneCtx ctx = {P, n};
+    return border_search(best, plane_pres, &ctx);
+}
+
+/* Digest over a presence plane and a truth plane (bit 0 clear in both). */
+NOINL u64 plane_digest(const u64 *P, const u64 *T, u64 n, const int64_t *q,
+                       u64 count)
+{
+    u64 h = 0;
+    for (u64 i = 0; i < count; i++) {
+        u64 idx = (u64)q[i];
+        idx = idx <= n ? idx : 0;
+        u64 w = idx >> 6, b = idx & 63;
+        h = mix64(h, ((P[w] >> b) & 1) + ((T[w] >> b) & 1));
+    }
+    return h;
+}
+
+/* Same, when exactly 1..n are present. */
+NOINL u64 full_digest(const u64 *T, u64 n, const int64_t *q, u64 count)
+{
+    u64 h = 0;
+    for (u64 i = 0; i < count; i++) {
+        u64 idx = (u64)q[i];
+        idx = idx <= n ? idx : 0;
+        h = mix64(h, (u64)(idx != 0) + ((T[idx >> 6] >> (idx & 63)) & 1));
+    }
+    return h;
+}
+
+/* ------------------------------------------------------------------ */
+/* 1. Bulk fill                                                       */
+/*                                                                    */
+/* Blocks of 64 indices are either uniform (one bit per coarse plane) */
+/* or "complex" (own detail word, located by rank). Only blocks that  */
+/* hold a fill endpoint, a patch, or index 0 are complex, so at most  */
+/* 1089 detail words per plane exist and no mapping is needed.        */
+/* ------------------------------------------------------------------ */
+
+#define BULK_NW    490u
+#define BULK_SLOTS 1090u
+
+typedef struct {
+    u64 cx[BULK_NW];
+    u64 CP[BULK_NW];
+    u64 CT[BULK_NW];
+    u64 DP[BULK_SLOTS];
+    u64 DT[BULK_SLOTS];
+    u16 rank[BULK_NW];
+    u64 n;
+} Bulk;
+
+ALWAYS u64 bulk_slot(const Bulk *k, u64 block)
+{
+    u64 w = block >> 6;
+    return k->rank[w] + pop1(k->cx[w] & ~(ONES << (block & 63)));
+}
+
+ALWAYS u64 bulk_pres(const void *c, u64 idx)
+{
+    const Bulk *k = (const Bulk *)c;
+    if (idx > k->n)
+        return 0;
+    u64 b = idx >> 6, w = b >> 6, sh = b & 63;
+    if ((k->cx[w] >> sh) & 1)
+        return (k->DP[bulk_slot(k, b)] >> (idx & 63)) & 1;
+    return (k->CP[w] >> sh) & 1;
+}
+
+ALWAYS void put_state(u64 *P, u64 *T, u64 w, u64 b, u32 val)
+{
+    u64 m = ~(1ULL << b);
+    P[w] = (P[w] & m) | ((u64)((val + 1) >> 1) << b);
+    T[w] = (T[w] & m) | ((u64)(val >> 1) << b);
+}
+
+uint32_t ba_bulk_fill(const BaBulkIn *in, BaBulkOut *out)
+{
+    if (!in || !out)
+        return BA_BAD_ARGS;
+    const BaFillCmd *fills = in->fills;
+    const BaPatch *patches = in->patches;
+    const int64_t *queries = in->queries;
+    const u32 n = in->n, fc = in->fill_count, pc = in->patch_count,
+              qc = in->query_count;
+    if (n > 2000000u || fc > 32 || pc > 1024 || qc > 65536 ||
+        (fc && !fills) || (pc && !patches) || (qc && !queries))
+        return BA_BAD_ARGS;
+
+    u64 writes = 0;
+    for (u32 f = 0; f < fc; f++) {
+        const BaFillCmd *c = &fills[f];
+        if (c->pad || c->val > BA_TRUE || c->stop > n)
+            return BA_BAD_ARGS;
+        if (c->start <= c->stop) {
+            if (c->start < 1)
+                return BA_BAD_ARGS;
+            writes += (u64)(c->stop - c->start) + 1;
+        }
+    }
+    if (writes > 4000000u)
+        return BA_BAD_ARGS;
+    for (u32 p = 0; p < pc; p++) {
+        if (patches[p].pad || patches[p].val > BA_TRUE ||
+            (u64)patches[p].index - 1 >= n)
+            return BA_BAD_ARGS;
+    }
+    writes += pc;
+
+    Bulk k;
+    const u64 nb = ((u64)n >> 6) + 1;
+    u64 border, present, trues, digest;
+    k.n = n;
+
+    if (nb <= 1088 && nb <= 64 + (u64)pc + qc) {
+        /* Small: the detail planes hold the whole sequence directly. */
+        set_words(k.DP, nb, 0);
+        set_words(k.DT, nb, 0);
+        for (u32 f = 0; f < fc; f++) {
+            u32 a = fills[f].start, z = fills[f].stop, v = fills[f].val;
+            if (a > z)
+                continue;
+            fill_range(k.DP, a, z, v ? ONES : 0);
+            fill_range(k.DT, a, z, v == BA_TRUE ? ONES : 0);
+        }
+        for (u32 p = 0; p < pc; p++) {
+            u64 idx = (u64)patches[p].index;
+            put_state(k.DP, k.DT, idx >> 6, idx & 63, patches[p].val);
+        }
+        border = plane_border(k.DP, n, &present);
+        trues = popn(k.DT, nb);
+        digest = plane_digest(k.DP, k.DT, n, queries, qc);
+    } else {
+        const u64 nw = (nb + 63) >> 6;
+        set_words(k.cx, nw, 0);
+        set_words(k.CP, nw, 0);
+        set_words(k.CT, nw, 0);
+
+        k.cx[0] = 1;
+        for (u32 f = 0; f < fc; f++) {
+            u32 a = fills[f].start, z = fills[f].stop;
+            if (a > z)
+                continue;
+            k.cx[a >> 12] |= 1ULL << ((a >> 6) & 63);
+            k.cx[z >> 12] |= 1ULL << ((z >> 6) & 63);
+        }
+        for (u32 p = 0; p < pc; p++) {
+            u64 idx = (u64)patches[p].index;
+            k.cx[idx >> 12] |= 1ULL << ((idx >> 6) & 63);
+        }
+        u64 ns = 0;
+        for (u64 w = 0; w < nw; w++) {
+            k.rank[w] = (u16)ns;
+            ns += pop1(k.cx[w]);
+        }
+        set_words(k.DP, ns + 1, 0);
+        set_words(k.DT, ns + 1, 0);
+
+        for (u32 f = 0; f < fc; f++) {
+            u64 a = fills[f].start, z = fills[f].stop;
+            u32 v = fills[f].val;
+            if (a > z)
+                continue;
+            u64 sp = v ? ONES : 0, st = v == BA_TRUE ? ONES : 0;
+            u64 da = bulk_slot(&k, a >> 6) * 64 + (a & 63);
+            u64 dz = bulk_slot(&k, z >> 6) * 64 + (z & 63);
+            fill_range(k.CP, a >> 6, z >> 6, sp);
+            fill_range(k.CT, a >> 6, z >> 6, st);
+            fill_range(k.DP, da, dz, sp);
+            fill_range(k.DT, da, dz, st);
+        }
+        for (u32 p = 0; p < pc; p++) {
+            u64 idx = (u64)patches[p].index;
+            put_state(k.DP, k.DT, bulk_slot(&k, idx >> 6), idx & 63,
+                      patches[p].val);
+        }
+        /* Coarse bits are meaningful only for uniform blocks. */
+        for (u64 w = 0; w < nw; w++) {
+            k.CP[w] &= ~k.cx[w];
+            k.CT[w] &= ~k.cx[w];
+        }
+
+        trues = 64 * popn(k.CT, nw) + popn(k.DT, ns);
+
+        u64 best = small_best(k.DP[0]);
+        u64 sb = 1; /* block 0 always owns slot 0 */
+        present = pop1(k.DP[0]);
+        for (u64 B = 1; B < nb; B <<= 1) {
+            u64 e = 2 * B < nb ? 2 * B : nb;
+            u64 u;
+            if (B < 64)
+                u = pop1(k.CP[0] & (ONES << B) & mask_to(e - 1));
+            else
+                u = popn(k.CP + (B >> 6), ((e + 63) >> 6) - (B >> 6));
+            u64 se = e >= nb ? ns : bulk_slot(&k, e);
+            present += 64 * u + popn(k.DP + sb, se - sb);
+            sb = se;
+            if (present > 64 * B)
+                best = 128 * B;
+        }
+        border = border_search(best, bulk_pres, &k);
+
+        digest = 0;
+        for (u32 q = 0; q < qc; q++) {
+            u64 idx = (u64)queries[q];
+            idx = idx <= n ? idx : 0;
+            u64 b = idx >> 6, w = b >> 6, sh = b & 63, i = idx & 63;
+            u64 c = k.cx[w];
+            u64 slot = k.rank[w] + pop1(c & ~(ONES << sh));
+            u64 d = ((k.DP[slot] >> i) & 1) + ((k.DT[slot] >> i) & 1);
+            u64 u = ((k.CP[w] >> sh) & 1) + ((k.CT[w] >> sh) & 1);
+            d &= 0 - ((c >> sh) & 1);
+            digest = mix64(digest, d + u);
+        }
+    }
+
+    out->border = border;
+    out->true_count = trues;
+    out->false_count = present - trues;
+    out->query_digest = digest;
+    out->writes = writes;
+    return BA_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* 2. Strided sweeps                                                  */
+/* ------------------------------------------------------------------ */
+
+uint32_t ba_strided_sweep(const BaStrideIn *in, BaStrideOut *out)
+{
+    if (!in || !out)
+        return BA_BAD_ARGS;
+    const BaSweep *sweeps = in->sweeps;
+    const int64_t *queries = in->queries;
+    const u32 n = in->n, sc = in->sweep_count, qc = in->query_count,
+              init = in->init_val;
+    if (n > 1048576u || sc > 256 || qc > 65536 || init > BA_TRUE ||
+        (sc && !sweeps) || (qc && !queries))
+        return BA_BAD_ARGS;
+    for (u32 s = 0; s < sc; s++) {
+        const BaSweep *c = &sweeps[s];
+        if (c->pad || c->val > BA_TRUE || c->step < 1 || c->stop > n ||
+            c->cond_idx > n || (c->start <= c->stop && c->start < 1))
+            return BA_BAD_ARGS;
+    }
+
+    u64 stk[STACK_WORDS] __attribute__((aligned(64)));
+    const u64 words = ((u64)n >> 6) + 1;
+    const u64 off = plane_off(words);
+    const u64 total = off + words;
+    u64 map_bytes = 0;
+    u64 *T = stk;
+    if (total > STACK_WORDS) {
+        map_bytes = (total * 8 + 4095) & ~4095ULL;
+        T = (u64 *)map_pages(map_bytes);
+        if (!T)
+            return BA_OOM;
+    }
+    u64 *P = T + off;
+
+    /* full: exactly 1..n are present and P has not been materialized. */
+    int full = init != BA_ABSENT;
+    u64 writes = full ? n : 0;
+    if (init == BA_TRUE)
+        set_full(T, n);
+    else if (!map_bytes)
+        set_words(T, words, 0);
+    if (!full && !map_bytes)
+        set_words(P, words, 0);
+
+    for (u32 s = 0; s < sc; s++) {
+        const BaSweep *c = &sweeps[s];
+        u32 ci = c->cond_idx;
+        if (ci && !((T[ci >> 6] >> (ci & 63)) & 1))
+            continue;
+        u32 a = c->start, z = c->stop, step = c->step, v = c->val;
+        if (a > z)
+            continue;
+        u64 cnt = (u64)((z - a) / step) + 1;
+        u64 sp = v ? ONES : 0, st = v == BA_TRUE ? ONES : 0;
+        writes += cnt;
+        if (full && v == BA_ABSENT) {
+            set_full(P, n);
+            full = 0;
+        }
+        if (step == 1) {
+            fill_range(T, a, z, st);
+            if (!full)
+                fill_range(P, a, z, sp);
+        } else if (full) {
+            stride1(T, a, z, step, cnt, st);
+        } else {
+            stride2(T, P, a, z, step, cnt, st, sp);
+        }
+    }
+
+    u64 present, border, digest;
+    u64 trues = popn(T, words);
+    if (full) {
+        present = n;
+        border = n;
+        digest = full_digest(T, n, queries, qc);
+    } else {
+        border = plane_border(P, n, &present);
+        digest = plane_digest(P, T, n, queries, qc);
+    }
+
+    if (map_bytes)
+        unmap_pages(T, map_bytes);
+
+    out->border = border;
+    out->true_count = trues;
+    out->false_count = present - trues;
+    out->spot_digest = digest;
+    out->writes = writes;
+    return BA_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* 3. Dynamic operations: 2 bits per index, 32 indices per word       */
+/* ------------------------------------------------------------------ */
+
+#define DYN_MAX_INDEX  2000000u
+#define DYN_SLOT_WORDS 65536u /* 512 KiB of address space per sequence */
+#define DYN_STAGGER    136u   /* words; spreads sequences over cache sets */
+#define DYN_FULL_WORDS (DYN_MAX_INDEX / 32u + 1u)
+
+typedef struct {
+    u64 *w;
+    u64 cap;   /* capacity in indices */
+    u64 total; /* number present */
+    u64 sum;   /* sum of present indices */
+    u64 border;
+    u32 dirty;
+    u32 cnt[21]; /* present indices in [2^m, 2^(m+1)) */
+} Seq;
+
+typedef struct {
+    u64 *arena;
+    u64 used;
+    u64 *map;
+    u64 map_bytes;
+} DynMem;
+
+ALWAYS u64 seq_pres(const void *c, u64 idx)
+{
+    const Seq *q = (const Seq *)c;
+    return idx < q->cap && ((q->w[idx >> 5] >> ((idx & 31) * 2)) & 3) != 0;
+}
+
+NOINL u64 seq_border(const Seq *q)
+{
+    u64 total = q->total;
+    /* c distinct positive integers sum to c(c+1)/2 only if they are 1..c */
+    if (q->sum * 2 == total * (total + 1))
+        return total;
+    u64 c = (u64)q->cnt[0] + q->cnt[1] + q->cnt[2];
+    u64 best = c > 4 ? 8 : 0;
+    for (u32 m = 3; m < 21 && (1ULL << m) < total; m++) {
+        c += q->cnt[m];
+        if (c > (1ULL << m))
+            best = 2ULL << m;
+    }
+    return border_search(best, seq_pres, q);
+}
+
+/* Grow so that idx (>= 1) fits. Returns 0 on allocation failure. */
+NOINL int seq_grow(Seq *q, u32 t, u32 seqs, u64 idx, DynMem *mem)
+{
+    u64 oldw = q->cap >> 5;
+    u64 cap = 1ULL << (64 - __builtin_clzll(idx));
+    if (cap < 1024)
+        cap = 1024;
+    u64 neww = cap >> 5;
+
+    if (oldw && q->w + oldw == mem->arena + mem->used &&
+        mem->used - oldw + neww <= STACK_WORDS) {
+        /* Last block in the arena: extend in place. */
+        set_words(q->w + oldw, neww - oldw, 0);
+        mem->used += neww - oldw;
+        q->cap = cap;
+        return 1;
+    }
+
+    u64 *dst;
+    if (mem->used + neww <= STACK_WORDS) {
+        dst = mem->arena + mem->used;
+        mem->used += neww;
+        set_words(dst + oldw, neww - oldw, 0);
+    } else {
+        if (!mem->map) {
+            u64 bytes = (u64)seqs * DYN_SLOT_WORDS * 8;
+            u64 *m = (u64 *)map_pages(bytes);
+            if (!m)
+                return 0;
+            mem->map = m;
+            mem->map_bytes = bytes;
+        }
+        dst = mem->map + (u64)t * DYN_SLOT_WORDS + (u64)t * DYN_STAGGER;
+        cap = (u64)DYN_FULL_WORDS * 32;
+    }
+    const u64 *src = q->w;
+    for (u64 i = 0; i < oldw; i++)
+        dst[i] = src[i];
+    q->w = dst;
+    q->cap = cap;
+    return 1;
+}
+
+uint32_t ba_dynamic_ops(const BaDynIn *in)
+{
+    if (!in)
+        return BA_BAD_ARGS;
+    const BaDynOp *ops = in->ops;
+    BaDynObs *obs = in->obs;
+    const u32 seqs = in->seqs, count = in->count;
+    if (seqs == 0 || seqs > 16 || count > 262144u ||
+        (count && (!ops || !obs)))
+        return BA_BAD_ARGS;
+    if (count == 0)
+        return BA_OK;
+
+    u64 arena[STACK_WORDS] __attribute__((aligned(64)));
+    Seq sq[16];
+    DynMem mem;
+    mem.arena = arena;
+    mem.used = 0;
+    mem.map = 0;
+    mem.map_bytes = 0;
+    for (u32 s = 0; s < seqs; s++) {
+        Seq *q = &sq[s];
+        q->w = 0;
+        q->cap = 0;
+        q->total = 0;
+        q->sum = 0;
+        q->border = 0;
+        q->dirty = 0;
+        for (u32 m = 0; m < 21; m++)
+            q->cnt[m] = 0;
+    }
+
+    u32 rc = BA_OK;
+    for (u32 i = 0; i < count; i++) {
+        const BaDynOp *op = &ops[i];
+        const u32 t = op->target, action = op->action, val = op->val;
+        const u64 idx = (u64)op->index;
+        u64 value = 0;
+        if (UNLIKELY(t >= seqs || op->pad != 0)) {
+            rc = BA_BAD_ARGS;
+            break;
+        }
+        Seq *q = &sq[t];
+        if (action == BA_OP_WRITE) {
+            if (UNLIKELY(val > BA_TRUE || idx - 1 >= DYN_MAX_INDEX)) {
+                rc = BA_BAD_ARGS;
+                break;
+            }
+            if (UNLIKELY(idx >= q->cap)) {
+                if (val == BA_ABSENT)
+                    goto store; /* already absent */
+                if (!seq_grow(q, t, seqs, idx, &mem)) {
+                    rc = BA_OOM;
+                    break;
+                }
+            }
+            {
+                u64 *pw = &q->w[idx >> 5];
+                u64 sh = (idx & 31) * 2;
+                u64 w = *pw;
+                u64 old = (w >> sh) & 3;
+                *pw = w ^ ((old ^ val) << sh);
+                u64 d = (u64)(val != 0) - (u64)(old != 0);
+                q->cnt[63 - __builtin_clzll(idx)] += (u32)d;
+                q->total += d;
+                q->sum += d * idx;
+                q->dirty |= (u32)(d != 0);
+            }
+        } else if (action == BA_OP_READ) {
+            if (UNLIKELY(val != 0)) {
+                rc = BA_BAD_ARGS;
+                break;
+            }
+            /* Negative indices become huge; index 0 is never set. */
+            if (idx < q->cap)
+                value = (q->w[idx >> 5] >> ((idx & 31) * 2)) & 3;
+        } else {
+            if (UNLIKELY(action != BA_OP_BORDER || val != 0)) {
+                rc = BA_BAD_ARGS;
+                break;
+            }
+            if (q->dirty) {
+                q->border = seq_border(q);
+                q->dirty = 0;
+            }
+            value = q->border;
+        }
+    store:
+        obs[i].value = value;
+        obs[i].status = BA_OK;
+        obs[i].pad = 0;
+    }
+
+    if (mem.map)
+        unmap_pages(mem.map, mem.map_bytes);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* 4. Round churn                                                     */
+/*                                                                    */
+/* The value a round's strides leave at an index depends only on the  */
+/* index and the stride count, never on n_r. Two planes are built     */
+/* once: H = "last stride hit wrote TRUE", N = "no stride hit" (keeps */
+/* the init value). Prefix ranks then answer each round directly.     */
+/* ------------------------------------------------------------------ */
+
+ALWAYS void zero_churn(BaChurnOut *out)
+{
+    out->digest = 0;
+    out->border_sum = 0;
+    out->true_sum = 0;
+    out->false_sum = 0;
+    out->completed_rounds = 0;
+}
+
+ALWAYS u64 churn_state(const u64 *H, const u64 *N, u64 im, u64 i, u64 m)
+{
+    u64 w = i >> 6;
+    u64 bit = ((H[w] | (N[w] & im)) >> (i & 63)) & 1;
+    return (i - 1) < m ? 1 + bit : 0; /* 1 <= i <= m */
+}
+
+uint32_t ba_round_churn(const BaChurnIn *in, BaChurnOut *out)
+{
+    if (!in || !out)
+        return BA_BAD_ARGS;
+    const u32 rounds = in->rounds, max_n = in->max_n, strides = in->strides,
+              seed = in->seed, flags = in->flags;
+    if (in->pad != 0 || (flags & ~7u) != 0 || rounds > 2048 ||
+        max_n > 262144u || strides == 0 || strides > 16 ||
+        (u64)rounds * max_n > 4194304u)
+        return BA_BAD_ARGS;
+
+    zero_churn(out);
+    if (rounds == 0 || max_n == 0)
+        return BA_OK;
+
+    u64 stk[STACK_WORDS] __attribute__((aligned(64)));
+    const u64 words = ((u64)max_n >> 6) + 1;
+    const u64 off = plane_off(words);
+    const u64 total = 2 * off + words;
+    u64 map_bytes = 0;
+    u64 *H = stk;
+    if (total > STACK_WORDS) {
+        map_bytes = (total * 8 + 4095) & ~4095ULL;
+        H = (u64 *)map_pages(map_bytes);
+        if (!H)
+            return BA_OOM; /* *out is already zero */
+    }
+    u64 *N = H + off;
+    u64 *R = N + off;
+
+    if (flags & BA_CHURN_OOM_PROBE) {
+        void *probe = map_pages(262144);
+        if (!probe) {
+            if (map_bytes)
+                unmap_pages(H, map_bytes);
+            return BA_OOM;
+        }
+        unmap_pages(probe, 262144);
+    }
+
+    if (!map_bytes)
+        set_words(H, words, 0);
+    set_words(N, words, ONES);
+    N[0] &= ~1ULL;
+    for (u32 k = 1; k <= strides; k++) {
+        u32 step = k + 1;
+        u32 start = (k & 1) ? step : step * 2;
+        if (start > max_n)
+            continue;
+        stride2(H, N, start, max_n, step, (u64)((max_n - start) / step) + 1,
+                (k & 1) ? 0 : ONES, 0);
+    }
+    /* R[w]: popcounts of H (low half) and N (high half) before word w */
+    {
+        u64 acc = 0;
+        for (u64 w = 0; w < words; w++) {
+            R[w] = acc;
+            acc += pop1(H[w]) + (pop1(N[w]) << 32);
+        }
+    }
+
+    const int vary = (flags & BA_CHURN_VARY_SIZE) && max_n >= 4;
+    const u32 lo = max_n / 4, span = max_n - lo + 1;
+    const u32 inc = 997u % span;
+    u32 cur = (u32)(((u64)seed + 997u) % span);
+    u64 digest = 0, bsum = 0, tsum = 0, fsum = 0;
+
+    for (u32 r = 1; r <= rounds; r++) {
+        u64 nr = max_n;
+        if (vary) {
+            nr = (u64)lo + cur;
+            cur += inc;
+            if (cur >= span)
+                cur -= span;
+        }
+        /* Indices 1..m are present, so the border is m. */
+        u64 m = nr;
+        if ((flags & BA_CHURN_CLEAR_HOLES) && nr >= 8)
+            m -= (r % 5u) + 1u;
+
+        u64 im = 0 - (u64)((r ^ seed) & 1u);
+        u64 w = m >> 6;
+        u64 rk = R[w];
+        u64 t = (u64)(u32)rk + ((rk >> 32) & im) +
+                pop1((H[w] | (N[w] & im)) & mask_to(m));
+        u64 f = m - t;
+
+        u64 s1 = churn_state(H, N, im, 1, m);
+        u64 s2 = churn_state(H, N, im, nr >> 1, m);
+        u64 s3 = churn_state(H, N, im, nr - 1, m);
+        u64 s4 = churn_state(H, N, im, nr, m);
+
+        digest = mix64(digest, m);
+        digest = mix64(digest, t);
+        digest = mix64(digest, f);
+        digest = mix64(digest, s1 | (s2 << 2) | (s3 << 4) | (s4 << 6));
+        bsum += m;
+        tsum += t;
+        fsum += f;
+    }
+
+    if (map_bytes)
+        unmap_pages(H, map_bytes);
+
+    out->digest = digest;
+    out->border_sum = bsum;
+    out->true_sum = tsum;
+    out->false_sum = fsum;
+    out->completed_rounds = rounds;
+    return BA_OK;
+}
+```
+
+**How each export works**
+- **`ba_bulk_fill`** never maps memory, even at `n = 2,000,000`. It stores uniform 64-index blocks as single bits. Detail words are kept only for blocks that hold a fill endpoint, a patch, or index 0.
+- **`ba_strided_sweep`** uses separate "present" and "true" bit planes, with periodic AVX2 masks for steps up to 128. It uses the stack up to roughly 98,000 indices, and one mapping of about 260 KiB at most above that.
+- **`ba_dynamic_ops`** packs 2 bits per index and starts in a stack arena. It makes at most one lazily touched mapping of 512 KiB per sequence. Borders are cached, with an exact O(1) shortcut when the present set is `1..c`.
+- **`ba_round_churn`** builds the stride pattern once instead of once per round, because a round's values don't depend on `n_r`. Each round is then answered from prefix counts. It makes at most one working mapping plus the optional probe.
+
+**What to check first**
+- **Stack use:** `ba_bulk_fill` has the largest frame, with about 30.2 KiB of arrays against the 32 KiB limit. Confirm the total with `-fstack-usage`.
+- **Injected `ENOMEM`:** `ba_bulk_fill` makes no allocation, so it returns `BA_OK` even when `mmap` is set to fail. A test that expects `BA_OOM` there would need to allow for this.
+- **Undefined symbols:** run `nm -u` on the object. I avoided large aggregate initialisers so that GCC shouldn't emit `memset` or `memcpy` calls.
