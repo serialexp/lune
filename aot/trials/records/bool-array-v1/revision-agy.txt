@@ -1,0 +1,1648 @@
+```c
+#include "bool_arr.h"
+#include <stddef.h>
+
+enum {
+    STRIDE_STACK_U64S = 2048u,   /* 16 KiB: 131,072 (1-plane) / 65,536 (2-plane) */
+    STRIDE_TILE_WORDS = 512u,    /* 32,768 elements: 4 KiB/plane (L1-hot) */
+    DYN_STACK_U64S    = 2816u,   /* 22 KiB: 90,112 elements (2-bit packed) */
+    MAX_DYN_WORDS     = 62976u,  /* 503,808 / 8: covers 2,015,232 >= 2,000,000 */
+    MAX_DYN_BYTES     = 503808u, /* 123 * 4096 bytes */
+    CHURN_SMALL_WORDS = 1024u,   /* 65,536 elements */
+    CHURN_TILE_WORDS  = 256u,    /* 16,384 elements */
+};
+
+typedef uint64_t v4u64_u __attribute__((vector_size(32), aligned(1), may_alias));
+
+static inline uint64_t mix64(uint64_t h, uint64_t x) {
+    return (h ^ x) * 0x9e3779b185ebca87ULL + 0x517cc1b727220a95ULL;
+}
+
+static inline void *sys_mmap(size_t len) {
+    int64_t ret;
+    register int64_t r10 __asm__("r10") = 0x22; /* MAP_PRIVATE | MAP_ANONYMOUS */
+    register int64_t r8  __asm__("r8")  = -1;
+    register int64_t r9  __asm__("r9")  = 0;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(9), "D"(0), "S"(len), "d"(3), "r"(r10), "r"(r8), "r"(r9)
+        : "rcx", "r11", "memory"
+    );
+    if ((uint64_t)ret >= (uint64_t)-4095ULL || ret == 0) return NULL;
+    return (void *)(uintptr_t)ret;
+}
+
+static inline void sys_munmap(void *addr, size_t len) {
+    int64_t ret;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(ret)
+        : "a"(11), "D"(addr), "S"(len)
+        : "rcx", "r11", "memory"
+    );
+    (void)ret;
+}
+
+static inline void fill_u64(uint64_t *buf, uint32_t count, uint64_t val) {
+    v4u64_u v = { val, val, val, val };
+    uint32_t i = 0u;
+    for (; i + 8u <= count; i += 8u) {
+        *(v4u64_u *)(buf + i) = v;
+        *(v4u64_u *)(buf + i + 4u) = v;
+    }
+    for (; i + 4u <= count; i += 4u) {
+        *(v4u64_u *)(buf + i) = v;
+    }
+    for (; i < count; ++i) {
+        buf[i] = val;
+    }
+}
+
+static inline uint64_t popcnt_u64_range(const uint64_t *buf, uint32_t count) {
+    uint64_t s0 = 0ULL, s1 = 0ULL, s2 = 0ULL, s3 = 0ULL;
+    uint32_t i = 0u;
+    for (; i + 4u <= count; i += 4u) {
+        s0 += (uint64_t)__builtin_popcountll(buf[i]);
+        s1 += (uint64_t)__builtin_popcountll(buf[i + 1u]);
+        s2 += (uint64_t)__builtin_popcountll(buf[i + 2u]);
+        s3 += (uint64_t)__builtin_popcountll(buf[i + 3u]);
+    }
+    uint64_t s = (s0 + s1) + (s2 + s3);
+    for (; i < count; ++i) {
+        s += (uint64_t)__builtin_popcountll(buf[i]);
+    }
+    return s;
+}
+
+static inline void fill_range_u64(uint64_t *bits, uint32_t a, uint32_t b, uint64_t fv) {
+    uint32_t wa = a >> 6;
+    uint32_t wb = b >> 6;
+    uint64_t m_start = ~0ULL << (a & 63u);
+    uint64_t m_stop  = ~0ULL >> (63u - (b & 63u));
+    if (wa == wb) {
+        uint64_t m = m_start & m_stop;
+        bits[wa] = (bits[wa] & ~m) | (fv & m);
+        return;
+    }
+    bits[wa] = (bits[wa] & ~m_start) | (fv & m_start);
+    if (wa + 1u < wb) {
+        fill_u64(bits + wa + 1u, wb - wa - 1u, fv);
+    }
+    bits[wb] = (bits[wb] & ~m_stop) | (fv & m_stop);
+}
+
+static inline void apply_mask1(
+    uint64_t *a_bits, uint64_t *b_bits, uint32_t w, uint64_t m, uint32_t op)
+{
+    if (op == 0u)      { a_bits[w] &= ~m; }
+    else if (op == 1u) { a_bits[w] |= m; }
+    else if (op == 2u) { a_bits[w] &= ~m; b_bits[w] &= ~m; }
+    else if (op == 3u) { a_bits[w] |= m;  b_bits[w] &= ~m; }
+    else               { a_bits[w] |= m;  b_bits[w] |= m; }
+}
+
+/*
+ * AVX2 periodic-mask bit sweep on 0-based inclusive range [a, b], 2 <= step <= 64.
+ * op: 0: a&=~m | 1: a|=m | 2: a&=~m,b&=~m | 3: a|=m,b&=~m | 4: a|=m,b|=m
+ */
+static __attribute__((noinline)) void sweep_planes_small_step(
+    uint64_t *a_bits, uint64_t *b_bits,
+    uint32_t a, uint32_t b, uint32_t step, uint32_t op)
+{
+    uint32_t wa = a >> 6;
+    uint32_t wb = b >> 6;
+    uint32_t ba = a & 63u;
+    uint32_t bb = b & 63u;
+
+    uint64_t m0 = 1ULL;
+    for (uint32_t s = step; s < 64u; s <<= 1) {
+        m0 |= m0 << s;
+    }
+    uint64_t m_stop = ~0ULL >> (63u - bb);
+
+    if (wa == wb) {
+        apply_mask1(a_bits, b_bits, wa, (m0 << ba) & m_stop, op);
+        return;
+    }
+
+    apply_mask1(a_bits, b_bits, wa, m0 << ba, op);
+
+    uint32_t d = 64u % step;
+    uint32_t r0 = ba % step;
+    uint32_t step_minus_d = step - d;
+    uint32_t r = (r0 >= d) ? (r0 - d) : (r0 + step_minus_d);
+
+    uint32_t mid_cnt = wb - wa - 1u;
+    if (mid_cnt == 0u) {
+        apply_mask1(a_bits, b_bits, wb, (m0 << r) & m_stop, op);
+        return;
+    }
+
+    uint32_t P = step >> (uint32_t)__builtin_ctz(step);
+    uint32_t w = wa + 1u;
+
+    if (P == 1u) {
+        uint64_t mw = m0 << r;
+        v4u64_u mv = { mw, mw, mw, mw };
+        if (op == 0u) {
+            v4u64_u nmv = ~mv;
+            for (; w + 4u <= wb; w += 4u) *(v4u64_u *)(a_bits + w) &= nmv;
+            for (; w < wb; ++w) a_bits[w] &= ~mw;
+        } else if (op == 1u) {
+            for (; w + 4u <= wb; w += 4u) *(v4u64_u *)(a_bits + w) |= mv;
+            for (; w < wb; ++w) a_bits[w] |= mw;
+        } else if (op == 2u) {
+            v4u64_u nmv = ~mv;
+            for (; w + 4u <= wb; w += 4u) {
+                *(v4u64_u *)(a_bits + w) &= nmv;
+                *(v4u64_u *)(b_bits + w) &= nmv;
+            }
+            for (; w < wb; ++w) { a_bits[w] &= ~mw; b_bits[w] &= ~mw; }
+        } else if (op == 3u) {
+            v4u64_u nmv = ~mv;
+            for (; w + 4u <= wb; w += 4u) {
+                *(v4u64_u *)(a_bits + w) |= mv;
+                *(v4u64_u *)(b_bits + w) &= nmv;
+            }
+            for (; w < wb; ++w) { a_bits[w] |= mw; b_bits[w] &= ~mw; }
+        } else {
+            for (; w + 4u <= wb; w += 4u) {
+                *(v4u64_u *)(a_bits + w) |= mv;
+                *(v4u64_u *)(b_bits + w) |= mv;
+            }
+            for (; w < wb; ++w) { a_bits[w] |= mw; b_bits[w] |= mw; }
+        }
+        apply_mask1(a_bits, b_bits, wb, mw & m_stop, op);
+        return;
+    }
+
+    if (mid_cnt <= P + 3u) {
+        for (; w < wb; ++w) {
+            apply_mask1(a_bits, b_bits, w, m0 << r, op);
+            r = (r >= d) ? (r - d) : (r + step_minus_d);
+        }
+        apply_mask1(a_bits, b_bits, wb, (m0 << r) & m_stop, op);
+        return;
+    }
+
+    uint64_t pat[68];
+    for (uint32_t i = 0u; i < P; ++i) {
+        pat[i] = m0 << r;
+        r = (r >= d) ? (r - d) : (r + step_minus_d);
+    }
+    pat[P]      = pat[0];
+    pat[P + 1u] = pat[1];
+    pat[P + 2u] = pat[2];
+
+    uint32_t adv = (P == 3u) ? 1u : 4u;
+    uint32_t j = 0u;
+
+    if (op == 0u) {
+        for (; w + 4u <= wb; w += 4u) {
+            v4u64_u mv = *(const v4u64_u *)(pat + j);
+            *(v4u64_u *)(a_bits + w) &= ~mv;
+            j += adv; if (j >= P) j -= P;
+        }
+        for (; w < wb; ++w) { a_bits[w] &= ~pat[j]; if (++j == P) j = 0u; }
+    } else if (op == 1u) {
+        for (; w + 4u <= wb; w += 4u) {
+            v4u64_u mv = *(const v4u64_u *)(pat + j);
+            *(v4u64_u *)(a_bits + w) |= mv;
+            j += adv; if (j >= P) j -= P;
+        }
+        for (; w < wb; ++w) { a_bits[w] |= pat[j]; if (++j == P) j = 0u; }
+    } else if (op == 2u) {
+        for (; w + 4u <= wb; w += 4u) {
+            v4u64_u mv = *(const v4u64_u *)(pat + j);
+            *(v4u64_u *)(a_bits + w) &= ~mv;
+            *(v4u64_u *)(b_bits + w) &= ~mv;
+            j += adv; if (j >= P) j -= P;
+        }
+        for (; w < wb; ++w) { a_bits[w] &= ~pat[j]; b_bits[w] &= ~pat[j]; if (++j == P) j = 0u; }
+    } else if (op == 3u) {
+        for (; w + 4u <= wb; w += 4u) {
+            v4u64_u mv = *(const v4u64_u *)(pat + j);
+            *(v4u64_u *)(a_bits + w) |= mv;
+            *(v4u64_u *)(b_bits + w) &= ~mv;
+            j += adv; if (j >= P) j -= P;
+        }
+        for (; w < wb; ++w) { a_bits[w] |= pat[j]; b_bits[w] &= ~pat[j]; if (++j == P) j = 0u; }
+    } else {
+        for (; w + 4u <= wb; w += 4u) {
+            v4u64_u mv = *(const v4u64_u *)(pat + j);
+            *(v4u64_u *)(a_bits + w) |= mv;
+            *(v4u64_u *)(b_bits + w) |= mv;
+            j += adv; if (j >= P) j -= P;
+        }
+        for (; w < wb; ++w) { a_bits[w] |= pat[j]; b_bits[w] |= pat[j]; if (++j == P) j = 0u; }
+    }
+
+    apply_mask1(a_bits, b_bits, wb, pat[j] & m_stop, op);
+}
+
+static inline uint64_t eval_zero_queries(uint32_t query_count) {
+    uint64_t h = 0ULL;
+    for (uint32_t q = 0u; q < query_count; ++q) {
+        h = mix64(h, 0ULL);
+    }
+    return h;
+}
+
+/* =========================================================================
+ * 1. Bulk contiguous fill and query (ba_bulk_fill)
+ *    Analytical interval compression + stack patch hash table: O(F^2+P+Q),
+ *    0 mmap/munmap syscalls for all n <= 2,000,000.
+ * ========================================================================= */
+
+static inline uint32_t seg_lookup(
+    const uint32_t *seg_r, const uint8_t *seg_v, uint32_t M, uint32_t idx)
+{
+    uint32_t lo = 0u, hi = M - 1u;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (idx <= seg_r[mid]) hi = mid;
+        else lo = mid + 1u;
+    }
+    return (uint32_t)seg_v[lo];
+}
+
+static inline uint32_t ht_lookup(
+    const uint32_t *ht, uint32_t ht_mask, uint32_t ht_shift, uint32_t idx, uint32_t *val_out)
+{
+    uint32_t slot = (idx * 2654435761u) >> ht_shift;
+    for (;;) {
+        uint32_t e = ht[slot];
+        if (e == 0u) return 0u;
+        if ((e >> 2) == idx) {
+            *val_out = e & 3u;
+            return 1u;
+        }
+        slot = (slot + 1u) & ht_mask;
+    }
+}
+
+static inline uint32_t bulk_point_state(
+    const uint32_t *seg_r, const uint8_t *seg_v, uint32_t M,
+    const uint32_t *ht, uint32_t ht_mask, uint32_t ht_shift,
+    uint32_t n, uint64_t idx)
+{
+    if (idx == 0ULL || idx > (uint64_t)n) return BA_ABSENT;
+    uint32_t idx32 = (uint32_t)idx;
+    if (ht) {
+        uint32_t v;
+        if (ht_lookup(ht, ht_mask, ht_shift, idx32, &v)) return v;
+    }
+    return (M == 1u) ? (uint32_t)seg_v[0] : seg_lookup(seg_r, seg_v, M, idx32);
+}
+
+static __attribute__((noinline)) uint64_t bulk_border_from_buckets(
+    const uint32_t *buckets,
+    const uint32_t *seg_r, const uint8_t *seg_v, uint32_t M,
+    const uint32_t *ht, uint32_t ht_mask, uint32_t ht_shift, uint32_t n)
+{
+    uint64_t best_P = 0ULL;
+    uint64_t acc = 0ULL;
+    for (uint32_t k = 0u; k < 19u; ++k) {
+        acc += (uint64_t)buckets[k];
+        uint64_t P = 8ULL << k;
+        if (acc > (P >> 1)) best_P = P;
+    }
+
+    if (best_P > 0ULL &&
+        bulk_point_state(seg_r, seg_v, M, ht, ht_mask, ht_shift, n, best_P - 1ULL) == BA_ABSENT)
+    {
+        uint64_t lo = 0ULL, hi = best_P - 1ULL;
+        while (hi - lo > 1ULL) {
+            uint64_t mid = (lo + hi) >> 1;
+            if (bulk_point_state(seg_r, seg_v, M, ht, ht_mask, ht_shift, n, mid) == BA_ABSENT)
+                hi = mid;
+            else
+                lo = mid;
+        }
+        return lo;
+    }
+
+    uint64_t i = (best_P > 0ULL) ? (best_P - 1ULL) : 0ULL;
+    uint64_t j = i + 1ULL;
+    while (bulk_point_state(seg_r, seg_v, M, ht, ht_mask, ht_shift, n, j) != BA_ABSENT) {
+        i = j;
+        j <<= 1;
+    }
+    while (j - i > 1ULL) {
+        uint64_t mid = i + ((j - i) >> 1);
+        if (bulk_point_state(seg_r, seg_v, M, ht, ht_mask, ht_shift, n, mid) == BA_ABSENT)
+            j = mid;
+        else
+            i = mid;
+    }
+    return i;
+}
+
+static inline void accumulate_segments(
+    const uint32_t *seg_l, const uint32_t *seg_r, const uint8_t *seg_v, uint32_t M,
+    uint64_t *true_cnt, uint64_t *false_cnt, uint32_t *buckets)
+{
+    for (uint32_t k = 0u; k < 19u; ++k) buckets[k] = 0u;
+    uint64_t tc = 0ULL, fc = 0ULL;
+    for (uint32_t i = 0u; i < M; ++i) {
+        uint32_t v = seg_v[i];
+        if (v == BA_ABSENT) continue;
+        uint32_t L = seg_l[i], R = seg_r[i];
+        uint32_t len = R - L + 1u;
+        if (v == BA_TRUE) tc += (uint64_t)len;
+        else              fc += (uint64_t)len;
+        uint32_t cur = L;
+        while (cur <= R) {
+            uint32_t bkt = (cur < 8u) ? 0u : (29u - (uint32_t)__builtin_clz(cur));
+            uint32_t b_hi = (8u << bkt) - 1u;
+            uint32_t end = (R < b_hi) ? R : b_hi;
+            buckets[bkt] += end - cur + 1u;
+            cur = end + 1u;
+        }
+    }
+    *true_cnt  = tc;
+    *false_cnt = fc;
+}
+
+static __attribute__((noinline)) void ba_bulk_fill_patched(
+    const BaBulkIn *in, BaBulkOut *out,
+    const uint32_t *seg_l, const uint32_t *seg_r, const uint8_t *seg_v,
+    uint32_t M, uint64_t total_fill_writes)
+{
+    uint32_t ht[2048] __attribute__((aligned(32)));
+    uint16_t used_slots[1024];
+    uint32_t buckets[19];
+
+    uint32_t pcnt = in->patch_count;
+    uint32_t need = pcnt << 1;
+    uint32_t ht_bits = (need <= 16u) ? 4u : (32u - (uint32_t)__builtin_clz(need - 1u));
+    uint32_t ht_size = 1u << ht_bits;
+    uint32_t ht_mask = ht_size - 1u;
+    uint32_t ht_shift = 32u - ht_bits;
+
+    fill_u64((uint64_t *)ht, ht_size >> 1, 0ULL);
+
+    uint32_t num_unique = 0u;
+    const BaPatch *patches = in->patches;
+    for (uint32_t p = 0u; p < pcnt; ++p) {
+        uint32_t idx = (uint32_t)patches[p].index;
+        uint32_t val = patches[p].val;
+        uint32_t slot = (idx * 2654435761u) >> ht_shift;
+        while (ht[slot] != 0u && (ht[slot] >> 2) != idx) {
+            slot = (slot + 1u) & ht_mask;
+        }
+        if (ht[slot] == 0u) used_slots[num_unique++] = (uint16_t)slot;
+        ht[slot] = (idx << 2) | val;
+    }
+
+    uint64_t true_count, false_count;
+    accumulate_segments(seg_l, seg_r, seg_v, M, &true_count, &false_count, buckets);
+
+    for (uint32_t u = 0u; u < num_unique; ++u) {
+        uint32_t e = ht[used_slots[u]];
+        uint32_t idx = e >> 2;
+        uint32_t nv = e & 3u;
+        uint32_t ov = (M == 1u) ? (uint32_t)seg_v[0] : seg_lookup(seg_r, seg_v, M, idx);
+        if (nv != ov) {
+            if (ov == BA_TRUE) true_count--;
+            else if (ov == BA_FALSE) false_count--;
+            if (nv == BA_TRUE) true_count++;
+            else if (nv == BA_FALSE) false_count++;
+            uint32_t op = (ov != BA_ABSENT);
+            uint32_t np = (nv != BA_ABSENT);
+            if (op != np) {
+                uint32_t bkt = (idx < 8u) ? 0u : (29u - (uint32_t)__builtin_clz(idx));
+                buckets[bkt] += np ? 1u : (uint32_t)-1;
+            }
+        }
+    }
+
+    uint32_t n = in->n;
+    uint64_t border = bulk_border_from_buckets(
+        buckets, seg_r, seg_v, M, ht, ht_mask, ht_shift, n);
+
+    uint64_t h = 0ULL;
+    const int64_t *queries = in->queries;
+    uint32_t qcnt = in->query_count;
+    if (M == 1u) {
+        uint32_t v0 = seg_v[0];
+        for (uint32_t q = 0u; q < qcnt; ++q) {
+            uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+            uint32_t s = 0u;
+            if (idx0 < (uint64_t)n) {
+                uint32_t v;
+                s = ht_lookup(ht, ht_mask, ht_shift, (uint32_t)idx0 + 1u, &v) ? v : v0;
+            }
+            h = mix64(h, (uint64_t)s);
+        }
+    } else {
+        for (uint32_t q = 0u; q < qcnt; ++q) {
+            uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+            uint32_t s = 0u;
+            if (idx0 < (uint64_t)n) {
+                uint32_t idx1 = (uint32_t)idx0 + 1u;
+                uint32_t v;
+                s = ht_lookup(ht, ht_mask, ht_shift, idx1, &v)
+                    ? v : seg_lookup(seg_r, seg_v, M, idx1);
+            }
+            h = mix64(h, (uint64_t)s);
+        }
+    }
+
+    out->border       = border;
+    out->true_count   = true_count;
+    out->false_count  = false_count;
+    out->query_digest = h;
+    out->writes       = total_fill_writes + (uint64_t)pcnt;
+}
+
+uint32_t ba_bulk_fill(const BaBulkIn *in, BaBulkOut *out) {
+    if (!in || !out || in->n > 2000000u || in->fill_count > 32u ||
+        in->patch_count > 1024u || in->query_count > 65536u ||
+        (in->fill_count > 0u && !in->fills) ||
+        (in->patch_count > 0u && !in->patches) ||
+        (in->query_count > 0u && !in->queries))
+    {
+        return BA_BAD_ARGS;
+    }
+
+    uint32_t n = in->n;
+    uint64_t total_fill_writes = 0ULL;
+    for (uint32_t f = 0u; f < in->fill_count; ++f) {
+        const BaFillCmd *c = &in->fills[f];
+        if (c->pad != 0u || c->val > BA_TRUE || c->stop > n) {
+            return BA_BAD_ARGS;
+        }
+        if (c->start <= c->stop) {
+            if (c->start == 0u) return BA_BAD_ARGS;
+            total_fill_writes += (uint64_t)(c->stop - c->start) + 1ULL;
+            if (total_fill_writes > 4000000ULL) return BA_BAD_ARGS;
+        }
+    }
+
+    for (uint32_t p = 0u; p < in->patch_count; ++p) {
+        const BaPatch *pt = &in->patches[p];
+        if (pt->pad != 0u || pt->val > BA_TRUE ||
+            pt->index < 1 || pt->index > (int64_t)n)
+        {
+            return BA_BAD_ARGS;
+        }
+    }
+
+    if (n == 0u) {
+        out->border       = 0ULL;
+        out->true_count   = 0ULL;
+        out->false_count  = 0ULL;
+        out->query_digest = eval_zero_queries(in->query_count);
+        out->writes       = 0ULL;
+        return BA_OK;
+    }
+
+    uint32_t seg_l[65];
+    uint32_t seg_r[65];
+    uint8_t  seg_v[65];
+    uint32_t M;
+
+    if (total_fill_writes == 0ULL) {
+        seg_l[0] = 1u;
+        seg_r[0] = n;
+        seg_v[0] = BA_ABSENT;
+        M = 1u;
+    } else {
+        uint32_t pts[66];
+        uint32_t np = 0u;
+        pts[np++] = 1u;
+        pts[np++] = n + 1u;
+        for (uint32_t f = 0u; f < in->fill_count; ++f) {
+            const BaFillCmd *c = &in->fills[f];
+            if (c->start <= c->stop) {
+                pts[np++] = c->start;
+                pts[np++] = c->stop + 1u;
+            }
+        }
+        for (uint32_t i = 1u; i < np; ++i) {
+            uint32_t key = pts[i];
+            uint32_t j = i;
+            while (j > 0u && pts[j - 1u] > key) {
+                pts[j] = pts[j - 1u];
+                j--;
+            }
+            pts[j] = key;
+        }
+        uint32_t u = 1u;
+        for (uint32_t i = 1u; i < np; ++i) {
+            if (pts[i] != pts[u - 1u]) pts[u++] = pts[i];
+        }
+        uint32_t k = u - 1u;
+        uint8_t tmp_v[65];
+        for (uint32_t i = 0u; i < k; ++i) tmp_v[i] = BA_ABSENT;
+
+        for (uint32_t f = 0u; f < in->fill_count; ++f) {
+            const BaFillCmd *c = &in->fills[f];
+            if (c->start > c->stop) continue;
+            uint32_t lo = 0u, hi = k;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) >> 1;
+                if (pts[mid] < c->start) lo = mid + 1u;
+                else hi = mid;
+            }
+            uint32_t stop1 = c->stop + 1u;
+            uint8_t fv = (uint8_t)c->val;
+            while (pts[lo] < stop1) {
+                tmp_v[lo++] = fv;
+            }
+        }
+
+        M = 0u;
+        for (uint32_t i = 0u; i < k; ++i) {
+            if (M > 0u && seg_v[M - 1u] == tmp_v[i]) {
+                seg_r[M - 1u] = pts[i + 1u] - 1u;
+            } else {
+                seg_l[M] = pts[i];
+                seg_r[M] = pts[i + 1u] - 1u;
+                seg_v[M] = tmp_v[i];
+                M++;
+            }
+        }
+    }
+
+    if (in->patch_count > 0u) {
+        ba_bulk_fill_patched(in, out, seg_l, seg_r, seg_v, M, total_fill_writes);
+        return BA_OK;
+    }
+
+    if (M == 1u) {
+        uint32_t v0 = seg_v[0];
+        uint64_t h = 0ULL;
+        const int64_t *queries = in->queries;
+        uint32_t qcnt = in->query_count;
+        for (uint32_t q = 0u; q < qcnt; ++q) {
+            uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+            h = mix64(h, (idx0 < (uint64_t)n) ? (uint64_t)v0 : 0ULL);
+        }
+        out->border       = (v0 != BA_ABSENT) ? (uint64_t)n : 0ULL;
+        out->true_count   = (v0 == BA_TRUE)   ? (uint64_t)n : 0ULL;
+        out->false_count  = (v0 == BA_FALSE)  ? (uint64_t)n : 0ULL;
+        out->query_digest = h;
+        out->writes       = total_fill_writes;
+        return BA_OK;
+    }
+
+    uint32_t buckets[19];
+    uint64_t true_count, false_count;
+    accumulate_segments(seg_l, seg_r, seg_v, M, &true_count, &false_count, buckets);
+    uint64_t border = bulk_border_from_buckets(buckets, seg_r, seg_v, M, NULL, 0u, 0u, n);
+
+    uint64_t h = 0ULL;
+    const int64_t *queries = in->queries;
+    uint32_t qcnt = in->query_count;
+    for (uint32_t q = 0u; q < qcnt; ++q) {
+        uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+        uint32_t s = (idx0 < (uint64_t)n)
+            ? seg_lookup(seg_r, seg_v, M, (uint32_t)idx0 + 1u) : 0u;
+        h = mix64(h, (uint64_t)s);
+    }
+
+    out->border       = border;
+    out->true_count   = true_count;
+    out->false_count  = false_count;
+    out->query_digest = h;
+    out->writes       = total_fill_writes;
+    return BA_OK;
+}
+
+/* =========================================================================
+ * 2. Strided overwrite sweeps (ba_strided_sweep)
+ *    Pre-resolved cond_idx, O(1) closed form for <=1 fired sweep,
+ *    1-plane SoA fast paths, L1-tiled AVX2 periodic sweeps.
+ * ========================================================================= */
+
+enum {
+    MODE_ALL_PRESENT = 0u, /* only t_bits needed; p = 1..n */
+    MODE_NO_FALSE    = 1u, /* only t_bits needed; p == t */
+    MODE_NO_TRUE     = 2u, /* only p_bits needed; t == 0 */
+    MODE_BOTH        = 3u, /* p_bits and t_bits */
+};
+
+static inline uint32_t sweep_hits_fast(
+    uint32_t start, uint32_t stop, uint32_t step, uint64_t inv, uint32_t idx)
+{
+    if (idx < start || idx > stop) return 0u;
+    uint32_t diff = idx - start;
+    if (step == 1u) return 1u;
+    if (step > 1048576u) return diff == 0u;
+    return ((uint64_t)diff * inv) < inv;
+}
+
+static inline uint32_t eval_point_sweeps(
+    const BaSweep *sweeps, const uint16_t *fired_idx, const uint64_t *fired_inv,
+    uint32_t num_fired, uint32_t init_val, uint32_t idx)
+{
+    for (int32_t j = (int32_t)num_fired - 1; j >= 0; --j) {
+        const BaSweep *sw = &sweeps[fired_idx[j]];
+        if (sweep_hits_fast(sw->start, sw->stop, sw->step, fired_inv[j], idx)) {
+            return sw->val;
+        }
+    }
+    return init_val;
+}
+
+static inline uint32_t u64_is_present(const uint64_t *p_bits, uint32_t num_words, uint64_t idx) {
+    if (idx == 0ULL) return 0u;
+    uint64_t idx0 = idx - 1ULL;
+    uint64_t w = idx0 >> 6;
+    if (w >= (uint64_t)num_words) return 0u;
+    return (uint32_t)((p_bits[w] >> (idx0 & 63u)) & 1ULL);
+}
+
+static __attribute__((noinline)) uint64_t border_from_P_u64(
+    const uint64_t *p_bits, uint32_t num_words, uint64_t P)
+{
+    if (P > 0ULL && !u64_is_present(p_bits, num_words, P - 1ULL)) {
+        uint64_t lo = 0ULL, hi = P - 1ULL;
+        while (hi - lo > 1ULL) {
+            uint64_t mid = (lo + hi) >> 1;
+            if (!u64_is_present(p_bits, num_words, mid)) hi = mid;
+            else lo = mid;
+        }
+        return lo;
+    }
+    uint64_t i = (P > 0ULL) ? (P - 1ULL) : 0ULL;
+    uint64_t j = i + 1ULL;
+    while (u64_is_present(p_bits, num_words, j)) {
+        i = j;
+        j <<= 1;
+    }
+    while (j - i > 1ULL) {
+        uint64_t mid = i + ((j - i) >> 1);
+        if (!u64_is_present(p_bits, num_words, mid)) j = mid;
+        else i = mid;
+    }
+    return i;
+}
+
+static __attribute__((noinline)) uint64_t border_from_P_sweeps(
+    const BaSweep *sweeps, const uint16_t *fired_idx, const uint64_t *fired_inv,
+    uint32_t num_fired, uint32_t init_val, uint32_t n, uint64_t P)
+{
+    if (P > 0ULL && (P - 1ULL > (uint64_t)n ||
+        eval_point_sweeps(sweeps, fired_idx, fired_inv, num_fired, init_val, (uint32_t)(P - 1ULL)) == BA_ABSENT))
+    {
+        uint64_t lo = 0ULL, hi = P - 1ULL;
+        while (hi - lo > 1ULL) {
+            uint64_t mid = (lo + hi) >> 1;
+            if (mid == 0ULL || mid > (uint64_t)n ||
+                eval_point_sweeps(sweeps, fired_idx, fired_inv, num_fired, init_val, (uint32_t)mid) == BA_ABSENT)
+                hi = mid;
+            else
+                lo = mid;
+        }
+        return lo;
+    }
+    uint64_t i = (P > 0ULL) ? (P - 1ULL) : 0ULL;
+    uint64_t j = i + 1ULL;
+    while (j >= 1ULL && j <= (uint64_t)n &&
+           eval_point_sweeps(sweeps, fired_idx, fired_inv, num_fired, init_val, (uint32_t)j) != BA_ABSENT)
+    {
+        i = j;
+        j <<= 1;
+    }
+    while (j - i > 1ULL) {
+        uint64_t mid = i + ((j - i) >> 1);
+        if (mid == 0ULL || mid > (uint64_t)n ||
+            eval_point_sweeps(sweeps, fired_idx, fired_inv, num_fired, init_val, (uint32_t)mid) == BA_ABSENT)
+            j = mid;
+        else
+            i = mid;
+    }
+    return i;
+}
+
+static __attribute__((noinline)) uint32_t ba_strided_sweep_run(
+    const BaStrideIn *in, BaStrideOut *out,
+    const uint16_t *fired_idx, const uint64_t *fired_inv,
+    uint32_t num_fired, uint32_t mode, uint64_t writes)
+{
+    uint64_t stack_buf[STRIDE_STACK_U64S];
+    uint64_t next_idx[256];
+
+    uint32_t n = in->n;
+    uint32_t num_words = (n + 63u) >> 6;
+    uint32_t is_1plane = (mode != MODE_BOTH);
+    uint32_t stack_cap_words = is_1plane ? STRIDE_STACK_U64S : (STRIDE_STACK_U64S >> 1);
+
+    uint64_t *p_base = NULL;
+    uint64_t *t_base = NULL;
+    size_t mmap_len = 0u;
+
+    if (num_words <= stack_cap_words) {
+        p_base = stack_buf;
+        t_base = is_1plane ? NULL : (stack_buf + num_words);
+    } else if ((uint64_t)in->query_count * (uint64_t)num_fired > 4096ULL) {
+        size_t total_bytes = (size_t)num_words * (is_1plane ? 8u : 16u);
+        mmap_len = (total_bytes + 4095u) & ~(size_t)4095u;
+        void *mem = sys_mmap(mmap_len);
+        if (!mem) return BA_OOM;
+        p_base = (uint64_t *)mem;
+        t_base = is_1plane ? NULL : (p_base + num_words);
+    }
+
+    const BaSweep *sweeps = in->sweeps;
+    for (uint32_t j = 0u; j < num_fired; ++j) {
+        next_idx[j] = (uint64_t)sweeps[fired_idx[j]].start;
+    }
+
+    uint32_t init_val = in->init_val;
+    uint64_t init_p, init_t = 0ULL;
+    if (mode == MODE_ALL_PRESENT || mode == MODE_NO_FALSE) {
+        init_p = (init_val == BA_TRUE) ? ~0ULL : 0ULL;
+    } else if (mode == MODE_NO_TRUE) {
+        init_p = (init_val == BA_FALSE) ? ~0ULL : 0ULL;
+    } else {
+        init_p = (init_val != BA_ABSENT) ? ~0ULL : 0ULL;
+        init_t = (init_val == BA_TRUE)   ? ~0ULL : 0ULL;
+    }
+
+    uint64_t present_sum = 0ULL;
+    uint64_t true_sum = 0ULL;
+    uint64_t best_P = 0ULL;
+    uint32_t next_W = 2u;
+    uint64_t last_mask = ~0ULL >> (63u - ((n - 1u) & 63u));
+
+    for (uint32_t w_start = 0u; w_start < num_words; w_start += STRIDE_TILE_WORDS) {
+        uint32_t nw = num_words - w_start;
+        if (nw > STRIDE_TILE_WORDS) nw = STRIDE_TILE_WORDS;
+
+        uint32_t tile_lo = (w_start << 6) + 1u;
+        uint32_t tile_hi = (w_start + nw) << 6;
+        if (tile_hi > n) tile_hi = n;
+
+        uint64_t *tp = p_base ? (p_base + w_start) : stack_buf;
+        uint64_t *tt = is_1plane ? NULL : (t_base ? (t_base + w_start) : (stack_buf + STRIDE_TILE_WORDS));
+
+        fill_u64(tp, nw, init_p);
+        if (!is_1plane) fill_u64(tt, nw, init_t);
+        if (w_start + nw == num_words) {
+            tp[nw - 1u] &= last_mask;
+            if (!is_1plane) tt[nw - 1u] &= last_mask;
+        }
+
+        for (uint32_t j = 0u; j < num_fired; ++j) {
+            const BaSweep *sw = &sweeps[fired_idx[j]];
+            if (sw->stop < tile_lo || sw->start > tile_hi) continue;
+
+            uint32_t step = sw->step;
+            uint32_t val  = sw->val;
+            uint32_t op;
+            if (mode == MODE_ALL_PRESENT || mode == MODE_NO_FALSE) {
+                op = (val == BA_TRUE) ? 1u : 0u;
+            } else if (mode == MODE_NO_TRUE) {
+                op = (val == BA_FALSE) ? 1u : 0u;
+            } else {
+                op = 2u + val;
+            }
+
+            if (step == 1u) {
+                uint32_t lo = (sw->start > tile_lo) ? sw->start : tile_lo;
+                uint32_t hi = (sw->stop  < tile_hi) ? sw->stop  : tile_hi;
+                if (is_1plane) {
+                    fill_range_u64(tp, lo - tile_lo, hi - tile_lo, op ? ~0ULL : 0ULL);
+                } else {
+                    fill_range_u64(tp, lo - tile_lo, hi - tile_lo, (val != BA_ABSENT) ? ~0ULL : 0ULL);
+                    fill_range_u64(tt, lo - tile_lo, hi - tile_lo, (val == BA_TRUE)   ? ~0ULL : 0ULL);
+                }
+            } else if (step <= 64u) {
+                uint32_t first;
+                if (tile_lo <= sw->start) {
+                    first = sw->start;
+                } else {
+                    uint32_t rem = (tile_lo - sw->start) % step;
+                    first = (rem == 0u) ? tile_lo : (tile_lo + (step - rem));
+                }
+                uint32_t hi = (sw->stop < tile_hi) ? sw->stop : tile_hi;
+                if (first <= hi) {
+                    sweep_planes_small_step(tp, tt, first - tile_lo, hi - tile_lo, step, op);
+                }
+            } else {
+                uint64_t idx = next_idx[j];
+                uint64_t end = (sw->stop < tile_hi) ? (uint64_t)sw->stop : (uint64_t)tile_hi;
+                uint64_t st  = (uint64_t)step;
+                while (idx <= end) {
+                    uint32_t loc = (uint32_t)(idx - (uint64_t)tile_lo);
+                    apply_mask1(tp, tt, loc >> 6, 1ULL << (loc & 63u), op);
+                    idx += st;
+                }
+                next_idx[j] = idx;
+            }
+        }
+
+        if (mode == MODE_ALL_PRESENT) {
+            true_sum += popcnt_u64_range(tp, nw);
+        } else {
+            uint32_t cur_lw = 0u;
+            if (w_start == 0u) {
+                uint64_t p0 = tp[0];
+                if ((uint32_t)__builtin_popcountll(p0 & 0x7FULL) > 4u) best_P = 8ULL;
+                if ((uint32_t)__builtin_popcountll(p0 & 0x7FFFULL) > 8u) best_P = 16ULL;
+                if ((uint32_t)__builtin_popcountll(p0 & 0x7FFFFFFFULL) > 16u) best_P = 32ULL;
+                if ((uint32_t)__builtin_popcountll(p0 & 0x7FFFFFFFFFFFFFFFULL) > 32u) best_P = 64ULL;
+                present_sum = (uint64_t)__builtin_popcountll(p0);
+                cur_lw = 1u;
+            }
+            while (next_W <= w_start + nw) {
+                uint32_t end_lw = next_W - w_start;
+                present_sum += popcnt_u64_range(tp + cur_lw, end_lw - cur_lw);
+                uint64_t cnt = present_sum - (tp[end_lw - 1u] >> 63);
+                uint64_t P = (uint64_t)next_W << 6;
+                if (cnt > (P >> 1)) best_P = P;
+                cur_lw = end_lw;
+                next_W <<= 1;
+            }
+            if (cur_lw < nw) {
+                present_sum += popcnt_u64_range(tp + cur_lw, nw - cur_lw);
+            }
+            if (mode == MODE_BOTH) {
+                true_sum += popcnt_u64_range(tt, nw);
+            }
+        }
+    }
+
+    uint64_t true_count, false_count, border;
+    if (mode == MODE_ALL_PRESENT) {
+        true_count  = true_sum;
+        false_count = (uint64_t)n - true_sum;
+        border      = (uint64_t)n;
+    } else {
+        uint64_t P = (uint64_t)next_W << 6;
+        while ((P >> 1) < present_sum) {
+            best_P = P;
+            P <<= 1;
+        }
+        if (mode == MODE_NO_FALSE) {
+            true_count  = present_sum;
+            false_count = 0ULL;
+        } else if (mode == MODE_NO_TRUE) {
+            true_count  = 0ULL;
+            false_count = present_sum;
+        } else {
+            true_count  = true_sum;
+            false_count = present_sum - true_sum;
+        }
+        border = p_base
+            ? border_from_P_u64(p_base, num_words, best_P)
+            : border_from_P_sweeps(sweeps, fired_idx, fired_inv, num_fired, init_val, n, best_P);
+    }
+
+    uint64_t h = 0ULL;
+    const int64_t *queries = in->queries;
+    uint32_t qcnt = in->query_count;
+    if (p_base) {
+        if (mode == MODE_ALL_PRESENT) {
+            for (uint32_t q = 0u; q < qcnt; ++q) {
+                uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+                uint32_t s = (idx0 < (uint64_t)n)
+                    ? (1u + (uint32_t)((p_base[idx0 >> 6] >> (idx0 & 63u)) & 1ULL)) : 0u;
+                h = mix64(h, (uint64_t)s);
+            }
+        } else if (mode == MODE_NO_FALSE) {
+            for (uint32_t q = 0u; q < qcnt; ++q) {
+                uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+                uint32_t s = (idx0 < (uint64_t)n)
+                    ? (uint32_t)(((p_base[idx0 >> 6] >> (idx0 & 63u)) & 1ULL) << 1) : 0u;
+                h = mix64(h, (uint64_t)s);
+            }
+        } else if (mode == MODE_NO_TRUE) {
+            for (uint32_t q = 0u; q < qcnt; ++q) {
+                uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+                uint32_t s = (idx0 < (uint64_t)n)
+                    ? (uint32_t)((p_base[idx0 >> 6] >> (idx0 & 63u)) & 1ULL) : 0u;
+                h = mix64(h, (uint64_t)s);
+            }
+        } else {
+            for (uint32_t q = 0u; q < qcnt; ++q) {
+                uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+                uint32_t s = 0u;
+                if (idx0 < (uint64_t)n) {
+                    uint32_t w = (uint32_t)(idx0 >> 6);
+                    uint32_t b = (uint32_t)(idx0 & 63u);
+                    s = (uint32_t)(((p_base[w] >> b) & 1ULL) + ((t_base[w] >> b) & 1ULL));
+                }
+                h = mix64(h, (uint64_t)s);
+            }
+        }
+    } else {
+        for (uint32_t q = 0u; q < qcnt; ++q) {
+            uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+            uint32_t s = (idx0 < (uint64_t)n)
+                ? eval_point_sweeps(sweeps, fired_idx, fired_inv, num_fired, init_val, (uint32_t)idx0 + 1u)
+                : 0u;
+            h = mix64(h, (uint64_t)s);
+        }
+    }
+
+    if (mmap_len != 0u) sys_munmap(p_base, mmap_len);
+
+    out->border      = border;
+    out->true_count  = true_count;
+    out->false_count = false_count;
+    out->spot_digest = h;
+    out->writes      = writes;
+    return BA_OK;
+}
+
+uint32_t ba_strided_sweep(const BaStrideIn *in, BaStrideOut *out) {
+    if (!in || !out || in->n > 1048576u || in->sweep_count > 256u ||
+        in->query_count > 65536u || in->init_val > BA_TRUE ||
+        (in->sweep_count > 0u && !in->sweeps) ||
+        (in->query_count > 0u && !in->queries))
+    {
+        return BA_BAD_ARGS;
+    }
+
+    uint32_t n = in->n;
+    const BaSweep *sweeps = in->sweeps;
+    for (uint32_t s = 0u; s < in->sweep_count; ++s) {
+        const BaSweep *sw = &sweeps[s];
+        if (sw->pad != 0u || sw->val > BA_TRUE || sw->step == 0u ||
+            sw->stop > n || sw->cond_idx > n)
+        {
+            return BA_BAD_ARGS;
+        }
+        if (sw->start <= sw->stop && sw->start == 0u) {
+            return BA_BAD_ARGS;
+        }
+    }
+
+    if (n == 0u) {
+        out->border      = 0ULL;
+        out->true_count  = 0ULL;
+        out->false_count = 0ULL;
+        out->spot_digest = eval_zero_queries(in->query_count);
+        out->writes      = 0ULL;
+        return BA_OK;
+    }
+
+    uint16_t fired_idx[256];
+    uint64_t fired_inv[256];
+    uint32_t num_fired = 0u;
+    uint32_t init_val = in->init_val;
+    uint64_t writes = (init_val != BA_ABSENT) ? (uint64_t)n : 0ULL;
+    uint32_t seen_mask = 1u << init_val;
+
+    for (uint32_t s = 0u; s < in->sweep_count; ++s) {
+        const BaSweep *sw = &sweeps[s];
+        if (sw->cond_idx != 0u) {
+            if (eval_point_sweeps(sweeps, fired_idx, fired_inv, num_fired, init_val, sw->cond_idx) != BA_TRUE) {
+                continue;
+            }
+        }
+        if (sw->start > sw->stop) continue;
+        writes += ((uint64_t)(sw->stop - sw->start) / (uint64_t)sw->step) + 1ULL;
+        if (num_fired == 0u && sw->val == init_val) continue;
+        fired_idx[num_fired] = (uint16_t)s;
+        fired_inv[num_fired] = (sw->step >= 2u && sw->step <= 1048576u)
+            ? ((~0ULL / (uint64_t)sw->step) + 1ULL) : 0ULL;
+        num_fired++;
+        seen_mask |= (1u << sw->val);
+    }
+
+    /* Closed-form O(1) fast path for 0 or 1 effective sweep */
+    if (num_fired <= 1u) {
+        uint64_t true_count, false_count, border, h = 0ULL;
+        const int64_t *queries = in->queries;
+        uint32_t qcnt = in->query_count;
+
+        if (num_fired == 0u) {
+            true_count  = (init_val == BA_TRUE)   ? (uint64_t)n : 0ULL;
+            false_count = (init_val == BA_FALSE)  ? (uint64_t)n : 0ULL;
+            border      = (init_val != BA_ABSENT) ? (uint64_t)n : 0ULL;
+            for (uint32_t q = 0u; q < qcnt; ++q) {
+                uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+                h = mix64(h, (idx0 < (uint64_t)n) ? (uint64_t)init_val : 0ULL);
+            }
+        } else {
+            const BaSweep *fs = &sweeps[fired_idx[0]];
+            uint64_t inv0 = fired_inv[0];
+            uint64_t k = ((uint64_t)(fs->stop - fs->start) / (uint64_t)fs->step) + 1ULL;
+            true_count  = (fs->val == BA_TRUE  ? k : 0ULL) + (init_val == BA_TRUE  ? ((uint64_t)n - k) : 0ULL);
+            false_count = (fs->val == BA_FALSE ? k : 0ULL) + (init_val == BA_FALSE ? ((uint64_t)n - k) : 0ULL);
+
+            if (init_val != BA_ABSENT && fs->val != BA_ABSENT) {
+                border = (uint64_t)n;
+            } else if (init_val == BA_ABSENT && fs->val == BA_ABSENT) {
+                border = 0ULL;
+            } else {
+                uint64_t best_P = 0ULL;
+                for (uint32_t kb = 0u; kb < 18u; ++kb) {
+                    uint64_t P = 8ULL << kb;
+                    uint32_t M = (P - 1ULL < (uint64_t)n) ? (uint32_t)(P - 1ULL) : n;
+                    uint32_t hits = 0u;
+                    if (M >= fs->start) {
+                        uint32_t hi = (M < fs->stop) ? M : fs->stop;
+                        hits = ((hi - fs->start) / fs->step) + 1u;
+                    }
+                    uint64_t pres = (init_val != BA_ABSENT) ? (uint64_t)(M - hits) : (uint64_t)hits;
+                    if (pres > (P >> 1)) best_P = P;
+                }
+                border = border_from_P_sweeps(sweeps, fired_idx, fired_inv, 1u, init_val, n, best_P);
+            }
+
+            uint32_t st0 = fs->start, sp0 = fs->stop, step0 = fs->step, fv0 = fs->val;
+            for (uint32_t q = 0u; q < qcnt; ++q) {
+                uint64_t idx0 = (uint64_t)queries[q] - 1ULL;
+                uint32_t s = 0u;
+                if (idx0 < (uint64_t)n) {
+                    s = sweep_hits_fast(st0, sp0, step0, inv0, (uint32_t)idx0 + 1u) ? fv0 : init_val;
+                }
+                h = mix64(h, (uint64_t)s);
+            }
+        }
+
+        out->border      = border;
+        out->true_count  = true_count;
+        out->false_count = false_count;
+        out->spot_digest = h;
+        out->writes      = writes;
+        return BA_OK;
+    }
+
+    uint32_t mode;
+    if ((seen_mask & (1u << BA_ABSENT)) == 0u)     mode = MODE_ALL_PRESENT;
+    else if ((seen_mask & (1u << BA_FALSE)) == 0u) mode = MODE_NO_FALSE;
+    else if ((seen_mask & (1u << BA_TRUE)) == 0u)  mode = MODE_NO_TRUE;
+    else                                           mode = MODE_BOTH;
+
+    return ba_strided_sweep_run(in, out, fired_idx, fired_inv, num_fired, mode, writes);
+}
+
+/* =========================================================================
+ * 3. Dynamic growth, holes, and border stream (ba_dynamic_ops)
+ *    2-bit packed uint64_t (1 load + 1 store, zero mixed-width stalls),
+ *    128-byte aligned DynSeq, shared demand-paged arena (<=1 mmap/munmap),
+ *    cold noinline growth & border helpers for zero hot-loop spills.
+ * ========================================================================= */
+
+typedef struct __attribute__((aligned(64))) {
+    uint64_t *data;
+    uint32_t  used_words;
+    uint32_t  alloc_words;
+    uint32_t  last_border;
+    uint32_t  border_valid;
+    size_t    mmap_len;
+    uint32_t  on_heap;
+    uint32_t  buckets[19];
+    uint32_t  _pad[4];
+} DynSeq;
+
+typedef struct {
+    uint64_t *base;
+    size_t    len;
+    uint32_t  nseqs;
+    uint32_t  failed;
+} DynArena;
+
+static inline uint32_t dyn_is_present(const uint64_t *data, uint32_t used_words, uint64_t idx) {
+    if (idx == 0ULL) return 0u;
+    uint64_t idx0 = idx - 1ULL;
+    uint64_t w = idx0 >> 5;
+    if (w >= (uint64_t)used_words) return 0u;
+    return (uint32_t)(((data[w] >> ((idx0 & 31u) << 1)) & 3ULL) != 0ULL);
+}
+
+static __attribute__((noinline)) uint32_t dyn_compute_border(DynSeq *s) {
+    uint32_t uw = s->used_words;
+    if (uw == 0u) {
+        s->last_border  = 0u;
+        s->border_valid = 1u;
+        return 0u;
+    }
+
+    uint64_t best_P = 0ULL;
+    uint64_t acc = 0ULL;
+    for (uint32_t k = 0u; k < 19u; ++k) {
+        acc += (uint64_t)s->buckets[k];
+        uint64_t P = 8ULL << k;
+        if (acc > (P >> 1)) best_P = P;
+    }
+
+    const uint64_t *data = s->data;
+    uint64_t res;
+    if (best_P > 0ULL && !dyn_is_present(data, uw, best_P - 1ULL)) {
+        uint64_t lo = 0ULL, hi = best_P - 1ULL;
+        while (hi - lo > 1ULL) {
+            uint64_t mid = (lo + hi) >> 1;
+            if (!dyn_is_present(data, uw, mid)) hi = mid;
+            else lo = mid;
+        }
+        res = lo;
+    } else {
+        uint64_t i = (best_P > 0ULL) ? (best_P - 1ULL) : 0ULL;
+        uint64_t j = i + 1ULL;
+        while (dyn_is_present(data, uw, j)) {
+            i = j;
+            j <<= 1;
+        }
+        while (j - i > 1ULL) {
+            uint64_t mid = i + ((j - i) >> 1);
+            if (!dyn_is_present(data, uw, mid)) j = mid;
+            else i = mid;
+        }
+        res = i;
+    }
+
+    s->last_border  = (uint32_t)res;
+    s->border_valid = 1u;
+    return (uint32_t)res;
+}
+
+static __attribute__((noinline, cold)) uint32_t dyn_grow(
+    DynSeq *s, uint32_t target, uint32_t need_w, DynArena *arena)
+{
+    if (!s->on_heap && !arena->failed) {
+        if (!arena->base) {
+            size_t alen = (size_t)arena->nseqs * (size_t)MAX_DYN_BYTES;
+            void *p = sys_mmap(alen);
+            if (p) {
+                arena->base = (uint64_t *)p;
+                arena->len  = alen;
+            } else {
+                arena->failed = 1u;
+            }
+        }
+        if (arena->base) {
+            uint64_t *nb = arena->base + (size_t)target * (size_t)MAX_DYN_WORDS;
+            const uint64_t *old = s->data;
+            uint32_t uw = s->used_words;
+            for (uint32_t k = 0u; k < uw; ++k) {
+                uint64_t v = old[k];
+                if (v != 0ULL) nb[k] = v;
+            }
+            s->data        = nb;
+            s->alloc_words = MAX_DYN_WORDS;
+            s->on_heap     = 1u;
+            s->used_words  = need_w + 1u;
+            return 1u;
+        }
+    }
+
+    uint32_t need_words = need_w + 1u;
+    uint32_t new_words  = s->alloc_words << 1;
+    if (new_words < need_words) new_words = need_words;
+    size_t new_bytes = ((size_t)new_words * 8u + 4095u) & ~(size_t)4095u;
+    if (new_bytes > MAX_DYN_BYTES) new_bytes = MAX_DYN_BYTES;
+
+    uint64_t *nb = (uint64_t *)sys_mmap(new_bytes);
+    if (!nb) return 0u;
+
+    const uint64_t *old = s->data;
+    uint32_t uw = s->used_words;
+    for (uint32_t k = 0u; k < uw; ++k) {
+        uint64_t v = old[k];
+        if (v != 0ULL) nb[k] = v;
+    }
+    if (s->mmap_len != 0u) sys_munmap(s->data, s->mmap_len);
+    s->data        = nb;
+    s->mmap_len    = new_bytes;
+    s->alloc_words = (uint32_t)(new_bytes >> 3);
+    s->on_heap     = 1u;
+    s->used_words  = need_words;
+    return 1u;
+}
+
+static __attribute__((noinline)) uint32_t ba_dynamic_ops_run(const BaDynIn *in) {
+    uint64_t stack_pool[DYN_STACK_U64S];
+    DynSeq seqs[16];
+
+    uint32_t nseqs = in->seqs;
+    uint32_t inline_cap = DYN_STACK_U64S / nseqs;
+
+    for (uint32_t i = 0u; i < nseqs; ++i) {
+        DynSeq *s = &seqs[i];
+        s->data         = stack_pool + (size_t)i * (size_t)inline_cap;
+        s->used_words   = 0u;
+        s->alloc_words  = inline_cap;
+        s->last_border  = 0u;
+        s->border_valid = 1u;
+        s->mmap_len     = 0u;
+        s->on_heap      = 0u;
+        for (uint32_t k = 0u; k < 19u; ++k) s->buckets[k] = 0u;
+    }
+
+    DynArena arena = { NULL, 0u, nseqs, 0u };
+
+    const BaDynOp *ops = in->ops;
+    BaDynObs *obs = in->obs;
+    uint32_t count = in->count;
+    uint32_t rc = BA_OK;
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const BaDynOp *op = &ops[i];
+        uint32_t target = op->target;
+        if (__builtin_expect(target >= nseqs || op->pad != 0u, 0)) {
+            rc = BA_BAD_ARGS;
+            break;
+        }
+
+        DynSeq *s = &seqs[target];
+        uint32_t action = op->action;
+
+        if (action == BA_OP_WRITE) {
+            uint32_t val = op->val;
+            uint64_t idx0_64 = (uint64_t)op->index - 1ULL;
+            if (__builtin_expect(val > BA_TRUE || idx0_64 >= 2000000ULL, 0)) {
+                rc = BA_BAD_ARGS;
+                break;
+            }
+            uint32_t idx0 = (uint32_t)idx0_64;
+            uint32_t w    = idx0 >> 5;
+
+            if (__builtin_expect(w >= s->used_words, 0)) {
+                if (val == BA_ABSENT) {
+                    obs[i].value  = 0ULL;
+                    obs[i].status = BA_OK;
+                    obs[i].pad    = 0u;
+                    continue;
+                }
+                if (w >= s->alloc_words) {
+                    if (!dyn_grow(s, target, w, &arena)) {
+                        rc = BA_OOM;
+                        break;
+                    }
+                } else {
+                    if (!s->on_heap) {
+                        fill_u64(s->data + s->used_words, w + 1u - s->used_words, 0ULL);
+                    }
+                    s->used_words = w + 1u;
+                }
+            }
+
+            uint32_t sh = (idx0 & 31u) << 1;
+            uint64_t *slot = &s->data[w];
+            uint64_t word = *slot;
+            uint32_t old_v = (uint32_t)((word >> sh) & 3ULL);
+            *slot = (word & ~(3ULL << sh)) | ((uint64_t)val << sh);
+
+            if ((old_v == 0u) != (val == 0u)) {
+                uint32_t idx1 = idx0 + 1u;
+                uint32_t k = (idx1 < 8u) ? 0u : (29u - (uint32_t)__builtin_clz(idx1));
+                s->buckets[k] += (val != 0u) ? 1u : (uint32_t)-1;
+                s->border_valid = 0u;
+            }
+
+            obs[i].value  = 0ULL;
+            obs[i].status = BA_OK;
+            obs[i].pad    = 0u;
+        } else if (action == BA_OP_READ) {
+            if (__builtin_expect(op->val != 0u, 0)) {
+                rc = BA_BAD_ARGS;
+                break;
+            }
+            uint64_t idx0_64 = (uint64_t)op->index - 1ULL;
+            uint64_t state = BA_ABSENT;
+            if (idx0_64 < ((uint64_t)s->used_words << 5)) {
+                uint32_t idx0 = (uint32_t)idx0_64;
+                state = (s->data[idx0 >> 5] >> ((idx0 & 31u) << 1)) & 3ULL;
+            }
+            obs[i].value  = state;
+            obs[i].status = BA_OK;
+            obs[i].pad    = 0u;
+        } else if (action == BA_OP_BORDER) {
+            if (__builtin_expect(op->val != 0u, 0)) {
+                rc = BA_BAD_ARGS;
+                break;
+            }
+            uint32_t b = s->border_valid ? s->last_border : dyn_compute_border(s);
+            obs[i].value  = (uint64_t)b;
+            obs[i].status = BA_OK;
+            obs[i].pad    = 0u;
+        } else {
+            rc = BA_BAD_ARGS;
+            break;
+        }
+    }
+
+    if (arena.len != 0u) {
+        sys_munmap(arena.base, arena.len);
+    }
+    for (uint32_t i = 0u; i < nseqs; ++i) {
+        __asm__ volatile("" ::: "memory");
+        if (seqs[i].mmap_len != 0u) {
+            sys_munmap(seqs[i].data, seqs[i].mmap_len);
+        }
+    }
+    return rc;
+}
+
+uint32_t ba_dynamic_ops(const BaDynIn *in) {
+    if (!in || in->seqs == 0u || in->seqs > 16u || in->count > 262144u ||
+        (in->count > 0u && (!in->ops || !in->obs)))
+    {
+        return BA_BAD_ARGS;
+    }
+    if (in->count == 0u) return BA_OK;
+    return ba_dynamic_ops_run(in);
+}
+
+/* =========================================================================
+ * 4. Multi-round scoped churn and reuse (ba_round_churn)
+ *    Sweeps are round-invariant: precompute (b0, untouched) ONCE with AVX2,
+ *    answer every round in O(1) via prefix popcounts (small) or a single
+ *    L1-hot tiled pass (large, rounds <= 63). Zero mmap except OOM probe.
+ * ========================================================================= */
+
+static __attribute__((noinline)) void build_churn_tile(
+    uint64_t *b0, uint64_t *unt, uint32_t w_start, uint32_t nw, uint32_t strides)
+{
+    uint32_t tile_lo = (w_start << 6) + 1u;
+    uint32_t tile_hi = (w_start + nw) << 6;
+
+    /* k = 1 (step=2, start=2, FALSE): b0 = 0, untouched = odd indices */
+    fill_u64(b0, nw, 0ULL);
+    fill_u64(unt, nw, 0x5555555555555555ULL);
+
+    for (uint32_t k = 2u; k <= strides; ++k) {
+        uint32_t step  = k + 1u;
+        uint32_t start = ((k & 1u) != 0u) ? step : (step << 1);
+        uint32_t first;
+        if (tile_lo <= start) {
+            first = start;
+        } else {
+            uint32_t rem = (tile_lo - start) % step;
+            first = (rem == 0u) ? tile_lo : (tile_lo + (step - rem));
+        }
+        if (first > tile_hi) continue;
+
+        uint32_t op;
+        if ((k & 1u) != 0u)                  op = 0u; /* b0 &= ~m (unt already 0 on evens) */
+        else if (step == 9u || step == 15u)  op = 1u; /* b0 |= m  (unt already 0 on mults of 3) */
+        else                                 op = 3u; /* b0 |= m; unt &= ~m */
+
+        sweep_planes_small_step(b0, unt, first - tile_lo, tile_hi - tile_lo, step, op);
+    }
+}
+
+static __attribute__((noinline)) void ba_round_churn_small(const BaChurnIn *in, BaChurnOut *out) {
+    uint64_t b0[CHURN_SMALL_WORDS];
+    uint64_t unt[CHURN_SMALL_WORDS];
+    uint32_t p0[CHURN_SMALL_WORDS];
+    uint32_t pu[CHURN_SMALL_WORDS];
+
+    uint32_t rounds  = in->rounds;
+    uint32_t max_n   = in->max_n;
+    uint32_t strides = in->strides;
+    uint32_t seed    = in->seed;
+    uint32_t flags   = in->flags;
+
+    uint32_t max_words = (max_n + 63u) >> 6;
+    build_churn_tile(b0, unt, 0u, max_words, strides);
+
+    uint32_t acc0 = 0u, accu = 0u;
+    for (uint32_t w = 0u; w < max_words; ++w) {
+        p0[w] = acc0;
+        pu[w] = accu;
+        acc0 += (uint32_t)__builtin_popcountll(b0[w]);
+        accu += (uint32_t)__builtin_popcountll(unt[w]);
+    }
+
+    uint32_t vary        = ((flags & BA_CHURN_VARY_SIZE) != 0u && max_n >= 4u);
+    uint32_t clear_holes = ((flags & BA_CHURN_CLEAR_HOLES) != 0u);
+    uint32_t lo          = max_n >> 2;
+    uint32_t span        = max_n - lo + 1u;
+    uint32_t rem         = vary ? (uint32_t)((997ULL + (uint64_t)seed) % (uint64_t)span) : 0u;
+    uint32_t step_rem    = vary ? (997u % span) : 0u;
+    uint32_t r_mod5      = 1u;
+    uint32_t init_bit    = (1u ^ seed) & 1u;
+
+    uint64_t digest = 0ULL, border_sum = 0ULL, true_sum = 0ULL, false_sum = 0ULL;
+
+    for (uint32_t r = 1u; r <= rounds; ++r) {
+        uint32_t n_r = vary ? (lo + rem) : max_n;
+        uint32_t eff_n = (clear_holes && n_r >= 8u) ? (n_r - (r_mod5 + 1u)) : n_r;
+
+        uint64_t um = init_bit ? ~0ULL : 0ULL;
+        uint32_t e0 = eff_n - 1u;
+        uint32_t lw = e0 >> 6;
+        uint64_t lmask = ~0ULL >> (63u - (e0 & 63u));
+        uint64_t t_cnt = (uint64_t)(p0[lw] + (init_bit ? pu[lw] : 0u)) +
+                         (uint64_t)__builtin_popcountll((b0[lw] | (unt[lw] & um)) & lmask);
+        uint64_t b = (uint64_t)eff_n;
+        uint64_t f_cnt = b - t_cnt;
+
+        uint32_t packed = 1u + init_bit; /* s1 = state(1) */
+        uint32_t h_idx = n_r >> 1;
+        if (h_idx >= 1u && h_idx <= eff_n) {
+            uint32_t idx0 = h_idx - 1u;
+            uint32_t s2 = 1u + (uint32_t)(((b0[idx0 >> 6] | (unt[idx0 >> 6] & um)) >> (idx0 & 63u)) & 1ULL);
+            packed |= s2 << 2;
+        }
+        uint32_t p_idx = n_r - 1u;
+        if (p_idx >= 1u && p_idx <= eff_n) {
+            uint32_t idx0 = p_idx - 1u;
+            uint32_t s3 = 1u + (uint32_t)(((b0[idx0 >> 6] | (unt[idx0 >> 6] & um)) >> (idx0 & 63u)) & 1ULL);
+            packed |= s3 << 4;
+        }
+        if (n_r <= eff_n) {
+            uint32_t idx0 = n_r - 1u;
+            uint32_t s4 = 1u + (uint32_t)(((b0[idx0 >> 6] | (unt[idx0 >> 6] & um)) >> (idx0 & 63u)) & 1ULL);
+            packed |= s4 << 6;
+        }
+
+        digest = mix64(digest, b);
+        digest = mix64(digest, t_cnt);
+        digest = mix64(digest, f_cnt);
+        digest = mix64(digest, (uint64_t)packed);
+
+        border_sum += b;
+        true_sum   += t_cnt;
+        false_sum  += f_cnt;
+
+        if (vary) {
+            rem += step_rem;
+            if (rem >= span) rem -= span;
+        }
+        r_mod5 = (r_mod5 == 4u) ? 0u : (r_mod5 + 1u);
+        init_bit ^= 1u;
+    }
+
+    out->digest           = digest;
+    out->border_sum       = border_sum;
+    out->true_sum         = true_sum;
+    out->false_sum        = false_sum;
+    out->completed_rounds = (uint64_t)rounds;
+}
+
+static __attribute__((noinline)) void ba_round_churn_tiled(const BaChurnIn *in, BaChurnOut *out) {
+    /* max_n > 65536 and rounds * max_n <= 4,194,304 => rounds <= 63 */
+    uint64_t b0[CHURN_TILE_WORDS];
+    uint64_t unt[CHURN_TILE_WORDS];
+    uint32_t p0[CHURN_TILE_WORDS];
+    uint32_t pu[CHURN_TILE_WORDS];
+
+    uint32_t r_nr[64];
+    uint32_t r_eff[64];
+    uint32_t r_tcnt[64];
+    uint8_t  r_packed[64];
+
+    uint32_t rounds      = in->rounds;
+    uint32_t max_n       = in->max_n;
+    uint32_t strides     = in->strides;
+    uint32_t seed        = in->seed;
+    uint32_t flags       = in->flags;
+    uint32_t vary        = ((flags & BA_CHURN_VARY_SIZE) != 0u);
+    uint32_t clear_holes = ((flags & BA_CHURN_CLEAR_HOLES) != 0u);
+    uint32_t lo          = max_n >> 2;
+    uint32_t span        = max_n - lo + 1u;
+    uint32_t rem         = vary ? (uint32_t)((997ULL + (uint64_t)seed) % (uint64_t)span) : 0u;
+    uint32_t step_rem    = vary ? (997u % span) : 0u;
+    uint32_t r_mod5      = 1u;
+    uint32_t init_bit    = (1u ^ seed) & 1u;
+
+    uint32_t max_eff = 0u;
+    for (uint32_t i = 0u; i < rounds; ++i) {
+        uint32_t n_r = vary ? (lo + rem) : max_n;
+        uint32_t eff = clear_holes ? (n_r - (r_mod5 + 1u)) : n_r;
+        r_nr[i]     = n_r;
+        r_eff[i]    = eff;
+        r_tcnt[i]   = 0u;
+        r_packed[i] = (uint8_t)(1u + init_bit);
+        if (eff > max_eff) max_eff = eff;
+        if (vary) {
+            rem += step_rem;
+            if (rem >= span) rem -= span;
+        }
+        r_mod5 = (r_mod5 == 4u) ? 0u : (r_mod5 + 1u);
+        init_bit ^= 1u;
+    }
+
+    uint32_t total_words = (max_eff + 63u) >> 6;
+    uint32_t run_p0 = 0u, run_pu = 0u;
+
+    for (uint32_t w_start = 0u; w_start < total_words; w_start += CHURN_TILE_WORDS) {
+        uint32_t nw = total_words - w_start;
+        if (nw > CHURN_TILE_WORDS) nw = CHURN_TILE_WORDS;
+
+        uint32_t tile_lo = (w_start << 6) + 1u;
+        uint32_t tile_hi = (w_start + nw) << 6;
+
+        build_churn_tile(b0, unt, w_start, nw, strides);
+
+        for (uint32_t w = 0u; w < nw; ++w) {
+            p0[w] = run_p0;
+            pu[w] = run_pu;
+            run_p0 += (uint32_t)__builtin_popcountll(b0[w]);
+            run_pu += (uint32_t)__builtin_popcountll(unt[w]);
+        }
+
+        for (uint32_t i = 0u; i < rounds; ++i) {
+            uint32_t ib  = ((i + 1u) ^ seed) & 1u;
+            uint64_t um  = ib ? ~0ULL : 0ULL;
+            uint32_t nr  = r_nr[i];
+            uint32_t eff = r_eff[i];
+
+            if (eff >= tile_lo && eff <= tile_hi) {
+                uint32_t loc = eff - tile_lo;
+                uint32_t lw  = loc >> 6;
+                uint64_t lm  = ~0ULL >> (63u - (loc & 63u));
+                r_tcnt[i] = p0[lw] + (ib ? pu[lw] : 0u) +
+                            (uint32_t)__builtin_popcountll((b0[lw] | (unt[lw] & um)) & lm);
+            }
+            uint32_t h_idx = nr >> 1;
+            if (h_idx >= tile_lo && h_idx <= tile_hi && h_idx <= eff) {
+                uint32_t loc = h_idx - tile_lo;
+                uint32_t s2 = 1u + (uint32_t)(((b0[loc >> 6] | (unt[loc >> 6] & um)) >> (loc & 63u)) & 1ULL);
+                r_packed[i] |= (uint8_t)(s2 << 2);
+            }
+            uint32_t p_idx = nr - 1u;
+            if (p_idx >= tile_lo && p_idx <= tile_hi && p_idx <= eff) {
+                uint32_t loc = p_idx - tile_lo;
+                uint32_t s3 = 1u + (uint32_t)(((b0[loc >> 6] | (unt[loc >> 6] & um)) >> (loc & 63u)) & 1ULL);
+                r_packed[i] |= (uint8_t)(s3 << 4);
+            }
+            if (nr >= tile_lo && nr <= tile_hi && nr <= eff) {
+                uint32_t loc = nr - tile_lo;
+                uint32_t s4 = 1u + (uint32_t)(((b0[loc >> 6] | (unt[loc >> 6] & um)) >> (loc & 63u)) & 1ULL);
+                r_packed[i] |= (uint8_t)(s4 << 6);
+            }
+        }
+    }
+
+    uint64_t digest = 0ULL, border_sum = 0ULL, true_sum = 0ULL, false_sum = 0ULL;
+    for (uint32_t i = 0u; i < rounds; ++i) {
+        uint64_t b = (uint64_t)r_eff[i];
+        uint64_t t = (uint64_t)r_tcnt[i];
+        uint64_t f = b - t;
+        digest = mix64(digest, b);
+        digest = mix64(digest, t);
+        digest = mix64(digest, f);
+        digest = mix64(digest, (uint64_t)r_packed[i]);
+        border_sum += b;
+        true_sum   += t;
+        false_sum  += f;
+    }
+
+    out->digest           = digest;
+    out->border_sum       = border_sum;
+    out->true_sum         = true_sum;
+    out->false_sum        = false_sum;
+    out->completed_rounds = (uint64_t)rounds;
+}
+
+uint32_t ba_round_churn(const BaChurnIn *in, BaChurnOut *out) {
+    if (!in || !out || in->pad != 0u || (in->flags & ~7u) != 0u ||
+        in->rounds > 2048u || in->max_n > 262144u ||
+        in->strides == 0u || in->strides > 16u ||
+        (uint64_t)in->rounds * (uint64_t)in->max_n > 4194304ULL)
+    {
+        return BA_BAD_ARGS;
+    }
+
+    out->digest           = 0ULL;
+    out->border_sum       = 0ULL;
+    out->true_sum         = 0ULL;
+    out->false_sum        = 0ULL;
+    out->completed_rounds = 0ULL;
+
+    if (in->rounds == 0u || in->max_n == 0u) {
+        return BA_OK;
+    }
+
+    if ((in->flags & BA_CHURN_OOM_PROBE) != 0u) {
+        void *probe = sys_mmap(262144u);
+        if (!probe) return BA_OOM;
+        sys_munmap(probe, 262144u);
+    }
+
+    if (in->max_n <= 65536u) {
+        ba_round_churn_small(in, out);
+    } else {
+        ba_round_churn_tiled(in, out);
+    }
+    return BA_OK;
+}
+```
+
+### Summary of Changes and Tradeoffs
+
+1. **`ba_bulk_fill` (analytical interval compression + stack patch hash table)**:
+   - Replaced the `n`-element bitset (`mmap` up to 500 KiB + full fills + full popcount) with coordinate compression of the `<= 32` fill commands (`<= 65` merged segments) plus a dynamically sized L1-resident open-addressing hash table (`16..2048` `uint32_t` entries) for the `<= 1024` patches.
+   - Eliminates all `mmap`/`munmap` syscalls, page faults, and `O(n)` scans regardless of `n <= 2,000,000`, reducing runtime from `O(n)` to `O(F^2 + P + Q)`.
+   - Fast-paths `patch_count == 0 && M == 1` directly without segment binary search.
+
+2. **`ba_strided_sweep` (cond pre-resolution + O(1) single-sweep + SoA 1-plane + L1-tiled AVX2 periodic sweeps)**:
+   - Pre-resolves `cond_idx` dependencies across the `<= 256` sweeps using Lemire fast-divisibility (`(uint64_t)diff * inv < inv`) so all subsequent execution is dependency-free.
+   - Adds a closed-form O(1) path for `<= 1` effective sweep (`stride-single-3`, `stride-single-7`, etc.) with zero memory allocation.
+   - Replaces interleaved `Block { p, t }` with split bit-planes (SoA) and automatically drops to a single 1-bit plane whenever `BA_ABSENT`, `BA_FALSE`, or `BA_TRUE` is unreachable (doubling stack capacity to 131,072 elements and cutting bandwidth/popcount in half, with `border = n` directly when all elements remain present).
+   - Vectorizes `2 <= step <= 64` sweeps with AVX2 (256 bits/iter) using the exact word period `P = step >> ctz(step)` (constant vector for power-of-2 steps; small `pat[P+3]` table otherwise), executed in 512-word (4 KiB/plane) L1-hot tiles. When `query_count * num_fired <= 4096`, streams tiles on the stack with zero `mmap` and answers queries via Lemire point evaluation.
+
+3. **`ba_dynamic_ops` (2-bit packed words + 128-byte `DynSeq` + shared arena + zero hot-loop spills)**:
+   - Switched from interleaved `Block { p, t }` (which suffered ~12-cycle mixed-width 128-bit XMM store / 64-bit load forwarding stalls on consecutive ops) to 2-bit-per-element packed `uint64_t` words (1 scalar load + 1 scalar store, branchless value update).
+   - Padded `DynSeq` to 128 bytes (`aligned(64)`) to replace repeated `imul 0x70` address math with a single shift.
+   - Outlined `dyn_grow` (`noinline, cold`) and `dyn_compute_border` (`noinline`) to eliminate stack spills in the hot loop, raised the stack pool to 22 KiB (90,112 elements for 1 sequence), and added a single shared demand-paged arena `mmap` (with per-sequence fallback on `ENOMEM`) so multi-sequence workloads like `dyn-multi-16` perform at most one `mmap` and one `munmap`.
+
+4. **`ba_round_churn` (round-invariant precomputation + O(1) prefix-popcount rounds + division-free loop)**:
+   - Exploits the fact that all stride sweeps `k = 1..strides` are identical across rounds; only `init_r` (1 bit) and `eff_n` vary. Precomputes `(b0, untouched)` once via AVX2 periodic sweeps (`b1 = b0 | untouched`, disjoint) and prefix popcounts, making each round O(1) for `max_n <= 65536` (`ba_round_churn_small`, division-free incremental modulo for `n_r` and `r % 5`).
+   - For `max_n > 65536` (where `rounds <= 63` by contract), streams 256-word L1-hot tiles in a single pass on the stack with zero `mmap` (aside from the explicit `BA_CHURN_OOM_PROBE`).
+
+5. **Fast zero-size/error entry points & limits**:
+   - Large stack buffers live inside `noinline` workers so `n == 0` / `count == 0` / `rounds == 0` and `BA_BAD_ARGS` paths avoid stack-probing overhead. Peak stack across all call chains stays <= ~26 KiB (under the 32 KiB limit), with 0 bytes of `.data`/`.bss` and compact shared helpers to stay within the 12 KiB `.text` budget.

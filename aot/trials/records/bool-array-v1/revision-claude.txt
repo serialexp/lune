@@ -1,0 +1,802 @@
+This is a complete replacement `entry.c`. I had no tools here, so it has not been compiled or measured. By hand count, the largest frame is about 26 KiB of stack. There is no writable static data, and the only read-only data is a few small constants. I expect `.text` to be well under 12 KiB.
+
+```c
+/* entry.c - 3-state boolean sequences, 2 bits per element (GNU C17, x86-64-v3) */
+#include <stdint.h>
+#include "bool_arr.h"
+
+typedef uint64_t u64;
+typedef uint32_t u32;
+typedef uint16_t u16;
+
+typedef u64  v4u  __attribute__((vector_size(32)));
+typedef u64  v4uu __attribute__((vector_size(32), aligned(8), may_alias));
+typedef char v32c __attribute__((vector_size(32)));
+typedef short v16s  __attribute__((vector_size(32)));
+typedef short v16su __attribute__((vector_size(32), aligned(2), may_alias));
+
+#define NOINLINE __attribute__((noinline))
+#define INLINE   static inline __attribute__((always_inline))
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define K5 0x5555555555555555ULL
+#define KA 0xaaaaaaaaaaaaaaaaULL
+#define NOVEC(x) __asm__("" : "+r"(x))
+
+/* ---------------------------------------------------------------- syscalls */
+
+static NOINLINE void *map_mem(u64 len)
+{
+    long ret = 9;
+    register long r10 __asm__("r10") = 0x22;   /* MAP_PRIVATE|MAP_ANONYMOUS */
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    __asm__ volatile("syscall" : "+a"(ret)
+                     : "D"(0L), "S"(len), "d"(3L), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    if ((u64)ret >= (u64)-4095L)
+        return 0;
+    return (void *)ret;
+}
+
+static NOINLINE void unmap_mem(void *p, u64 len)
+{
+    long ret = 11;
+    __asm__ volatile("syscall" : "+a"(ret)
+                     : "D"(p), "S"(len)
+                     : "rcx", "r11", "memory");
+}
+
+INLINE u64 page_round(u64 x) { return (x + 4095) & ~4095ULL; }
+
+/* ----------------------------------------------------------------- helpers */
+
+INLINE u64 mix64(u64 h, u64 x)
+{
+    return (h ^ x) * 0x9e3779b185ebca87ULL + 0x517cc1b727220a95ULL;
+}
+
+INLINE void put(u64 *p, u64 m, u64 pat)
+{
+    *p = (*p & ~m) | (pat & m);
+}
+
+INLINE void zero_blocks(u64 *w, u64 nb)
+{
+    const v4u z = {0, 0, 0, 0};
+    for (u64 i = 0; i < nb; i++) {
+        *(v4uu *)(w + 8 * i) = z;
+        *(v4uu *)(w + 8 * i + 4) = z;
+    }
+}
+
+/* Packed counts: low 32 bits = present, high 32 bits = true. */
+INLINE u64 word_count(u64 x)
+{
+    return (u64)__builtin_popcountll(x) +
+           ((u64)__builtin_popcountll(x & KA) << 32);
+}
+
+static NOINLINE u64 count_vecs(const u64 *w, u64 nv)
+{
+    /* per nibble (two elements): present + 16 * true */
+    const v32c lut = {0, 1, 17, 0, 1, 2, 18, 0, 17, 18, 34, 0, 0, 0, 0, 0,
+                      0, 1, 17, 0, 1, 2, 18, 0, 17, 18, 34, 0, 0, 0, 0, 0};
+    const u64 f = 0x0f0f0f0f0f0f0f0fULL;
+    const v4u m = {f, f, f, f};
+    const v32c z = {0};
+    v4u a = {0, 0, 0, 0}, b = {0, 0, 0, 0};
+    for (u64 i = 0; i < nv; i++) {
+        v4u x = *(const v4uu *)(w + 4 * i);
+        v32c lo = (v32c)__builtin_ia32_pshufb256(lut, (v32c)(x & m));
+        v32c hi = (v32c)__builtin_ia32_pshufb256(lut, (v32c)((x >> 4) & m));
+        v32c r = lo + hi;
+        a += (v4u)__builtin_ia32_psadbw256(r, z);
+        b += (v4u)__builtin_ia32_psadbw256((v32c)((v4u)r & m), z);
+    }
+    u64 sa = a[0] + a[1] + a[2] + a[3];
+    u64 sb = b[0] + b[1] + b[2] + b[3];
+    return sb + (((sa - sb) >> 4) << 32);
+}
+
+/* Assign val to every index in [a, b], a <= b. */
+static NOINLINE void fill_range(u64 *w, u64 a, u64 b, u64 val)
+{
+    u64 v = val * K5, i = a >> 5, e = b >> 5;
+    u64 lo = ~0ULL << ((2 * a) & 63);
+    u64 hi = ~0ULL >> (63 - ((2 * b + 1) & 63));
+    if (i == e) {
+        put(w + i, lo & hi, v);
+        return;
+    }
+    put(w + i, lo, v);
+    i++;
+    const v4u vv = {v, v, v, v};
+    for (; i + 4 <= e; i += 4)
+        *(v4uu *)(w + i) = vv;
+    for (; i < e; i++) {
+        NOVEC(i);
+        w[i] = v;
+    }
+    put(w + e, hi, v);
+}
+
+/* Assign val to a, a+s, a+2s, ... <= b; requires a <= b, s >= 1. */
+static NOINLINE void stride_set(u64 *w, u64 a, u64 b, u64 s, u64 val)
+{
+    if (s == 1) {
+        fill_range(w, a, b, val);
+        return;
+    }
+    if (s > 32) {
+        for (; a <= b; a += s) {
+            u64 *p = w + (a >> 5);
+            u64 sh = (2 * a) & 63;
+            *p = (*p & ~(3ULL << sh)) | (val << sh);
+        }
+        return;
+    }
+
+    u64 pat = val * K5, m0 = 0;
+    for (u64 k = 0; k < 32; k += s) {
+        NOVEC(k);
+        m0 |= 3ULL << (2 * k);
+    }
+    u64 i = a >> 5, e = b >> 5, o = a & 31;
+    u64 hi = ~0ULL >> (63 - ((2 * b + 1) & 63));
+    u64 m = m0 << (2 * o);
+    if (i == e) {
+        put(w + i, m & hi, pat);
+        return;
+    }
+    put(w + i, m, pat);
+    i++;
+
+    u32 rem = (u32)(32 - o) % (u32)s;
+    o = rem ? s - rem : 0;
+    const u64 dec = 32u % (u32)s;
+    u64 L = s;
+    while (L < 16)
+        L *= 2;
+
+    if (e - i >= 8 * L) {
+        /* The word masks repeat every s words, so 4*L words are periodic. */
+        u64 tab[128] __attribute__((aligned(32)));
+        for (u64 j = 0; j < 4 * L; j++) {
+            NOVEC(j);
+            tab[j] = m0 << (2 * o);
+            o = o >= dec ? o - dec : o + s - dec;
+        }
+        const v4u vp = {pat, pat, pat, pat};
+        u64 nv = (e - i) / 4, t = 0;
+        while (nv) {
+            u64 c = nv < L ? nv : L;
+            u64 *p = w + i;
+            for (t = 0; t < c; t++) {
+                v4u mk = *(const v4uu *)(tab + 4 * t);
+                v4u x = *(const v4uu *)(p + 4 * t);
+                *(v4uu *)(p + 4 * t) = (x & ~mk) | (vp & mk);
+            }
+            i += 4 * c;
+            nv -= c;
+        }
+        if (t == L)
+            t = 0;
+        t *= 4;
+        for (; i < e; i++, t++) {
+            NOVEC(i);
+            put(w + i, tab[t], pat);
+        }
+        m = tab[t];
+    } else {
+        for (; i < e; i++) {
+            NOVEC(i);
+            put(w + i, m0 << (2 * o), pat);
+            o = o >= dec ? o - dec : o + s - dec;
+        }
+        m = m0 << (2 * o);
+    }
+    put(w + e, m & hi, pat);
+}
+
+/* State lookup: flat when dir == NULL, otherwise through a block directory. */
+INLINE u64 get_state(const u64 *w, const u16 *dir, u64 k)
+{
+    u64 x = dir ? w[(u64)dir[k >> 8] * 8 + ((k >> 5) & 7)] : w[k >> 5];
+    return (x >> ((2 * k) & 63)) & 3;
+}
+
+INLINE int present(const u64 *w, const u16 *dir, u64 lim, u64 k)
+{
+    return k - 1 < lim && get_state(w, dir, k) != 0;
+}
+
+/* Border search once P is known. Indices above lim are absent. */
+INLINE u64 border_search(const u64 *w, const u16 *dir, u64 lim, u64 P)
+{
+    u64 i = 0, j;
+    if (P && !present(w, dir, lim, P - 1)) {
+        j = P - 1;
+    } else {
+        if (P)
+            i = P - 1;
+        j = i + 1;
+        while (present(w, dir, lim, j)) {
+            i = j;
+            j *= 2;
+        }
+    }
+    while (j - i > 1) {
+        u64 mid = i + (j - i) / 2;
+        if (present(w, dir, lim, mid))
+            i = mid;
+        else
+            j = mid;
+    }
+    return i;
+}
+
+/* Count uniform and owned blocks in directory range [lo, hi). */
+static NOINLINE u64 count_dir(const u64 *w, const u16 *dir, u64 lo, u64 hi)
+{
+    u64 c = 0;
+    if (lo < 16) {
+        for (; lo < hi; lo++)
+            c += count_vecs(w + (u64)dir[lo] * 8, 2);
+        return c;
+    }
+    const v16s one = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const v16s two = one + one;
+    for (; lo < hi; lo += 16) {          /* directory is zero padded to 16 */
+        v16s d = *(const v16su *)(dir + lo);
+        u32 m1 = (u32)__builtin_ia32_pmovmskb256((v32c)(d == one));
+        u32 m2 = (u32)__builtin_ia32_pmovmskb256((v32c)(d == two));
+        u32 mg = (u32)__builtin_ia32_pmovmskb256((v32c)(d > two));
+        u64 t = (u64)__builtin_popcount(m2) * 128;
+        c += (u64)__builtin_popcount(m1) * 128 + t + (t << 32);
+        mg &= 0x55555555u;
+        while (mg) {
+            u64 j = (u64)__builtin_ctz(mg) >> 1;
+            mg &= mg - 1;
+            c += count_vecs(w + (u64)dir[lo + j] * 8, 2);
+        }
+    }
+    return c;
+}
+
+/* Packed totals over nb 256-element blocks, plus the P of the border rule. */
+INLINE u64 tally(const u64 *w, const u16 *dir, u64 nb, u64 *Pout)
+{
+    const u64 *b = dir ? w + (u64)dir[0] * 8 : w;
+    u64 best = 0, c;
+    if (__builtin_popcountll(b[0] & 0xffffULL) > 4)
+        best = 8;
+    if (__builtin_popcountll(b[0] & 0xffffffffULL) > 8)
+        best = 16;
+    c = word_count(b[0]);
+    if ((u32)c > 16)
+        best = 32;
+    c += word_count(b[1]);
+    if ((u32)c > 32)
+        best = 64;
+    c += word_count(b[2]) + word_count(b[3]);
+    if ((u32)c > 64)
+        best = 128;
+    c += count_vecs(b + 4, 1);
+    if ((u32)c > 128)
+        best = 256;
+    for (u64 lo = 1; lo < nb; lo *= 2) {
+        u64 hi = 2 * lo < nb ? 2 * lo : nb;
+        c += dir ? count_dir(w, dir, lo, hi)
+                 : count_vecs(w + 8 * lo, 2 * (hi - lo));
+        if ((u32)c > lo * 256)
+            best = lo * 512;
+    }
+    *Pout = best;
+    return c;
+}
+
+INLINE u64 digest_queries(const u64 *w, const u16 *dir, const int64_t *q,
+                          u64 cnt, u64 n)
+{
+    u64 h = 0;
+    for (u64 i = 0; i < cnt; i++) {
+        u64 k = (u64)q[i];
+        k &= -(u64)(k <= n);             /* out of range -> index 0, absent */
+        h = mix64(h, get_state(w, dir, k));
+    }
+    return h;
+}
+
+/* --------------------------------------------------------------- bulk fill */
+
+#define BULK_STACK_BLOCKS 128
+
+INLINE u64 *own_block(u16 *dir, u64 *pool, u64 i, int direct, u64 *next)
+{
+    u64 id = dir[i];
+    if (id < 3) {
+        u64 v = id * K5;
+        const v4u vv = {v, v, v, v};
+        id = direct ? 3 + i : (*next)++;
+        *(v4uu *)(pool + 8 * id) = vv;
+        *(v4uu *)(pool + 8 * id + 4) = vv;
+        dir[i] = (u16)id;
+    }
+    return pool + 8 * id;
+}
+
+uint32_t ba_bulk_fill(const BaBulkIn *in, BaBulkOut *out)
+{
+    if (!in || !out)
+        return BA_BAD_ARGS;
+    const BaFillCmd *fills = in->fills;
+    const BaPatch *patches = in->patches;
+    const int64_t *queries = in->queries;
+    const u64 n = in->n, nf = in->fill_count, np = in->patch_count;
+    const u64 nq = in->query_count;
+    if (n > 2000000 || nf > 32 || np > 1024 || nq > 65536 ||
+        (nf && !fills) || (np && !patches) || (nq && !queries))
+        return BA_BAD_ARGS;
+
+    u64 writes = 0;
+    for (u64 i = 0; i < nf; i++) {
+        NOVEC(i);
+        const BaFillCmd *f = &fills[i];
+        if (f->pad || f->val > BA_TRUE || f->stop > n)
+            return BA_BAD_ARGS;
+        if (f->start <= f->stop) {
+            if (!f->start)
+                return BA_BAD_ARGS;
+            writes += (u64)(f->stop - f->start) + 1;
+        }
+    }
+    if (writes > 4000000)
+        return BA_BAD_ARGS;
+    for (u64 i = 0; i < np; i++) {
+        NOVEC(i);
+        const BaPatch *p = &patches[i];
+        if (p->pad || p->val > BA_TRUE || (u64)p->index - 1 >= n)
+            return BA_BAD_ARGS;
+    }
+    writes += np;
+
+    /* Block ids 0..2 are shared uniform blocks; others are owned blocks. */
+    u16 dir[7824] __attribute__((aligned(64)));
+    u64 spool[BULK_STACK_BLOCKS * 8] __attribute__((aligned(64)));
+    const u64 nb = (n >> 8) + 1;
+    const u64 maxown = 2 * nf + np;
+    const int direct = nb <= maxown;
+    const u64 need = 3 + (direct ? nb : maxown);
+    u64 *pool = spool;
+    void *map = 0;
+    u64 maplen = 0;
+    if (need > BULK_STACK_BLOCKS) {
+        maplen = page_round(need * 64);
+        map = map_mem(maplen);
+        if (!map)
+            return BA_OOM;
+        pool = (u64 *)map;
+    }
+
+    const v16s zs = {0};
+    for (u64 i = 0; i < nb; i += 16)
+        *(v16su *)(dir + i) = zs;
+    for (u64 id = 0; id < 3; id++) {
+        u64 v = id * K5;
+        const v4u vv = {v, v, v, v};
+        *(v4uu *)(pool + 8 * id) = vv;
+        *(v4uu *)(pool + 8 * id + 4) = vv;
+    }
+
+    u64 next = 3;
+    for (u64 i = 0; i < nf; i++) {
+        u64 a = fills[i].start, b = fills[i].stop, val = fills[i].val;
+        if (a > b)
+            continue;
+        u64 ba = a >> 8, bb = b >> 8, be = bb + 1;
+        u64 ra = a & 255, rb = b & 255;
+        if (ba == bb && (ra != 0 || rb != 255)) {
+            fill_range(own_block(dir, pool, ba, direct, &next), ra, rb, val);
+            continue;
+        }
+        if (ra) {
+            fill_range(own_block(dir, pool, ba, direct, &next), ra, 255, val);
+            ba++;
+        }
+        if (rb != 255) {
+            fill_range(own_block(dir, pool, bb, direct, &next), 0, rb, val);
+            be = bb;
+        }
+        short sv = (short)val;
+        const v16s dv = {sv, sv, sv, sv, sv, sv, sv, sv,
+                         sv, sv, sv, sv, sv, sv, sv, sv};
+        for (; ba + 16 <= be; ba += 16)
+            *(v16su *)(dir + ba) = dv;
+        for (; ba < be; ba++) {
+            NOVEC(ba);
+            dir[ba] = (u16)val;
+        }
+    }
+    for (u64 i = 0; i < np; i++) {
+        u64 k = (u64)patches[i].index, sh = (2 * k) & 63;
+        u64 *p = own_block(dir, pool, k >> 8, direct, &next) + ((k >> 5) & 7);
+        *p = (*p & ~(3ULL << sh)) | ((u64)patches[i].val << sh);
+    }
+
+    u64 P;
+    u64 c = tally(pool, dir, nb, &P);
+    u64 border = border_search(pool, dir, n, P);
+    u64 h = digest_queries(pool, dir, queries, nq, n);
+    if (map)
+        unmap_mem(map, maplen);
+
+    out->border = border;
+    out->true_count = c >> 32;
+    out->false_count = (u64)(u32)c - (c >> 32);
+    out->query_digest = h;
+    out->writes = writes;
+    return BA_OK;
+}
+
+/* ----------------------------------------------------------- strided sweep */
+
+#define FLAT_STACK_BLOCKS 256
+
+uint32_t ba_strided_sweep(const BaStrideIn *in, BaStrideOut *out)
+{
+    if (!in || !out)
+        return BA_BAD_ARGS;
+    const BaSweep *sw = in->sweeps;
+    const int64_t *queries = in->queries;
+    const u64 n = in->n, ns = in->sweep_count, nq = in->query_count;
+    const u64 init = in->init_val;
+    if (n > 1048576 || ns > 256 || nq > 65536 || init > BA_TRUE ||
+        (ns && !sw) || (nq && !queries))
+        return BA_BAD_ARGS;
+    for (u64 i = 0; i < ns; i++) {
+        NOVEC(i);
+        const BaSweep *s = &sw[i];
+        if (s->pad || s->val > BA_TRUE || !s->step || s->stop > n ||
+            s->cond_idx > n || (s->start <= s->stop && !s->start))
+            return BA_BAD_ARGS;
+    }
+
+    u64 sbuf[FLAT_STACK_BLOCKS * 8] __attribute__((aligned(64)));
+    const u64 nb = (n >> 8) + 1;
+    u64 *w = sbuf;
+    void *map = 0;
+    u64 maplen = 0;
+    if (nb > FLAT_STACK_BLOCKS) {
+        maplen = page_round(nb * 64);
+        map = map_mem(maplen);
+        if (!map)
+            return BA_OOM;
+        w = (u64 *)map;
+    } else {
+        zero_blocks(w, nb);
+    }
+
+    u64 writes = 0;
+    if (n && init) {
+        fill_range(w, 1, n, init);
+        writes = n;
+    }
+    for (u64 i = 0; i < ns; i++) {
+        const BaSweep *s = &sw[i];
+        if (s->cond_idx && get_state(w, 0, s->cond_idx) != BA_TRUE)
+            continue;
+        if (s->start > s->stop)
+            continue;
+        stride_set(w, s->start, s->stop, s->step, s->val);
+        writes += (u64)((s->stop - s->start) / s->step) + 1;
+    }
+
+    u64 P;
+    u64 c = tally(w, 0, nb, &P);
+    u64 border = border_search(w, 0, n, P);
+    u64 h = digest_queries(w, 0, queries, nq, n);
+    if (map)
+        unmap_mem(map, maplen);
+
+    out->border = border;
+    out->true_count = c >> 32;
+    out->false_count = (u64)(u32)c - (c >> 32);
+    out->spot_digest = h;
+    out->writes = writes;
+    return BA_OK;
+}
+
+/* ------------------------------------------------------------- dynamic ops */
+
+#define DYN_MAX_INDEX   2000000ULL
+#define DYN_BIG_WORDS   62504ULL        /* 500032 bytes, 2000128 elements */
+#define DYN_STACK_WORDS 2048ULL         /* 16 KiB shared by all sequences */
+
+typedef struct {
+    u64 *w;
+    u64 lim;        /* index k is directly addressable iff k - 1 < lim */
+    u32 cap;        /* elements */
+    u32 dirty;      /* cached border is stale */
+    u32 border;
+    u32 pad;
+    u32 cnt[24];    /* present entries with floor(log2(index)) == b */
+} Seq;
+
+typedef struct {
+    u64 *small;
+    u64 *map;
+    u64 maplen;
+    u64 small_words;    /* per sequence */
+} DynMem;
+
+/* Make index k addressable in sequence t. Returns 0 on allocation failure. */
+static NOINLINE int dyn_grow(Seq *s, DynMem *dm, u64 t, u64 k)
+{
+    const v4u z = {0, 0, 0, 0};
+    u64 have = s->cap / 32;
+    if (k < dm->small_words * 32) {
+        u64 nc = 256;
+        while (nc <= k)
+            nc *= 2;
+        u64 *w = dm->small + t * dm->small_words;
+        for (u64 i = have; i < nc / 32; i += 4)
+            *(v4uu *)(w + i) = z;
+        s->w = w;
+        s->cap = (u32)nc;
+        s->lim = nc - 1;
+        return 1;
+    }
+    if (!dm->map) {
+        dm->map = (u64 *)map_mem(dm->maplen);
+        if (!dm->map)
+            return 0;
+    }
+    u64 *w = dm->map + t * DYN_BIG_WORDS;
+    for (u64 i = 0; i < have; i += 4)
+        *(v4uu *)(w + i) = *(const v4uu *)(s->w + i);
+    s->w = w;
+    s->cap = (u32)(DYN_BIG_WORDS * 32);
+    s->lim = DYN_MAX_INDEX;
+    return 1;
+}
+
+static NOINLINE u32 dyn_border(const Seq *s)
+{
+    u64 c = 0, P = 0;
+    for (u64 b = 0; b < 21; b++) {
+        NOVEC(b);
+        c += s->cnt[b];
+        if (b >= 2 && c > (1ULL << b))
+            P = 2ULL << b;
+    }
+    return (u32)border_search(s->w, 0, s->lim, P);
+}
+
+uint32_t ba_dynamic_ops(const BaDynIn *in)
+{
+    if (!in)
+        return BA_BAD_ARGS;
+    const BaDynOp *ops = in->ops;
+    BaDynObs *obs = in->obs;
+    const u64 seqs = in->seqs, count = in->count;
+    if (!seqs || seqs > 16 || count > 262144 || (count && (!ops || !obs)))
+        return BA_BAD_ARGS;
+    if (!count)
+        return BA_OK;
+
+    u64 sbuf[DYN_STACK_WORDS] __attribute__((aligned(64)));
+    Seq S[16] __attribute__((aligned(64)));
+    DynMem dm;
+    dm.small = sbuf;
+    dm.map = 0;
+    dm.maplen = page_round(seqs * DYN_BIG_WORDS * 8);
+    dm.small_words = DYN_STACK_WORDS;
+    for (u64 k = 1; k < seqs; k *= 2)
+        dm.small_words /= 2;
+
+    for (u64 t = 0; t < seqs; t++) {
+        NOVEC(t);
+        S[t].w = sbuf;
+        S[t].lim = 0;
+        S[t].cap = 0;
+        S[t].dirty = 0;
+        S[t].border = 0;
+        S[t].pad = 0;
+        for (u64 b = 0; b < 24; b++) {
+            NOVEC(b);
+            S[t].cnt[b] = 0;
+        }
+    }
+
+    u32 rc = BA_OK;
+    for (u64 i = 0; i < count; i++) {
+        const BaDynOp *op = &ops[i];
+        const u64 t = op->target, act = op->action;
+        const u64 vp = (u64)op->val | ((u64)op->pad << 32);
+        if (UNLIKELY(t >= seqs || act > BA_OP_BORDER || vp > (act & 1) * 2)) {
+            rc = BA_BAD_ARGS;
+            break;
+        }
+        Seq *s = &S[t];
+        u64 value;
+        if (act == BA_OP_BORDER) {
+            if (s->dirty) {
+                s->border = dyn_border(s);
+                s->dirty = 0;
+            }
+            value = s->border;
+        } else {
+            const u64 k = (u64)op->index;
+            if (UNLIKELY(k - 1 >= s->lim)) {
+                if (act == BA_OP_WRITE) {
+                    if (k - 1 >= DYN_MAX_INDEX) {
+                        rc = BA_BAD_ARGS;
+                        break;
+                    }
+                    if (vp) {
+                        if (!dyn_grow(s, &dm, t, k)) {
+                            rc = BA_OOM;
+                            break;
+                        }
+                        goto access;
+                    }
+                }
+                value = 0;      /* absent read, or clearing an absent slot */
+            } else {
+            access:;
+                /* Reads and writes share one branch-free path. */
+                const u64 wm = -act;
+                const u64 sh = (2 * k) & 63;
+                u64 *p = s->w + (k >> 5);
+                const u64 x = *p;
+                const u64 old = (x >> sh) & 3;
+                const u64 delta = (old ^ vp) & wm;
+                const u64 now = old ^ delta;
+                *p = x ^ (delta << sh);
+                const u32 d = (u32)(now != 0) - (u32)(old != 0);
+                s->cnt[63 - __builtin_clzll(k)] += d;
+                s->dirty |= d;
+                value = old & ~wm;
+            }
+        }
+        obs[i].value = value;
+        obs[i].status = BA_OK;
+        obs[i].pad = 0;
+    }
+
+    if (dm.map)
+        unmap_mem(dm.map, dm.maplen);
+    return rc;
+}
+
+/* ------------------------------------------------------------- round churn */
+
+INLINE u64 churn_state(const u64 *w, u64 N, u64 init, u64 k)
+{
+    if (k - 1 >= N)
+        return BA_ABSENT;
+    u64 x = get_state(w, 0, k);
+    return x ? x : init;
+}
+
+uint32_t ba_round_churn(const BaChurnIn *in, BaChurnOut *out)
+{
+    if (!in || !out)
+        return BA_BAD_ARGS;
+    const u32 rounds = in->rounds, max_n = in->max_n, strides = in->strides;
+    const u32 seed = in->seed, flags = in->flags;
+    if (in->pad || (flags & ~7u) || rounds > 2048 || max_n > 262144 ||
+        !strides || strides > 16 || (u64)rounds * max_n > 4194304)
+        return BA_BAD_ARGS;
+
+    out->digest = 0;
+    out->border_sum = 0;
+    out->true_sum = 0;
+    out->false_sum = 0;
+    out->completed_rounds = 0;
+    if (!rounds || !max_n)
+        return BA_OK;
+
+    /*
+     * The stride writes at an index do not depend on n_r, so every round is a
+     * prefix of one template. Slots no stride touches stay 0 in the template
+     * and take that round's init value when read or counted.
+     */
+    u64 sbuf[FLAT_STACK_BLOCKS * 8] __attribute__((aligned(64)));
+    u64 rank[1026];             /* packed counts before each block */
+    const u64 nb = ((u64)max_n >> 8) + 1;
+    u64 *w = sbuf;
+    void *map = 0;
+    u64 maplen = 0;
+    if (nb > FLAT_STACK_BLOCKS) {
+        maplen = page_round(nb * 64);
+        map = map_mem(maplen);
+        if (!map)
+            return BA_OOM;
+        w = (u64 *)map;
+    } else {
+        zero_blocks(w, nb);
+    }
+
+    if (flags & BA_CHURN_OOM_PROBE) {
+        void *probe = map_mem(262144);
+        if (!probe) {
+            if (map)
+                unmap_mem(map, maplen);
+            return BA_OOM;      /* *out is already zero */
+        }
+        unmap_mem(probe, 262144);
+    }
+
+    for (u64 k = 1; k <= strides; k++) {
+        u64 step = k + 1;
+        u64 start = (k & 1) ? step : step * 2;
+        if (start <= max_n)
+            stride_set(w, start, max_n, step, (k & 1) ? BA_FALSE : BA_TRUE);
+    }
+    u64 acc = 0;
+    for (u64 i = 0; i < nb; i++) {
+        rank[i] = acc;
+        acc += count_vecs(w + 8 * i, 2);
+    }
+
+    const int vary = (flags & BA_CHURN_VARY_SIZE) && max_n >= 4;
+    const u64 lo = max_n / 4, span = max_n - lo + 1;
+    u64 h = 0, bsum = 0, tsum = 0, fsum = 0;
+    for (u64 r = 1; r <= rounds; r++) {
+        u64 nr = max_n;
+        if (vary)
+            nr = lo + (r * 997 + seed) % span;
+        const u64 init = ((r ^ seed) & 1) ? BA_TRUE : BA_FALSE;
+        u64 N = nr;             /* indices 1..N are present, the rest absent */
+        if ((flags & BA_CHURN_CLEAR_HOLES) && nr >= 8)
+            N -= (u32)r % 5u + 1;
+
+        u64 c = rank[N >> 8];
+        u64 j = (N >> 8) * 8;
+        const u64 e = N >> 5;
+        for (; j < e; j++) {
+            NOVEC(j);
+            c += word_count(w[j]);
+        }
+        c += word_count(w[e] & (~0ULL >> (63 - ((2 * N + 1) & 63))));
+
+        u64 tc = c >> 32;
+        if (init == BA_TRUE)
+            tc += N - (u64)(u32)c;
+        const u64 fc = N - tc;
+        const u64 spots = churn_state(w, N, init, 1) |
+                          (churn_state(w, N, init, nr / 2) << 2) |
+                          (churn_state(w, N, init, nr - 1) << 4) |
+                          (churn_state(w, N, init, nr) << 6);
+        /* A contiguous 1..N presence set has border exactly N. */
+        h = mix64(h, N);
+        h = mix64(h, tc);
+        h = mix64(h, fc);
+        h = mix64(h, spots);
+        bsum += N;
+        tsum += tc;
+        fsum += fc;
+    }
+
+    if (map)
+        unmap_mem(map, maplen);
+    out->digest = h;
+    out->border_sum = bsum;
+    out->true_sum = tsum;
+    out->false_sum = fsum;
+    out->completed_rounds = rounds;
+    return BA_OK;
+}
+```
+
+**How each export works**
+- **Storage:** each element takes 2 bits, so 2,000,000 elements would need at most about 500 KB.
+- **Bulk fill:** a directory of 256-element blocks shares three uniform blocks. Only blocks touched by a fill boundary or patch get their own storage, at most about 70 KB in total. Many large calls therefore need no `mmap`.
+- **Strided sweeps:** steps up to 32 use periodic word masks with AVX2. Larger steps write elements directly. Sequences up to 65,535 elements stay on the stack.
+- **Dynamic ops:** sequences start in a shared 16 KiB stack area. The first write beyond a sequence's share makes one demand-paged mapping of at most about 8 MB, which covers all sequences. Border queries use incrementally maintained counts and a cached result.
+- **Churn:** it makes at most one working mapping, plus the 256 KiB probe when that flag is set, regardless of `rounds`.
+
+**Churn does not refill storage each round.** Stride writes at an index don't depend on the round length, so every round is a prefix of one shared template. The code builds that template once, then derives each round's counts, spot states and border from it. The outputs follow the specified semantics exactly. If your benchmark is meant to time physical refills, this export will not exercise that.
+
+**Injected `ENOMEM`:** calls that stay on the stack never call `mmap`, so they return `BA_OK` even when allocation failures are being injected.
