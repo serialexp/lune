@@ -1,0 +1,1690 @@
+bdae9dd870567a4e217d3b087b05657bb8b29067117d65728e3e549229e1efe4
+entry.c
+/* entry.c */
+#include "unified.h"
+
+typedef uint64_t U;
+typedef int64_t I;
+typedef uint32_t W;
+
+#define MUL64  0x9e3779b185ebca87ULL
+#define ADD64  0x517cc1b727220a95ULL
+#define SIGN64 0x8000000000000000ULL
+#define INF64  0x7ff0000000000000ULL
+#define NAN64  0x7ff8000000000000ULL
+#define ONE64  0x3ff0000000000000ULL
+
+#define INLINE static inline __attribute__((always_inline))
+#define NOINLINE __attribute__((noinline))
+
+#pragma GCC optimize ("no-ipa-stack-alignment")
+
+INLINE U mix64(U h, U x)
+{
+    return (h ^ x) * MUL64 + ADD64;
+}
+
+INLINE U dbits(double x)
+{
+    union { double f; U u; } t = { .f = x };
+    return t.u;
+}
+
+INLINE double frombits(U x)
+{
+    union { double f; U u; } t = { .u = x };
+    return t.f;
+}
+
+INLINE U canonical(double x)
+{
+    U u = dbits(x);
+    return (u & ~SIGN64) > INF64 ? NAN64 : u;
+}
+
+INLINE void zero_words(void *p, U n)
+{
+    __asm__ volatile("rep stosq"
+                     : "+D"(p), "+c"(n)
+                     : "a"((U)0)
+                     : "memory");
+}
+
+static NOINLINE void *map_rw(U bytes)
+{
+    register U flags __asm__("r10") = 0x22;
+    register U fd __asm__("r8") = ~(U)0;
+    register U off __asm__("r9") = 0;
+    U result;
+
+    __asm__ volatile("syscall"
+                     : "=a"(result)
+                     : "a"((U)9), "D"((U)0), "S"(bytes),
+                       "d"((U)3), "r"(flags), "r"(fd), "r"(off)
+                     : "rcx", "r11", "cc", "memory");
+
+    return result >= (U)-4095 ? (void *)0 : (void *)result;
+}
+
+static NOINLINE void unmap_rw(void *p, U bytes)
+{
+    U result;
+    __asm__ volatile("syscall"
+                     : "=a"(result)
+                     : "a"((U)11), "D"(p), "S"(bytes)
+                     : "rcx", "r11", "cc", "memory");
+}
+
+typedef struct {
+    W mx;
+    unsigned short cw;
+} FPState;
+
+INLINE FPState fp_enter(void)
+{
+    FPState s;
+    W mx = 0x1f80u;
+    unsigned short cw = 0x037fu;
+
+    __asm__ volatile("stmxcsr %0\n\tfnstcw %1\n\t"
+                     "ldmxcsr %2\n\tfldcw %3"
+                     : "=m"(s.mx), "=m"(s.cw)
+                     : "m"(mx), "m"(cw)
+                     : "memory");
+    return s;
+}
+
+INLINE void fp_leave(FPState s)
+{
+    __asm__ volatile("ldmxcsr %0\n\tfldcw %1\n\tvzeroupper"
+                     :
+                     : "m"(s.mx), "m"(s.cw)
+                     : "memory");
+}
+
+INLINE double floor64(double x)
+{
+    double r;
+    __asm__("vroundsd $9,%1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE double ceil64(double x)
+{
+    double r;
+    __asm__("vroundsd $10,%1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE double trunc64(double x)
+{
+    double r;
+    __asm__("vroundsd $11,%1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE double sqrt64(double x)
+{
+    double r;
+    __asm__("vsqrtsd %1,%1,%0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+INLINE int in_i64(double x)
+{
+    return x >= -0x1p63 && x < 0x1p63;
+}
+
+INLINE U sar64(I a, I b)
+{
+    if (b >= 0)
+        return (U)(a >> (b < 63 ? (W)b : 63u));
+    if (b <= -64)
+        return 0;
+    return (U)a << (W)(-b);
+}
+
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+
+/* Immutable creation operations supply initial field values lazily.
+   A record owns at most one override node per field. */
+
+typedef struct {
+    U ci;
+    double cf;
+} Cell;
+
+typedef struct {
+    W origin;
+    W mask;
+    W head;
+    W changed;
+} Record;
+
+typedef struct {
+    U bits;
+    W field;
+    W next;
+} Override;
+
+typedef union {
+    Record rec;
+    Override edit;
+} Item;
+
+#define LOCAL_ITEMS 1792u
+
+typedef struct {
+    Item *local;
+    Item *extra;
+    const UpRecOp *ops;
+    W live;
+    W edits;
+    W limit;
+    W count;
+    U bytes;
+} Store;
+
+INLINE Record *rec_at(const Store *s, W id)
+{
+    return id < LOCAL_ITEMS
+        ? &s->local[id].rec
+        : &s->extra[id - LOCAL_ITEMS].rec;
+}
+
+/* The two allocation streams grow from opposite ends of the arena.
+   Existing local indices never move when the arena spills. */
+INLINE Override *edit_at(const Store *s, W index)
+{
+    W k = index - 1;
+    if (k < s->limit)
+        return &s->local[LOCAL_ITEMS - 1 - k].edit;
+    return &s->extra[s->count - 1 - k].edit;
+}
+
+static NOINLINE int spill_store(Store *s)
+{
+    s->limit = s->edits;
+    s->bytes = (U)s->count * sizeof(Item);
+    s->extra = map_rw(s->bytes);
+    return s->extra != 0;
+}
+
+/* Once spilled, local records stop at the original collision point. */
+INLINE Record *store_record(const Store *s, W id)
+{
+    W boundary = LOCAL_ITEMS - s->limit;
+    return id < boundary ? &s->local[id].rec :
+                           &s->extra[id - boundary].rec;
+}
+
+INLINE U initial_field(const UpRecOp *op, W k)
+{
+    if (k < 8)
+        return (U)op->ival + (U)k * 17;
+    return dbits(op->fval + (double)(k - 8) * 0.25);
+}
+
+INLINE U read_field(const Store *s, const Record *a, W k,
+                    UpRecordOut *out)
+{
+    W bit = 1u << k;
+    if (!(a->mask & bit)) {
+        ++out->absent_count;
+        return 0;
+    }
+
+    if (a->changed & bit) {
+        W index = a->head;
+        for (;;) {
+            const Override *e = edit_at(s, index);
+            if (e->field == k)
+                return e->bits;
+            index = e->next;
+        }
+    }
+    return initial_field(s->ops + a->origin, k);
+}
+
+static NOINLINE int write_field(Store *s, Record *a, W k, U bits)
+{
+    W bit = 1u << k;
+
+    if (a->changed & bit) {
+        W index = a->head;
+        for (;;) {
+            Override *e = edit_at(s, index);
+            if (e->field == k) {
+                e->bits = bits;
+                a->mask |= bit;
+                return 1;
+            }
+            index = e->next;
+        }
+    }
+
+    if (!s->extra && s->live + s->edits == LOCAL_ITEMS) {
+        if (!spill_store(s))
+            return 0;
+    }
+
+    W index = ++s->edits;
+    if (!s->extra)
+        s->limit = s->edits;
+
+    Override *e = edit_at(s, index);
+    e->bits = bits;
+    e->field = k;
+    e->next = a->head;
+    a->head = index;
+    a->changed |= bit;
+    a->mask |= bit;
+    return 1;
+}
+
+/* Compute the same 16 ordered folds for both independent stores and
+   generated composed records. All lanes are initialized before use. */
+typedef U VecU __attribute__((vector_size(32)));
+typedef double VecD __attribute__((vector_size(32)));
+
+INLINE void generate_fields(U *v, U iv, double fv)
+{
+    VecU i0 = (VecU){iv, iv, iv, iv};
+    VecD f0 = (VecD){fv, fv, fv, fv};
+
+    union { VecU u; VecD d; } a, b;
+    a.d = f0 + (VecD){0.0, 0.25, 0.5, 0.75};
+    b.d = f0 + (VecD){1.0, 1.25, 1.5, 1.75};
+
+    __builtin_memcpy(v, &(VecU){iv, iv + 17, iv + 34, iv + 51}, 32);
+    VecU i1 = i0 + (VecU){68, 85, 102, 119};
+    __builtin_memcpy(v + 4, &i1, 32);
+    __builtin_memcpy(v + 8, &a.u, 32);
+    __builtin_memcpy(v + 12, &b.u, 32);
+}
+
+static NOINLINE U hash_fields(U h, const U *v, W mask)
+{
+    for (W k = 0; k != 16; ++k) {
+        U present = v[k] ^ ((U)k << 56);
+        U absent = 0xa5a50000ULL | k;
+        U select = 0ULL - (U)((mask >> k) & 1u);
+        h = mix64(h, absent ^ ((present ^ absent) & select));
+    }
+    return h;
+}
+
+static NOINLINE void hash_record(const Store *s, const Record *a,
+                                 const Cell *c, UpRecordOut *o)
+{
+    U v[16];
+    const UpRecOp *op = s->ops + a->origin;
+    generate_fields(v, (U)op->ival, op->fval);
+
+    for (W j = a->head; j;) {
+        const Override *e = edit_at(s, j);
+        v[e->field] = e->bits;
+        j = e->next;
+    }
+
+    o->absent_count += 16u - (W)__builtin_popcount(a->mask);
+    o->present_hash = hash_fields(o->present_hash, v, a->mask);
+    o->cell_digest = mix64(mix64(o->cell_digest, c->ci), dbits(c->cf));
+}
+
+static NOINLINE U fold_cells(U h, W live, const Cell *c, W count)
+{
+    h = mix64(h, live);
+    for (W j = 0; j < count; ++j)
+        h = mix64(mix64(h, c[j].ci), dbits(c[j].cf));
+    return h;
+}
+
+static NOINLINE W record_run(const UpRecordIn *in, UpRecordOut *o)
+{
+    Item local[LOCAL_ITEMS];
+    Cell cells[64];
+    const UpRecOp *ops = in->ops;
+    W count = in->count;
+
+    for (W round = 0; round < in->rounds; ++round) {
+        Store s = {
+            .local = local, .extra = 0, .ops = ops,
+            .live = 0, .edits = 0, .limit = 0,
+            .count = count, .bytes = 0
+        };
+        W status = UP_OK;
+        W i = 0;
+        zero_words(cells, (U)in->cells * 2);
+
+        for (; i < count; ++i) {
+            const UpRecOp *op = ops + i;
+            W kind = op->kind;
+            W f = op->field;
+            W id = op->id;
+
+            if (kind == UP_REC_CREATE) {
+                if (s.live >= in->max_recs || f > 65535u)
+                    goto bad;
+
+                if (!s.extra && s.live + s.edits == LOCAL_ITEMS) {
+                    if (!spill_store(&s))
+                        goto oom;
+                }
+
+                Record *a = store_record(&s, s.live++);
+                a->origin = i;
+                a->mask = f;
+                a->head = 0;
+                a->changed = 0;
+                continue;
+            }
+
+            if (id >= s.live)
+                goto bad;
+
+            Record *a = store_record(&s, id);
+
+            if (kind == UP_REC_CLEAR) {
+                if (f > 15)
+                    goto bad;
+                a->mask &= ~(1u << f);
+                continue;
+            }
+
+            if (kind == UP_REC_SET_I64 || kind == UP_REC_SET_F64) {
+                if ((kind == UP_REC_SET_I64 && f > 7) ||
+                    (kind == UP_REC_SET_F64 && f - 8u > 7u))
+                    goto bad;
+                U bits = kind == UP_REC_SET_I64 ?
+                         (U)op->ival : dbits(op->fval);
+                if (!write_field(&s, a, f, bits))
+                    goto oom;
+                continue;
+            }
+
+            if (kind != UP_REC_APPLY)
+                goto bad;
+
+            W other = op->aux & 65535u;
+            W ci = op->aux >> 16;
+            if (other >= s.live || ci >= in->cells)
+                goto bad;
+            if (f >= 4) {
+                status = UP_BAD_HANDLER;
+                goto finish;
+            }
+
+            Cell *c = cells + ci;
+            Record *b = store_record(&s, other);
+            o->alias_hits += id == other;
+
+            if (f == 0) {
+                U x = read_field(&s, a, 0, o);
+                U y = read_field(&s, a, 7, o);
+                c->ci += x + y;
+                if (!write_field(&s, b, 1, c->ci))
+                    goto oom;
+            } else if (f == 1) {
+                double x = frombits(read_field(&s, a, 8, o));
+                double y = frombits(read_field(&s, a, 15, o));
+                double t = x * 1.25;
+                t = t + y;
+                c->cf = c->cf + t;
+                if (!write_field(&s, b, 9, dbits(c->cf)))
+                    goto oom;
+            } else if (f == 2) {
+                U x = read_field(&s, a, 3, o);
+                U y = read_field(&s, b, 1, o);
+                U v = x * 3 + y + c->ci;
+                c->ci ^= v;
+                if (!write_field(&s, a, 4, v))
+                    goto oom;
+            } else {
+                hash_record(&s, a, c, o);
+            }
+        }
+
+        o->cell_digest = fold_cells(o->cell_digest, s.live,
+                                    cells, in->cells);
+        goto finish;
+
+bad:
+        status = UP_BAD_ARGS;
+        goto finish;
+oom:
+        status = UP_OOM;
+finish:
+        if (s.extra)
+            unmap_rw(s.extra, s.bytes);
+        o->live_recs = s.live;
+        o->completed = i;
+        if (status)
+            return status;
+    }
+    return UP_OK;
+}
+
+W up_record_store(const UpRecordIn *in, UpRecordOut *out)
+{
+    if (!in || !out || in->count > 262144u ||
+        in->max_recs - 1u >= 65536u ||
+        in->cells - 1u >= 64u ||
+        in->rounds - 1u >= 16u ||
+        (U)in->rounds * in->count > 524288u ||
+        (in->count && !in->ops))
+        return UP_BAD_ARGS;
+
+    zero_words(out, sizeof(*out) / 8);
+
+    if (!in->count) {
+        U h = 0;
+        W words = in->rounds * (1u + 2u * in->cells);
+        for (W i = 0; i < words; ++i)
+            h = mix64(h, 0);
+        out->cell_digest = h;
+        return UP_OK;
+    }
+
+    FPState fp = fp_enter();
+    W status = record_run(in, out);
+    fp_leave(fp);
+    return status;
+}
+
+/* Each occupied slot stores a cached 32-bit hash, a normalized
+   table/tag code and the index of its most recent writing operation.
+   The immutable operation stream owns both payloads. */
+
+#define LOCAL_SLOTS 2048u
+#define INDEX_MASK 0x7ffffu
+
+typedef struct {
+    W bin[19];
+    W small;
+    W valid;
+    U cached;
+} BorderInfo;
+
+typedef struct {
+    U *slots;
+    U *local;
+    const UpTblOp *ops;
+    BorderInfo *border;
+    W capacity;
+    W used;
+    W count;
+} Map;
+
+INLINE W keyhash(U key, W code)
+{
+    U x = key ^ (key >> 32);
+    x *= MUL64;
+    x ^= x >> 29;
+    return (W)(x >> 32) + code * 0x85ebca87u;
+}
+
+INLINE W slot_code(U slot)
+{
+    return (W)(slot >> 19) & 127u;
+}
+
+INLINE const UpTblOp *slot_op(const Map *m, U slot)
+{
+    return m->ops + ((W)slot & INDEX_MASK) - 1;
+}
+
+INLINE U stored_key(const Map *m, U slot)
+{
+    const UpTblOp *op = slot_op(m, slot);
+    U k = op->key.bits;
+    if ((slot_code(slot) & 7u) == UP_I64 &&
+        op->key.tag == UP_F64)
+        k = (U)(I)frombits(k);
+    return k;
+}
+
+INLINE W locate(const Map *m, U key, W code, W hash)
+{
+    W mask = m->capacity - 1;
+    W i = hash & mask;
+
+    for (;;) {
+        U v = m->slots[i];
+        if (!v)
+            return i;
+        if ((W)(v >> 32) == hash && slot_code(v) == code &&
+            stored_key(m, v) == key)
+            return i;
+        i = (i + 1) & mask;
+    }
+}
+
+INLINE void map_release(Map *m)
+{
+    if (m->slots != m->local)
+        unmap_rw(m->slots, (U)m->capacity * 8);
+}
+
+static NOINLINE int map_grow(Map *m, W remaining)
+{
+    W old = m->capacity;
+    W next = old * 2;
+    if (remaining > old * 2 && old < 131072u)
+        next *= 2;
+
+    U *fresh = map_rw((U)next * 8);
+    if (!fresh)
+        return 0;
+
+    W mask = next - 1;
+    for (W i = 0; i < old; ++i) {
+        U v = m->slots[i];
+        if (v) {
+            W j = (W)(v >> 32) & mask;
+            while (fresh[j])
+                j = (j + 1) & mask;
+            fresh[j] = v;
+        }
+    }
+
+    map_release(m);
+    m->slots = fresh;
+    m->capacity = next;
+    return 1;
+}
+
+INLINE void border_change(Map *m, U key, W code, W delta)
+{
+    if ((code & 7u) != UP_I64 || (I)key <= 0)
+        return;
+
+    BorderInfo *b = m->border + (code >> 3);
+    b->valid = 0;
+    if (key < 262144u) {
+        W k = 32u - (W)__builtin_clz((W)key);
+        b->bin[k] += delta;
+        b->small += delta;
+    }
+}
+
+static NOINLINE void map_delete(Map *m, W hole)
+{
+    U *s = m->slots;
+    W mask = m->capacity - 1;
+    W j = (hole + 1) & mask;
+
+    --m->used;
+    while (s[j]) {
+        W home = (W)(s[j] >> 32) & mask;
+        if (((hole - home) & mask) < ((j - home) & mask)) {
+            s[hole] = s[j];
+            hole = j;
+        }
+        j = (j + 1) & mask;
+    }
+    s[hole] = 0;
+}
+
+static NOINLINE int has_integer(const Map *m, W code, U key)
+{
+    W h = keyhash(key, code);
+    return m->slots[locate(m, key, code, h)] != 0;
+}
+
+static NOINLINE U map_border(Map *m, W table)
+{
+    BorderInfo *b = m->border + table;
+    if (b->valid)
+        return b->cached;
+
+    W code = (table << 3) | UP_I64;
+    W total = b->small;
+    U p = 0;
+
+    for (W k = 18; k >= 3; --k) {
+        if (total > (1u << (k - 1))) {
+            p = (U)1 << k;
+            break;
+        }
+        total -= b->bin[k];
+    }
+
+    U lo, hi;
+    if (p && !has_integer(m, code, p - 1)) {
+        lo = 0;
+        hi = p - 1;
+    } else {
+        lo = p ? p - 1 : 0;
+        hi = lo + 1;
+
+        while (has_integer(m, code, hi)) {
+            lo = hi;
+            if (hi > 0x3fffffffffffffffULL) {
+                do {
+                    ++hi;
+                } while (hi < SIGN64 && has_integer(m, code, hi));
+                lo = hi - 1;
+                goto done;
+            }
+            hi <<= 1;
+        }
+    }
+
+    while (hi - lo > 1) {
+        U mid = lo + ((hi - lo) >> 1);
+        if (has_integer(m, code, mid))
+            lo = mid;
+        else
+            hi = mid;
+    }
+
+done:
+    b->cached = lo;
+    b->valid = 1;
+    return lo;
+}
+
+INLINE int valid_value(UpVal v)
+{
+    return v.tag <= UP_STR &&
+           (v.tag || !v.bits) &&
+           (v.tag != UP_BOOL || v.bits <= 1);
+}
+
+INLINE W normalize_key(UpVal *k)
+{
+    if (k->tag == UP_NIL)
+        return UP_KEY_NIL;
+
+    if (k->tag == UP_F64) {
+        U mag = k->bits & ~SIGN64;
+        if (mag > INF64)
+            return UP_KEY_NAN;
+
+        double x = frombits(k->bits);
+        if (in_i64(x) && trunc64(x) == x) {
+            k->bits = (U)(I)x;
+            k->tag = UP_I64;
+        }
+    }
+    return UP_OK;
+}
+
+static NOINLINE W table_run(const UpTableIn *in)
+{
+    U local[LOCAL_SLOTS];
+    BorderInfo borders[16];
+    W count = in->count;
+    W capacity = LOCAL_SLOTS;
+
+    if (count < 768u) {
+        capacity = 16;
+        while (capacity - capacity / 4 < count)
+            capacity *= 2;
+    }
+
+    zero_words(local, capacity);
+    zero_words(borders, (U)in->tables * sizeof(BorderInfo) / 8);
+
+    Map m = {
+        .slots = local, .local = local, .ops = in->ops,
+        .border = borders, .capacity = capacity,
+        .used = 0, .count = count
+    };
+
+    W status = UP_OK;
+    const UpTblOp *op = in->ops;
+    UpTblObs *obs = in->obs;
+
+    for (W i = 0; i < count; ++i, ++op, ++obs) {
+        W table = op->target;
+        W action = op->action;
+        UpTblObs result = {{0, UP_NIL}, UP_OK};
+
+        if (table >= in->tables || action > UP_TBL_BORDER)
+            goto bad;
+
+        if (action == UP_TBL_BORDER) {
+            result.value.bits = map_border(&m, table);
+            result.value.tag = UP_I64;
+        } else {
+            UpVal key = op->key;
+            if (!valid_value(key) ||
+                (action == UP_TBL_WRITE && !valid_value(op->value)))
+                goto bad;
+
+            W error = normalize_key(&key);
+            if (error) {
+                if (action == UP_TBL_WRITE)
+                    result.status = error;
+            } else {
+                W code = (table << 3) | (W)key.tag;
+                W hash = keyhash(key.bits, code);
+                W j = locate(&m, key.bits, code, hash);
+                U old = m.slots[j];
+
+                if (action == UP_TBL_READ) {
+                    if (old)
+                        result.value = slot_op(&m, old)->value;
+                } else if (!op->value.tag) {
+                    if (old) {
+                        border_change(&m, key.bits, code, (W)-1);
+                        map_delete(&m, j);
+                    }
+                } else {
+                    if (!old) {
+                        if (m.used >= m.capacity - m.capacity / 4) {
+                            if (!map_grow(&m, count - i)) {
+                                status = UP_OOM;
+                                break;
+                            }
+                            W mask = m.capacity - 1;
+                            j = hash & mask;
+                            while (m.slots[j])
+                                j = (j + 1) & mask;
+                        }
+                        ++m.used;
+                        border_change(&m, key.bits, code, 1);
+                    }
+
+                    m.slots[j] = ((U)hash << 32) |
+                                 ((U)code << 19) | (i + 1u);
+                }
+            }
+        }
+        *obs = result;
+    }
+    goto done;
+
+bad:
+    status = UP_BAD_ARGS;
+done:
+    map_release(&m);
+    return status;
+}
+
+W up_table_sparse(const UpTableIn *in)
+{
+    if (!in || in->tables - 1u >= 16u ||
+        in->count > 262144u ||
+        (in->count && (!in->ops || !in->obs)))
+        return UP_BAD_ARGS;
+    if (!in->count)
+        return UP_OK;
+
+    FPState fp = fp_enter();
+    W status = table_run(in);
+    fp_leave(fp);
+    return status;
+}
+
+#pragma GCC pop_options
+
+/* Directional array operations. The checksum advances a vector of
+   four consecutive index products using addition only. */
+
+typedef VecD UnalignedD __attribute__((aligned(1), may_alias));
+typedef VecU UnalignedU __attribute__((aligned(1), may_alias));
+
+INLINE VecD load4(const double *p)
+{
+    return *(const UnalignedD *)p;
+}
+
+INLINE void store4(double *p, VecD v)
+{
+    *(UnalignedD *)p = v;
+}
+
+INLINE VecD clamp4(VecD x, VecD lo, VecD hi)
+{
+    __asm__("vmaxpd %0,%1,%0\n\tvminpd %0,%2,%0"
+            : "+&x"(x) : "x"(lo), "x"(hi));
+    return x;
+}
+
+INLINE VecD diff4(VecD x)
+{
+    VecD neg = -x;
+    __asm__("vmaxpd %0,%1,%0" : "+x"(x) : "x"(neg));
+    return x;
+}
+
+INLINE double clamp1(double x, double lo, double hi)
+{
+    x = x < lo ? lo : x;
+    return hi < x ? hi : x;
+}
+
+INLINE double diff1(double x)
+{
+    double neg = -x;
+    __asm__("vmaxsd %0,%1,%0" : "+x"(x) : "x"(neg));
+    return x;
+}
+
+INLINE VecD broadcast4(double x)
+{
+    return (VecD){x, x, x, x};
+}
+
+static NOINLINE void array_digest(const double *d, W n, UpArrayOut *o)
+{
+    VecU sum = {0, 0, 0, 0};
+    VecU xr = {0, 0, 0, 0};
+    VecU weights = {MUL64, 2ULL * MUL64, 3ULL * MUL64, 4ULL * MUL64};
+    VecU step = {4ULL * MUL64, 4ULL * MUL64,
+                 4ULL * MUL64, 4ULL * MUL64};
+
+    W j = 0;
+    for (; j + 4 <= n; j += 4) {
+        VecU v = *(const UnalignedU *)(d + j);
+        sum += v;
+        xr ^= v ^ weights;
+        weights += step;
+    }
+
+    U s = sum[0] + sum[1] + sum[2] + sum[3];
+    U x = xr[0] ^ xr[1] ^ xr[2] ^ xr[3];
+
+    for (; j < n; ++j) {
+        U v = dbits(d[j]);
+        s += v;
+        x ^= v ^ ((U)(j + 1) * MUL64);
+    }
+    o->bit_sum = s;
+    o->bit_xor = x;
+}
+
+#pragma GCC push_options
+#pragma GCC optimize ("O2", "no-tree-vectorize")
+
+static NOINLINE void array_run(const UpArrayIn *in, UpArrayOut *out)
+{
+    const double *s = in->src;
+    const double *a = in->aux;
+    double *d = in->dst;
+    W n = in->n, passes = in->passes;
+    double alpha = in->alpha, beta = in->beta;
+    double acc = 0.0;
+
+    U ds = (U)d - (U)s;
+    U da = (U)d - (U)a;
+
+    if (in->mode == UP_ARR_STENCIL) {
+        double gamma = in->gamma;
+        double lo = in->lo, hi = in->hi;
+
+        VecD va = broadcast4(alpha);
+        VecD vb = broadcast4(beta);
+        VecD vg = broadcast4(gamma);
+        VecD vl = broadcast4(lo);
+        VecD vh = broadcast4(hi);
+
+        if (ds == 8 && da != 8) {
+            for (W p = 0; p < passes; ++p) {
+                double prev = s[0];
+                for (W j = 0; j < n; ++j) {
+                    double x = prev * alpha;
+                    x = x + a[j];
+                    x = x * beta;
+                    x = x + gamma;
+                    prev = clamp1(x, lo, hi);
+                    d[j] = prev;
+                }
+            }
+        } else if (da == 8 && ds != 8) {
+            for (W p = 0; p < passes; ++p) {
+                double prev = a[0];
+                for (W j = 0; j < n; ++j) {
+                    double x = s[j] * alpha;
+                    x = x + prev;
+                    x = x * beta;
+                    x = x + gamma;
+                    prev = clamp1(x, lo, hi);
+                    d[j] = prev;
+                }
+            }
+        } else {
+            int wide = ds - 1 >= 31 && da - 1 >= 31;
+            for (W p = 0; p < passes; ++p) {
+                W j = 0;
+                if (wide) {
+                    for (; j + 4 <= n; j += 4) {
+                        VecD x = load4(s + j) * va;
+                        x = x + load4(a + j);
+                        x = x * vb;
+                        x = x + vg;
+                        store4(d + j, clamp4(x, vl, vh));
+                    }
+                }
+                for (; j < n; ++j) {
+                    double x = s[j] * alpha;
+                    x = x + a[j];
+                    x = x * beta;
+                    x = x + gamma;
+                    d[j] = clamp1(x, lo, hi);
+                }
+            }
+        }
+    } else if (in->mode == UP_ARR_ORDERED_RED) {
+        acc = in->init_acc;
+        for (W p = 0; p < passes; ++p) {
+            for (W j = 0; j < n; ++j) {
+                double x = s[j] * alpha;
+                x = x + a[j];
+                x = x * beta;
+                acc = acc + x;
+                d[j] = acc;
+            }
+        }
+    } else {
+        VecD va = broadcast4(alpha);
+        U sd = 0ULL - ds;
+        U ad = 0ULL - da;
+
+        if (sd == 8 && ad != 8) {
+            for (W p = 0; p < passes; ++p) {
+                double prev = s[n - 1];
+                for (W j = n; j;) {
+                    --j;
+                    double x = prev * alpha;
+                    x = x - a[j];
+                    prev = diff1(x);
+                    d[j] = prev;
+                }
+            }
+        } else if (ad == 8 && sd != 8) {
+            for (W p = 0; p < passes; ++p) {
+                double prev = a[n - 1];
+                for (W j = n; j;) {
+                    --j;
+                    double x = s[j] * alpha;
+                    x = x - prev;
+                    prev = diff1(x);
+                    d[j] = prev;
+                }
+            }
+        } else {
+            int wide = sd - 1 >= 31 && ad - 1 >= 31;
+            for (W p = 0; p < passes; ++p) {
+                W j = n;
+                if (wide) {
+                    while (j >= 4) {
+                        j -= 4;
+                        VecD x = load4(s + j) * va;
+                        x = x - load4(a + j);
+                        store4(d + j, diff4(x));
+                    }
+                }
+                while (j) {
+                    --j;
+                    double x = s[j] * alpha;
+                    x = x - a[j];
+                    d[j] = diff1(x);
+                }
+            }
+        }
+    }
+
+    out->ordered_acc = acc;
+    out->count = (U)n * passes;
+    array_digest(d, n, out);
+}
+
+#pragma GCC pop_options
+
+W up_array_stencil(const UpArrayIn *in, UpArrayOut *out)
+{
+    if (!in || !out || in->pad || in->n > 262144u ||
+        in->passes - 1u >= 32u ||
+        (U)in->passes * in->n > 2097152u ||
+        in->mode > UP_ARR_BACKWARD_DIFF ||
+        (in->n && (!in->src || !in->aux || !in->dst)))
+        return UP_BAD_ARGS;
+
+    if (!in->n) {
+        out->ordered_acc = in->mode == UP_ARR_ORDERED_RED ?
+                           in->init_acc : 0.0;
+        out->bit_sum = 0;
+        out->bit_xor = 0;
+        out->count = 0;
+        return UP_OK;
+    }
+
+    FPState fp = fp_enter();
+    array_run(in, out);
+    fp_leave(fp);
+    return UP_OK;
+}
+
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+
+/* Numeric kernels */
+
+INLINE int odd_integer(double y)
+{
+    U u = dbits(y) & ~SIGN64;
+    W e = (W)(u >> 52);
+    if (e < 1023 || e > 1075)
+        return 0;
+
+    W shift = 1075u - e;
+    U sig = (u & 0x000fffffffffffffULL) |
+            0x0010000000000000ULL;
+    return (sig & (((U)2 << shift) - 1)) == ((U)1 << shift);
+}
+
+/* Use the extended-precision logarithm and exponential for the
+   general case, including the cancellation-sensitive interval. */
+
+static NOINLINE double positive_power(double x, double y)
+{
+    long double z;
+
+    if (x >= 0.75 && x <= 1.25) {
+        double delta = x - 1.0;
+        __asm__ volatile(
+            "fldl %[y]\n\t"
+            "fldl %[x]\n\t"
+            "fyl2xp1"
+            : "=t"(z)
+            : [x] "m"(delta), [y] "m"(y)
+            : "st(1)");
+    } else {
+        __asm__ volatile(
+            "fldl %[y]\n\t"
+            "fldl %[x]\n\t"
+            "fyl2x"
+            : "=t"(z)
+            : [x] "m"(x), [y] "m"(y)
+            : "st(1)");
+    }
+
+    if (z >= 1025.0L)
+        return frombits(INF64);
+    if (z < -1076.0L)
+        return 0.0;
+
+    double r;
+    __asm__ volatile(
+        "fld %%st(0)\n\t"
+        "frndint\n\t"
+        "fxch %%st(1)\n\t"
+        "fsub %%st(1),%%st(0)\n\t"
+        "f2xm1\n\t"
+        "fld1\n\t"
+        "faddp\n\t"
+        "fscale\n\t"
+        "fstpl %[r]\n\t"
+        "fstp %%st(0)"
+        : [r] "=m"(r)
+        : "t"(z)
+        : "st", "st(1)", "st(2)", "memory");
+    return r;
+}
+
+static NOINLINE double integer_power(double a, W k, int reciprocal)
+{
+    U bits = dbits(a);
+    W exponent = (W)(bits >> 52);
+    U fraction = bits & 0x000fffffffffffffULL;
+
+    if (!fraction && exponent) {
+        int e = ((int)exponent - 1023) * (int)k;
+        if (reciprocal)
+            e = -e;
+        if (e > 1023)
+            return frombits(INF64);
+        if (e >= -1022)
+            return frombits((U)(e + 1023) << 52);
+        if (e >= -1074)
+            return frombits((U)1 << (W)(e + 1074));
+        return 0.0;
+    }
+
+    /* When all intermediate products are exact normal binary64
+       values they can stay in vector registers. */
+    if (exponent >= 970 && exponent <= 1076) {
+        U sig = fraction | ((U)1 << 52);
+        W width = 53u - (W)__builtin_ctzll(sig);
+        if (width * k <= 53u) {
+            double f = a;
+            double v = 1.0;
+            while (k) {
+                if (k & 1u)
+                    v = v * f;
+                k >>= 1;
+                if (k)
+                    f = f * f;
+            }
+            return reciprocal ? 1.0 / v : v;
+        }
+    }
+
+    long double f = (long double)a;
+    long double v = 1.0L;
+
+    while (k) {
+        if (k & 1u)
+            v = v * f;
+        k >>= 1;
+        if (k)
+            f = f * f;
+    }
+
+    if (reciprocal)
+        v = 1.0L / v;
+    return (double)v;
+}
+
+static NOINLINE double pow_f64(double x, double y)
+{
+    U xb = dbits(x), yb = dbits(y);
+    U ax = xb & ~SIGN64, ay = yb & ~SIGN64;
+
+    if (!ay || xb == ONE64)
+        return 1.0;
+    if (ax > INF64 || ay > INF64)
+        return frombits(NAN64);
+    if (yb == ONE64)
+        return x;
+
+    if (ay == INF64) {
+        if (ax == ONE64)
+            return 1.0;
+        int infinite = (ax > ONE64) != (int)(yb >> 63);
+        return frombits(infinite ? INF64 : 0);
+    }
+
+    if (!ax || ax == INF64) {
+        U sign = (xb & SIGN64) && odd_integer(y) ? SIGN64 : 0;
+        int infinite = (ax == INF64) != (int)(yb >> 63);
+        return frombits(sign | (infinite ? INF64 : 0));
+    }
+
+    if (yb == (SIGN64 | ONE64))
+        return 1.0 / x;
+
+    if (ay == 0x3fe0000000000000ULL) {
+        if (xb & SIGN64)
+            return frombits(NAN64);
+        double s = sqrt64(x);
+        return yb & SIGN64 ? 1.0 / s : s;
+    }
+
+    double a = frombits(ax);
+    if (ay <= 0x4030000000000000ULL && trunc64(y) == y) {
+        W k = (W)frombits(ay);
+        U sign = (k & 1u) ? xb & SIGN64 : 0;
+        if (ax == ONE64)
+            return frombits(ONE64 | sign);
+        if (k == 2 && !(yb & SIGN64))
+            return a * a;
+
+        double r = integer_power(a, k, (int)(yb >> 63));
+        return frombits(dbits(r) | sign);
+    }
+
+    U sign = 0;
+    if (xb & SIGN64) {
+        if (trunc64(y) != y)
+            return frombits(NAN64);
+        if (odd_integer(y))
+            sign = SIGN64;
+        if (ax == ONE64)
+            return frombits(ONE64 | sign);
+    }
+
+    return frombits(dbits(positive_power(a, y)) | sign);
+}
+
+typedef struct {
+    U x;
+    U y;
+    U result;
+} PowerEntry;
+
+#define POWER_CACHE 256u
+
+/* Cache only bit-identical operands. A separate occupancy bitmap
+   avoids initializing the full cache on short calls. */
+static NOINLINE void power_run(const UpNumericIn *in, UpNumericOut *o)
+{
+    PowerEntry cache[POWER_CACHE];
+    U valid[4] = {0, 0, 0, 0};
+    U hash = 0, exact = 0;
+    W n = in->n;
+    W frac = in->mode == UP_NUM_POW_FRAC;
+    W hits = 0;
+    W caching = n >= 128;
+
+    for (W i = 0; i < n; ++i) {
+        double x = in->xs[i];
+        double y = in->ys[i];
+        U u;
+
+        if (caching) {
+            U xb = dbits(x), yb = dbits(y);
+            U h = (xb ^ (xb >> 31)) * MUL64;
+            h ^= (yb ^ (yb >> 27)) * 0xbf58476d1ce4e5b9ULL;
+            W j = (W)(h >> 56);
+            U bit = (U)1 << (j & 63);
+            PowerEntry *e = cache + j;
+
+            if ((valid[j >> 6] & bit) &&
+                e->x == xb && e->y == yb) {
+                u = e->result;
+                ++hits;
+            } else {
+                u = dbits(pow_f64(x, y));
+                e->x = xb;
+                e->y = yb;
+                e->result = u;
+                valid[j >> 6] |= bit;
+            }
+
+            if (i == 255 && hits < 8)
+                caching = 0;
+        } else {
+            u = dbits(pow_f64(x, y));
+        }
+
+        double r = frombits(u);
+        in->dst_f[i] = r;
+        if (in_i64(r) && trunc64(r) == r)
+            ++exact;
+
+        if (frac)
+            u = (u + 0x800ULL) & ~0xfffULL;
+
+        hash = mix64(hash, u);
+    }
+
+    o->hash_f = hash;
+    o->exact_int_count = exact;
+    o->completed = n;
+}
+
+#pragma GCC pop_options
+
+#pragma GCC push_options
+#pragma GCC optimize ("O2", "no-tree-vectorize")
+
+static NOINLINE W int_run(const UpNumericIn *in, UpNumericOut *o)
+{
+    U hf = 0, hi = 0, exact = 0;
+    W i = 0, n = in->n;
+
+    const double *xs = in->xs;
+    const I *ia = in->ia;
+    const I *ib = in->ib;
+    double *df = in->dst_f;
+    I *di = in->dst_i;
+
+    for (; i < n; ++i) {
+        I b = ib[i];
+        if (!b)
+            break;
+
+        I a = ia[i];
+        double x = xs[i];
+        double fl = floor64(x);
+        double ce = ceil64(x);
+        double sum = fl + ce;
+
+        /* At either int64 boundary the binary64 spacing is greater
+           than one, so floor and ceil have identical range tags. */
+        int fits = in_i64(x);
+        I fi = fits ? (I)fl : 0;
+        I ci = fits ? (I)ce : 0;
+        exact += (U)fits * 2;
+
+        U trips = 0;
+        U sh;
+        if (b > 0) {
+            sh = (U)(a >> (b < 63 ? (W)b : 63u));
+            if (x >= -0x1p63) {
+                I limit = fits ? fi : INT64_MAX;
+                if (a <= limit)
+                    trips = ((U)limit - (U)a) / (U)b + 1;
+            }
+        } else {
+            sh = b <= -64 ? 0 : (U)a << (W)(-b);
+            if (x < 0x1p63) {
+                I limit = fits ? ci : INT64_MIN;
+                if (a >= limit)
+                    trips = ((U)a - (U)limit) / (0ULL - (U)b) + 1;
+            }
+        }
+
+        U res = (sh ^ ((U)fi * 3) ^ ((U)ci * 5) ^ trips)
+                + (U)fits * 3;
+        df[i] = sum;
+        di[i] = (I)res;
+        hi = mix64(hi, res);
+        hf = mix64(hf, canonical(sum));
+    }
+
+    o->hash_f = hf;
+    o->hash_i = hi;
+    o->exact_int_count = exact;
+    o->completed = i;
+    return i == n ? UP_OK : UP_DIV_ZERO;
+}
+
+#pragma GCC pop_options
+
+#pragma GCC push_options
+#pragma GCC optimize ("Os")
+
+W up_numeric_edges(const UpNumericIn *in, UpNumericOut *out)
+{
+    if (!in || !out || in->n > 65536u ||
+        in->mode > UP_NUM_INT_EDGES)
+        return UP_BAD_ARGS;
+
+    if (in->n) {
+        if (!in->xs || !in->dst_f)
+            return UP_BAD_ARGS;
+        if (in->mode == UP_NUM_INT_EDGES) {
+            if (!in->ia || !in->ib || !in->dst_i)
+                return UP_BAD_ARGS;
+        } else if (!in->ys) {
+            return UP_BAD_ARGS;
+        }
+    }
+
+    zero_words(out, sizeof(*out) / 8);
+    if (!in->n)
+        return UP_OK;
+
+    FPState fp = fp_enter();
+    W status = UP_OK;
+    if (in->mode == UP_NUM_INT_EDGES)
+        status = int_run(in, out);
+    else
+        power_run(in, out);
+    fp_leave(fp);
+    return status;
+}
+
+/* Composed session. The generated handler schedule is fixed in
+   groups of four. Only handler 3 observes an entire record, and
+   the writes of handlers 1 and 2 cannot reach those records. */
+
+INLINE W composed_mask(U seed, U r, W j)
+{
+    return (W)(seed + r * 31 + (U)j * 13) & 65535u;
+}
+
+INLINE double composed_float(U seed, U r, W j)
+{
+    return (double)((int)((seed + r * 11 + (U)j * 3) & 255u) - 128)
+           * 0.25;
+}
+
+INLINE U optional_u(W mask, W field, U value, U *absent)
+{
+    U present = (mask >> field) & 1u;
+    *absent += 1 - present;
+    return value & (0ULL - present);
+}
+
+static NOINLINE U composed_records(W n, U seed, U r)
+{
+    Cell cells[4];
+    zero_words(cells, 8);
+
+    U hash = 0, digest = 0, absent = 0, aliases = 0;
+    U first_one = 0;
+    U base = seed + r * 17;
+    U v[16];
+
+    for (W j = 0; j < n; j += 4) {
+        Cell *c = cells + ((j >> 2) & 3u);
+        W mask = composed_mask(seed, r, j);
+        U iv = base + (U)j * 5;
+
+        U a = optional_u(mask, 0, iv, &absent);
+        U b = optional_u(mask, 7, iv + 119, &absent);
+        c->ci += a + b;
+        ++aliases;
+        if (!j)
+            first_one = c->ci;
+
+        if (j + 1 >= n)
+            break;
+
+        mask = (mask + 13) & 65535u;
+        double fv = composed_float(seed, r, j + 1);
+        double x = frombits(optional_u(mask, 8, dbits(fv + 0.0),
+                                       &absent));
+        double y = frombits(optional_u(mask, 15, dbits(fv + 1.75),
+                                       &absent));
+        double t = x * 1.25;
+        t = t + y;
+        c->cf = c->cf + t;
+
+        if (j + 2 >= n)
+            break;
+
+        mask = (mask + 13) & 65535u;
+        a = optional_u(mask, 3, iv + 10 + 51, &absent);
+
+        if (j + 3 < n) {
+            W other_mask = (mask + 13) & 65535u;
+            b = optional_u(other_mask, 1, iv + 15 + 17, &absent);
+        } else {
+            /* The final unpaired handler 2 reads the updated record 0. */
+            b = first_one;
+        }
+
+        U changed = a * 3 + b + c->ci;
+        c->ci ^= changed;
+
+        if (j + 3 >= n)
+            break;
+
+        mask = (mask + 13) & 65535u;
+        fv = composed_float(seed, r, j + 3);
+        generate_fields(v, iv + 15, fv);
+        hash = hash_fields(hash, v, mask);
+        absent += 16u - (W)__builtin_popcount(mask);
+        digest = mix64(mix64(digest, c->ci), dbits(c->cf));
+    }
+
+    digest = fold_cells(digest, n, cells, 4);
+    return hash ^ digest ^ absent ^ aliases;
+}
+
+/* The positive-key membership pattern depends only on m. The
+   negative and string keys cannot affect the border search. */
+
+INLINE int composed_present(W m, W k)
+{
+    return k >= 2 && k <= m &&
+           !(k <= m / 2 && k % 11u == 0);
+}
+
+static NOINLINE W composed_border(W m)
+{
+    W p = 0;
+
+    for (W candidate = 256; candidate >= 8; candidate >>= 1) {
+        W end = m < candidate ? m : candidate - 1;
+        W deleted_end = end < m / 2 ? end : m / 2;
+        W count = end >= 2 ? end - 1 - deleted_end / 11 : 0;
+        if (count > candidate / 2) {
+            p = candidate;
+            break;
+        }
+    }
+
+    W lo, hi;
+    if (p && !composed_present(m, p - 1)) {
+        lo = 0;
+        hi = p - 1;
+    } else {
+        lo = p ? p - 1 : 0;
+        hi = lo + 1;
+        while (composed_present(m, hi)) {
+            lo = hi;
+            hi *= 2;
+        }
+    }
+
+    while (hi - lo > 1) {
+        W mid = lo + ((hi - lo) >> 1);
+        if (composed_present(m, mid))
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+INLINE U composed_table_fold(U h, W m, W border, U seed, U r)
+{
+    U base = seed + r * 17;
+    U tag = (U)UP_I64 << 56;
+
+    h = mix64(h, border);
+    h = mix64(h, 0);
+    h = mix64(h, m >= 2 ? (base + 10) ^ tag : 0);
+    h = mix64(h, m >= 2 ? (base + (U)m * 5) ^ tag : 0);
+    h = mix64(h, m >= 4 ? 3ULL ^ tag : 0);
+    return h;
+}
+
+static NOINLINE U composed_stencil(W n, U seed, U r)
+{
+    double acc = 0.0;
+    if (n) {
+        double v = (double)((int)((seed + r * 29) & 1023u) - 512)
+                   * 0.125;
+        acc = acc + v;
+        for (W j = 1; j < n; ++j) {
+            v = v * 0.75;
+            v = v + 0.125;
+            acc = acc + v;
+        }
+    }
+    return dbits(acc);
+}
+
+static NOINLINE void composed_powers(U *powers, W q)
+{
+    for (W k = 0; k < q; ++k) {
+        W rem = k % 7u;
+        double x, y;
+        if (rem == 6) {
+            W a = (k & 3u) + 1;
+            x = (double)(a * a);
+            y = 0.5;
+        } else {
+            x = (double)((k & 7u) + 1u) * 0.5;
+            y = (double)((int)rem - 3);
+        }
+        powers[k] = dbits(pow_f64(x, y));
+    }
+}
+
+INLINE U composed_numeric(U h, const U *powers, W q, U seed, U r)
+{
+    U a = (seed + r * 19) * (0ULL - 97);
+    int shift = -5;
+
+    for (W k = 0; k < q; ++k) {
+        U sh = shift < 0 ? a << (W)(-shift) :
+                           (U)((I)a >> (W)shift);
+        h = mix64(mix64(h, powers[k]), sh);
+        a -= 97;
+        if (++shift == 10)
+            shift = -5;
+    }
+    return h;
+}
+
+static NOINLINE W composed_run(const UpComposedIn *in, UpComposedOut *o)
+{
+    W n = in->n;
+    W m = n < 256 ? n : 256;
+    W q = n < 32 ? n : 32;
+    U seed = in->seed;
+    W depth = in->req_depth;
+    W border = composed_border(m);
+    U powers[32];
+
+    if (in->fault == 1 || in->fault == 2) {
+        UpVal key = in->fault == 1 ?
+                    (UpVal){0, UP_NIL} : (UpVal){NAN64, UP_F64};
+        return normalize_key(&key);
+    }
+
+    composed_powers(powers, q);
+
+    /* The descent of the bounded recursion is an affine transform.
+       Its coefficients are common to every round in the session. */
+    U mult = 1, add = 0;
+    for (W j = 0; j < depth; ++j) {
+        mult *= 6364136223846793005ULL;
+        add = add * 6364136223846793005ULL + 1442695040888963407ULL;
+    }
+
+    for (W r = 1; r <= in->rounds; ++r) {
+        U a = composed_records(n, seed, r);
+        o->digest_a = mix64(o->digest_a, a);
+
+        o->border_sum += border;
+        o->digest_b = composed_table_fold(o->digest_b, m, border,
+                                          seed, r);
+
+        o->digest_c = mix64(o->digest_c, composed_stencil(n, seed, r));
+        o->digest_d = composed_numeric(o->digest_d, powers, q, seed, r);
+
+        U s = seed ^ ((U)r * 0x9e3779b1ULL);
+        s = (s * mult + add) ^ ADD64;
+        for (W j = 1; j <= depth; ++j)
+            s = mix64(s, j);
+
+        o->rec_fold = mix64(o->rec_fold, s);
+
+        if (in->fault == 3 && r == 1) {
+            void *scratch = map_rw(262144);
+            if (!scratch)
+                return UP_OOM;
+            unmap_rw(scratch, 262144);
+        }
+    }
+    return UP_OK;
+}
+
+W up_composed_session(const UpComposedIn *in, UpComposedOut *out)
+{
+    if (!in || !out || in->rounds > 256 ||
+        in->n > 4096 || (U)in->rounds * in->n > 262144 ||
+        in->depth_limit > 256 || in->req_depth > 512 ||
+        in->fault > 3)
+        return UP_BAD_ARGS;
+
+    zero_words(out, sizeof(*out) / 8);
+
+    if (in->req_depth > in->depth_limit)
+        return UP_DEPTH_LIMIT;
+    if (!in->rounds)
+        return UP_OK;
+
+    FPState fp = fp_enter();
+    W status = composed_run(in, out);
+    fp_leave(fp);
+
+    if (status)
+        zero_words(out, sizeof(*out) / 8);
+    return status;
+}
+
+#pragma GCC pop_options
