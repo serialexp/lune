@@ -890,6 +890,14 @@ pub const Assembler = struct {
         try self.imm32(v);
     }
 
+    /// `test byte [base + disp], imm8` — F6 /0 ib.
+    pub fn testByteMemImm(self: *Assembler, base: Reg, disp: i32, v: u8) !void {
+        try self.rex(false, false, false, base.hi());
+        try self.b(0xf6);
+        try self.modrmMem(0, base, disp);
+        try self.b(v);
+    }
+
     /// `cmp byte [base + disp], imm8` — 80 /7 ib (8-bit; REX only if base ≥ r8).
     /// The guard_int tag check: `cmp byte [rdi + slot*16], Tag.int`.
     pub fn cmpByteMemImm(self: *Assembler, base: Reg, disp: i32, v: u8) !void {

@@ -1159,8 +1159,9 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
         // here, like the metatable: freezing is a library call, never part
         // of a native run.
         if (s.writable) {
-            try a.btMemImm8(preg, 0, HEADER_READONLY_BIT);
-            try a.jcc(.b, prologue_fail);
+            // Certified hash overwrites must first pass through Table.set.
+            try a.testByteMemImm(preg, @offsetOf(object.GcHeader, "flags"), object.GcHeader.slow_store_flags);
+            try a.jcc(.ne, prologue_fail);
         }
         // A fused store's container must be marked `no_grid` (doc 14). Once:
         // nothing clears the mark.
@@ -1414,8 +1415,8 @@ fn lower(gpa: std.mem.Allocator, t: *const Trace, trace_id: u32, kinds: []const 
                     }
                     // A store's guard: not frozen (doc 76 §5).
                     if (ins.aux & trace.GUARD_TABLE_WRITABLE != 0) {
-                        try a.btMemImm8(tbl_reg, 0, HEADER_READONLY_BIT);
-                        try jccNativeExit(a, exit_labels, i, .b);
+                        try a.testByteMemImm(tbl_reg, @offsetOf(object.GcHeader, "flags"), object.GcHeader.slow_store_flags);
+                        try jccNativeExit(a, exit_labels, i, .ne);
                     }
                     // A fused store's container: marked `no_grid`.
                     if (ins.aux & trace.GUARD_TABLE_NO_GRID != 0) {

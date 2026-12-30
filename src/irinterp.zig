@@ -978,7 +978,7 @@ fn executeImpl(comptime record: bool, rec: anytype, ctx: ExecCtx, t: *const Trac
                 // container marked `no_grid` (`GUARD_TABLE_NO_GRID`).
                 .guard_table => if (values[ins.a].isHeap() and values[ins.a].heapType() == .table and
                     (ins.aux & trace_ir.GUARD_TABLE_ANY_META != 0 or table.Table.fromHeader(values[ins.a].asHeap()).metatable == null) and
-                    (ins.aux & trace_ir.GUARD_TABLE_WRITABLE == 0 or !table.Table.fromHeader(values[ins.a].asHeap()).isReadonly()) and
+                    (ins.aux & trace_ir.GUARD_TABLE_WRITABLE == 0 or values[ins.a].asHeap().isWritableTable()) and
                     (ins.aux & trace_ir.GUARD_TABLE_NO_GRID == 0 or table.Table.fromHeader(values[ins.a].asHeap()).no_grid) and
                     (ins.aux & trace_ir.GUARD_TABLE_ALLOW_GRID != 0 or !table.Table.fromHeader(values[ins.a].asHeap()).array.isGrid()))
                 {

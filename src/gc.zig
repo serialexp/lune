@@ -137,6 +137,9 @@ pub const Heap = struct {
     /// Intrusive singly-linked list of every live object (newest first). This is
     /// the collector's sweep list.
     objects: ?*GcHeader = null,
+    bootstrap: @import("gc_bootstrap.zig").Generation = .{},
+    registry: []Native = &.{},
+    registry_used: usize = 0,
     /// Number of live objects. Drives the collection trigger.
     object_count: usize = 0,
     /// Monotonic allocation counter — the next `GcHeader.id` to hand out. Never
@@ -315,6 +318,8 @@ pub const Heap = struct {
             destroyObject(self, h);
             it = next;
         }
+        self.gpa.free(self.registry);
+        self.bootstrap.deinit(self.gpa);
         self.objects = null;
         self.object_count = 0;
         self.stack_pool.deinit(self.gpa); // after the threads put theirs back
@@ -709,6 +714,7 @@ pub const Heap = struct {
     /// where their dense hash puts them, which may be `idx` again.
     noinline fn strtabRehashChain(self: *Heap, idx: usize) void {
         const mask = self.strtab.len - 1;
+        self.bootstrap.valid = false;
         var s = self.strtab[idx];
         self.strtab[idx] = null;
         var moved: ?*String = null; // decided strings, rechained after the walk
@@ -791,6 +797,7 @@ pub const Heap = struct {
         @memset(marks, 0);
         const mask = new_len - 1;
         const any_dense = self.strtab_any_dense and try self.strtabDecideMarks(marks, mask);
+        self.bootstrap.valid = false;
         for (self.strtab) |head| {
             var s = head;
             while (s) |cur| {
@@ -990,13 +997,24 @@ pub const Heap = struct {
     /// at most one `Heap.link` — cannot fork between the plain and known-facts
     /// entries).
     fn internImpl(self: *Heap, content: []const u8, known: String.Known) std.mem.Allocator.Error!*String {
+        return self.internHashed(content, known, self.strtabHash(content));
+    }
+
+    /// Registry spelling facts derived at comptime. Dense buckets still
+    /// require the current per-heap hash, including on late group installs.
+    pub fn internRegistry(self: *Heap, content: []const u8, sparse: u64) std.mem.Allocator.Error!Value {
+        const hash = if (self.strtab_any_dense) self.strtabHash(content) else sparse;
+        const s = try self.internHashed(content, .{ .cp_len = content.len, .ascii = true }, hash);
+        return Value.heap(&s.header);
+    }
+
+    inline fn internHashed(self: *Heap, content: []const u8, known: String.Known, h0: u64) std.mem.Allocator.Error!*String {
         // Program-visible strings are valid UTF-8 by construction (S-B), but
         // this entry ALSO accepts raw non-UTF-8 host bytes on purpose — the
         // effect log parks invalid host input as interned strings so a recorded
         // failure replays byte-identically (validate-after-log). String-side
         // character caches (`cp_len`, the exact `str_ascii` bit) are computed
         // from the bytes and stay well-defined either way (doc 28 §2).
-        const h0 = self.strtabHash(content);
         const found = self.strtabFind(content, h0);
         if (found.s) |existing| {
             // Hit-path contract check (doc 28 §6 [MF]).
@@ -1185,6 +1203,18 @@ pub const Heap = struct {
     /// register it with the heap.
     pub fn newHostNative(self: *Heap, binding: *function.HostBinding) std.mem.Allocator.Error!*Native {
         const n = try Native.createHost(self.gpa, binding);
+        self.link(&n.header);
+        return n;
+    }
+
+    /// Registry slots are individually collectible but their storage is
+    /// owned by this heap, never by the Native destructor (doc 98).
+    pub fn installNative(self: *Heap, template: *const Native) std.mem.Allocator.Error!*Native {
+        if (self.registry_used == self.registry.len) return self.newNativeFrom(template);
+        const n = &self.registry[self.registry_used];
+        self.registry_used += 1;
+        n.* = template.*;
+        n.header.flags.registry = true;
         self.link(&n.header);
         return n;
     }
@@ -1511,15 +1541,17 @@ pub const Heap = struct {
                 const t = Table.fromHeader(h);
                 // Narrow lanes (bool/int/float) hold no heap pointers — the array
                 // part is a GC leaf and is skipped entirely. Only the `.value`
-                // lane can carry heap references. The hash part is always marked.
+                // lane can carry heap references. Clean hashes have a witness.
                 if (!t.array.isLeaf()) {
                     var i: usize = 0;
                     while (i < t.array.asize) : (i += 1) self.markValue(t.array.get(i));
                 }
-                var it = t.hash.iterator();
-                while (it.next()) |entry| {
-                    self.markValue(entry.key);
-                    self.markValue(entry.value_ptr.*);
+                if (t.hash.live != 0 and !self.bootstrap.skip(t)) {
+                    var it = t.hash.iterator();
+                    while (it.next()) |entry| {
+                        self.markValue(entry.key);
+                        self.markValue(entry.value_ptr.*);
+                    }
                 }
                 // The metatable (chunk 2a) is a heap edge: keep it alive while
                 // any table references it.
@@ -1589,16 +1621,31 @@ pub const Heap = struct {
     }
 
     fn sweepWith(self: *Heap, comptime indexed: bool, ix: *idindex.IdIndex) void {
-        @memset(self.strtab, null);
-        var live_str: usize = 0;
+        const gen = &self.bootstrap;
+        if (gen.valid) @memcpy(self.strtab, gen.image) else @memset(self.strtab, null);
+        var live_str: usize = gen.strings;
         // Dense survivors wait for `strtabResettle`, linked through
         // `next_intern`; sparse ones re-chain as they are met.
         var dense: ?*String = null;
         var dense_n: usize = 0;
         var slot: *?*GcHeader = &self.objects;
-        var live: usize = 0;
+        var live: usize = gen.objects;
         var live_threads: usize = 0;
-        while (slot.*) |h| {
+        const stop = gen.first;
+        if (!gen.valid) {
+            var old = stop;
+            while (old) |h| : (old = h.next) {
+                if (h.type != .string) continue;
+                const s = String.fromHeader(h);
+                if (string.isDense(s.hash)) {
+                    s.next_intern = dense;
+                    dense = s;
+                    dense_n += 1;
+                } else self.strtabLink(s);
+            }
+        }
+        while (slot.* != stop) {
+            const h = slot.*.?;
             if (willFree(h)) {
                 // Unreachable: unlink (leaving `slot` pointing at the successor)
                 // and free. Dead strings simply never re-enter the chains.
@@ -1633,6 +1680,8 @@ pub const Heap = struct {
         // hold.
         self.setGcTarget(@max(initial_gc_threshold, (live +| self.debt()) *| heap_growth));
         self.strtabMaybeShrink();
+        if (gen.pending or gen.rebuilding) gen.certify(self);
+        if (!gen.valid and gen.tables != 0) gen.capture(self);
         // Doc 73: stacks pooled since the last collection hand their pages
         // back, so an idle pool holds no committed stack memory.
         self.stack_pool.trim();
@@ -1674,7 +1723,7 @@ fn destroyObject(heap: *Heap, h: *GcHeader) void {
         },
         .table => Table.fromHeader(h).destroy(gpa),
         .function => Closure.fromHeader(h).destroy(gpa),
-        .native => Native.fromHeader(h).destroy(gpa),
+        .native => if (!h.flags.registry) Native.fromHeader(h).destroy(gpa),
         .upvalue => Upvalue.fromHeader(h).destroy(gpa),
         .file => File.fromHeader(h).destroy(gpa),
         .rng => RngObject.fromHeader(h).destroy(gpa),
@@ -2755,4 +2804,24 @@ test "inflateToGrid: blockers — mixed int/float, hash on a row, metatable, non
         try testing.expect(!heap.inflateToGrid(outer));
         try testing.expect(!outer.array.isGrid());
     }
+}
+
+test "doc 98: intern image survives young death, promotion, growth and shrink" {
+    var vm = try @import("interp.zig").Vm.init(testing.allocator);
+    defer vm.deinit();
+    const heap = vm.heap;
+    vm.collect();
+    const key = heap.lookupInterned("sin").?;
+    try testing.expect(key.header.flags.witnessed);
+    var buf: [64]u8 = undefined;
+    for (0..2000) |i| _ = try heap.intern(sparseColliders(&buf, i));
+    try testing.expect(heap.strtab_any_dense and !heap.bootstrap.valid);
+    try testing.expect(heap.strtab.len > Heap.strtab_min_size);
+    for (0..4) |_| {
+        vm.collect();
+        try testing.expectEqual(key, try heap.intern("sin"));
+        try strtabCheckIntegrity(heap);
+    }
+    try testing.expect(heap.bootstrap.valid);
+    try testing.expectEqual(Heap.strtab_min_size, heap.strtab.len);
 }

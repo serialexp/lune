@@ -211,6 +211,7 @@ pub const Table = struct {
     pub fn setHinted(self: *Table, gpa: std.mem.Allocator, key: Value, val: Value, hint: *u32) Error!void {
         const nk = normalizeKey(key);
         const hashed = !nk.isInt() and !nk.isNil();
+        self.header.flags.clean_hash = false;
         if (hashed and !self.array.isGrid() and self.hash.setExistingHinted(nk, val, hint.*)) return;
         try self.set(gpa, key, val);
         if (hashed and !val.isNil()) {
@@ -545,6 +546,9 @@ pub const Table = struct {
             return Error.TypeError;
         }
 
+        // Only string-keyed hashes can be certified. Array migration cannot
+        // remove a witness; invalidate here before any hash write (doc 98).
+        self.header.flags.clean_hash = false;
         if (val.isNil()) {
             _ = self.hash.remove(nk);
         } else {
@@ -565,6 +569,7 @@ pub const Table = struct {
         if (key.isNil()) return Error.TypeError;
         if (key.isFloat() and std.math.isNan(key.asFloat())) return Error.TypeError;
         if (key.isHeap() and key.heapType() == .bytes) return Error.TypeError;
+        self.header.flags.clean_hash = false;
         try self.hash.put(gpa, normalizeKey(key), val);
     }
 

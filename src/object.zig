@@ -76,7 +76,12 @@ pub const GcFlags = packed struct(u8) {
     /// `Table` because every store already reads the header's type byte, the
     /// same word. Keyframes carry it (`HeapTable.flags` bit 2).
     readonly: bool = false,
-    _reserved: u4 = 0,
+    /// Doc 98: per-VM registry slab ownership (native), initial module
+    /// provenance (table), certified hash (table), or witnessed leaf.
+    registry: bool = false,
+    clean_hash: bool = false,
+    witnessed: bool = false,
+    _reserved: u1 = 0,
 };
 
 /// The common header at the start of *every* heap object. Concrete object
@@ -106,7 +111,9 @@ pub const GcHeader = extern struct {
         return .{ .type = object_type };
     }
 
-    /// A table a store may write: `type == .table` and `flags.readonly`
+    pub const slow_store_flags: u8 = @bitCast(GcFlags{ .readonly = true, .clean_hash = true });
+
+    /// A table a store may write directly: readonly and certified bits
     /// clear (doc 76 §5), tested as one masked compare of the header's
     /// leading word, which costs what the type test alone does. The store
     /// fast lanes test this; a frozen table leaves them for `indexSet`,
@@ -118,7 +125,7 @@ pub const GcHeader = extern struct {
 
     // The leading word's bytes are `type, color, flags, _pad`, so a byte
     // array bitcast gives the word in the target's own byte order.
-    const writable_mask: u32 = @bitCast([4]u8{ 0xFF, 0, @bitCast(GcFlags{ .readonly = true }), 0 });
+    const writable_mask: u32 = @bitCast([4]u8{ 0xFF, 0, slow_store_flags, 0 });
     const writable_table: u32 = @bitCast([4]u8{ @intFromEnum(ObjectType.table), 0, 0, 0 });
     comptime {
         std.debug.assert(@offsetOf(GcHeader, "type") == 0 and @sizeOf(ObjectType) == 1);

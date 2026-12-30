@@ -1866,13 +1866,12 @@ pub const Vm = struct {
 
     pub fn init(gpa: std.mem.Allocator) Error!Vm {
         var vm = try initBare(gpa);
-        errdefer gpa.free(vm.tags);
-        errdefer gpa.free(vm.payloads);
-        errdefer gpa.free(vm.boundary_scratch);
-        errdefer vm.heap.deinit();
+        errdefer vm.deinit();
+        vm.heap.registry = try gpa.alloc(function.Native, base_natives.len);
+        vm.heap.bootstrap.pending = true;
         // The globals table lives on the heap like any other table (id 0), then
         // the base library installs (the `print` native + its interned name).
-        vm.globals = try vm.heap.newTable();
+        vm.globals = try vm.heap.newTableSized(install_plan.counts[0] + install_plan.modules);
         // Doc 43 §3.2 (P0b): hand the recorder the globals table's header so it can
         // recognise a store into `_G` and keep it from staling a global snapshot.
         vm.trace.rec_globals_header = &vm.globals.header;
@@ -2887,10 +2886,44 @@ pub const Vm = struct {
     /// Install the built-in globals (the host-effect boundary) from the single
     /// `base_natives` registry — the same table the keyframe restorer reads to
     /// rebind a serialized native by name, so install and restore can never drift.
+    // Slot zero denotes globals. Group switches keep their own, short-lived
+    // cache, never references across guest code or across VMs (doc 98).
+    const InstallRow = struct { module: u32, hash: u64 };
+    const install_plan: struct {
+        rows: [base_natives.len]InstallRow,
+        counts: [base_natives.len + 1]u32,
+        modules: u32,
+    } = blk: {
+        @setEvalBranchQuota(500_000);
+        var rows: [base_natives.len]InstallRow = undefined;
+        var names: [base_natives.len][]const u8 = undefined;
+        var counts: [base_natives.len + 1]u32 = @splat(0);
+        var n: u32 = 0;
+        for (base_natives, &rows) |bn, *row| {
+            const key = bn.field orelse bn.name;
+            for (key) |c| if (c >= 128) @compileError("non-ASCII registry spelling");
+            row.* = .{ .module = 0, .hash = string.sparseHash(key) };
+            if (bn.manual) continue;
+            if (bn.module) |mod| {
+                var i: u32 = 0;
+                while (i < n and !std.mem.eql(u8, names[i], mod)) i += 1;
+                if (i == n) {
+                    names[i] = mod;
+                    n += 1;
+                }
+                row.module = i + 1;
+            }
+            counts[row.module] += 1;
+        }
+        break :blk .{ .rows = rows, .counts = counts, .modules = n };
+    };
+    const InstallCache = [install_plan.modules + 1]?*table.Table;
+
     fn installBaseLib(self: *Vm) Error!void {
         // A system group's natives wait for `enableSystem` (doc 65 Q5).
-        for (base_natives, &base_templates) |bn, *template| {
-            if (bn.groups == system.Groups.none) try self.defineNative(bn, template);
+        var modules: InstallCache = @splat(null);
+        for (base_natives, &base_templates, &install_plan.rows) |bn, *template, row| {
+            if (bn.groups == system.Groups.none) try self.defineNative(bn, template, row, &modules);
         }
         for (base_constants) |c| try self.defineConstant(c);
         try stdjson.install(self);
@@ -2933,11 +2966,12 @@ pub const Vm = struct {
     /// host sets `system` (and the clock and seed sources) itself — a replay VM
     /// enables the recording's groups with no host behind them.
     pub fn enableSystem(self: *Vm, groups: system.Groups) Error!void {
-        for (base_natives, &base_templates) |bn, *template| {
+        var modules: InstallCache = @splat(null);
+        for (base_natives, &base_templates, &install_plan.rows) |bn, *template, row| {
             if (bn.groups == system.Groups.none or bn.aio) continue;
             // Installed by this call when one of its groups is new and none
             // was on before.
-            if (bn.groups.overlaps(groups) and !bn.groups.overlaps(self.system_groups)) try self.defineNative(bn, template);
+            if (bn.groups.overlaps(groups) and !bn.groups.overlaps(self.system_groups)) try self.defineNative(bn, template, row, &modules);
         }
         // `io.stdin`, and stdin as the default input (doc 65 §5.2).
         if (groups.stdio and !self.system_groups.stdio) {
@@ -2954,8 +2988,9 @@ pub const Vm = struct {
     pub fn enableAio(self: *Vm, host: ?system.AsyncHost) Error!void {
         self.aio = host;
         self.aio_enabled = true;
-        for (base_natives, &base_templates) |bn, *template| {
-            if (bn.aio and bn.groups.overlaps(self.system_groups)) try self.defineNative(bn, template);
+        var modules: InstallCache = @splat(null);
+        for (base_natives, &base_templates, &install_plan.rows) |bn, *template, row| {
+            if (bn.aio and bn.groups.overlaps(self.system_groups)) try self.defineNative(bn, template, row, &modules);
         }
         try stdpackage.syncLoaded(self);
     }
@@ -3000,7 +3035,7 @@ pub const Vm = struct {
         return reopen(sys.ctx, f.id, f.path, f.mode, fp) == null;
     }
 
-    fn defineNative(self: *Vm, bn: BaseNative, template: *const function.Native) Error!void {
+    fn defineNative(self: *Vm, bn: BaseNative, template: *const function.Native, row: InstallRow, modules: *InstallCache) Error!void {
         // `manual` natives have no install slot — they exist in `base_natives` only
         // so the keyframe restorer can rebind them by name (e.g. the default
         // `package.searchers`, which `installPackageRuntime` places into an array).
@@ -3008,7 +3043,7 @@ pub const Vm = struct {
         if (bn.manual and bn.slot == null) return;
         // Library initializers fill any bound cells before the VM can run.
         const native = if (bn.bound == 0)
-            try self.heap.newNativeFrom(template)
+            try self.heap.installNative(template)
         else
             try self.heap.newBoundNative(template, bn.bound);
         if (bn.slot) |s| {
@@ -3017,14 +3052,20 @@ pub const Vm = struct {
             cell.* = native;
         }
         if (bn.manual) return;
-        if (bn.module) |mod| {
-            const tbl = try self.getOrCreateModuleTable(mod);
-            const fkey = try self.heap.internValue(bn.field.?);
-            try tbl.set(self.gpa, fkey, Value.heap(&native.header));
-        } else {
-            const key = try self.heap.internValue(bn.name);
-            try self.globals.set(self.gpa, key, Value.heap(&native.header));
-        }
+        const tbl = if (bn.module) |mod| modules[row.module] orelse blk: {
+            const before = self.heap.next_obj_id;
+            const t = try self.getOrCreateModuleTable(mod);
+            if (t.header.id >= before) {
+                t.header.flags.registry = self.heap.bootstrap.pending;
+                try t.hash.reserve(self.gpa, install_plan.counts[row.module]);
+            }
+            // A late host install can encounter a guest-provided alias to
+            // _G. In that case module lookup itself may change on a write.
+            if (t != self.globals and self.heap.bootstrap.pending) modules[row.module] = t;
+            break :blk t;
+        } else self.globals;
+        const key = try self.heap.internRegistry(bn.field orelse bn.name, row.hash);
+        try tbl.set(self.gpa, key, Value.heap(&native.header));
     }
 
     /// Fill the global `arg` table from host program arguments: `arg[0]` is the
@@ -5310,6 +5351,13 @@ pub const Vm = struct {
         self.scrubDeadRegisters();
         self.heap.traceAll();
         self.walkSavedStacks();
+        if (self.heap.bootstrap.restart(self.heap)) {
+            // A witness changed or died. Re-mark before retiring trace
+            // constants or clearing weak numbers. No second GC epoch.
+            self.forEachRootHeader(self.heap, gc.Heap.markHeader);
+            self.heap.traceAll();
+            self.walkSavedStacks();
+        }
         self.invalidateDeadTraceConsts();
         self.heap.sweep();
     }
@@ -18066,6 +18114,7 @@ pub inline fn recordingMirrorInstr(proto: *const Proto, pc: usize, fetched: Inst
 // run under `zig build test`.
 
 test {
+    _ = @import("gc_bootstrap_test.zig");
     _ = @import("interp_bytecode_test.zig");
     _ = @import("interp_bytes_test.zig");
     _ = @import("interp_stdlib_test.zig");
