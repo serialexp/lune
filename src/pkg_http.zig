@@ -34,10 +34,12 @@ pub const AcceptEncoding = enum {
 };
 
 pub const InitOptions = struct {
-    /// Process environment map used to configure `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`.
+    /// Process environment map used to configure `HTTP_PROXY` / `HTTPS_PROXY` /
+    /// `ALL_PROXY` and `SSL_CERT_FILE`.
     environ_map: ?*const std.process.Environ.Map = null,
-    /// Optional PEM CA certificate file path (for tests only). When set, the
-    /// client trusts ONLY this bundle and does not scan OS root certificates.
+    /// Optional PEM CA certificate file path. Takes precedence over
+    /// `SSL_CERT_FILE` from `environ_map`. When either is set, the client
+    /// trusts ONLY that bundle and does not scan OS root certificates.
     custom_ca_cert_path: ?[]const u8 = null,
 };
 
@@ -57,9 +59,18 @@ pub const Client = struct {
         };
         errdefer hc.deinit();
 
-        if (opts.custom_ca_cert_path) |ca_path| {
+        const ca_path: ?[]const u8 = opts.custom_ca_cert_path orelse blk: {
+            const env = opts.environ_map orelse break :blk null;
+            const raw = env.get("SSL_CERT_FILE") orelse break :blk null;
+            break :blk if (raw.len > 0) raw else null;
+        };
+        if (ca_path) |path| {
             const now = Io.Clock.real.now(io);
-            try hc.ca_bundle.addCertsFromFilePathAbsolute(gpa, io, now, ca_path);
+            if (std.fs.path.isAbsolute(path)) {
+                try hc.ca_bundle.addCertsFromFilePathAbsolute(gpa, io, now, path);
+            } else {
+                try hc.ca_bundle.addCertsFromFilePath(gpa, io, now, Io.Dir.cwd(), path);
+            }
             hc.now = now;
         }
 

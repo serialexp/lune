@@ -1620,6 +1620,90 @@ test "publish: real HTTPS PUT sends auth only to matching origin and refuses red
         tls_srv.finish(io);
         try std.testing.expectError(error.RedirectNotAllowed, res);
     }
+
+    // 7d: SSL_CERT_FILE in environ_map (exact CLI path via main.zig) trusts custom CA,
+    // empty SSL_CERT_FILE is ignored, and missing SSL_CERT_FILE fails closed.
+    {
+        const port = try pickFreeLoopbackPort(io);
+        const host_port = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+        defer gpa.free(host_port);
+        const origin = try std.fmt.allocPrint(gpa, "https://{s}", .{host_port});
+        defer gpa.free(origin);
+
+        const pkg_root = try std.fs.path.join(gpa, &.{ tmp_abs, "pkg-ssl-env" });
+        defer gpa.free(pkg_root);
+        const toml_src = try std.fmt.allocPrint(gpa,
+            \\version = 1
+            \\[package]
+            \\name = "acme/tlsenv"
+            \\version = "0.1.0"
+            \\license = "MIT"
+            \\mahina = "0.3"
+            \\[registries]
+            \\acme = "{s}"
+            \\
+        , .{origin});
+        defer gpa.free(toml_src);
+        try writeFileRel(tmp.dir, io, "pkg-ssl-env/mahina.toml", toml_src);
+        try writeFileRel(tmp.dir, io, "pkg-ssl-env/init.mah", "return 123\n");
+
+        var captured: std.ArrayList(u8) = .empty;
+        defer captured.deinit(gpa);
+        var tls_srv: TlsPutResponder = undefined;
+        try tls_srv.start(
+            gpa,
+            io,
+            port,
+            leaf_crt,
+            leaf_key,
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"ok\":true    }",
+            &captured,
+        );
+        errdefer tls_srv.stop(io);
+
+        var env_map = std.process.Environ.Map.init(gpa);
+        defer env_map.deinit();
+        try env_map.put("GOTHAB_TOKEN", "ssl-env-jwt");
+        try env_map.put("GOTHAB_HOST", host_port);
+        try env_map.put("GOTHAB_PROTOCOL", "https");
+        try env_map.put("SSL_CERT_FILE", ca_crt);
+
+        var out_buf: Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var err_buf: Io.Writer.Allocating = .init(gpa);
+        defer err_buf.deinit();
+
+        const code = runPublish(.{
+            .gpa = gpa,
+            .io = io,
+            .environ_map = &env_map,
+            .cwd = pkg_root,
+            .stop_dir = tmp_abs,
+            .http_opts = .{ .environ_map = &env_map },
+            .stdout = undefined,
+            .stderr = undefined,
+        }, &.{}, &out_buf, &err_buf);
+        if (code != 0) {
+            tls_srv.stop(io);
+            std.debug.print("SSL_CERT_FILE TLS publish failed: stderr={s}\n", .{err_buf.written()});
+            return error.TlsPublishFailed;
+        }
+        tls_srv.finish(io);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "published acme/tlsenv@0.1.0") != null);
+
+        // Missing SSL_CERT_FILE fails closed on Client.init.
+        var bad_env = std.process.Environ.Map.init(gpa);
+        defer bad_env.deinit();
+        try bad_env.put("SSL_CERT_FILE", "/nonexistent/mahina-ca.pem");
+        try std.testing.expectError(error.FileNotFound, pkg_http.Client.init(gpa, io, .{ .environ_map = &bad_env }));
+
+        // Empty SSL_CERT_FILE is treated as unset.
+        var empty_env = std.process.Environ.Map.init(gpa);
+        defer empty_env.deinit();
+        try empty_env.put("SSL_CERT_FILE", "");
+        var empty_client = try pkg_http.Client.init(gpa, io, .{ .environ_map = &empty_env });
+        empty_client.deinit();
+    }
 }
 
 // ---------------------------------------------------------------------------

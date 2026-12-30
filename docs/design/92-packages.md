@@ -575,6 +575,10 @@ host and port), and the user says which, never the project:
   set.
 - Only `https` origins get one, and never through a redirect to another.
 - Both variables are removed from the environment a mahina program sees.
+- `SSL_CERT_FILE` (when set and non-empty) selects a custom PEM CA bundle for
+  registry and self-update HTTPS requests instead of scanning OS root
+  certificates (useful for self-hosted instances behind an internal CA and for
+  local/CI HTTPS publish tests).
 
 The network code is CLI-only and lives beside `viz_server.zig` under Rule Z-2,
 which gains a second home for `std.http`.
