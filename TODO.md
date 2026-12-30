@@ -7,18 +7,12 @@ Deferred items noted in passing (Rule #10) so they don't get lost.
   conservatively disarm an unrelated caller link. Keep this separate from
   promotion membership: teardown needs exact anchors even after a region has
   become non-armable. Pin the disarm behavior before changing it.
-- **Measure the cost of unused stdlib state in GC and CLI startup.** The 0.3.0
-  release comparison points to repeated GC work for growing strings and a
-  fixed startup increase for very short scripts. Count default VM roots,
-  live objects visited and collections before proposing a general trim;
-  preserve object-ID allocation, GC pacing and snapshot/replay equivalence.
-  Sized 2026-12-29: `str_concat_grow` retires +18.6% instructions, nearly all
-  in `traceAll` and `Vm.collect` (marking and sweep). Marking leaf objects
-  black at once, without queuing them, recovered 71% but cost `binary-trees`
-  +0.44% and was not tried on other scripts. The structural fix is shared
-  immutable native descriptors plus per-VM mutable tables, or cached per-table
-  outgoing edges; the current `writeBarrier` is a no-op and misses hstore,
-  metatable and raw host setters.
+- [x] **Measure the cost of unused stdlib state in GC and CLI startup.** Doc 98,
+  5dc59b9f and 917261c0 (2026-12-30): batch registry installation, certify
+  leaf-only library hashes and retain intern capacity across churn. Same 59
+  roots in a fresh VM, 279 leaves skipped on the default CLI. Concat gray
+  pops −60% at unchanged pacing; native instructions −40.2% vs master,
+  scalar −9.49%, startup 370,732 → 267,057. No saved-format change.
 
 ## What the Python tools needed that mahina lacks
 

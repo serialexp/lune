@@ -1,6 +1,6 @@
 # 98 — A collectible bootstrap generation
 
-Status: implemented; final performance and verification runs in progress
+Status: complete
 Owner: @brave-owl
 Last updated: 2026-12-30
 
@@ -9,14 +9,15 @@ Last updated: 2026-12-30
 ### Done
 
 - [x] **Census.** Measure roots, traced objects and cycle counts.
-
 - [x] **Installation.** Batch native storage, intern field names and provision module maps from the registry.
 - [x] **Collection.** Certify and skip leaf-only hash parts and the corresponding leaf suffix; revoke on change.
 - [x] **Intern churn.** Test the peak-occupancy rule for shrink.
 
+- [x] **Verification.** Exercise mutations, identity, restore, OOM, modes and the board.
+
 ### Outstanding
 
-- [ ] **Verification.** Exercise mutations, identity, restore, OOM, modes and the board.
+None.
 
 ## Why this exists
 
@@ -166,6 +167,58 @@ branch misses fell from 6.91M on master (8.70M before this follow-up) to
 3.37M, and elapsed time went from 206 ms (228 ms) to 181 ms. The same
 policy cut instructions in `io_lines` by 3.04% against the initial generation.
 No change to the census, allocation sequence or GC thresholds.
+
+### ReleaseFast comparisons (2026-12-30)
+
+Local `just shadow` baselines: 8a3202da (v0.2.0) and 9c752692 (master).
+`tools/jit_board.mah` native instructions: −1.123% geomean over all 85
+rows vs master, −1.187% over 75 common rows vs v0.2.0. The latter ran its
+own corpus with the current mahina runner. `str_long_keys` was +0.55%
+vs master. Process capture varied across runs (+0.81% on this board).
+`binary-trees` was −0.11% vs master. No benchmark-specific paths.
+
+`just bench --reps 3 --mem-reps 1 --no-luajit --no-save`: tier-0/native
+elapsed geomeans from the printed millisecond columns were −4.46%/−5.14%
+vs master and −3.97%/−4.83% vs v0.2.0. Sequential boards ran under different
+loads; the paired results below and instruction counts are more useful for
+attribution. Native `binary-trees` on the board was 136.0/123.1/127.5 ms
+(v0.2.0/master/new), growing strings 67.3/72.9/55.9 ms and scalar 6.0/7.0/5.8 ms.
+
+| Work | v0.2.0 | master | 917261c0 |
+| --- | ---: | ---: | ---: |
+| Empty `-e 'return 1'`, instructions | 261,081 | 370,732 | 267,057 |
+| Empty, mean process ms (31 runs) | 0.638 | 0.636 | 0.584 |
+| Empty, allocator calls | 397 | 562 | 340 |
+| Empty, peak bytes | 1,709,736 | 1,741,172 | 1,742,540 |
+| Growing strings, tier-0 instructions (M) | 654.73 | 782.57 | 460.83 |
+| Growing strings, native instructions (M) | 674.66 | 800.39 | 478.65 |
+| Scalar, native instructions (M) | 75.76 | 79.31 | 71.78 |
+
+Independent programs not used to design the change. Each cell is median
+**native compile kilocycles / execution ms / instructions in millions** over
+seven interleaved runs, `--jit-counters` separate from `--time` under perf.
+A zero means no native compiles. v0.2.0 lacks the filesystem calls used by
+the Unicode generator. The inventory and sensor programs are from the separate
+`dense-loop-v1-trial-runs/score5.ntGb21HL` corpus. Compile costs moved both
+ways; no general compile-time improvement claimed.
+
+| Program | v0.2.0 | master | 917261c0 |
+| --- | ---: | ---: | ---: |
+| JSON identifier generator | 0 / 20.63 / 341.01 | 0 / 20.63 / 341.69 | 0 / 20.15 / 337.43 |
+| Unicode case generator | — | 1606 / 237.79 / 5877.22 | 1573 / 227.45 / 5874.78 |
+| Inventory | 1006 / 1.849 / 22.52 | 937 / 1.840 / 22.64 | 977 / 1.792 / 22.54 |
+| Sensors | 779 / 1.076 / 12.08 | 827 / 1.131 / 12.21 | 739 / 1.022 / 12.10 |
+| `tests/programs/garbage.lua` | 877 / 1.459 / 15.73 | 861 / 1.378 / 16.24 | 931 / 1.297 / 15.82 |
+| `tests/programs/tables.lua` | 695 / 0.456 / 1.60 | 818 / 0.480 / 1.71 | 649 / 0.388 / 1.61 |
+
+### Gates
+
+Targeted tests (`doc 98` and `strtab:`, one shard) and C smoke passed locally.
+On Exodus, `just embed-test` ran `just test` and the Rust suite. `just hashgate`
+matched 255 digests each for ReleaseFast and Debug. `just fuzz 0-99 --variants`
+ran 1,200 programs × 9 modes × 3 builds with no differences, hangs, unfinished
+runs or runtime errors. The snapshot test compares byte-identical encodings
+against an ordinary collector, including after restoring into a fresh heap.
 
 ## References
 
