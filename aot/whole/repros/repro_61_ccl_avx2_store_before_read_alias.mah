@@ -1,0 +1,25 @@
+local function clamp(x, lo, hi)
+    if x < lo then
+        x = lo
+    end
+    if x > hi then
+        x = hi
+    end
+    return x
+end
+
+local function run(a, out, b, c, n)
+    for i = 2, n - 1 do
+        out[i] = clamp(a[i - 1] + 2.0 * a[i] + a[i + 1], 0.0, 100.0)
+        c[i] = b[i] + 1.0
+    end
+end
+
+local a, t, c = {}, {}, {}
+for i = 1, 32 do
+    a[i] = i * 1.0
+    t[i] = 1.0
+    c[i] = 0.0
+end
+run(a, t, t, c, 32)
+print(c[2], c[10], c[31])

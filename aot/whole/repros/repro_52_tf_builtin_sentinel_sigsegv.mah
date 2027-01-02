@@ -1,0 +1,2 @@
+local t = { k = "dyn" }
+print(#math, t.k)

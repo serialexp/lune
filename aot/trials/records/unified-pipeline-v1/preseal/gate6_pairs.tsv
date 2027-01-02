@@ -1,0 +1,23 @@
+# binary_sha256	35e89abd890d8117b4eece305f60b143f76fcfbea8132a6b69da500d29d9a3f7
+# peer_sha256	536ba75ed6a516b77e658d38eeb97607908ec2d1e0c0f9007cca9015fe08ca4b
+# baseline_sha256	6bc96b67a529e0d58a7d5080b1223847c9933e9ad079ebef4cdefa77b9f06d28
+fixture	refusal	elf_identical	safe_eq_fast	base_med_us	base_spr_us	new_med_us	new_spr_us	speedup_x	base_rss_kb	new_rss_kb	elf_bytes	elf_sha256
+dirty.mah	false	changed	true	671	82	818	112	0.82x	1976	3036	27832	6dc213a83f0a16df
+frames.mah	false	changed	true	620	38	764	149	0.81x	1976	3036	27264	03156d7f11b75c68
+interest.mah	false	changed	true	839	289	671	58	1.25x	1976	3100	13992	1e3d0b58b9217a9c
+inventory.mah	false	changed	true	622	44	843	37	0.74x	1976	3036	28608	631b7a022bf0d695
+oscillator.mah	false	changed	true	832	163	653	186	1.27x	1976	3100	14192	2f01a405c9e1062f
+random.mah	false	changed	true	766	65	612	50	1.25x	1976	3100	13968	011a9246352f7dd6
+seating.mah	false	changed	true	547	57	680	210	0.80x	1976	3036	26944	8bb70636126c42ef
+sensors.mah	false	changed	true	582	20	774	126	0.75x	1976	3036	29248	da770566857fcef7
+survey.mah	false	changed	true	574	76	769	146	0.75x	1976	3036	28736	147c510090a154f6
+alias_16tables.lua	false	changed	true	909	296	778	237	1.17x	2360	3292	10470	c9b90da73f8b96ef
+cfg_24branch_nested.lua	false	changed	true	816	447	839	84	0.97x	2360	3292	16216	ae3c8f0524091eaf
+mutual_scc_3way.lua	false	changed	true	877	36	634	79	1.38x	2552	3100	11966	a82fcc2bdbaee357
+record_24fields.lua	false	changed	true	670	70	651	336	1.03x	2168	3036	9470	389413d8e8be6aa9
+record_48fields.lua	false	changed	true	759	203	711	196	1.07x	2168	3036	10102	437826f82648f84a
+large_24fn.mah	false	changed	true	2399	495	2234	750	1.07x	5240	5148	39632	4c3e7a957961bc16
+cyclic_table_refusal.lua	false	changed	true	602	91	574	117	1.05x	1976	2652	8550	e39278e3d51ae2b6
+loop_cycle_refusal.mah	true	refused	true	330	52	393	76	0.84x	1464	1504	0	-
+untrialed_io_write.mah	true	refused	true	285	92	322	17	0.89x	1272	1312	0	-
+TOTAL	-	-	true	13700	-	13720	-	1.00x	-	-	-	-

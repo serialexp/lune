@@ -1,0 +1,5 @@
+local c = { x = 1 }
+local p = { sub = c }
+local d = { x = 2 }
+local r = ((tonumber(arg[1]) or 1) == 1) and c or d
+print(r.x)

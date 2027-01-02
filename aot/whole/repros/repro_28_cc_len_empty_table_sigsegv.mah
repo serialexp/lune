@@ -1,0 +1,5 @@
+local f = function()
+    return 1
+end
+local t = {}
+print(#t, f())

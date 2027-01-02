@@ -1,0 +1,274 @@
+-- Deferred tests for the untrialed features under Option A (doc 94 Decision D1):
+--   1. io.write
+--   2. string.format
+--   3. pairs / ipairs / next
+--   4. varargs (...)
+--   5. <close> / __close
+--   6. str-ops-v1: `..`, interpolation, `tostring`, `string.sub`, `string.len`
+--   7. table-stdlib-v1: `table.insert`/`remove`, `raw*`, `assert`, `select`
+--   8. globals-v1: every user global
+--   9. display-fmt-v1: `print` of a table or function
+--  10. builtin-values-v1: a builtin only a run-time dispatch could find, `#arg`, and `error` with
+--      anything but one string
+-- Each test here is preserved verbatim for activation when its dedicated trial lands.
+-- Until then, `aot/whole/test.mah` asserts clean `<file>:<line>: UnsupportedOperation` refusal.
+
+return {
+    {
+        name = "args-iowrite",
+        source = [[local x=arg[2]; print(arg[1], x, arg[3]); io.write("!", 7)]],
+        args = { "", "東京" },
+    },
+    {
+        name = "escapes-iowrite",
+        source = [=[io.write("abc\0\n"); print([[text]], "\u{1F600}")]=],
+        args = {},
+    },
+    {
+        name = "large-write",
+        source = 'io.write("start", "' .. string.rep("x", 16384) .. '", "end")',
+        args = {},
+    },
+    {
+        name = "csv-iowrite",
+        source = [[local n=tonumber(arg[1]) or 0
+for i=1,n do io.write("row,",i,",",i*2,"\n") end]],
+        args = { "12000" },
+    },
+    {
+        name = "progress-iowrite",
+        source = [[local n=tonumber(arg[1]) or 0
+for i=1,n do io.write("\rstep ",i) end print(" done")]],
+        args = { "777" },
+    },
+    {
+        name = "cross-call-format",
+        source = [[local n=tonumber(arg[1]) or 0 local x=0.5 local function inc(a) return a+1.0 end
+while x<n do x=inc(x) if x>8.0 then break end print(string.format("%.3g",x)) end print(x)]],
+        args = { "9.5" },
+    },
+    {
+        name = "float-format",
+        source = [[local x=tonumber(arg[1]) or 7
+local msg=string.format("%.2g %.15g %.17g %%",x,x,x)
+print(x,msg)]],
+        args = { "1.25" },
+    },
+    {
+        name = "width-format",
+        source = [[local n=tonumber(arg[1]) or 0 io.write(string.format("(%8d)%d:%30d",n,n,n))]],
+        args = { "-103.0" },
+    },
+    {
+        name = "format-error",
+        source = [[local x=tonumber(arg[1]) or 1 print("before") print(string.format("%8d",x))]],
+        args = { "1.5" },
+    },
+    {
+        name = "pairs-iter",
+        source = [[local t={a=1,b=2} for k,v in pairs(t) do print(k,v) end]],
+        args = {},
+    },
+    {
+        name = "ipairs-iter",
+        source = [[local t={10,20} for i,v in ipairs(t) do print(i,v) end]],
+        args = {},
+    },
+    {
+        name = "next-call",
+        source = [[local t={a=1} print(next(t))]],
+        args = {},
+    },
+    {
+        name = "varargs",
+        source = [[local function f(...) return ... end print(f(1,2,3))]],
+        args = {},
+    },
+    {
+        name = "to-be-closed",
+        source = [[local x <close> = nil print(x)]],
+        args = {},
+    },
+    {
+        name = "concat-error",
+        source = [[local n=tonumber(arg[1]) or 0 if n>0 then error("bad: "..n) end]],
+        args = { "1.75" },
+    },
+    {
+        name = "concat",
+        source = [[local s="a" for i=1,3 do s=s..i end print(s)]],
+        args = {},
+    },
+    {
+        name = "interpolation",
+        source = [[local n=tonumber(arg[1]) or 0 print(`n is {n}`)]],
+        args = { "4" },
+    },
+    {
+        name = "tostring",
+        source = [[local s=tostring(tonumber(arg[1]) or 1.5) print(s,#s)]],
+        args = { "7" },
+    },
+    {
+        name = "string-sub",
+        source = [[print(string.sub(arg[1] or "abcdef",2,4))]],
+        args = { "mahina" },
+    },
+    {
+        name = "string-len",
+        source = [[print(string.len(arg[1] or "abc"))]],
+        args = { "mahina" },
+    },
+    {
+        name = "assert-error",
+        source = [[local n=tonumber(arg[1]) or 0 assert(n==3)]],
+        args = { "4" },
+    },
+    {
+        name = "assert-callee",
+        source = [[local function f() assert(false) end f()]],
+        args = {},
+    },
+    {
+        name = "select",
+        source = [[print(select(2,7,8,9))]],
+        args = {},
+    },
+    {
+        name = "table-insert",
+        source = [[local t={} for i=1,9 do table.insert(t,i*2) end print(#t,t[9])]],
+        args = {},
+    },
+    {
+        name = "table-remove",
+        source = [[local t={3,4,5} print(table.remove(t),#t)]],
+        args = {},
+    },
+    {
+        name = "rawget",
+        source = [[local t={x=3} print(rawget(t,"x"))]],
+        args = {},
+    },
+    {
+        name = "rawset",
+        source = [[local t={} rawset(t,"x",3) print(t.x)]],
+        args = {},
+    },
+    {
+        name = "rawlen",
+        source = [[print(rawlen({1,2}))]],
+        args = {},
+    },
+    {
+        name = "rawequal",
+        source = [[print(rawequal(1,1.0))]],
+        args = {},
+    },
+    {
+        name = "globals",
+        source = [[print(total)
+total=tonumber(arg[1]) or 2
+function add(x) total=total+x return total end
+function report(x) return add(x),total end
+print(report(3)) total=false print(total) total=nil print(total)
+total="東京" print(total) total=1.25 print(total)]],
+        args = { "7" },
+    },
+    {
+        name = "global-join",
+        source = [[local n=tonumber(arg[1]) or 0
+if n>0 then flag=false else flag=3.75 end
+if flag then print("yes") end print(flag)
+for i=1,n do flag=i*2 end print(flag)]],
+        args = { "2" },
+    },
+    {
+        name = "global-loop",
+        source = [[counter=7 while counter>0 do counter=counter-1 end print(counter)
+left="x" right="x" print(left==right,left=="x") right="y" print(left==right)]],
+        args = {},
+    },
+    {
+        name = "global-rebind",
+        source = [[total=8 function step(n) total=total+n return total end
+local first=step for i=1,9 do if i==4 then function step(n) total=total-n return total end end
+print(step(i),first(1)) end step=nil print(step,total)]],
+        args = {},
+    },
+    {
+        name = "global-declared-twice",
+        source = [[global x=3 global x=4]],
+        args = {},
+    },
+    {
+        name = "global-function-twice",
+        source = [[local i=0 repeat global function f() return 1 end i=i+1 until i==2]],
+        args = {},
+    },
+    {
+        name = "global-arith-error",
+        source = [[x=nil print(x+1)]],
+        args = {},
+    },
+    {
+        name = "global-recursive",
+        source = [[function fib(n) if n<2 then return n end return fib(n-1)+fib(n-2) end print(fib(14))]],
+        args = {},
+    },
+    {
+        name = "display-table",
+        source = [[local function choose(x,y) return x and y or x end print(choose({},42))]],
+        args = {},
+    },
+    {
+        name = "display-dead",
+        source = [[if false then print({}) end]],
+        args = {},
+    },
+    {
+        name = "display",
+        source = [[local t={} local f=function(a,b,c,d) return a,b,c,d end
+local a={t,f} print(f(f,t,a,t)) for i=1,15 do print({}) end print(a[1],a[2])]],
+        args = {},
+    },
+    {
+        name = "display-capture",
+        source = [[local x=0 local function f() x={} end f() x[1]=x print(x,x[1])]],
+        args = {},
+    },
+    {
+        name = "builtin-table",
+        source = [[local m=math local ops={m.abs,m.floor,m.min,m.max,m.fmod}
+local function apply(f,a,b,c,d) return f(a,b,c,d) end
+local x=tonumber(arg[1]) or 7
+for i=1,5 do local f=ops[i] local a,b=f(x,3,-2,4.5) print(a,b,apply(f,x,3,-2,4.5)) end]],
+        args = { "-12.25" },
+    },
+    {
+        name = "builtin-upvalue-write",
+        source = [[local op=math.abs local function use(x) return op(x) end
+local function wrap() return function() op=math.floor end end
+print(use(-2.5)) wrap()() print(use(-2.5)) op=math.max print(use(-2.5))]],
+        args = {},
+    },
+    {
+        name = "builtin-method",
+        source = [[local t={op=math.max} t:op(2)]],
+        args = {},
+    },
+    {
+        name = "arg-length",
+        source = [[print(#arg)]],
+        args = { "a", "b" },
+    },
+    {
+        name = "error-level",
+        source = [[error("bad",0)]],
+        args = {},
+    },
+    {
+        name = "error-table",
+        source = [[error({})]],
+        args = {},
+    },
+}

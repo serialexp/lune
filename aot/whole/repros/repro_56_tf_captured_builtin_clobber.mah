@@ -1,0 +1,11 @@
+local dk = arg[1] or "dyn"
+local t = {}
+t[dk] = "s"
+local f = print
+
+local function clobber()
+    f = 42
+end
+
+clobber()
+f("should error", t[dk])

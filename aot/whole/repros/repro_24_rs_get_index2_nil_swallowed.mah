@@ -1,0 +1,5 @@
+local r = {
+    a = { y = 1 },
+}
+local k1, k2 = "missing", "y"
+print(r[k1][k2])

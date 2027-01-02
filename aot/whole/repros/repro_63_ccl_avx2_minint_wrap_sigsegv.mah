@@ -1,0 +1,13 @@
+local a = {}
+for i = 1, 64 do
+    a[i] = i
+end
+local out = {}
+for i = 1, 64 do
+    out[i] = 0
+end
+local lo = -9223372036854775807 - 1
+for i = lo, 16 do
+    out[i] = a[i - 1] + 2 * a[i] + a[i + 1]
+end
+print(out[1])

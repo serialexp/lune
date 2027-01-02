@@ -1,0 +1,12 @@
+local function f(x)
+    return x == "b", tonumber(true)
+end
+
+local function g()
+    return "hi"
+end
+
+local a, b = f("a")
+local s = ((tonumber(arg[1]) or 0) == 1) and "x" or "y"
+local e1, e2 = {}, {}
+print(a, b, s, e1 == e2, g())

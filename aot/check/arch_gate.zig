@@ -35,6 +35,8 @@ pub const ViolationKind = enum {
     banned_u256_mask,
     banned_u8_offset_mul,
     banned_unreachable,
+    non_opaque_checked_asm,
+    disallowed_stage_import,
 };
 
 pub const Violation = struct {
@@ -88,6 +90,13 @@ const carried_host_infra = [_][]const u8{
 const test_only_allowlist = [_][]const u8{
     "u_test.zig",
     "dense_alloc_test.zig",
+};
+
+const u_stage_src_allowlist = [_][]const u8{
+    "../../src/bytecode.zig",
+    "../../src/bc_names.zig",
+    "../../src/value.zig",
+    "../../src/string.zig",
 };
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -240,7 +249,7 @@ pub const Checker = struct {
                 }
             }
 
-            // 3. Strict acyclic 9-stratum DAG check
+            // 3. Strict acyclic 9-stratum DAG check + tight u_*.zig import allowlist (M1)
             if (!test_only) {
                 if (dagStratum(target)) |dst_stratum| {
                     if (src_stratum) |s_stratum| {
@@ -255,6 +264,18 @@ pub const Checker = struct {
                         try self.add(.dag_violation, filename, line, try std.fmt.allocPrint(
                             self.arena,
                             "non-DAG module {s} may not import DAG stage {s}",
+                            .{ filename, target },
+                        ));
+                    }
+                } else if (src_stratum != null) {
+                    const ok_import = eq(target, "std") or
+                        containsStr(&u_stage_src_allowlist, target) or
+                        containsStr(&carried_host_infra, target) or
+                        (eq(filename, "u_cache.zig") and (eq(target, "../../src/x64.zig") or containsStr(&phase1_leaves, target)));
+                    if (!ok_import) {
+                        try self.add(.disallowed_stage_import, filename, line, try std.fmt.allocPrint(
+                            self.arena,
+                            "DAG module {s} imports disallowed external module \"{s}\"",
                             .{ filename, target },
                         ));
                     }
@@ -321,6 +342,33 @@ pub const Checker = struct {
             if (!saw_u_compile) {
                 try self.add(.compile_missing_u_compile_call, filename, 1, "compile.zig does not invoke u_compile.compile(...)");
             }
+        }
+    }
+
+    fn checkCheckedAsmOpaque(self: *Checker, tree: Ast, filename: []const u8) !void {
+        if (!eq(filename, "u_cache.zig")) return;
+        var found_opaque = false;
+        for (tree.rootDecls()) |node| {
+            const vd = tree.fullVarDecl(node) orelse continue;
+            if (vd.visib_token == null or tree.tokenTag(vd.visib_token.?) != .keyword_pub) continue;
+            if (tree.tokenTag(vd.ast.mut_token) != .keyword_const) continue;
+            const name_tok = vd.ast.mut_token + 1;
+            if (name_tok >= tree.tokens.len or tree.tokenTag(name_tok) != .identifier) continue;
+            if (!eq(tree.tokenSlice(name_tok), "CheckedAsm")) continue;
+            const init_node = vd.ast.init_node.unwrap() orelse {
+                try self.add(.non_opaque_checked_asm, filename, tokenLine(tree, name_tok), "CheckedAsm must be initialized as `opaque { ... }`");
+                return;
+            };
+            const main_tok = tree.nodeMainToken(init_node);
+            if (main_tok < tree.tokens.len and tree.tokenTag(main_tok) == .keyword_opaque) {
+                found_opaque = true;
+            } else {
+                try self.add(.non_opaque_checked_asm, filename, tokenLine(tree, name_tok), "CheckedAsm must be declared `pub const CheckedAsm = opaque { ... }` (not struct/alias)");
+                return;
+            }
+        }
+        if (!found_opaque) {
+            try self.add(.non_opaque_checked_asm, filename, 1, "u_cache.zig missing required `pub const CheckedAsm = opaque { ... }` declaration");
         }
     }
 
@@ -451,6 +499,7 @@ pub const Checker = struct {
             }
             try self.checkImports(tree, f.name);
             try self.checkCompileDeclsAndCalls(tree, f.name, &found_compile_zig, &found_u_compile_zig);
+            try self.checkCheckedAsmOpaque(tree, f.name);
             try self.checkRawAccessAndStructuralBans(tree, f.name);
         }
 
@@ -786,6 +835,34 @@ test "negative fixture: [256] array, u256/StaticBitSet(256), u8 offset mul, and 
     try std.testing.expect(hasViolation(checker.violations.items, .banned_u256_mask));
     try std.testing.expect(hasViolation(checker.violations.items, .banned_u8_offset_mul));
     try std.testing.expect(hasViolation(checker.violations.items, .banned_unreachable));
+}
+
+test "negative fixture: non-opaque CheckedAsm and disallowed stage import fail (M1)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var list: std.ArrayList(SourceFile) = .empty;
+    try list.appendSlice(arena.allocator(), validUnifiedFixture());
+    // Replace u_cache.zig with a non-opaque struct CheckedAsm
+    list.items[6] = .{
+        .name = "u_cache.zig",
+        .src =
+        \\const x64 = @import("../../src/x64.zig");
+        \\pub const CheckedAsm = struct { a: x64.Assembler };
+        ,
+    };
+    // Replace u_emit.zig with a disallowed external import (e.g. hidden second compiler outside aot/whole/)
+    list.items[10] = .{
+        .name = "u_emit.zig",
+        .src =
+        \\const secret = @import("../secret_compiler.zig");
+        \\const leaf = @import("cli_print_rt.zig");
+        \\pub fn emitAll() void { _ = secret; _ = leaf; }
+        ,
+    };
+    var checker = Checker{ .arena = arena.allocator() };
+    try checker.checkAll(list.items);
+    try std.testing.expect(hasViolation(checker.violations.items, .non_opaque_checked_asm));
+    try std.testing.expect(hasViolation(checker.violations.items, .disallowed_stage_import));
 }
 
 test "positive nuance: unreachable inside comptime or test block is permitted" {

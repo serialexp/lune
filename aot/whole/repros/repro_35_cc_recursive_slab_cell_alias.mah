@@ -1,0 +1,14 @@
+local function make(n)
+    local x = n
+    local other = nil
+    if n > 1 then
+        other = make(n - 1)
+    end
+    local function get()
+        return x
+    end
+    return get, other
+end
+
+local f2, f1 = make(2)
+print(f2(), f1())

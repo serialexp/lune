@@ -34,6 +34,73 @@ local function read_file(path)
     return data
 end
 
+local function stat_mode(path)
+    local r = proc.run({
+        "/usr/bin/stat",
+        "-c",
+        "%a",
+        "--",
+        path,
+        env = { LC_ALL = "C" },
+        check = false,
+        timeout = 15,
+    })
+    check(r.ok, "stat failed on " .. path)
+    local mode = (string.decode(r.stdout):gsub("%s+$", ""))
+    check(mode:match("^[0-7]+$") ~= nil, "invalid stat mode for " .. path .. ": " .. mode)
+    return mode
+end
+
+local function verify_readonly_mode(path, expected_mode, label)
+    local got = stat_mode(path)
+    check(
+        got == expected_mode,
+        string.format(
+            "%s must be write-protected (mode %s), got mode %s: %s",
+            label,
+            expected_mode,
+            got,
+            path
+        )
+    )
+end
+
+local function file_exists(path)
+    local ok, f = pcall(io.open, path, "r")
+    if ok and f ~= nil then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function detect_freeze_dir(path)
+    if type(path) ~= "string" then
+        return nil
+    end
+    local d = path:match("^(.*/gate5%-candidate)/[^/]+$")
+    if d then
+        return d
+    end
+    return path:match("^(gate5%-candidate)/[^/]+$")
+end
+
+local function verify_sha256sums_file(dir, sums_path, label)
+    verify_readonly_mode(sums_path, "444", label .. " SHA256SUMS")
+    local r = proc.run({
+        "/usr/bin/sha256sum",
+        "-c",
+        "SHA256SUMS",
+        cwd = dir,
+        check = false,
+        timeout = 60,
+    })
+    check(
+        r.ok,
+        string.format("%s SHA256SUMS check failed in %s: %s", label, dir, string.decode(r.stderr))
+    )
+end
+
 local function sha256_file(path)
     local ok, f = pcall(io.open, path, "r")
     check(ok and f ~= nil, "missing file for sha256: " .. path)
@@ -118,7 +185,7 @@ end
 local function parse_args(argv)
     check(
         #argv >= 1,
-        "usage: preseal.mah <cohort> [--receipts <dir>] [--candidate <path>] [--binary <path>] [--private-tsv <path>] [--private-sha <path>]"
+        "usage: preseal.mah <cohort> [--receipts <dir>] [--candidate <path>] [--binary <path>] [--private-tsv <path>] [--private-sha <path>] [--fuzz-gen <path>] [--gate6-pairs <path>] [--inventory-file <path>] [--freeze-dir <dir>] [--pinned-vm <path>]"
     )
     local cohort = argv[1]
     check(cohort:match("^[a-z0-9][a-z0-9-]*$") ~= nil, "invalid cohort name: " .. cohort)
@@ -130,6 +197,11 @@ local function parse_args(argv)
         binary_path = ".zig-cache/aot-compile",
         private_tsv = records_dir .. "/private.tsv",
         private_sha = records_dir .. "/private.sha256",
+        fuzz_gen_path = "tools/fuzz_gen.zig",
+        gate6_pairs_path = nil,
+        inventory_file = nil,
+        freeze_dir = nil,
+        pinned_vm = nil,
     }
     local i = 2
     while i <= #argv do
@@ -147,21 +219,130 @@ local function parse_args(argv)
             opts.private_tsv = v
         elseif a == "--private-sha" then
             opts.private_sha = v
+        elseif a == "--fuzz-gen" then
+            opts.fuzz_gen_path = v
+        elseif a == "--gate6-pairs" then
+            opts.gate6_pairs_path = v
+        elseif a == "--inventory-file" then
+            opts.inventory_file = v
+        elseif a == "--freeze-dir" then
+            opts.freeze_dir = v
+        elseif a == "--pinned-vm" then
+            opts.pinned_vm = v
         else
             die("unknown argument: " .. a)
         end
         i = i + 1
     end
+    if opts.gate6_pairs_path == nil then
+        opts.gate6_pairs_path = opts.receipts_dir .. "/gate6_pairs.tsv"
+    end
     return opts
 end
 
-local function parse_candidate_binary_hash(candidate_path)
+local function read_expected_inventory(inventory_file)
+    if inventory_file ~= nil then
+        return read_file(inventory_file)
+    end
+    local r = proc.run({
+        "zig",
+        "run",
+        "aot/trials/inventory.zig",
+        check = false,
+        max_bytes = 4194304,
+        timeout = 120,
+    })
+    check(
+        r.ok and not r.truncated,
+        "failed to run live inventory (zig run aot/trials/inventory.zig): " .. string.decode(r.stderr)
+    )
+    local out = string.decode(r.stdout)
+    check(#out > 0, "live inventory output is empty")
+    return out
+end
+
+local function verify_candidate_tsv(candidate_path, inventory_file)
     local text = read_file(candidate_path)
-    local first_line = text:match("^([^\n]+)")
-    check(first_line ~= nil, "empty candidate.tsv")
+    check(text:sub(-1) == "\n", "candidate.tsv must end with a trailing newline")
+    check(text:find("\r", 1, true) == nil, "candidate.tsv must not contain CR bytes")
+
+    local first_nl = text:find("\n", 1, true)
+    check(first_nl ~= nil, "candidate.tsv missing newline after header")
+    local first_line = text:sub(1, first_nl - 1)
     local bin_hash = first_line:match("^binary\t([0-9a-f]+)$")
     check(is_hex64(bin_hash), "candidate.tsv line 1 must be 'binary\\t<64-hex>'")
-    return bin_hash
+
+    local body = text:sub(first_nl + 1)
+    check(#body > 0, "candidate.tsv has no inventory rows after binary header")
+
+    -- Strict LC_ALL=C (bytewise) monotonic sort & format validation on every row
+    local prev_key = nil
+    local row_count = 0
+    local pos = 1
+    local line_no = 1
+    while pos <= #body do
+        local nl = body:find("\n", pos, true)
+        check(nl ~= nil, "candidate.tsv missing trailing newline")
+        line_no = line_no + 1
+        local line = body:sub(pos, nl - 1)
+        pos = nl + 1
+
+        check(#line > 0, string.format("candidate.tsv:%d: blank line not allowed", line_no))
+        local key, digest = line:match("^([^\t]+)\t([0-9a-f]+)$")
+        check(
+            key ~= nil and is_hex64(digest),
+            string.format("candidate.tsv:%d: malformed inventory row '%s'", line_no, line)
+        )
+        check(
+            key ~= "binary",
+            string.format("candidate.tsv:%d: unexpected duplicate 'binary' key", line_no)
+        )
+        if prev_key ~= nil then
+            check(
+                prev_key < key,
+                string.format(
+                    "candidate.tsv:%d: inventory not strictly LC_ALL=C sorted ('%s' >= '%s')",
+                    line_no,
+                    prev_key,
+                    key
+                )
+            )
+        end
+        prev_key = key
+        row_count = row_count + 1
+    end
+    check(row_count >= 1, "candidate.tsv has 0 inventory rows")
+
+    -- Exact byte-for-byte match against expected inventory.zig output
+    local expected_inv = read_expected_inventory(inventory_file)
+    if body ~= expected_inv then
+        -- Pinpoint the first differing line for actionable diagnostics
+        local p1, p2, diff_line = 1, 1, 2
+        local got_l, exp_l = "<eof>", "<eof>"
+        while p1 <= #body or p2 <= #expected_inv do
+            local n1 = body:find("\n", p1, true)
+            local n2 = expected_inv:find("\n", p2, true)
+            local l1 = n1 and body:sub(p1, n1 - 1) or "<eof>"
+            local l2 = n2 and expected_inv:sub(p2, n2 - 1) or "<eof>"
+            if l1 ~= l2 then
+                got_l, exp_l = l1, l2
+                break
+            end
+            p1 = (n1 or #body) + 1
+            p2 = (n2 or #expected_inv) + 1
+            diff_line = diff_line + 1
+        end
+        die(
+            string.format(
+                "candidate.tsv does not match inventory.zig at line %d (got '%s', expected '%s')",
+                diff_line,
+                got_l,
+                exp_l
+            )
+        )
+    end
+
+    return bin_hash, row_count
 end
 
 local function verify_private_score(private_tsv_path, private_sha_path, candidate_sha)
@@ -277,7 +458,7 @@ local function main()
 
     -- 0. Frozen candidate.tsv + live ReleaseSafe binary cryptographic binding
     local candidate_sha = sha256_file(opts.candidate_path)
-    local expected_bin_sha = parse_candidate_binary_hash(opts.candidate_path)
+    local expected_bin_sha = verify_candidate_tsv(opts.candidate_path, opts.inventory_file)
     local live_bin_sha = sha256_file(opts.binary_path)
     check(
         live_bin_sha == expected_bin_sha,
@@ -345,6 +526,8 @@ local function main()
     req_eq(fuzz, p_fuzz, "status", "PASS")
     req_eq(fuzz, p_fuzz, "profile", "aot")
     req_eq(fuzz, p_fuzz, "binary_sha256", expected_bin_sha)
+    local live_fuzz_gen_sha = sha256_file(opts.fuzz_gen_path)
+    req_eq(fuzz, p_fuzz, "fuzz_gen_sha256", live_fuzz_gen_sha)
     req_eq(fuzz, p_fuzz, "no_opt_checked", "true")
     check(
         req_int(fuzz, p_fuzz, "distinct_executed") >= 10000,
@@ -366,9 +549,17 @@ local function main()
         "crashes",
         "compiler_panics",
         "unexpected_refusals",
+        "rss_failures",
     }) do
         check(req_int(fuzz, p_fuzz, zero_k) == 0, p_fuzz .. ": " .. zero_k .. " must be 0")
     end
+    req_eq(fuzz, p_fuzz, "rss_check", "PASS")
+    check(req_int(fuzz, p_fuzz, "rss_small_n") > 1024, p_fuzz .. ": rss_small_n must be > 1024")
+    check(
+        req_int(fuzz, p_fuzz, "rss_large_n") >= 10 * req_int(fuzz, p_fuzz, "rss_small_n"),
+        p_fuzz .. ": rss_large_n must be >= 10 * rss_small_n"
+    )
+    check(req_int(fuzz, p_fuzz, "rss_flat") >= 1, p_fuzz .. ": rss_flat must be >= 1")
 
     -- 5. Stage 1: Genuine Gate 6 (strictly distinct from Gate 5 parity)
     local p_g6 = dir .. "/gate6-profile.tsv"
@@ -384,6 +575,28 @@ local function main()
     check(
         prof_sha ~= g5_file_sha,
         p_g6 .. ": profile_sha256 duplicates gate5-parity.tsv (Gate 6 must be distinct)"
+    )
+    local pairs_sha = sha256_file(opts.gate6_pairs_path)
+    check(
+        pairs_sha == prof_sha,
+        string.format(
+            "%s: profile_sha256 '%s' does not match %s sha256 '%s'",
+            p_g6,
+            prof_sha,
+            opts.gate6_pairs_path,
+            pairs_sha
+        )
+    )
+    local pairs_text = read_file(opts.gate6_pairs_path)
+    local pairs_bin_sha = pairs_text:match("binary_sha256\t([0-9a-f]+)")
+    check(
+        pairs_bin_sha == expected_bin_sha,
+        string.format(
+            "%s: binary_sha256 '%s' does not match candidate binary '%s'",
+            opts.gate6_pairs_path,
+            tostring(pairs_bin_sha),
+            expected_bin_sha
+        )
     )
     req_hex64(g6, p_g6, "rule_md_sha256")
 
@@ -485,6 +698,42 @@ local function main()
             p_reg .. ": regression cohort " .. prior .. " missing vs_previous_recorded=true"
         )
         check(is_hex64(row[8]), p_reg .. ": regression cohort " .. prior .. " invalid tsv_sha256")
+    end
+
+    -- 9. Write-protection enforcement on frozen gate5-candidate/ bundle & pinned VM (0555/0444)
+    local freeze_dir = opts.freeze_dir
+        or detect_freeze_dir(opts.binary_path)
+        or detect_freeze_dir(opts.candidate_path)
+    if freeze_dir ~= nil then
+        local f_bin = freeze_dir .. "/aot-compile"
+        local f_peer = freeze_dir .. "/aot-compile-peer"
+        local f_cand = freeze_dir .. "/candidate.tsv"
+        local f_sums = freeze_dir .. "/SHA256SUMS"
+        verify_readonly_mode(f_bin, "555", "frozen aot-compile")
+        verify_readonly_mode(f_peer, "555", "frozen aot-compile-peer")
+        verify_readonly_mode(f_cand, "444", "frozen candidate.tsv")
+        check(
+            sha256_file(f_bin) == expected_bin_sha,
+            "frozen aot-compile sha256 mismatch in " .. freeze_dir
+        )
+        check(
+            sha256_file(f_peer) == fast_sha,
+            "frozen aot-compile-peer sha256 mismatch in " .. freeze_dir
+        )
+        check(
+            sha256_file(f_cand) == candidate_sha,
+            "frozen candidate.tsv sha256 mismatch in " .. freeze_dir
+        )
+        verify_sha256sums_file(freeze_dir, f_sums, "frozen gate5-candidate")
+    end
+
+    if opts.pinned_vm ~= nil then
+        verify_readonly_mode(opts.pinned_vm, "555", "pinned VM")
+        local vm_dir = opts.pinned_vm:match("^(.+)/[^/]+$") or "."
+        local vm_sums = vm_dir .. "/SHA256SUMS"
+        if file_exists(vm_sums) then
+            verify_sha256sums_file(vm_dir, vm_sums, "pinned VM")
+        end
     end
 
     io.stdout:write(

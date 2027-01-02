@@ -1,0 +1,10 @@
+local function peek(r)
+    return r.x
+end
+
+for i = 1, 2 do
+    local r = {}
+    local v = peek(r)
+    r.x = 42
+    print(i, v == nil, v)
+end

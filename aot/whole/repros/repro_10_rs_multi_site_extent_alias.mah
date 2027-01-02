@@ -1,0 +1,16 @@
+local a, b = {}, {}
+for i = 1, 10 do
+    a[i] = { x = i }
+end
+for i = 1, 2 do
+    b[i] = { x = i }
+end
+local c = (tonumber(arg[1]) or 1) == 1
+local t1 = c and a or b
+local t2 = (not c) and a or b
+for i = 1, #t1 do
+    local row = t2[i]
+    if row == nil then
+        print("nil", i)
+    end
+end

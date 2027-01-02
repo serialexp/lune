@@ -1,0 +1,20 @@
+local function clamp(x, lo, hi)
+    if x < lo then
+        x = lo
+    end
+    if x > hi then
+        x = hi
+    end
+    return x
+end
+
+local out = { "x", 20.0, 30.0, 40.0 }
+out[2] = nil
+local src = {}
+for i = 1, 64 do
+    src[i] = i * 1.5
+end
+for i = 5, 64 do
+    out[i] = clamp(src[i] * 2.0 + 1.0, 0.0, 100.0)
+end
+print(out[1], out[2], out[3], out[4], out[64])

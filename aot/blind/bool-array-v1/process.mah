@@ -19,7 +19,7 @@ local cpu = action == "measure" and assert(tonumber(arg[4])) or nil
 local selected = action ~= "measure" and arg[4] and assert(tonumber(arg[4])) or nil
 assert(not selected or modes[selected])
 local vm = root .. "/vm"
-F.cmd({ "cp", "--reflink=never", pinned, vm })
+F.pin_executable(pinned, vm)
 local script = root .. "/program.lua"
 F.publish(script, plan.source)
 local native = root .. "/native"

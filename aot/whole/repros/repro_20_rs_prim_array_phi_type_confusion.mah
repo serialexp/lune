@@ -1,0 +1,7 @@
+local rows = {
+    { k = 1 },
+}
+local a = { 10, 20 }
+local b = { 1.5, 2.5 }
+local t = ((tonumber(arg[1]) or 0) == 1) and a or b
+print(t[1], rows[1].k)

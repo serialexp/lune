@@ -1,0 +1,13 @@
+local rows = {}
+local seen = 0
+local was_nil = false
+for i = 1, 3 do
+    for j = 1, 1 do
+        if i == 1 then
+            seen = #rows
+            was_nil = rows[2] == nil
+        end
+    end
+    rows[i] = { x = i }
+end
+print(seen, was_nil)

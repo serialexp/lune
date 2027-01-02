@@ -13,24 +13,7 @@ fn addRingTemplate(b: *std.Build, module: *std.Build.Module) void {
     module.addAnonymousImport("ring-bound", .{ .root_source_file = ringStencil(b, 17) });
 }
 
-fn addTextLeaves(b: *std.Build, module: *std.Build.Module) void {
-    const target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } });
-    inline for (.{ "decimal", "number", "utf8", "significant", "shortest", "arg_text" }) |name| {
-        const obj = b.addObject(.{ .name = name, .use_llvm = true, .root_module = b.createModule(.{
-            .root_source_file = b.path("aot/whole/" ++ name ++ ".zig"),
-            .target = target,
-            .optimize = .fast,
-            .pic = true,
-            .strip = true,
-            .stack_protector = false,
-        }) });
-        const link = b.addSystemCommand(&.{ "ld", "--no-undefined", "--oformat=binary", "-T" });
-        link.addFileArg(b.path("aot/whole/leaf.ld"));
-        link.addFileArg(obj.getEmittedBin());
-        link.addArg("-o");
-        module.addAnonymousImport(name ++ "-leaf", .{ .root_source_file = link.addOutputFileArg(name ++ ".bin") });
-    }
-}
+fn addTextLeaves(_: *std.Build, _: *std.Build.Module) void {}
 
 fn addRankTemplate(b: *std.Build, module: *std.Build.Module) void {
     // Match the isolated object pipeline: LLD reorders mergeable constants.
@@ -285,7 +268,6 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "jit_unwind", .module = jit_unwind_mod }},
                 }),
             });
-            if (standalone) addTextLeaves(b, bridge.root_module);
             if (comptime std.mem.eql(u8, tool[0], "aot-witnesses")) {
                 addRingTemplate(b, bridge.root_module);
                 addRankTemplate(b, bridge.root_module);
@@ -336,7 +318,7 @@ pub fn build(b: *std.Build) void {
             trial_tools.dependOn(&b.addInstallFile(launch.getEmittedBin(), name).step);
         }
         const judge_test_step = b.step("trial-judge-test", "Test native trial oracles");
-        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "dense-loop-v1", "dense-alloc-v1", "record-shape-v1", "call-closure-v1", "table-fallback-v1", "cross-call-loop-v1", "unified-pipeline-v1", "cli-print-v1", "cli-startup-v1", "cli-number-v1", "int-arith-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
+        inline for (.{ "pi", "ring", "ring-v2", "sieve-v1", "dense-loop-v1", "dense-alloc-v1", "record-shape-v1", "call-closure-v1", "table-fallback-v1", "cross-call-loop-v1", "unified-pipeline-v1", "bool-array-v1", "cli-print-v1", "cli-startup-v1", "cli-number-v1", "int-arith-v1", "objects-v1", "decimal-v1", "number-v1", "utf8-v1", "shortest-v1", "significant-v1" }) |id| {
             const judge_module = b.createModule(.{
                 .root_source_file = b.path("aot/blind/" ++ id ++ "/judge.zig"),
                 .target = target,

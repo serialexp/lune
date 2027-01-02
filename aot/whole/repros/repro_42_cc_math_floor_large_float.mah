@@ -1,0 +1,4 @@
+local f = function()
+    return 1
+end
+print(math.floor(1e30), math.floor(1 / 0), f())

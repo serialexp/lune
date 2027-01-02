@@ -77,7 +77,9 @@ it as a labelled comparison only. Older sealed cohorts that took `entry.zig`
 stay as they are and are no precedent for a new packet.
 Keep it out of the blind cohort. Only compare identical contracts. Freeze the
 public packet, private oracle, resource limits, scoring protocol and revision
-budget before invitations. Exercise the judge on a correct control, deliberately
+budget before invitations. Write-protect every newly pinned Gate 1 VM binary
+(`gate1-vm/mahina` with `chmod 0555`, `SHA256SUMS` with `chmod 0444`) — never
+leave pinned binaries writable (`0755`/`0644`). Exercise the judge on a correct control, deliberately
 wrong answers, boundary cases, ABI violations and isolation failures. Use
 `just trial-test` and the relevant native tests; check what they actually cover.
 No provider calls from tests. Fail closed if the judge or isolation is missing.
@@ -212,6 +214,11 @@ JIT transfer candidates):
 2. **Immutable Freeze (`gate5-candidate/`):**
    - Build and freeze ReleaseSafe `aot-compile`, ReleaseFast `aot-compile-peer`,
      `candidate.tsv`, and `SHA256SUMS` with zero subsequent compiler edits.
+   - Immediately write-protect the frozen bundle: `chmod 0555` on
+     `gate5-candidate/{aot-compile,aot-compile-peer}` and `chmod 0444` on
+     `gate5-candidate/{candidate.tsv,SHA256SUMS}` (never writable `0755`/`0644`;
+     keep `.zig-cache/aot-compile` writable `0755` for Zig builds), and verify
+     with `sha256sum -c SHA256SUMS` and `aot/check/preseal.mah --freeze-dir`.
 3. **Independent Unseen Private Scoring (`@stormy-wolf`):**
    - **New unseen cohort holdout:** score the new cohort's unseen private
      holdout preset (`0` failures, `0` `JIT PROCESS FAILURE`s, `0` `tier0`/`jit`

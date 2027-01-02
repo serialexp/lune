@@ -1,0 +1,6 @@
+local r = { x = -1, s = -64, y = 7, m = math.mininteger }
+if (tonumber(arg[1]) or 0) == 1 then
+    r.s = -1
+    r.m = 1
+end
+print(r.x ~>> r.s, r.y << r.m)

@@ -1,13 +1,14 @@
--- Same operation through direct, aliased, indirect and open calls.
+-- The same operation through direct, aliased and open calls. A builtin that only a run-time
+-- dispatch could find is refused: see `test_deferred_untrialed.mah`.
 return function(check)
-    check("math-calls", [=[local m=math local ops={m.abs,m.floor,m.min,m.max,m.fmod}
-    local function apply(f,...) return f(...) end
-    local function tail(...) return ... end
+    check("math-calls", [=[local m=math
+    local function tail3(a,b,c) return a,b,c end
+    local function tail2(a,b) return a,b end
     local x=tonumber(arg[1]) or 7
-    for i=1,5 do local f=ops[i] local a,b=f(x,3,-2,4.5) print(a,b,apply(f,x,3,-2,4.5)) end
-    print(m.min(1,tail(4,0,-8)),m.max(tail(9,1,6)),m.fmod(x,tail(3,5)))
-    local abs=m.abs local function close(n) return abs(n) end print(close(x),abs==ops[1],m.max==m.min)
-    local key='abs' print(m[key](x))
+    local a,b=m.abs(x,3,-2,4.5) print(a,b,m.floor(x,3,-2,4.5)) a,b=m.min(x,3,-2,4.5)
+    print(a,b,m.max(x,3,-2,4.5)) a,b=m.fmod(x,3,-2,4.5) print(a,b)
+    print(m.min(1,tail3(4,0,-8)),m.max(tail3(9,1,6)),m.fmod(x,tail2(3,5)))
+    local abs=m.abs local function close(n) return abs(n) end print(close(x))
     local f=m.floor f(x) print(m.floor(x,1),m.floor(x))]=], "-12.25")
     check("math-edge", [=[local min,max=math.min,math.max local a=-9223372036854775807-1
     local x=9007199254740993 local y=9007199254740992.0 local nan=0/0
@@ -17,15 +18,9 @@ return function(check)
     print(math.fmod(a,-1),math.fmod(-7,3),math.fmod(7,-3),math.fmod(-7.5,3),math.fmod(1,0.0))
     print(math.fmod(1e300,1e-290),math.fmod(-0.0,3),math.fmod(-1/0,2),math.fmod(3,1/0))]=], "")
     check("math-capture", [=[local f=math.floor
-    local function ok(x) return f(x)==3 end assert(ok(3.5))
-    local op=math.abs local function use(x) return op(x) end
-    local function wrap() return function() op=math.floor end end
-    print(use(-2.5)) wrap()() print(use(-2.5)) op=math.max print(use(-2.5))]=], "")
-    check("math-upvalue-write", [=[local op=math.abs local function use(x) return op(x) end
-    local function wrap() return function() op=math.floor end end
-    print(use(-2.5)) wrap()() print(use(-2.5))]=], "")
+    local function ok(x) return f(x)==3 end print(ok(3.5))
+    local op=math.abs local function use(x) return op(x) end print(use(-2.5))]=], "")
     check("math-method", [[math:abs(2)]], "")
-    check("math-method-table", [[local t={op=math.max} t:op(2)]], "")
     for i, expr in ipairs({
         "max(1,2,nil)",
         "min()",

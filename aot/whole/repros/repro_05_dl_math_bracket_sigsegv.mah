@@ -1,0 +1,7 @@
+local k = "floor"
+local f = math[k]
+local s = 0
+for i = 1, 1 do
+    s = s + f(1.5)
+end
+print(s)

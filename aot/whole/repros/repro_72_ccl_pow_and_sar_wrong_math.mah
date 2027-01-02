@@ -1,0 +1,7 @@
+local s = 0
+for i = 1, 4 do
+    s = s + (i // -2)
+end
+local a, n = 1, -3
+local b, m = -1, -64
+print(4.0 ^ 0.5, 2.0 ^ (0.0 / 0.0), a ~>> n, b ~>> m, s)

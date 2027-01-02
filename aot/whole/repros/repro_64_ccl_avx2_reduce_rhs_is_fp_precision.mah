@@ -1,0 +1,27 @@
+local function clamp(x, lo, hi)
+    if x < lo then
+        x = lo
+    end
+    if x > hi then
+        x = hi
+    end
+    return x
+end
+
+local function sum(flag, a, n)
+    local s = 9007199254740992
+    if flag then
+        s = 0.0
+    end
+    for i = 1, n do
+        local v = clamp(a[i], 0, 100)
+        s = s + v
+    end
+    return s
+end
+
+local a = {}
+for i = 1, 15 do
+    a[i] = 1
+end
+print(sum(false, a, 15))

@@ -67,9 +67,11 @@ local function exercise(id, reference, wrong, count)
             end
         end)
     end
-    local source = F.read(reference:gsub("aot/whole/", "aot/whole/reference/"))
+    local source = F.read(
+        reference:gsub("aot/blind/text%-controls/", "aot/blind/text-controls/reference/")
+    )
     if spec.judge == "aot/blind/float_judge.zig" then
-        source = F.read("aot/whole/reference/digits.zig")
+        source = F.read("aot/blind/text-controls/reference/digits.zig")
             .. source:gsub('^const digits = @import%("digits%.zig"%);', "const digits = @This();")
     end
     check(source)
@@ -80,26 +82,31 @@ end
 
 exercise(
     "decimal-v1",
-    "aot/whole/decimal.zig",
+    "aot/blind/text-controls/decimal.zig",
     "export fn decimal(_:i64,e:[*]u8,_:u8)[*]u8{return e;}",
     52
 )
 exercise(
     "number-v1",
-    "aot/whole/number.zig",
+    "aot/blind/text-controls/number.zig",
     "const R=extern struct{bits:i64,kind:u64};export fn number(_:[*]const u8)R{return .{.bits=0,.kind=0};}",
     18
 )
-exercise("utf8-v1", "aot/whole/utf8.zig", "export fn utf8(_:[*]const u8)u32{return 1;}", 18)
+exercise(
+    "utf8-v1",
+    "aot/blind/text-controls/utf8.zig",
+    "export fn utf8(_:[*]const u8)u32{return 1;}",
+    18
+)
 exercise(
     "shortest-v1",
-    "aot/whole/shortest.zig",
+    "aot/blind/text-controls/shortest.zig",
     "export fn shortest(_:u64,_:[*]u8)u32{return 0;}",
     16
 )
 exercise(
     "significant-v1",
-    "aot/whole/significant.zig",
+    "aot/blind/text-controls/significant.zig",
     "export fn significant(_:u64,_:u8,_:[*]u8)u32{return 0;}",
     272
 )

@@ -1,0 +1,9 @@
+local f = function()
+    return 1
+end
+local s = { 1, 2, nil }
+local a = {}
+a[1] = 10
+a[2] = 20
+a[2] = nil
+print(#s, #a, f())

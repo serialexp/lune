@@ -1,0 +1,11 @@
+local n = 3.5
+local rows = {}
+for i = 1, n do
+    rows[i] = { x = i }
+end
+for i = n, 1, -1 do
+    local r = rows[i]
+    if r then
+        print(r.x)
+    end
+end

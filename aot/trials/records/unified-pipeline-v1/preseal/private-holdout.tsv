@@ -1,0 +1,12 @@
+cohort	unified-pipeline-v1
+status	PASS
+candidate_sha256	a500a6c60cf16658a015597de9c81df0f1b4c0593db9389203c3e6ef35c8c0b4
+binary_sha256	35e89abd890d8117b4eece305f60b143f76fcfbea8132a6b69da500d29d9a3f7
+private_tsv_sha256	9fdec479f36fd6f76e4bedea0db8fe9fb5858257e4196ecc311514e49379a0cc
+checks_total	52
+checks_passed	52
+failures	0
+refusals	0
+mismatches	0
+jit_process_failures	0
+tier0_regressions	0

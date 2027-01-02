@@ -1,0 +1,10 @@
+for iter = 1, 2 do
+    local rows = {}
+    if iter == 1 then
+        for i = 1, 3 do
+            rows[i] = {}
+        end
+    end
+    local r = { x = 1 }
+    print(#rows, r.x)
+end

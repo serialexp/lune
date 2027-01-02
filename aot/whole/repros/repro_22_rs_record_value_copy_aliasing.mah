@@ -1,0 +1,5 @@
+local arr = {}
+arr[1] = { v = 10 }
+local ref = arr[1]
+arr[1] = { v = 99 }
+print(ref.v, arr[1].v)

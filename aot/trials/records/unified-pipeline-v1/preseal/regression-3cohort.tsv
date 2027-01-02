@@ -1,0 +1,9 @@
+cohort	unified-pipeline-v1
+status	PASS
+candidate_sha256	a500a6c60cf16658a015597de9c81df0f1b4c0593db9389203c3e6ef35c8c0b4
+binary_sha256	35e89abd890d8117b4eece305f60b143f76fcfbea8132a6b69da500d29d9a3f7
+sealed_history	cli-startup-v1,cli-print-v2,cli-number-v1,int-arith-v1,dense-alloc-v1,dense-loop-v1,record-shape-v1,call-closure-v1,table-fallback-v1,cross-call-loop-v1
+sealed_history_count	10
+cohort_row	cli-number-v1	PASS	0	0	true	true	ad6878773f5aa7a11ed7be0b1b76458fb3205378ef3efa2406e450e2f3853328
+cohort_row	dense-loop-v1	PASS	0	0	true	true	25cc6c6e0f0e11d48f6fe8bf3e019e1b1440fc17af934b9b8c909b3d882266ae
+cohort_row	cross-call-loop-v1	PASS	0	0	true	true	56cc94dc572014b01164e339b68fa02b18c1f12cee48628ac159390ca76bd0bf

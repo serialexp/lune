@@ -1,0 +1,4 @@
+cohort	programs	checks	candidate_refusals	previous_compiled	previous_refused	jit_failures	tier0_rss_regressions	cand_jit_warm_min	cand_jit_warm_max	cand_jit_cold_min	cand_jit_cold_max	nonblocking_regressions	private_tsv_sha256	candidate_manifest_sha256	verdict
+cli-number-v1	7	17	0	7	0	0	0	0.13	0.25	0.09	0.15	34	ad6878773f5aa7a11ed7be0b1b76458fb3205378ef3efa2406e450e2f3853328	a500a6c60cf16658a015597de9c81df0f1b4c0593db9389203c3e6ef35c8c0b4	PASS
+dense-loop-v1	10	57	0	10	0	0	0	0.06	0.98	0.06	0.92	31	25cc6c6e0f0e11d48f6fe8bf3e019e1b1440fc17af934b9b8c909b3d882266ae	a500a6c60cf16658a015597de9c81df0f1b4c0593db9389203c3e6ef35c8c0b4	PASS
+cross-call-loop-v1	10	43	0	10	0	0	0	0.04	0.85	0.04	0.84	34	56cc94dc572014b01164e339b68fa02b18c1f12cee48628ac159390ca76bd0bf	a500a6c60cf16658a015597de9c81df0f1b4c0593db9389203c3e6ef35c8c0b4	PASS

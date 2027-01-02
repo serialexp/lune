@@ -1,0 +1,5 @@
+local p = {
+    a = { b = 1 },
+}
+p["a.b"] = 2
+print(p.a.b, p["a.b"])

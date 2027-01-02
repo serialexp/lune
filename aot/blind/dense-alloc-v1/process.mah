@@ -34,7 +34,7 @@ local root = F.cmd({ "mktemp", "-d", F.cmd({
 print(root)
 F.publish(root .. "/seed", tostring(seed) .. "\n")
 local vm = root .. "/vm"
-F.cmd({ "cp", "--reflink=never", pinned, vm })
+F.pin_executable(pinned, vm)
 local usage = root .. "/usage"
 for _, name in ipairs({ "measure", "cold" }) do
     F.cmd({

@@ -1,0 +1,9 @@
+local x = 10
+local r = { a = 5 }
+
+local function f()
+    return r.a + x
+end
+
+x = 20
+print(f())

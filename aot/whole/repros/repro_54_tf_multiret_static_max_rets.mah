@@ -1,0 +1,12 @@
+local dk = arg[1] or "dyn"
+local t = {}
+t[dk] = "s"
+
+local function g(x)
+    if x == 1 then
+        return 10, 20
+    end
+    return 30
+end
+
+print(t[dk], g(2))

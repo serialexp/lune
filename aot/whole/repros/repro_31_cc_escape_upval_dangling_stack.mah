@@ -1,0 +1,19 @@
+local saved
+
+local function f()
+    local r = { x = 42 }
+    saved = r
+end
+
+local function clobber(a, b, c, d)
+    local e, g, h, j = a + 1, b + 2, c + 3, d + 4
+    for i = 1, 2 do
+        e = e + g + h + j
+    end
+    return e
+end
+
+local fs = { f }
+fs[1]()
+local _ = clobber(1, 2, 3, 4)
+print(saved.x)

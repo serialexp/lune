@@ -116,16 +116,16 @@ local ok, err = pcall(function()
     check(jit_text:find("jit_checked\ttrue", 1, true) ~= nil, "jit report missing jit_checked=true")
     check(jit_text:find("failures\t0", 1, true) ~= nil, "jit report has failures")
 
-    -- 3. Mock AOT compiler wrapper (compiles via #!/bin/sh forwarding to VM; refuses untrialed features)
+    -- 3. Mock AOT compiler wrapper (compiles via #!/bin/sh forwarding to VM; refuses the refusal probes)
     local mock_ok = tmp .. "/mock_aot_ok.sh"
     write_file(mock_ok, [=[#!/bin/sh
 set -e
 if [ "$1" = "--no-opt" ]; then shift; fi
 src="$1"
-if grep -qE 'io\.write|string\.format|pairs\(|\.\.\.|<close>' "$src"; then
+case "$src" in */untrialed_*|*/unbounded_*)
   echo "$src:1: UnsupportedOperation (untrialed)" >&2
-  exit 1
-fi
+  exit 1 ;;
+esac
 exe="${src%.mah}"
 cat > "$exe" <<EOF
 #!/bin/sh
@@ -163,13 +163,19 @@ chmod +x "$exe"
         aot_text:find("binary_sha256\t" .. mock_ok_sha, 1, true) ~= nil,
         "aot report not bound to binary sha256"
     )
+    local expected_fg_sha = sha256_file("tools/fuzz_gen.zig")
+    check(
+        aot_text:find("fuzz_gen_sha256\t" .. expected_fg_sha, 1, true) ~= nil,
+        "aot report missing/mismatched fuzz_gen_sha256"
+    )
+    check(out1:find("_fz_k", 1, true) == nil, "--show contains banned dummy _fz_k salt")
     check(
         aot_text:find("no_opt_checked\ttrue", 1, true) ~= nil,
         "aot report missing no_opt_checked=true"
     )
     check(
-        aot_text:find("expected_refusals\t5", 1, true) ~= nil,
-        "expected_refusals must be 5:\n" .. aot_text
+        aot_text:find("expected_refusals\t27", 1, true) ~= nil,
+        "expected_refusals must be 27:\n" .. aot_text
     )
     check(
         aot_text:find("distinct_executed\t27", 1, true) ~= nil,
@@ -245,8 +251,8 @@ exit 1
     check(not rp.ok, "compiler panic should fail closed")
     local panic_text = read_file(rep_panic)
     check(
-        panic_text:find("compiler_panics\t6", 1, true) ~= nil,
-        "compiler_panics should count seed + 5 refusal probes:\n" .. panic_text
+        panic_text:find("compiler_panics\t28", 1, true) ~= nil,
+        "compiler_panics should count seed + 27 refusal probes:\n" .. panic_text
     )
     check(
         panic_text:find("expected_refusals\t0", 1, true) ~= nil,
@@ -268,6 +274,75 @@ exit 1
         "10000",
     })
     check(not rq.ok, "unmet --min-distinct must fail closed")
+    -- 7. Two-scale RSS: a compiler whose output grows with n fails, a flat one passes.
+    -- The mock replays tier-0 output through `cat`, so only the leak itself uses memory.
+    local leak = tmp .. "/leak.mah"
+    write_file(leak, "local held = {}\nfor i = 1, tonumber(arg[1]) do held[i] = { i } end\n")
+    for _, leaks in ipairs({ false, true }) do
+        local mock = tmp .. "/mock_rss_" .. tostring(leaks) .. ".sh"
+        write_file(
+            mock,
+            table.concat(
+                {
+                    "#!/bin/sh",
+                    "set -e",
+                    'if [ "$1" = "--no-opt" ]; then shift; fi',
+                    'exe="${1%.mah}"',
+                    'for n in "" 1100 22000; do',
+                    '  [ -e "$exe.out$n" ] || ./zig-out/bin/mahina "$1" $n > "$exe.out$n" 2>/dev/null || :',
+                    "done",
+                    'cat > "$exe" <<EOF',
+                    "#!/bin/sh",
+                    leaks and '[ -z "\\$1" ] || ./zig-out/bin/mahina ' .. leak .. ' "\\$1"' or ":",
+                    'exec cat "$exe.out\\$1"',
+                    "EOF",
+                    'chmod +x "$exe"',
+                    "",
+                },
+                "\n"
+            )
+        )
+        proc.run({ "chmod", "+x", mock, check = true })
+        local rep = tmp .. "/rss_" .. tostring(leaks) .. ".tsv"
+        local rr, rss_out, rss_err = run({
+            vm,
+            "tools/fuzz.mah",
+            "--vm",
+            vm,
+            "--aot",
+            mock,
+            "--profile=aot",
+            "--shape",
+            "general",
+            "--seed",
+            "0",
+            "--rss-check",
+            "--rss-scales",
+            "1100-22000",
+            "--report",
+            rep,
+            "--out",
+            tmp .. "/repros-rss",
+        })
+        check(rr.ok == not leaks, "two-scale RSS verdict is wrong:\n" .. rss_out .. rss_err)
+        local rss_text = read_file(rep)
+        check(
+            rss_text:find("rss_check\t" .. (leaks and "FAIL" or "PASS"), 1, true) ~= nil,
+            "wrong rss_check:\n" .. rss_text
+        )
+        check(
+            rss_text:find("rss_failures\t" .. (leaks and "72" or "0") .. "\n", 1, true) ~= nil,
+            "36 probes in 2 modes must all give the same verdict:\n" .. rss_text
+        )
+    end
+    local small = run({
+        vm,
+        "tools/fuzz.mah",
+        "--rss-check",
+        "--rss-scales",
+        "1000-20000",
+    })
+    check(not small.ok, "--rss-scales within the 1,024-trip bound must be refused")
 end)
 
 cleanup()
@@ -275,5 +350,5 @@ if not ok then
     die(tostring(err))
 end
 print(
-    "test_fuzz: PASS (6/6 suites: determinism, 3-way jit, 3-way aot+refusal+sha, mismatch, panic, quota)"
+    "test_fuzz: PASS (7/7 suites: determinism, 3-way jit, 3-way aot+refusal+sha, mismatch, panic, quota, two-scale rss)"
 )

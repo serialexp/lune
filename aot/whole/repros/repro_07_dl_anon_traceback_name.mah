@@ -1,0 +1,6 @@
+local f = function(x)
+    return 1 // x
+end
+for i = 1, 1 do
+end
+print(f(0))

@@ -1,0 +1,8 @@
+local cnt = 0
+for i = math.mininteger, math.mininteger + 8, 10 do
+    cnt = cnt + 1 + (i // -2) * 0
+    if cnt > 5 then
+        break
+    end
+end
+print(cnt)

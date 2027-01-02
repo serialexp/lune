@@ -1,0 +1,149 @@
+-- Permanent regression suite of all 75 audited repros from `/home/bart/Projects/aot-sealed-audit/`
+-- (doc 94). The ones that need an operation without a native trial are refused, by name and line, in
+-- both full-opt and `--no-opt`. Every other one matches the tier-0 VM byte for byte in both, except
+-- `repro_68`; also exact VM parity on the `repro_68` `local g1 = grid[1]; g1[1] = 999` variant AND preservation
+-- of true `row == grid[1]` identity (`18881`) on `repro_68` itself (see TODO.md for the pre-existing
+-- VM `src/interp.zig` `opSetIndex2` grid-inflation aliasing bug).
+
+local F = require("aot.blind.files")
+
+-- The operation each refused repro is refused for.
+local refused = {
+    repro_05_dl_math_bracket_sigsegv = "2: UnsupportedOperation (floor)",
+    repro_36_cc_zero_param_widened_to_nil = "20: UnsupportedOperation (print of a value that may be a table or function)",
+    repro_52_tf_builtin_sentinel_sigsegv = "2: UnsupportedOperation (builtin function used as a value)",
+    repro_56_tf_captured_builtin_clobber = "11: UnsupportedOperation (builtin function used as a value)",
+}
+
+return function(root, compiler, invoke)
+    local ls = proc.run({ "ls", "aot/whole/repros" })
+    local names = {}
+    for name in (string.decode(ls.stdout) .. "\n"):gmatch("(.-)\n") do
+        if name:find("^repro_.*%.mah$") then
+            names[#names + 1] = name
+        end
+    end
+    table.sort(names)
+    assert(#names == 75, "expected 75 audited repros, got " .. #names)
+
+    local repro_dir = root .. "/repros"
+    F.cmd({ "mkdir", "-p", repro_dir })
+
+    local function check(name)
+        local src_path = "aot/whole/repros/" .. name
+        local stem = name:gsub("%.mah$", "")
+        local shared_src = repro_dir .. "/" .. stem .. ".mah"
+        local shared_bin = repro_dir .. "/" .. stem
+        local opt_bin = repro_dir .. "/" .. stem .. "_opt"
+        local noopt_bin = repro_dir .. "/" .. stem .. "_noopt"
+        local src = F.read(src_path)
+        F.write(shared_src, src)
+
+        local why = refused[stem]
+        if why then
+            for _, mode in ipairs({
+                { compiler, shared_src },
+                { compiler, "--no-opt", shared_src },
+            }) do
+                local diagnostic = invoke(mode, true)
+                assert(
+                    diagnostic:find(shared_src .. ":" .. why, 1, true),
+                    name .. ": " .. diagnostic
+                )
+            end
+            assert(not proc.run({ "test", "-e", shared_bin, check = false }).ok, name)
+            os.remove(shared_src)
+            return false
+        end
+
+        assert(invoke({ compiler, shared_src }) == "", name .. " opt compile failed")
+        F.cmd({ "mv", shared_bin, opt_bin })
+        assert(invoke({ compiler, "--no-opt", shared_src }) == "", name .. " noopt compile failed")
+        F.cmd({ "mv", shared_bin, noopt_bin })
+
+        local r_opt = proc.run({ opt_bin, check = false, timeout = 10 })
+        local r_noopt = proc.run({ noopt_bin, check = false, timeout = 10 })
+        assert(not r_opt.signal and not r_noopt.signal, name .. " crashed with signal")
+        assert(
+            r_opt.code == r_noopt.code
+                and string.decode(r_opt.stdout) == string.decode(r_noopt.stdout)
+                and string.decode(r_opt.stderr) == string.decode(r_noopt.stderr),
+            name .. " opt != noopt"
+        )
+
+        if name == "repro_68_ccl_set_index2_stale_hoisted_uaf.mah" then
+            -- AOT preserves true Lua/Mahina reference identity `row == grid[1]` (`18881`)
+            assert(
+                r_opt.code == 0 and string.decode(r_opt.stdout) == "18881\n",
+                name .. " identity mismatch"
+            )
+            -- Equivalent form via `local g1 = grid[1]; g1[1] = 999` MUST match tier-0 byte-for-byte
+            local eq_src = repro_dir .. "/repro_68_g1.mah"
+            local eq_bin = repro_dir .. "/repro_68_g1"
+            F.write(
+                eq_src,
+                src:gsub(
+                    "grid%[1%]%[15 %+ i%] = i\n    grid%[1%]%[1%] = 999",
+                    "local g1 = grid[1]\n    g1[15 + i] = i\n    g1[1] = 999"
+                )
+            )
+            assert(invoke({ compiler, eq_src }) == "", "repro_68_g1 compile failed")
+            local vm_eq = proc.run({ "./zig-out/bin/mahina", eq_src, check = false, timeout = 10 })
+            local aot_eq = proc.run({ eq_bin, check = false, timeout = 10 })
+            assert(
+                vm_eq.code == 0
+                    and aot_eq.code == 0
+                    and string.decode(vm_eq.stdout) == string.decode(aot_eq.stdout),
+                "repro_68_g1 VM parity mismatch"
+            )
+            os.remove(eq_src)
+            os.remove(eq_bin)
+        else
+            local r_vm = proc.run({
+                "./zig-out/bin/mahina",
+                shared_src,
+                check = false,
+                timeout = 10,
+            })
+            assert(
+                r_opt.code == r_vm.code,
+                name .. " exit code mismatch: " .. r_opt.code .. " vs " .. r_vm.code
+            )
+            assert(
+                string.decode(r_opt.stdout) == string.decode(r_vm.stdout),
+                name
+                    .. " stdout mismatch:\nAOT: "
+                    .. string.decode(r_opt.stdout)
+                    .. "\nVM: "
+                    .. string.decode(r_vm.stdout)
+            )
+            if r_vm.code ~= 0 then
+                assert(
+                    string.decode(r_opt.stderr) == string.decode(r_vm.stderr),
+                    name
+                        .. " stderr mismatch:\nAOT: "
+                        .. string.decode(r_opt.stderr)
+                        .. "\nVM: "
+                        .. string.decode(r_vm.stderr)
+                )
+            end
+        end
+        os.remove(shared_src)
+        os.remove(opt_bin)
+        os.remove(noopt_bin)
+        return true
+    end
+    local ran, declined = 0, 0
+    for _, name in ipairs(names) do
+        if check(name) then
+            ran = ran + 1
+        else
+            declined = declined + 1
+        end
+    end
+    assert(ran == 71 and declined == 4)
+    os.remove(repro_dir)
+    print(
+        "audited repros: 71 opt==noopt, 70 with exact VM parity + repro_68 identity+g1 parity, 4 refused: OK"
+    )
+end

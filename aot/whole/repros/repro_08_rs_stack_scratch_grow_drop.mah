@@ -1,0 +1,8 @@
+local rows = {}
+for i = 1, 10 do
+    rows[i] = { x = i }
+end
+for i = 1, 5 do
+    rows[#rows + 1] = { x = 100 + i }
+end
+print(rows[1].x, rows[11].x, #rows)

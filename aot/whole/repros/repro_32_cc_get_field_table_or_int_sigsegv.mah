@@ -1,0 +1,9 @@
+local function pick(c)
+    if c then
+        return { a = 1 }
+    else
+        return 5
+    end
+end
+
+print(pick(false).a)

@@ -1,0 +1,8 @@
+local a = { 1 }
+local k = #a + 10
+local y = k / 2
+for i = 1.0, 3.0 do
+    if i > 1.0 then
+        local _ = math.floor(y)
+    end
+end

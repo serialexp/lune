@@ -37,6 +37,30 @@ function F.write(path, data)
     f:close()
 end
 
+-- Copy a pinned executable binary and write-protect it (0555) so probes cannot truncate it.
+function F.pin_executable(src, dst)
+    F.cmd({
+        "cp",
+        "--reflink=never",
+        "--",
+        src,
+        dst,
+    })
+    F.cmd({ "/usr/bin/chmod", "0555", "--", dst })
+end
+
+-- Copy a frozen non-executable artifact (e.g. candidate.tsv, SHA256SUMS) as read-only (0444).
+function F.pin_file(src, dst)
+    F.cmd({
+        "cp",
+        "--reflink=never",
+        "--",
+        src,
+        dst,
+    })
+    F.cmd({ "/usr/bin/chmod", "0444", "--", dst })
+end
+
 -- Link a private, complete report into place without overwriting old evidence.
 function F.publish(path, data)
     local temp = F.cmd({ "mktemp", "--", path .. ".XXXXXXXX" })

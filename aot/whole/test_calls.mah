@@ -43,75 +43,25 @@ print(field({x=4}),wide(1,2,3),open(1,2))]])
             os.remove(exe)
         end
     end
-    for _, result in ipairs({ "1,2", "3", "false,2", "8,{}", "nil,3" }) do
-        check(
-            "format" .. #result,
-            "local function f(...) return ... end print(string.format('%d:%d',f(" .. result .. ")))",
-            ""
-        )
-    end
-    require("aot.whole.test_iteration")(check)
+    -- Untrialed features (`string.format`, `pairs`/`ipairs`/`next`/generic `for`, varargs `...`,
+    -- `<close>`, displayed tables and functions, globals and the other groups of `TODO.md`) are
+    -- verified to cleanly refuse in `test_deferred_untrialed.mah` (Doc 94 D1 Option A).
     require("aot.whole.test_math")(check)
-    check("closing-error", [[local function f() end for k in f,nil,nil,{} do print(k) end]], "")
-    check("ipairs", [==[local t={10,false,30,nil,50}
-    local x=0 for i,v,w in ipairs(t) do print(i,v,w,w==nil) x=x+i if i==2 then t[4]=40 t[5]=nil end end print(x)
-    local f,s,c=ipairs(t) print(f,s==t,c,f(s,c)) print(f(s,1.0)) print(f(s,4))
-    print(ipairs,ipairs({}))]==], "")
-    check("ipairs-alias", [==[local p=ipairs local list={p}
-    local function pass(f,...) return f(...) end
-    local t={false,2,3} for i,v in list[1](t) do print(i,v) end
-    for i,v in pass(p,t) do print(i,v) if i==1 then t[2]=nil end end
-    local f,s,c=pass(p,t) print(f(s,c)) print(f(s,1)) print(f(s,2)) print(p==ipairs)]==], "")
-    check("ipairs-rebind", [==[local old=ipairs local t={1,2}
-    ipairs=function(x) return old(x) end for i,v in ipairs(t) do print(i,v) end
-    ipairs=nil print(ipairs,old(t))]==], "")
-    check("ipairs-grow", [==[local t={1} local sum=0 for i,v in ipairs(t) do
-        sum=sum+v if i<10000 then t[i+1]=i+1 end end print(sum)
-    local f=ipairs(t) t[-9223372036854775807-1]=99 print(f(t,9223372036854775807))]==], "")
-    check("ipairs-error", [[local function f(p) return p(false) end f(ipairs)]], "")
-    check("ipairs-missing", [[ipairs()]], "")
-    check("inext-error", [[local f=ipairs({}) f(nil)]], "")
-    check("iterator", [==[local function step(t,k)
-        if k==nil then return false,t[1] end
-        if k==false then return 2,t[2] end
-    end
-    local sum=0
-    for k,v,x in step,{4,7},nil do print(k,v,x) sum=sum+v end
-    print(sum)]==], "")
-    check("iterator-capture", [==[local function step(n,k) if k<n then return k+1,{k} end end
-    local t={}
-    for k,v in step,4,0 do local i,x=k,v t[k]=function() return i,x[1] end if k==3 then break end end
-    print(t[1]()) print(t[3]())]==], "")
-    check(
-        "iterator-empty",
-        [[local function step() end for k in step do print(1) end print(2)]],
-        ""
-    )
-    check(
-        "iterator-empty-body",
-        [=[local n=0 local function step() n=n+1 if n<3 then return false end end
-    for k in step do end print(n)]=],
-        ""
-    )
-    check("iterator-factory", [[local function step(_,k) if k<4 then return k+1 end end
-    local function make() return step,nil,0 end
-    for k in make() do if k==2 then break end print(k) end]], "")
-    check("display", [=[local t={} local f=function(...) return ... end
-    local a={t,f} print(f(f,t,a,t)) for i=1,15 do print({}) end print(a[1],a[2])]=], "")
-    check("display-capture", [[local x=0 local function f() x={} end f() x[1]=x print(x,x[1])]], "")
     check("fixed", [=[local t={function() return end,function(x,y) return y,x end,
-    function(a,b,c) return a+b+c end,function(x,...) return ... end}
+    function(a,b,c) return a+b+c end}
     local a=t[1](2) local b=t[2](3) local c=t[2](1,2,3) local d=t[3](2,3,4)
-    local e=t[4](1,2,3) local f=t[4](1) print(a,b,c,d,e,f,t[2](7,8))]=], "")
-    check("open-fixed", [=[local t={function(...) return ... end,function(x,y) return x,y end}
-    print(t[2](t[1]()),t[2](t[1](9)),t[2](t[1](8,7,6)))]=], "")
+    print(a,b,c,d,t[2](7,8))]=], "")
     check("kept-parameter", [=[local t={function(obj,k)
     local a={k} local b={a} obj.next=b return obj,k end}
     local a,b=t[1]({x=42},true) print(a.x,a.next[1][1],b)]=], "")
-    check("renamed", [[local f=function(x) assert(x) end local alias=f alias(false)]], "")
+    check(
+        "renamed",
+        [[local f=function(x) if not x then error("off") end end local alias=f alias(false)]],
+        ""
+    )
     check("mixed-stack", [=[local even,odd
     even=function(n,t) if n==0 then return t.x end return odd(n-1,t,true) end
-    odd=function(n,t,...) local k={t} if n==0 then return k[1].x end return even(n-1,t) end
+    odd=function(n,t,f) local k={t} if n==0 then return k[1].x end return even(n-1,t) end
     print(even(tonumber(arg[1]) or 2,{x=42}))]=], "200")
     check("mixed-arithmetic", [=[local t={function(n,x)
     if n then return x+1 end return x+0.5 end}
@@ -125,7 +75,7 @@ print(field({x=4}),wide(1,2,3),open(1,2))]])
     print(even(15),odd(22))]], "")
     check(
         "recursive",
-        [[function fib(n) if n<2 then return n end return fib(n-1)+fib(n-2) end print(fib(14))]],
+        [[local function fib(n) if n<2 then return n end return fib(n-1)+fib(n-2) end print(fib(14))]],
         ""
     )
     check(
@@ -136,16 +86,6 @@ print(field({x=4}),wide(1,2,3),open(1,2))]])
     check(
         "factory",
         [[local function make(x) return function(y) x=x+y return x end end local function apply(f,y) return f(y) end local t={make} local f=t[1](5) print(apply(f,4),apply(f,9))]],
-        ""
-    )
-    check(
-        "varargs",
-        [[local function f(...) return 1,... end local function g(a,b,c,d) return d,c,b,a end print(g(f(2,3,4)),g(f(5))) ]],
-        ""
-    )
-    check(
-        "destructure",
-        [[local function sum(n,...) local a,b,c=... return n,a,b,c end print(sum(2,3,4))]],
         ""
     )
     check(

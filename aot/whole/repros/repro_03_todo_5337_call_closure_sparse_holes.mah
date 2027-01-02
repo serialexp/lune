@@ -1,0 +1,9 @@
+local f = function()
+    return 1
+end
+local r, a, b, c = {}, {}, {}, {}
+r[5] = { x = 10 }
+a[5] = 42
+b[5] = 3.5
+c[5] = true
+print(r[2] == nil, #r, a[2], b[2], c[2], f())

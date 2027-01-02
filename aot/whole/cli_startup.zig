@@ -3,24 +3,17 @@
 const std = @import("std");
 const x = @import("../../src/x64.zig");
 const Asm = x.Assembler;
-const Options = @import("passes.zig").Options;
 const diagnostic = "mahina: error: command-line argument is not valid UTF-8\n";
 
-pub fn compile(gpa: std.mem.Allocator, p: *const @import("../../src/bytecode.zig").Proto, options: *Options) !?[]u8 {
-    if (p.code.len != 1 or p.code[0].op != .ret or p.code[0].b != 0 or
-        p.protos.len != 0 or p.upvalues.len != 0) return null;
+fn emitEmptyElfBody(gpa: std.mem.Allocator) ![]u8 {
     var a = Asm.init(gpa);
     defer a.deinit();
-    // Fixed prelude, independent of source and runtime argc. Reserve each
-    // stream once; these are hints, not encoding limits or validation facts.
     try a.code.ensureTotalCapacityPrecise(gpa, 832);
     try a.labels.ensureTotalCapacityPrecise(gpa, 36);
     try a.fixups.ensureTotalCapacityPrecise(gpa, 68);
     try emitArgvUtf8Prelude(&a);
-    try options.map.end(.startup, a.code.items.len);
     try a.xorRegReg(.rdi, .rdi);
     try linuxExit(&a);
-    try options.map.end(.body, a.code.items.len);
     try a.resolve();
     return try a.code.toOwnedSlice(gpa);
 }
@@ -289,8 +282,7 @@ test "aot.CLI startup: actual empty ELF validates raw arguments before effects" 
     defer tmp.cleanup();
     var buf: [128]u8 = undefined;
     const path = try std.mem.print(&buf, ".zig-cache/tmp/{s}/startup", .{tmp.sub_path});
-    var options = Options{};
-    const code = (try compile(testing.allocator, &.{ .code = &.{.{ .op = .ret }} }, &options)).?;
+    const code = try emitEmptyElfBody(testing.allocator);
     defer testing.allocator.free(code);
     try @import("elf.zig").publish(testing.io, path, code);
     try runner.run(&.{path}, true);
@@ -311,18 +303,6 @@ test "aot.CLI startup: actual empty ELF validates raw arguments before effects" 
         long[32768 - i] = 0xff;
         try runner.run(&.{ path, valid, long[0 .. 32769 - i] }, false);
     }
-}
-
-test "aot.CLI startup: only an effect-free, zero-result singleton return qualifies" {
-    const bc = @import("../../src/bytecode.zig");
-    var options = Options{};
-    for ([_][]const bc.Instr{
-        &.{},
-        &.{.{ .op = .ret_close }},
-        &.{.{ .op = .ret, .b = 1 }},
-        &.{ .{ .op = .call }, .{ .op = .ret } },
-        &.{ .{ .op = .ret }, .{ .op = .ret } },
-    }) |code| try std.testing.expect(try compile(std.testing.allocator, &.{ .code = code }, &options) == null);
 }
 
 test "aot.CLI startup: guarded pointer and NUL boundaries agree with independent UTF-8 decoding" {
@@ -377,8 +357,7 @@ test "aot.CLI startup: pre-sized streams avoid growth without changing bytes" {
     try linuxExit(&a);
     try a.resolve();
     var after = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    var options = Options{};
-    const code = (try compile(after.allocator(), &.{ .code = &.{.{ .op = .ret }} }, &options)).?;
+    const code = try emitEmptyElfBody(after.allocator());
     defer after.allocator().free(code);
     try std.testing.expectEqualSlices(u8, a.code.items, code);
     try std.testing.expect(after.allocations <= 4 and after.allocations < before.allocations);

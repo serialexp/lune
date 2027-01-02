@@ -20,7 +20,7 @@ release:
 # zig-out/bin/mahina (Debug) — otherwise a test-only run leaves the installed CLI
 # stale and you debug a binary that predates your changes (costs a few seconds,
 # saves a debugging detour).
-test: build check-jit-boundaries fmt-check check-release-lib
+test: build check-jit-boundaries aot-arch-gate fmt-check check-release-lib
     ./zig-out/bin/mahina tools/test_json.mah
     zig build test
 
@@ -174,7 +174,7 @@ gen-unicode:
     python3 tools/gen_unicode_case.py --version 16.0.0 --ucd vendor/ucd/16.0.0/UnicodeData.txt --out src/gen/unicode_case.zig
 
 # Isolated packed-buffer reference. Build and run on the same x86-64 Linux host.
-aot-test:
+aot-test: aot-arch-gate
     zig build aot-test --summary all
 
 aot-build:

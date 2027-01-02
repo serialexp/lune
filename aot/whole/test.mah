@@ -39,8 +39,8 @@ return function(root)
 local function choose(x,y) return x and y or x end
 local t={seed=7,['東京']=9} t[a]=11
 print(arg[1] and 7 or 4,a,not arg[1],#a,a=='seed',a==arg[2],t.seed,t['東京'],t[a])
-print(choose(false,7),choose(nil,8),choose(0,'ok'),choose('',true),choose({},42))
-local v=0 for i=1,4 do print(v or 'lost') v=i==1 and 'x' or i==2 and {} or false end
+print(choose(false,7),choose(nil,8),choose(0,'ok'),choose('',true),choose(1.5,42))
+local v=0 for i=1,4 do print(v or 'lost') v=i==1 and 'x' or i==2 and 1.5 or false end
 local hit=0 local function touch() hit=hit+1 return 'hit' end
 print(a or touch(),false and touch(),arg[1] or touch(),hit)]=]
     for i, args in ipairs({
@@ -52,18 +52,13 @@ print(a or touch(),false and touch(),arg[1] or touch(),hit)]=]
     }) do
         program("truth" .. i, truth, args)
     end
-    program("args", [[local x=arg[2]; print(arg[1], x, arg[3]); io.write("!", 7)]], { "", "東京" })
+    program("args", [[local x=arg[2]; print(arg[1], x, arg[3])]], { "", "東京" })
     program(
         "loops",
         [[local x=1; for i=10,1,-1 do x=x+i*i end if x > 2 then print(x, true, nil, 7/2, #"東京") end]],
         {}
     )
-    program("escapes", [=[io.write("abc\0\n"); print([[text]], "\u{1F600}")]=], {})
-    program("large-write", 'io.write("start", "' .. string.rep("x", 16384) .. '", "end")', {})
-    program("csv", [[local n=tonumber(arg[1]) or 0
-for i=1,n do io.write("row,",i,",",i*2,"\n") end]], { "12000" })
-    program("progress", [[local n=tonumber(arg[1]) or 0
-for i=1,n do io.write("\rstep ",i) end print(" done")]], { "777" })
+    program("escapes", [=[print("abc\0\n"); print([[text]], "\u{1F600}")]=], {})
     program("labels", [[for i=1,tonumber(arg[1]) or 1 do print("line",i) end]], { "1000" })
     local pipe = root .. "/pipe"
     F.write(pipe .. ".lua", [[for i=1,tonumber(arg[1]) or 0 do print("line",i) end]])
@@ -136,28 +131,11 @@ repeat x=x-0.5 until x<0.0 print(x,y)]], { "11" })
     program(
         "cross-call",
         [[local n=tonumber(arg[1]) or 0 local x=0.5 local function inc(a) return a+1.0 end
-while x<n do x=inc(x) if x>8.0 then break end print(string.format("%.3g",x)) end print(x)]],
+while x<n do x=inc(x) if x>8.0 then break end print(x) end print(x)]],
         { "9.5" }
     )
     program("unordered", [[local n=tonumber(arg[1]) or 0 local x=n/0.0
 if x>0.0 then print(1) elseif x==x then print(2) else print(3) end]], { "0" })
-    program("globals", [[print(total)
-total=tonumber(arg[1]) or 2
-function add(x) total=total+x return total end
-function report(x) return add(x),total end
-print(report(3)) total=false print(total) total=nil print(total)
-total="東京" print(total) total=1.25 print(total)]], { "7" })
-    for i, n in ipairs({ "0", "1", "2" }) do
-        program("global-join" .. i, [[local n=tonumber(arg[1]) or 0
-if n>0 then flag=false else flag=3.75 end
-if flag then print("yes") end print(flag)
-for i=1,n do flag=i*2 end print(flag)]], { n })
-    end
-    program("global-loop", [[counter=7 while counter>0 do counter=counter-1 end print(counter)
-left="x" right="x" print(left==right,left=="x") right="y" print(left==right)]], {})
-    program("rebind", [[total=8 function step(n) total=total+n return total end
-local first=step for i=1,9 do if i==4 then function step(n) total=total-n return total end end
-print(step(i),first(1)) end step=nil print(step,total)]], {})
     program("captures", [=[local function make(x)
 local function change(n) x=x+n return x end local function get() return x end
 return {change,get} end
@@ -176,7 +154,6 @@ local function get() n=n+1 return obj end print(get():f(4),n)]], {})
     program("arg-adjust", [[local function f(a,b) return a,b end print(f(7),f(8,9,10))]], {})
     program("loop-closures", [=[local t={} for i=1,37 do t[i]=function() return i end end
 print(t[1](),t[29](),t[37]())]=], {})
-    program("dead", [[if false then print({}) end]], {})
     local recurrence = [[local n=tonumber(arg[2]) or 7
 local x=17
 for i=1,n do x=(x*13+5)%1009 end
@@ -235,14 +212,8 @@ local k=0 for i=9007199254740993,n do k=k+1 end print(k)]], { "9007199254740992.
         "1.7976931348623157e308",
     }) do
         program("float" .. i, [[local x=tonumber(arg[1]) or 7
-local msg=string.format("%.2g %.15g %.17g %%",x,x,x)
-print(x,msg)]], { n })
+print(x)]], { n })
     end
-    program(
-        "width",
-        [[local n=tonumber(arg[1]) or 0 io.write(string.format("(%8d)%d:%30d",n,n,n))]],
-        { "-103.0" }
-    )
     program("fields", [=[local n=tonumber(arg[1]) or 5
 local t={x=n,12,24,label="abc"}
 local u=t
@@ -286,7 +257,7 @@ s=s+(row.count or 0)+(row.sub and #row.sub or 0) end
 print(s,row.count,row.sub[1],#row.tag,row.tag.unknown,row.tag[1])]=], { "43" })
     program("nested-writes", [=[local t={{3,7},{9}} t[1][2]=8
 local k={} t[k]=t[2] t[k].value=42 print(t[1][2]+0,t[2].value+0,t[k]==t[2],k==t)]=], {})
-    local cycles = [=[local n=tonumber(arg[1]) or 50 t={}
+    local cycles = [=[local n=tonumber(arg[1]) or 50 local t={}
 for i=1,n do local p={x=i} p.self=p t[i]=p end
 local s=0 for i=1,n do s=s+t[i].self.x end print(s,#t)]=]
     local churn = [=[local n=tonumber(arg[1]) or 40
@@ -325,7 +296,7 @@ local n=tonumber(arg[1]) or 0 print(f(n),floor(n),floor(n/4)*5)]], { "-17.5" })
     program("early", [[local function matches(t,n) if #t~=n then return false end
 for i=1,n do if t[i]~=i then return false end end return true end
 local n=tonumber(arg[1]) or 2 local t={1,2,3}
-assert(matches(t,n)) print(matches(t,n+1))]], { "3" })
+print(matches(t,n),matches(t,n+1))]], { "3" })
     program(
         "descending-limit",
         [[local n=tonumber(arg[1]) or 0 local s=0 for i=6,n,-2 do s=s+i end print(s)]],
@@ -665,9 +636,7 @@ local a={3,4}; local b=a; b[1]=tonumber("0x12"); print(sum(a))]], {})
         )
     end
     for i, pair in ipairs({
-        { [[local n=tonumber(arg[1]) or 0 if n>0 then error("bad: "..n) end]], "1.75" },
-        { [[local n=tonumber(arg[1]) or 0 assert(n==3)]], "4" },
-        { [[local x=tonumber(arg[1]) or 1 print("before") print(string.format("%8d",x))]], "1.5" },
+        { [[local n=tonumber(arg[1]) or 0 if n>0 then error("bad") end]], "1.75" },
         { [[local x=tonumber(arg[1]) or 1 print(4%x)]], "0" },
         { [[local cfg={lo=1,hi=5,st=1,mod=tonumber(arg[1],10)}
 local a,b={},{} for i=1,5 do a[i],b[i]=i,i end
@@ -701,7 +670,6 @@ for p=1,3 do step(a,b,5) a,b=b,a end print(a[1])]], "0" },
         { [=[local t={} local function f() return 0 end t.f=f t.f=nil t.f()]=], "" },
         { [=[local t={function(k) return k+1 end} t[1]()]=], "" },
         { [=[local function f() error("bad") end f()]=], "" },
-        { [=[local function f() assert(false) end f()]=], "" },
         { [=[local function f() return 1//0 end
 local function g() return f() end
 print(g())]=], "" },
@@ -711,8 +679,6 @@ print(g())]=], "" },
         { [=[local t={x=2} print(#t.x)]=], "" },
         { [=[local t={} t[nil]=1]=], "" },
         { [=[local t={} t[0.0/0.0]=1]=], "" },
-        { [=[global x=3 global x=4]=], "" },
-        { [[local i=0 repeat global function f() return 1 end i=i+1 until i==2]], "" },
         { [[local a,b={},{} for i=1,5 do a[i],b[i]=i,-i end local k=0/0 b[k]=a[k] ]], "" },
         { [[local n=tonumber(arg[1]) local a={} for i=1,n do a[i]=i end print("before")
 for i=2,n-1 do a[i]=a[i-1]+a[i+1] end]], "-9223372036854775808" },
@@ -723,9 +689,9 @@ for p=1,3 do b[1]=a[1]+1 b[n]=a[n]+1 a,b=b,a end]], "0" },
         { [[local n=tonumber(arg[1]) local a,b={},{} for i=1,n do a[i],b[i]=i,i end
 for p=1,3 do b[1]=a[1]+1 b[n]=a[n]+1 a,b=b,a end]], "10.5" },
         { [[local a,b={},{} for i=1,7 do a[i],b[i]=i,i end local k=0/0 b[k]=a[k]+1]], "" },
-        { [[x=nil print(x+1)]], "" },
-        { [[x=false print(x+1)]], "" },
-        { [[x="text" print(x+1)]], "" },
+        { [[local x=nil print(x+1)]], "" },
+        { [[local x=false print(x+1)]], "" },
+        { [[local x="text" print(x+1)]], "" },
         { [[local n=tonumber(arg[1]) or 1 local t={} for i=1,n do t[i]=i end print(t[n+1]+2)]], "3" },
         { [[local x=tonumber(arg[1]) or 1 for i=1,3,x do print(i) end]], "0" },
         {
@@ -761,28 +727,28 @@ for p=1,3 do b[1]=a[1]+1 b[n]=a[n]+1 a,b=b,a end]], "10.5" },
     require("aot.whole.test_closures")(root, compiler, invoke)
     require("aot.whole.test_tables")(root, compiler, invoke)
     require("aot.whole.test_cross_call_loop")(root, compiler, invoke)
+    require("aot.whole.test_audited_repros")(root, compiler, invoke)
     local file = root .. "/unsupported.mah"
     for name in pairs(string) do
         F.write(file, "local t={x='hello'} print(t.x." .. name .. "==nil)")
         assert(invoke({ compiler, file }, true):find("UnsupportedStringMethod", 1, true), name)
     end
+    program("pow-self", "local x=tonumber(arg[1]) or 2 print(x^x)", { "2.5" })
+    program("pow-17", "local x=tonumber(arg[1]) or 2 print(x^17)", { "1.5" })
     for name in pairs(_G) do
         F.write(file, name .. "=nil")
-        if name == "ipairs" or name == "pairs" or name == "next" then
-            invoke({ compiler, file })
-            os.remove(root .. "/unsupported")
-        else
-            assert(
-                invoke({ compiler, file }, true):find("UnsupportedBuiltinAssignment", 1, true),
-                name
-            )
-        end
+        assert(invoke({ compiler, file }, true):find("UnsupportedBuiltinAssignment", 1, true), name)
+    end
+    for _, item in ipairs(require("aot.whole.test_deferred_untrialed")) do
+        F.write(file, item.source)
+        local diagnostic = invoke({ compiler, file }, true)
+        assert(diagnostic:find(file .. ":", 1, true), item.name .. ": " .. diagnostic)
+        assert(diagnostic:find("UnsupportedOperation", 1, true), item.name .. ": " .. diagnostic)
+        assert(not proc.run({ "test", "-e", root .. "/unsupported", check = false }).ok)
     end
     for _, source in ipairs({
         "local t={x='hello'} print(t.x.len)",
         "local function f() end for k in f do local g=function() return k end print(g()) end",
-        "local x=tonumber(arg[1]) or 2 print(x^x)",
-        "local x=tonumber(arg[1]) or 2 print(x^17)",
         "local =",
         "print(1)\0print(2)",
     }) do

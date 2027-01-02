@@ -1,0 +1,9 @@
+local dk = arg[1] or "dyn"
+local parent = {}
+local child = { x = 42 }
+parent[1] = child
+local next_p = {}
+next_p[dk] = "s"
+parent = next_p
+local reuse = { x = 99 }
+print(child.x, parent[dk])

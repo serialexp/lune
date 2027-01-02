@@ -18,6 +18,13 @@ local function write_file(path, data)
     f:close()
 end
 
+local function read_file(path)
+    local f = assert(io.open(path, "r"))
+    local data = f:read("a")
+    f:close()
+    return data
+end
+
 local function sha256_file(path)
     local r = proc.run({
         "/usr/bin/sha256sum",
@@ -42,6 +49,15 @@ check(mk.ok, "mktemp failed")
 local root = (string.decode(mk.stdout):gsub("\n$", ""))
 
 local function cleanup()
+    proc.run({
+        "/usr/bin/chmod",
+        "-R",
+        "u+w",
+        "--",
+        root,
+        check = false,
+        timeout = 30,
+    })
     proc.run({
         "rm",
         "-rf",
@@ -87,8 +103,12 @@ local function build_fixture(case_name)
     local safe_sha = sha256_file(safe_bin)
     local fast_sha = sha256_file(fast_bin)
 
+    local inv_path = dir .. "/expected_inventory.tsv"
+    local inv_body = "abi.A\t" .. DUMMY_HEX_A .. "\nabi.B\t" .. DUMMY_HEX_B .. "\n"
+    write_file(inv_path, inv_body)
+
     local cand_path = dir .. "/candidate.tsv"
-    write_file(cand_path, "binary\t" .. safe_sha .. "\nabi.A\t" .. DUMMY_HEX_A .. "\n")
+    write_file(cand_path, "binary\t" .. safe_sha .. "\n" .. inv_body)
     local cand_sha = sha256_file(cand_path)
 
     local priv_tsv = dir .. "/private.tsv"
@@ -168,6 +188,7 @@ local function build_fixture(case_name)
             .. "\n"
     )
 
+    local fuzz_gen_sha = sha256_file("tools/fuzz_gen.zig")
     write_file(
         rdir .. "/fuzz.tsv",
         table.concat(
@@ -175,6 +196,7 @@ local function build_fixture(case_name)
                 "status\tPASS",
                 "profile\taot",
                 "binary_sha256\t" .. safe_sha,
+                "fuzz_gen_sha256\t" .. fuzz_gen_sha,
                 "no_opt_checked\ttrue",
                 "distinct_executed\t10500",
                 "witness_distinct\t22",
@@ -186,6 +208,11 @@ local function build_fixture(case_name)
                 "truncations\t0",
                 "mismatches\t0",
                 "failures\t0",
+                "rss_check\tPASS",
+                "rss_small_n\t20000",
+                "rss_large_n\t400000",
+                "rss_flat\t12",
+                "rss_failures\t0",
                 "F1\t1200",
                 "F2\t1100",
                 "F3\t900",
@@ -201,6 +228,20 @@ local function build_fixture(case_name)
             .. "\n"
     )
 
+    local g6_pairs_path = rdir .. "/gate6_pairs.tsv"
+    write_file(
+        g6_pairs_path,
+        table.concat(
+            {
+                "# binary_sha256\t" .. safe_sha,
+                "program\tcand_compile_us\tjit_warm_us\tstatus",
+                "p1\t420\t1200\tPASS",
+            },
+            "\n"
+        )
+            .. "\n"
+    )
+    local g6_pairs_sha = sha256_file(g6_pairs_path)
     write_file(
         rdir .. "/gate6-profile.tsv",
         table.concat(
@@ -212,7 +253,7 @@ local function build_fixture(case_name)
                 "cold_compile_profiled\ttrue",
                 "same_output_verified\ttrue",
                 "jit_transfer_recorded\ttrue",
-                "profile_sha256\t" .. DUMMY_HEX_B,
+                "profile_sha256\t" .. g6_pairs_sha,
                 "rule_md_sha256\t" .. DUMMY_HEX_C,
             },
             "\n"
@@ -284,9 +325,12 @@ local function build_fixture(case_name)
         dir = dir,
         rdir = rdir,
         safe_bin = safe_bin,
+        fast_bin = fast_bin,
         cand_path = cand_path,
+        inv_path = inv_path,
         cand_sha = cand_sha,
         safe_sha = safe_sha,
+        fast_sha = fast_sha,
         priv_tsv = priv_tsv,
         priv_sha = priv_sha,
     }
@@ -307,6 +351,8 @@ local function run_preseal(fx)
         fx.priv_tsv,
         "--private-sha",
         fx.priv_sha,
+        "--inventory-file",
+        fx.inv_path,
         check = false,
         timeout = 15,
     })
@@ -416,6 +462,20 @@ local ok, err = pcall(function()
         write_file(p, s:gsub("no_opt_checked\ttrue", "no_opt_checked\tfalse"))
     end)
 
+    -- Two-scale RSS check failed, skipped, or run inside the bounded-trip threshold
+    for name, edit in pairs({
+        fuzz_rss_fail = { "rss_check\tPASS", "rss_check\tFAIL" },
+        fuzz_rss_skipped = { "rss_check\tPASS", "rss_check\tskipped" },
+        fuzz_rss_failures = { "rss_failures\t0", "rss_failures\t1" },
+        fuzz_rss_small_scale = { "rss_small_n\t20000", "rss_small_n\t1000" },
+        fuzz_rss_one_scale = { "rss_large_n\t400000", "rss_large_n\t20000" },
+    }) do
+        expect_fail(name, function(fx)
+            local p = fx.rdir .. "/fuzz.tsv"
+            write_file(p, read_file(p):gsub(edit[1], edit[2]))
+        end)
+    end
+
     -- Gate 6 conflated with Gate 5 parity file hash
     expect_fail("gate6_conflates_gate5", function(fx)
         local g5_sha = sha256_file(fx.rdir .. "/gate5-parity.tsv")
@@ -423,7 +483,7 @@ local ok, err = pcall(function()
         local f = assert(io.open(p, "r"))
         local s = f:read("a")
         f:close()
-        write_file(p, s:gsub("profile_sha256\t" .. DUMMY_HEX_B, "profile_sha256\t" .. g5_sha))
+        write_file(p, s:gsub("profile_sha256\t[0-9a-f]+", "profile_sha256\t" .. g5_sha))
     end)
 
     -- WTF audit open_high > 0
@@ -540,6 +600,319 @@ local ok, err = pcall(function()
             )
         )
     end)
+
+    -- M2: Stale fuzz_gen_sha256 in fuzz.tsv
+    expect_fail("fuzz_gen_sha_drift", function(fx)
+        local p = fx.rdir .. "/fuzz.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("fuzz_gen_sha256\t[0-9a-f]+", "fuzz_gen_sha256\t" .. DUMMY_HEX_A))
+    end)
+
+    -- M2: Stale binary_sha256 inside gate6_pairs.tsv (even if profile_sha256 matches!)
+    expect_fail("gate6_pairs_binary_drift", function(fx)
+        local gp = fx.rdir .. "/gate6_pairs.tsv"
+        write_file(gp, "# binary_sha256\t" .. DUMMY_HEX_A .. "\nprogram\tstatus\np1\tPASS\n")
+        local new_sha = sha256_file(gp)
+        local p = fx.rdir .. "/gate6-profile.tsv"
+        local f = assert(io.open(p, "r"))
+        local s = f:read("a")
+        f:close()
+        write_file(p, s:gsub("profile_sha256\t[0-9a-f]+", "profile_sha256\t" .. new_sha))
+    end)
+
+    -- M2: gate6_pairs.tsv modified after profile_sha256 recorded
+    expect_fail("gate6_pairs_sha_mismatch", function(fx)
+        local gp = fx.rdir .. "/gate6_pairs.tsv"
+        write_file(gp, "# binary_sha256\t" .. fx.safe_sha .. "\nprogram\tstatus\np1\tTAMPERED\n")
+    end)
+
+    -- Cluster A: candidate.tsv line-2 prefix truncation (the Freeze #2 tCtx.build bug)
+    expect_fail("cand_line2_truncated", function(fx)
+        write_file(
+            fx.cand_path,
+            "binary\t"
+                .. fx.safe_sha
+                .. "\ntCtx.build\t"
+                .. DUMMY_HEX_A
+                .. "\nfn.u_plan.RepeatCtx.foo\t"
+                .. DUMMY_HEX_B
+                .. "\n"
+        )
+    end)
+
+    -- Cluster A: candidate.tsv not strictly LC_ALL=C sorted
+    expect_fail("cand_unsorted", function(fx)
+        write_file(
+            fx.cand_path,
+            "binary\t" .. fx.safe_sha .. "\nabi.B\t" .. DUMMY_HEX_B .. "\nabi.A\t" .. DUMMY_HEX_A .. "\n"
+        )
+    end)
+
+    -- Cluster A: candidate.tsv duplicate inventory key
+    expect_fail("cand_duplicate_key", function(fx)
+        write_file(
+            fx.cand_path,
+            "binary\t" .. fx.safe_sha .. "\nabi.A\t" .. DUMMY_HEX_A .. "\nabi.A\t" .. DUMMY_HEX_B .. "\n"
+        )
+    end)
+
+    -- Cluster A: candidate.tsv blank line
+    expect_fail("cand_blank_line", function(fx)
+        write_file(
+            fx.cand_path,
+            "binary\t" .. fx.safe_sha .. "\nabi.A\t" .. DUMMY_HEX_A .. "\n\nabi.B\t" .. DUMMY_HEX_B .. "\n"
+        )
+    end)
+
+    -- Cluster A: candidate.tsv well-formed and sorted, but differs from inventory.zig
+    expect_fail("cand_inventory_mismatch", function(fx)
+        write_file(
+            fx.cand_path,
+            "binary\t" .. fx.safe_sha .. "\nabi.A\t" .. DUMMY_HEX_A .. "\nabi.C\t" .. DUMMY_HEX_C .. "\n"
+        )
+    end)
+
+    -- Cluster A: live zig run aot/trials/inventory.zig integration (no --inventory-file)
+    do
+        local fx_live = build_fixture("live_inv")
+        local r_inv = proc.run({
+            "zig",
+            "run",
+            "aot/trials/inventory.zig",
+            check = false,
+            max_bytes = 4194304,
+            timeout = 120,
+        })
+        check(r_inv.ok and not r_inv.truncated, "live inventory.zig failed")
+        local live_inv = string.decode(r_inv.stdout)
+        check(#live_inv > 65536, "expected live inventory > 65536 bytes to cover truncation fix")
+        write_file(fx_live.cand_path, "binary\t" .. fx_live.safe_sha .. "\n" .. live_inv)
+        local new_cand_sha = sha256_file(fx_live.cand_path)
+        -- Re-bind all receipts to new_cand_sha
+        for _, name in ipairs({
+            "arch-gate.tsv",
+            "aot-test.tsv",
+            "gate5-parity.tsv",
+            "gate6-profile.tsv",
+            "wtf-audit.tsv",
+            "private-holdout.tsv",
+            "regression-3cohort.tsv",
+        }) do
+            local p = fx_live.rdir .. "/" .. name
+            local s = read_file(p):gsub(fx_live.cand_sha, new_cand_sha)
+            write_file(p, s)
+        end
+        write_file(
+            fx_live.priv_sha,
+            read_file(fx_live.priv_sha):gsub(fx_live.cand_sha, new_cand_sha)
+        )
+        local r_ok = proc.run({
+            vm,
+            "aot/check/preseal.mah",
+            "unified-pipeline-v1",
+            "--receipts",
+            fx_live.rdir,
+            "--candidate",
+            fx_live.cand_path,
+            "--binary",
+            fx_live.safe_bin,
+            "--private-tsv",
+            fx_live.priv_tsv,
+            "--private-sha",
+            fx_live.priv_sha,
+            check = false,
+            timeout = 120,
+        })
+        check(r_ok.ok, "live inventory preseal PASS failed: " .. string.decode(r_ok.stderr))
+        cases_checked = cases_checked + 1
+    end
+
+    -- Write-protection enforcement on frozen gate5-candidate/ bundle & pinned VM (0555/0444)
+    local function build_freeze_bundle(case_name)
+        local fx = build_fixture(case_name)
+        local fdir = fx.dir .. "/gate5-candidate"
+        local vdir = fx.dir .. "/gate1-vm"
+        proc.run({
+            "mkdir",
+            "-p",
+            fdir,
+            vdir,
+            check = true,
+        })
+        local f_bin = fdir .. "/aot-compile"
+        local f_peer = fdir .. "/aot-compile-peer"
+        local f_cand = fdir .. "/candidate.tsv"
+        local f_sums = fdir .. "/SHA256SUMS"
+        proc.run({
+            "cp",
+            "--reflink=never",
+            fx.safe_bin,
+            f_bin,
+            check = true,
+        })
+        proc.run({
+            "cp",
+            "--reflink=never",
+            fx.fast_bin,
+            f_peer,
+            check = true,
+        })
+        proc.run({
+            "cp",
+            "--reflink=never",
+            fx.cand_path,
+            f_cand,
+            check = true,
+        })
+        write_file(
+            f_sums,
+            string.format(
+                "%s  aot-compile\n%s  aot-compile-peer\n%s  candidate.tsv\n",
+                fx.safe_sha,
+                fx.fast_sha,
+                fx.cand_sha
+            )
+        )
+        proc.run({
+            "/usr/bin/chmod",
+            "0555",
+            f_bin,
+            f_peer,
+            check = true,
+        })
+        proc.run({
+            "/usr/bin/chmod",
+            "0444",
+            f_cand,
+            f_sums,
+            check = true,
+        })
+
+        local p_vm = vdir .. "/mahina"
+        local p_sums = vdir .. "/SHA256SUMS"
+        write_file(p_vm, "PINNED_VM_" .. case_name)
+        local vm_sha = sha256_file(p_vm)
+        write_file(p_sums, vm_sha .. "  mahina\n")
+        proc.run({ "/usr/bin/chmod", "0555", p_vm, check = true })
+        proc.run({ "/usr/bin/chmod", "0444", p_sums, check = true })
+        fx.freeze_dir = fdir
+        fx.f_bin = f_bin
+        fx.f_peer = f_peer
+        fx.f_cand = f_cand
+        fx.f_sums = f_sums
+        fx.p_vm = p_vm
+        fx.p_sums = p_sums
+        return fx
+    end
+
+    local function run_preseal_bundle(fx, use_auto)
+        local cmd = {
+            vm,
+            "aot/check/preseal.mah",
+            "unified-pipeline-v1",
+            "--receipts",
+            fx.rdir,
+            "--candidate",
+            use_auto and fx.f_cand or fx.cand_path,
+            "--binary",
+            use_auto and fx.f_bin or fx.safe_bin,
+            "--private-tsv",
+            fx.priv_tsv,
+            "--private-sha",
+            fx.priv_sha,
+            "--inventory-file",
+            fx.inv_path,
+            "--pinned-vm",
+            fx.p_vm,
+            check = false,
+            timeout = 30,
+        }
+        if not use_auto then
+            cmd[#cmd + 1] = "--freeze-dir"
+            cmd[#cmd + 1] = fx.freeze_dir
+        end
+        return proc.run(cmd)
+    end
+
+    do
+        local fx_ok = build_freeze_bundle("freeze_ro_valid")
+        local r_ok = run_preseal_bundle(fx_ok, false)
+        check(r_ok.ok, "freeze_ro_valid failed: " .. string.decode(r_ok.stderr))
+        cases_checked = cases_checked + 1
+
+        local r_auto = run_preseal_bundle(fx_ok, true)
+        check(r_auto.ok, "freeze_ro_auto failed: " .. string.decode(r_auto.stderr))
+        cases_checked = cases_checked + 1
+    end
+
+    local function expect_freeze_fail(name, mutate, use_auto)
+        local fx = build_freeze_bundle(name)
+        mutate(fx)
+        local r = run_preseal_bundle(fx, use_auto or false)
+        check(not r.ok, "expected failure for '" .. name .. "' but preseal.mah exited 0")
+        cases_checked = cases_checked + 1
+    end
+
+    expect_freeze_fail(
+        "freeze_writable_bin",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0755", fx.f_bin, check = true })
+        end,
+        false
+    )
+    expect_freeze_fail(
+        "freeze_writable_bin_auto",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0755", fx.f_bin, check = true })
+        end,
+        true
+    )
+    expect_freeze_fail(
+        "freeze_writable_peer",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0755", fx.f_peer, check = true })
+        end,
+        false
+    )
+    expect_freeze_fail(
+        "freeze_writable_cand",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0644", fx.f_cand, check = true })
+        end,
+        false
+    )
+    expect_freeze_fail(
+        "freeze_writable_sums",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0644", fx.f_sums, check = true })
+        end,
+        false
+    )
+    expect_freeze_fail(
+        "freeze_sha256sums_mismatch",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0644", fx.f_sums, check = true })
+            write_file(fx.f_sums, DUMMY_HEX_A .. "  aot-compile\n")
+            proc.run({ "/usr/bin/chmod", "0444", fx.f_sums, check = true })
+        end,
+        false
+    )
+    expect_freeze_fail(
+        "pinned_vm_writable",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0755", fx.p_vm, check = true })
+        end,
+        false
+    )
+    expect_freeze_fail(
+        "pinned_vm_sums_writable",
+        function(fx)
+            proc.run({ "/usr/bin/chmod", "0644", fx.p_sums, check = true })
+        end,
+        false
+    )
 end)
 
 cleanup()
@@ -548,9 +921,9 @@ if not ok then
 end
 print(
     string.format(
-        "test_preseal: PASS (%d/%d cases: 1 valid + %d fail-closed negatives)",
+        "test_preseal: PASS (%d/%d cases: 4 valid + %d fail-closed negatives)",
         cases_checked,
         cases_checked,
-        cases_checked - 1
+        cases_checked - 4
     )
 )

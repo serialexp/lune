@@ -1,0 +1,22 @@
+local fs = {}
+for j = 1, 2 do
+    local z = j
+    fs[j] = function()
+        return z
+    end
+end
+local r1, r2
+for k = 1, 2 do
+    local t = {}
+    if k == 1 then
+        t[1] = 10
+    end
+    print(k, #t, t[1])
+    local r = { x = k * 10 }
+    if k == 1 then
+        r1 = r
+    else
+        r2 = r
+    end
+end
+print(r1.x, r2.x, fs[1]())

@@ -1,0 +1,12 @@
+local function read_a(r)
+    return r.a
+end
+
+local t = {}
+local before = read_a(t)
+t.a = 7
+local s = 0
+for i = 1, 4 do
+    s = s + (i // -2)
+end
+print(before, t.a, s)

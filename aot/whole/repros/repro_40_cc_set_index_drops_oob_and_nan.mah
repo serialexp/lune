@@ -1,0 +1,9 @@
+local f = function()
+    return 1
+end
+local s = { 1, 2 }
+s[3] = 30
+local a = {}
+a[0] = 99
+a[0 / 0] = 1
+print(s[3], a[0], f())

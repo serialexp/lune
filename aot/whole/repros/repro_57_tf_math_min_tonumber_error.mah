@@ -1,0 +1,2 @@
+local t = { k = "dyn" }
+print(math.min(1, nil), tonumber("ff", 16), t.k)

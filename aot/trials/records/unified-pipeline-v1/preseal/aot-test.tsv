@@ -1,0 +1,7 @@
+cohort	unified-pipeline-v1
+status	PASS
+candidate_sha256	a500a6c60cf16658a015597de9c81df0f1b4c0593db9389203c3e6ef35c8c0b4
+binary_sha256	35e89abd890d8117b4eece305f60b143f76fcfbea8132a6b69da500d29d9a3f7
+failures	0
+repros_total	75
+repros_passed	75

@@ -1,0 +1,8 @@
+local f = function()
+    return 1
+end
+local r = { x = 1 }
+local t = {}
+t[1] = r
+r.x = 99
+print(t[1].x, f())

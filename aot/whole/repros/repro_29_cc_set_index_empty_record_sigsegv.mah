@@ -1,0 +1,6 @@
+local f = function()
+    return 1
+end
+local t = {}
+t[1] = {}
+print(t[1] ~= nil, f())

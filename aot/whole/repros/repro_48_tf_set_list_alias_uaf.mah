@@ -1,0 +1,6 @@
+local c = { x = 42 }
+local t = { c, c }
+t.k = "dyn"
+t[1] = nil
+local reuse = { x = 99 }
+print(t[2].x)

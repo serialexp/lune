@@ -1,0 +1,7 @@
+local function wrap(a)
+    local y = a + 1
+    return y % 3, y // 3
+end
+
+local _, _ = wrap(1)
+print(wrap(9223372036854775807))

@@ -1,0 +1,3 @@
+local r = { x = 1 }
+local a = { 10, 20, nil }
+print(#a, r.x)

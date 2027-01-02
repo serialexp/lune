@@ -210,20 +210,39 @@ print(n, sum, tot_s, tot_h)
         { "4096", "4096" },
     })
 
-    -- Verify 0 memory syscalls for m=0 and m=512 (stack fast path: 512 * 24 B = 12 KiB <= 32 KiB)
-    for _, m_str in ipairs({ "0", "512" }) do
-        local sc = proc.run({
+    -- Verify 0 memory syscalls for both m=0 and m=512 (stack-first G1 slab)
+    do
+        local sc0 = proc.run({
             "strace",
             "-c",
             loop_exe,
-            m_str,
-            m_str,
+            "0",
+            "0",
             check = false,
         })
-        local txt = string.decode(sc.stderr)
+        local txt0 = string.decode(sc0.stderr)
         assert(
-            not txt:find("mmap", 1, true) and not txt:find("brk", 1, true),
-            "loop-detach m=" .. m_str .. " should use 0 memory syscalls: " .. txt
+            not txt0:find("mmap", 1, true)
+                and not txt0:find("munmap", 1, true)
+                and not txt0:find("mremap", 1, true)
+                and not txt0:find("brk", 1, true),
+            "loop-detach m=0 should use 0 memory syscalls: " .. txt0
+        )
+        local sc512 = proc.run({
+            "strace",
+            "-c",
+            loop_exe,
+            "512",
+            "512",
+            check = false,
+        })
+        local txt512 = string.decode(sc512.stderr)
+        assert(
+            not txt512:find("mmap", 1, true)
+                and not txt512:find("munmap", 1, true)
+                and not txt512:find("mremap", 1, true)
+                and not txt512:find("brk", 1, true),
+            "loop-detach m=512 should use 0 memory syscalls: " .. txt512
         )
     end
 
@@ -267,7 +286,7 @@ elseif mode == 3 then
     bad = tbl
 end
 local slots = { f1, f2, bad }
-io.write("before:")
+print("before:")
 local idx = tonumber(arg[2]) or 1
 local res = slots[idx](5)
 print(res)
@@ -355,52 +374,23 @@ print(x, y, acc, scv, fn == sa, fn == sb, fn == sc)
         { "100" },
     })
 
-    -- Verify 524,288 steps under 64 KiB stack (prlimit --stack=65536) against exact iterative oracle!
-    local stack_res = proc.run({
-        "prlimit",
-        "--stack=65536",
-        tail_exe,
-        "524288",
-        check = false,
-    })
-    local ox, oy = 10, 20
-    local oacc, osc, ost = 0, 1.0, 0
-    for step = 524288, 1, -1 do
-        ox, oy = oy, ox + 1
-        if ost == 0 then
-            oacc = oacc + 1
-            osc = osc + 0.5
-            ost = 1
-        elseif ost == 1 then
-            oacc = oacc ~ (step & 7)
-            osc = osc - 0.25
-            ost = 2
-        else
-            oacc = oacc + 3
-            osc = osc + 0.125
-            ost = 0
-        end
-    end
-    local want_524k = string.format(
-        "%d\t%d\t%d\t%.14g\t%s\t%s\t%s\n",
-        ox,
-        oy,
-        oacc,
-        osc,
-        tostring(ost == 0),
-        tostring(ost == 1),
-        tostring(ost == 2)
-    )
+    -- Verify exact tier-0 stack-overflow parity at depth 1000 (Mahina tier-0 has max_call_depth = 200, no TCO).
+    local tail_src = tail_exe .. ".lua"
+    local vm_ov = proc.run({ "./zig-out/bin/mahina", tail_src, "1000", check = false })
+    local aot_ov = proc.run({ tail_exe, "1000", check = false })
     assert(
-        stack_res.code == 0 and string.decode(stack_res.stdout) == want_524k,
-        "tail-scc 524288 under 64 KiB stack failed: code="
-            .. tostring(stack_res.code)
-            .. " sig="
-            .. tostring(stack_res.signal)
-            .. " got="
-            .. string.format("%q", string.decode(stack_res.stdout))
-            .. " want="
-            .. string.format("%q", want_524k)
+        vm_ov.code == aot_ov.code
+            and vm_ov.code ~= 0
+            and string.decode(vm_ov.stdout) == string.decode(aot_ov.stdout)
+            and string.decode(vm_ov.stderr) == string.decode(aot_ov.stderr),
+        "tail-scc depth=1000 stack-overflow parity mismatch: vm="
+            .. tostring(vm_ov.code)
+            .. " aot="
+            .. tostring(aot_ov.code)
+            .. " vm_err="
+            .. string.format("%q", string.decode(vm_ov.stderr))
+            .. " aot_err="
+            .. string.format("%q", string.decode(aot_ov.stderr))
     )
 
     -- 7. Bounded non-tail divide-and-conquer recursion + IEEE special values (-0.0, NaN, Inf)
@@ -441,7 +431,7 @@ local function mid(x)
     return leaf(x) * 2
 end
 local function top(x)
-    io.write("trace:")
+    print("trace:")
     return mid(x)
 end
 local v = tonumber(arg[1])
@@ -557,7 +547,7 @@ local function make(init)
 end
 local f1 = make(10)
 local f2 = make(nil)
-io.write("opt:")
+print("opt:")
 if sel == 1 then
     print(f1(5))
 else
@@ -578,7 +568,7 @@ local t = {
     function(x) return x * 2 end,
 }
 local function invoke_at(k)
-    io.write("call:")
+    print("call:")
     return t[k](10)
 end
 print(invoke_at(idx))
@@ -595,7 +585,7 @@ local mode = math.floor(tonumber(arg[1]) or 1)
 local idx = math.floor(tonumber(arg[2]) or 1)
 local nums = { 10, 20 }
 local nils = { nil, nil }
-io.write("pure:")
+print("pure:")
 if mode == 1 then
     print(nums[idx](5))
 else

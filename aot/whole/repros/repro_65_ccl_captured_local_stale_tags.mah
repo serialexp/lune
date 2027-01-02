@@ -1,0 +1,13 @@
+local x = 1
+
+local function mutate()
+    x = 1.5
+end
+
+mutate()
+local y = x + 1
+local s = 0
+for i = 1, 4 do
+    s = s + (i // -2)
+end
+print(y, s)

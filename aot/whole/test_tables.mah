@@ -383,26 +383,38 @@ print(cur[1], cur[n])
         "replaced-table-rss grew unboundedly: " .. tostring(rss_kb) .. " KiB"
     )
 
-    -- 11. Explicit refusals (Doc 93: cyclic table lifetimes, metatables, pairs, coroutines, pcall).
-    local cyc_file = root .. "/tf-refuse-cycle.lua"
-    created[#created + 1] = cyc_file
-    F.write(cyc_file, [[
+    -- 11. Doc 94 D4: bounded enclosing-scope cycle compiles with exact parity;
+    -- unbounded loop-allocated cyclic churn is refused with UnprovedTableLifetime (ZERO tracing GC).
+    check("bounded-cycle", [[
 local a = {}
 local b = {}
 a.next = b
 b.next = a
-print(a.next == b)
+print(a.next == b, b.next == a)
+]], {
+        {},
+    })
+
+    local cyc_file = root .. "/tf-refuse-cycle.lua"
+    created[#created + 1] = cyc_file
+    F.write(cyc_file, [[
+local head = {}
+for i = 1, 10 do
+    local n = { next = head }
+    head.next = n
+    head = n
+end
+print(head.next ~= nil)
 ]])
     local cyc_diag = invoke({ compiler, cyc_file }, true)
     assert(
-        cyc_diag:find("UnprovedTableLifetime", 1, true) and cyc_diag:find("cyclic_table_lifetime", 1, true),
-        "expected UnprovedTableLifetime on cycle, got: " .. cyc_diag
+        cyc_diag:find("UnprovedTableLifetime", 1, true),
+        "expected UnprovedTableLifetime on unbounded loop cycle, got: " .. cyc_diag
     )
     assert(not proc.run({ "test", "-e", root .. "/tf-refuse-cycle", check = false }).ok)
 
     for i, bad in ipairs({
         "local t = {} setmetatable(t, {}) print(t)",
-        "local n = tonumber(arg[1]) or 1 local t = {} t[n] = 1 print(rawget(t, n))",
         "local t = { 1, 2 } local ok, v = pcall(function() return t[1] end) print(ok, v)",
         "local co = coroutine.create(function() return {} end) print(co)",
     }) do
@@ -699,6 +711,85 @@ print(distinct, prev.x, pair_diff, sib_ok)
 ]], {
         {},
     })
+
+    -- 16. Audit regressions: F1 aliased hoisted growth/promotion, F2 overwrite-at-VM_ASIZE,
+    -- F3 tracked in-place promotion, M1 nil-fill clamped flat RSS.
+    check("f1-alias-dense-i64-f64-bool", [[
+local t1 = {}
+local u1 = t1
+for i = 1, 64 do t1[i] = i u1[i + 100] = 7 end
+local function mark(a, b, n)
+    for i = 1, n do local v = i % 3 == 0 a[i] = v b[i + n] = v end
+end
+local tb = {}
+mark(tb, tb, 300)
+local cb = 0
+for i = 1, 600 do if tb[i] then cb = cb + 1 end end
+local function scan(a, b, n)
+    local c = 0
+    for i = 1, n do if a[i] then c = c + 1 end b[i + n] = false end
+    return c
+end
+local tr = {}
+for i = 1, 500 do tr[i] = true end
+local sf = {}
+local box = { a = sf }
+for i = 1, 64 do sf[i] = i + 0.5 box.a[i + 100] = 2.5 end
+local function workf(a, b, n)
+    local s = 0.0
+    for i = 1, n do b[i] = i * 0.5 s = s + (a[i] or 0.0) end
+    return s
+end
+local tf = {}
+for i = 1, 8 do tf[i] = 1.5 end
+print(t1[2], t1[64], #t1, cb, scan(tr, tr, 500), #tr, sf[2], sf[64], #sf, workf(tf, tf, 300))
+]], {
+        {},
+    })
+
+    check("f2-f3-border-overwrite-promote", [[
+local t1 = {}
+t1[8] = true t1[7] = true t1[6] = true t1[5] = true t1[8] = true t1[7] = nil
+local t2 = {}
+for i = 8, 5, -1 do t2[i] = true end
+t2[8] = false t2[7] = nil
+local k = #arg[1] - 3
+local t3 = {}
+t3[7] = true t3[4] = true t3[5] = true t3[477] = true t3[5] = nil t3[k] = true
+local t4 = {}
+t4[32] = true t4[144] = true t4[22] = true t4[17] = true t4[30] = true t4[13] = true
+t4[5] = true t4[12] = true t4[1] = true t4[26] = true t4[9] = true t4[7] = true
+t4[9] = nil t4[-2] = true
+print(#t1, #t2, #t3, #t4)
+]], {
+        { "x" },
+    })
+
+    local nilfill_exe = check("m1-nilfill-clamp-rss", [[
+local t = {}
+t[1] = true
+local n = #arg[1] * 5000000
+for i = 1, n do t[i] = nil end
+print(t[1])
+]], {
+        { "x" },
+    })
+    local nf_rss = proc.run({
+        "/usr/bin/time",
+        "-v",
+        nilfill_exe,
+        "x",
+        check = false,
+        timeout = 15,
+    })
+    assert(nf_rss.ok, "m1-nilfill-clamp-rss run failed")
+    local nf_kb = tonumber(
+        string.decode(nf_rss.stderr):match("Maximum resident set size %(kbytes%): (%d+)")
+    )
+    assert(
+        nf_kb and nf_kb < 1024,
+        "m1-nilfill-clamp-rss RSS too high: " .. tostring(nf_kb) .. " KiB"
+    )
 
     for _, p in ipairs(created) do
         os.remove(p)

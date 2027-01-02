@@ -1,0 +1,16 @@
+local a = {
+    { k = "dyn" },
+}
+local saved = nil
+
+local function put(v)
+    local k = { x = v }
+    a[1][k] = v
+    if v == 1 then
+        saved = k
+    end
+end
+
+put(1)
+put(2)
+print(a[1][saved], saved.x)

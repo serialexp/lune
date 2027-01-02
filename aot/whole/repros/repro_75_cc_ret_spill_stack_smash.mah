@@ -1,0 +1,11 @@
+local function f(n, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14)
+    if n <= 0 then
+        return a14
+    end
+    return f(n - 1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14)
+end
+
+print("BEFORE")
+local x = ((tonumber(arg[1]) or 0) == 1) and 1.5 or 10
+local r = f(2, x, x, x, x, x, x, x, x, x, x, x, x, x)
+print(r)

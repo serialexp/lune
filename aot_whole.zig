@@ -24,6 +24,10 @@ pub fn main(init: std.process.Init) !void {
             options.stress_gc = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--no-opt")) {
+            options.no_opt = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--call-census")) {
             options.census = .{};
             continue;

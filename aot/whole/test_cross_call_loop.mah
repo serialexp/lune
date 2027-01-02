@@ -477,18 +477,20 @@ print(mid(a[n], 0))
         { "5" },
     })
 
-    -- 13. Cyclic dynamic table refusal (Bart's lifetime-only policy — ZERO tracing GC!)
+    -- 13. Unbounded loop-carried cyclic dynamic table refusal (Doc 94 D4 — ZERO tracing GC!)
     do
         local src = root .. "/ccl-cycle.lua"
         local exe = root .. "/ccl-cycle"
         created[#created + 1] = src
         created[#created + 1] = exe
         F.write(src, [=[
-local a = {}
-local b = {}
-a.next = b
-b.next = a
-print(a.next == b)
+local head = {}
+for i = 1, 10 do
+    local n = { next = head }
+    head.next = n
+    head = n
+end
+print(head.next ~= nil)
 ]=])
         proc.run({ "rm", "-f", exe, check = false })
         local diag = invoke({ compiler, src }, true)

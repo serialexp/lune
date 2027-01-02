@@ -1,0 +1,9 @@
+local rows = {
+    { x = 1 },
+    { x = 2 },
+    { x = 3 },
+}
+for i = 1, 1 do
+    rows[i] = { x = 9 }
+end
+print(#rows, rows[3] == nil)

@@ -5,6 +5,7 @@ pub const Options = struct {
     disabled: ?Pass = null,
     census: ?@import("census.zig").Counts = null,
     stress_gc: bool = false,
+    no_opt: bool = false,
     map: @import("code_map.zig").Map = .{},
     bodies: usize = 0,
     ops: usize = 0,

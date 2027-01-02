@@ -1,0 +1,2 @@
+local r = { x = 1.5 }
+print(r.x & 3)
