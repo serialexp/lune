@@ -2,6 +2,54 @@
 
 Deferred items noted in passing (Rule #10) so they don't get lost.
 
+## Deferred untrialed math builtins in unified AOT (2026-12-30, Rule Z-0)
+
+- Run a dedicated full `aot-native-trial` cohort before admitting `math.sin`, `math.cos`, `math.tan`,
+  `math.exp`, `math.log`, `math.rad`, `math.deg`, `math.type`, `math.tointeger`, and `math.ult`
+  (alongside `math.modf`, `math.asin`, `math.acos`, `math.atan`, `math.random`, `math.randomseed`)
+  in `aot/whole/`. Until trialed, all of these cleanly refuse at compile time with `op + line`;
+  only the sealed/trialed math surface (`floor`, `ceil`, `abs`, `sqrt`, `min`, `max`, `fmod`,
+  `huge`, `pi`, `maxinteger`, `mininteger`, `^`) is emitted.
+
+## Untrialed operations removed from unified AOT (2026-12-31, Rule Z-0)
+
+Each group needs its own full `aot-native-trial` cohort before it is emitted. Until then all of it is
+refused at compile time with `UnsupportedOperation` + line. The old source is a starting point for the
+trials, not evidence: `../unified-pipeline-v1-trial-runs/scratch-removal/src-with-string-ops`.
+
+- **`str-ops-v1`**: `..`, interpolation, `tostr`, `tostring`, `string.sub`, `string.len`; loop scratch
+  strings, ownership of string hash keys, and reclaiming overwritten strings (`s = s.."x"`).
+- **`table-stdlib-v1`**: `table.insert`, `table.remove`, `rawlen`, `rawget`, `rawset`, `rawequal`,
+  `select`, `assert`.
+- **`globals-v1`**: user globals, including top-level `global function f`.
+- **`display-fmt-v1`**: printing tables and functions (`table: N` display numbers). Printing is refused
+  whenever the argument's type may include one, so `if false then print({}) end` is refused as well.
+- **`builtin-values-v1`**: builtins used as values, `math[k]` / `string[k]` with a computed key, `#arg`.
+- **`bool-array-v1`** (DONE — trialed Gates 1–4 in `3a6565d7` and sealed in `unified-pipeline-v1` `4ef00e5b`): packed `.bool_1bit`/`.bool_2bit`/`.bool_1byte` (`B1–B7`) layouts and bounds/fill lowering.
+- **Historical `aot/blind/table-fallback-v1/audit.mah:107` `VmHWM` flake (2027-01-02):** `math.abs(ownerLow.hwm - ownerHigh.hwm) <= 64` can transiently fail with a 192 KiB split (`384` vs `576` KiB) under Linux `SPLIT_RSS_COUNTING` when unpinned; passes immediately under `taskset -c 3` or quiet CPU. Harden sampler/pinning in a separate test-infra change.
+
+## Unified AOT limits found while removing them (2026-12-31)
+
+- `Fact.funcs` (`aot/whole/u_proof.zig`) is a `u64`, so a closure value naming function 64 or later
+  becomes "any function" (`funcs_overflow`). Results stay correct, but the loop-allocation lifetime
+  check then has to assume the call can reach every function, so a large program that allocates in loops
+  can be refused where a smaller one compiles. `print(f(x))` is refused too, because the result might be
+  a function (`print(f(x) + 0)` compiles). Replace it with an interned, dynamic-width set, as the
+  register facts already use, and measure compile time on programs with many functions.
+- Compile time grows about with the cube of the function count: 1,600 functions 1.96 s, 3,200 functions
+  21 s. `analyzeFunc` takes 65 %, `u_plan.build` 30 %.
+- A reused loop-local `.dense_bool` or `.dynamic` buffer is cleared over its full capacity on every
+  iteration, so one large round followed by many small ones is slow.
+
+## Pre-existing VM `opSetIndex2` grid-inflation aliasing bug (2026-12-30, repro_68)
+
+- In `src/interp.zig`, `opSetIndex2` inflates `local row = {}; row[1] = 10; local grid = {row}; grid[1][1] = 999`
+  into a flat grid representation and detaches `grid[1]` from the aliased local `row`, flipping `row == grid[1]`
+  from `true` to `false` (printing `90` on `repro_68_ccl_set_index2_stale_hoisted_uaf.mah` instead of `18881`,
+  whereas `local g1 = grid[1]; g1[1] = 999` prints `18881`). Unified AOT (`u_compile`) preserves true Lua/Mahina
+  table identity (`row == grid[1]` stays `true`, `18881`). Fix `src/interp.zig` `opSetIndex2` in a separate VM task
+  so grid inflation either preserves row identity or skips inflation when a row table is externally aliased.
+
 ## Native CLI follow-ups (2026-12-28)
 
 - Keep OS-specific entry, write and exit code in `aot/whole/cli_startup.zig`

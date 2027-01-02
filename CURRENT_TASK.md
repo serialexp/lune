@@ -1,3 +1,27 @@
+EXPERIMENT/AOT (2027-01-02) @lively-badger `unified-pipeline-v1` + `bool-array-v1` GATE 5A + GATE 6 SEALED (`4ef00e5b`, Freeze #16, 206/206 PASS across ALL 4 cohorts, 0 compiler fallback arms, 116 obsolete files retired).
+- **Seal Commit:** `4ef00e5b8c2856b61b19956f98a86603675ddc03` on `experiment/aot` (zero compiler drift from immutable Freeze #16 `gate5-candidate/`).
+- **Attested Unseen Private Holdout & 3-Cohort Regression (`@stormy-wolf`, `../aot-open-corpus` `41e45fb192f896aaacc2eda7a3beb28030f6c958`):** **206/206 PASS** (`0` candidate refusals, `0` mismatches, `0` `JIT PROCESS FAILURE`s, `0` `tier0` RSS regressions):
+  - `unified-pipeline-v1`: **62/62 PASS** (`10/10` timed `0.06×–0.77×` warm / `0.06×–0.74×` cold vs `--jit-native`, all 10 at `192 KiB` peak RSS; `52/52` boundary/semantic/error checks).
+  - 3-cohort chronological regression sample (**144/144 PASS**): `#3 cli-number-v1` `24/24` (`0.13×–0.25×` warm / `0.09×–0.15×` cold), `#6 dense-loop-v1` `67/67` (`0.06×–0.98×` warm / `0.06×–0.92×` cold), `#10 cross-call-loop-v1` `53/53` (`0.04×–0.85×` warm / `0.04×–0.84×` cold).
+- **Sealed Verbatim Artifacts (`aot/trials/records/unified-pipeline-v1/`):**
+  - `candidate.tsv`: `a500a6c60cf16658a015597de9c81df0f1b4c0593db9389203c3e6ef35c8c0b4` (Safe `35e89abd890d8117b4eece305f60b143f76fcfbea8132a6b69da500d29d9a3f7`, Fast `536ba75ed6a516b77e658d38eeb97607908ec2d1e0c0f9007cca9015fe08ca4b`, 0 drift)
+  - `private.tsv`: `9fdec479f36fd6f76e4bedea0db8fe9fb5858257e4196ecc311514e49379a0cc` | `private.sha256`: `befce4c84b3a4899a4f542114c9bf9b301131a968a662103e4fccb1c40aef669` | `regression-3cohort.tsv`: `d9b10bbaaafe557300367ff2461dc1054f522b56c81ff9589ab2ab068681a45a`
+  - `seal.tsv`: `0fd6e06e5b8170b0e6ef143fa9a9519b007074efd533e63b970401d0d906b32d` (`1,379` covers, `48` concrete vs-`previous` reasons, `0` vs-`tier0`/`jit`) | `aot/trials/ledger.tsv`: `898a48e028bbce16d774ea0a5fdffc5c72057cd2c99cb2ce0e73c150594afaa7` (`1,844` rows; `2,984` obsolete rows retired; `0` untrialed IR/leaf ops)
+  - `preseal/*` receipts: `just aot-preseal-check unified-pipeline-v1` PASS, `just aot-trial-gate` PASS (`89` ledger checks), `just aot-arch-gate` PASS (`0` violations across 34 files), `just aot-test` PASS (`240/240`, 0 leaks), `tools/fuzz.mah --gate` PASS (`10,747` distinct seeds, `0` failures), `@gilded-jackal` Rounds 1–3 (`C1–C6`, `H1–H5`, `M1–M4`, `L1–L3`) all resolved under Rule Z-9, Bart's 2027-01-02 `question b0729fa3` authorization recorded in `rule.md`.
+- **Post-Seal Follow-Up Tracks (logged in `TODO.md` & `docs/design/94-unified-aot-pipeline.md`):**
+  1. Fix pre-existing VM `opSetIndex2` grid-inflation aliasing bug (`repro_68` in `src/interp.zig`) in a separate VM task.
+  2. Complete Stage 2 JIT-only fuzzer shape migration (`--variants`/keyframes parity) and retire `tools/fuzz_jit.py`.
+  3. Run dedicated `aot-native-trial` cohorts for refused untrialed language features (`str-ops-v1`, `table-stdlib-v1`, `globals-v1`, `display-fmt-v1`, `builtin-values-v1`, untrialed `math.*`, `SIGPIPE` streaming print).
+  4. Harden historical `aot/blind/table-fallback-v1/audit.mah:107` against transient Linux `SPLIT_RSS_COUNTING` 192 KiB `VmHWM` sampling jitter (`ownerLow` vs `ownerHigh`).
+
+EXPERIMENT/AOT (2026-12-31) @crimson-shrew `unified-pipeline-v1`: untrialed operations removed, FREEZE #1 REASSEMBLED, HARD STOP (nothing committed or pushed, private holdout not scored).
+- **First unmet gate:** a decision on the emitted code that still has no trial (top of `rule.md`), above all one-byte boolean arrays and their fill loop. After that: private holdout scoring (`--preset unified-pipeline-v1` + the 3-cohort regression check), `just aot-preseal-check unified-pipeline-v1`, `seal.tsv`, ledger, commit. Any compiler edit voids the freeze and every receipt.
+- **Freeze:** `../unified-pipeline-v1-trial-runs/gate5-candidate/` (`SHA256SUMS`). Safe `afa1c6b5…dc40`, Fast `8c98d8bb…efd4`; `candidate.tsv` has the same bytes in `aot/trials/records/unified-pipeline-v1/`.
+- **Removed:** string building, `assert`/`select`/`raw*`/`table.*`, user globals, printing tables or functions, builtins as values. All refused with op + line in both modes; follow-up trials are in `TODO.md`.
+- **Bugs fixed on the way:** `#t` on boolean tables with holes gave a wrong border; a reused loop-local boolean set grew without bound; deep call chains failed with `PlanInvariantViolation`.
+- **Expected failure:** `just aot-source-test` exits 1 at `aot-trial-gate` until the seal and ledger exist.
+- Working files: `../unified-pipeline-v1-trial-runs/{scratch-removal,dbool,h2-close}/`; the previous freeze is in `scratch-removal/freeze-before`.
+
 EXPERIMENT/AOT (2026-12-30) @lively-badger Phase 3 (`cross-call-loop-v1`) GATE 5 SEALED (53/53 unseen private PASS, 0 JIT losses, 0 tier0/jit regressions; all 3 Doc 93 phases complete).
 - Unseen private holdout (`--preset cross-call-loop-v1`, attested in `../aot-open-corpus` at `d1f4a4cb92e60305da3b3200574f9e2b33ba7ee7`): **53/53 PASS** (`10/10` timed across all 6 regimes + `43/43` boundary/semantic/error-parity checks including `6/6` `error_traceback_exact`, `0` refusals, `0` wrong outputs, `0` `JIT PROCESS FAILURE`s, `0` `tier0`/`jit` regressions; warm **`1.16x-13.43x`** vs JIT, cold **`1.24x-13.45x`** vs JIT, `9/10` beating Phase 2C `previous`, Peak RSS `192-1,728 KiB` vs JIT `5,904-15,888 KiB`, syscalls `5-47` vs JIT `73-404`).
 - Verbatim delivered artifacts sealed in `aot/trials/records/cross-call-loop-v1/`:
